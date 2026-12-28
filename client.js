@@ -853,6 +853,40 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, FeishuColleagueSettings));
+        // DSH Desktop 的 Electron 窗口没有可用的页面刷新入口，也不消费 Web 的 HMR 流；
+        // 这里轮询宿主侧的客户端 bundle 版本，发现变化时用 DSH 的 entries.reload 原位替换自身。
+        const modules = typeof ctx.get === 'function' ? ctx.get('modules') : ctx.modules;
+        if (modules?.entries?.reload && typeof fetch === 'function' && typeof setInterval === 'function') {
+          ctx.effect(() => {
+            let lastRev = null;
+            let reloading = false;
+            let stopped = false;
+            const timer = setInterval(async () => {
+              if (stopped || reloading) return;
+              if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+              try {
+                const response = await fetch('api/colleague-agent/client-revision', { credentials: 'same-origin', cache: 'no-store' });
+                if (!response?.ok) return;
+                const payload = await response.json();
+                const rev = typeof payload?.rev === 'string' && payload.rev !== '' ? payload.rev : null;
+                if (rev === null || stopped) return;
+                if (lastRev === null) { lastRev = rev; return; }
+                if (rev === lastRev) return;
+                lastRev = rev;
+                reloading = true;
+                await modules.entries.reload('dsh-colleague-agent', rev);
+              } catch (error) {
+                if (!stopped) console.warn('[colleague-agent] 界面自动热更新失败，将在下次版本变化时重试', error);
+              } finally {
+                reloading = false;
+              }
+            }, 2000);
+            return () => {
+              stopped = true;
+              clearInterval(timer);
+            };
+          }, 'dsh-colleague-agent: client auto reload');
+        }
       },
     };
   },

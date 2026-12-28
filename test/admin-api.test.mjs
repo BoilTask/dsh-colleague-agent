@@ -67,6 +67,7 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/client-revision`, 'GET', 'buffered'],
     ],
   );
 });
@@ -166,4 +167,18 @@ test('registration routes forward start, status and cancel to the service', asyn
     ['getRegistration'],
     ['cancelRegistration'],
   ]);
+});
+
+test('client revision route exposes the current client bundle revision', async () => {
+  const routes = buildAdminRoutes(createService(), console, { getClientRevision: () => 'rev-abc123' });
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/client-revision`).fetch(
+    new Request('http://local/api/colleague-agent/client-revision'),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { rev: 'rev-abc123' });
+  const fallback = buildAdminRoutes(createService());
+  const none = await findRoute(fallback, `${ADMIN_API_PREFIX}/client-revision`).fetch(
+    new Request('http://local/api/colleague-agent/client-revision'),
+  );
+  assert.deepEqual(await none.json(), { rev: null });
 });

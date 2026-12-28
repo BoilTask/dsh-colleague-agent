@@ -42,7 +42,7 @@ async function readJsonBody(request) {
   return body;
 }
 
-export function buildAdminRoutes(service, log = console) {
+export function buildAdminRoutes(service, log = console, { getClientRevision = () => null } = {}) {
   const definitions = [
     ['/state', 'GET', () => service.getState()],
     ['/colleague', 'POST', (body) => service.saveColleague(body)],
@@ -53,6 +53,7 @@ export function buildAdminRoutes(service, log = console) {
     ['/registration/start', 'POST', (body) => service.startRegistration(body)],
     ['/registration/status', 'GET', () => service.getRegistration()],
     ['/registration/cancel', 'POST', () => service.cancelRegistration()],
+    ['/client-revision', 'GET', () => ({ rev: getClientRevision() ?? null })],
   ];
   return definitions.map(([suffix, method, handle]) => {
     const path = `${ADMIN_API_PREFIX}${suffix}`;
@@ -84,13 +85,22 @@ export function buildAdminRoutes(service, log = console) {
 }
 
 export function installAdminApi(ctx, service, log = console) {
+  const getClientRevision = () => {
+    try {
+      const registry = typeof ctx.get === 'function' ? ctx.get('clientModules') : ctx.clientModules;
+      return registry?.rebuilt?.('dsh-colleague-agent') ?? null;
+    } catch (error) {
+      log.warn?.(`[colleague-agent] 读取客户端界面版本失败：${publicErrorMessage(error)}`);
+      return null;
+    }
+  };
   ctx.inject(['connection'], (connectionCtx) => {
     const register = connectionCtx.connection?.fetch?.register;
     if (typeof register !== 'function') {
       log.warn?.('[colleague-agent] 当前 DSH 缺少 connection.fetch 路由能力，后台接口不可用');
       return;
     }
-    for (const route of buildAdminRoutes(service, log)) {
+    for (const route of buildAdminRoutes(service, log, { getClientRevision })) {
       connectionCtx.effect(
         () => register(route),
         `colleague-agent: ${route.methods.join(',')} ${route.path}`,

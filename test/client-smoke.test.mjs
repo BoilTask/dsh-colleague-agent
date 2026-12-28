@@ -79,3 +79,68 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredSlots[0].definition.locale, 'colleague-agent');
   assert.equal(typeof registeredSlots[0].component, 'function');
 });
+
+test('client polls the host revision and reloads its own module without a page refresh', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let loaded;
+  const intervals = [];
+  const fetchResponses = [];
+  const reloads = [];
+  const sandbox = {
+    window: { __ModuleLoader__: { load(definition) { loaded = definition; } } },
+    console,
+    document: { visibilityState: 'visible' },
+    fetch: async (url) => {
+      assert.equal(url, 'api/colleague-agent/client-revision');
+      const rev = fetchResponses.shift();
+      return { ok: true, json: async () => ({ rev }) };
+    },
+    setInterval: (fn, ms) => {
+      const timer = { fn, ms, cleared: false };
+      intervals.push(timer);
+      return timer;
+    },
+    clearInterval: (timer) => {
+      timer.cleared = true;
+    },
+  };
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' });
+  const fakeReact = {
+    createElement: () => null,
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [value, () => {}],
+  };
+  const plugin = loaded.factory((name) => {
+    assert.equal(name, 'react');
+    return fakeReact;
+  });
+  const disposers = [];
+  const modules = { entries: { reload: async (id, rev) => { reloads.push([id, rev]); } } };
+  const ctx = {
+    get(name) { return name === 'modules' ? modules : undefined; },
+    effect(fn) {
+      const disposer = fn();
+      if (typeof disposer === 'function') disposers.push(disposer);
+      return disposer;
+    },
+    locale: { register() { return () => {}; }, bind() { return (key) => key; } },
+    slots: { inject(name, callback) { callback(); }, register() { return () => {}; } },
+  };
+  plugin.apply(ctx);
+  assert.equal(intervals.length, 1);
+  assert.equal(intervals[0].ms, 2000);
+  const tick = async (rev) => {
+    fetchResponses.push(rev);
+    await intervals[0].fn();
+  };
+  await tick('rev-1');
+  assert.deepEqual(reloads, []);
+  await tick('rev-1');
+  assert.deepEqual(reloads, []);
+  await tick('rev-2');
+  assert.deepEqual(reloads, [['dsh-colleague-agent', 'rev-2']]);
+  for (const dispose of disposers) dispose();
+  assert.equal(intervals[0].cleared, true);
+});
