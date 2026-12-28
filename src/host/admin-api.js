@@ -51,30 +51,33 @@ export function buildAdminRoutes(service, log = console) {
     ['/colleague/test', 'POST', (body) => service.testColleague(body)],
     ['/groups/allow', 'POST', (body) => service.setGroupAllowed(body)],
   ];
-  return definitions.map(([suffix, method, handle]) => ({
-    path: `${ADMIN_API_PREFIX}${suffix}`,
-    methods: [method],
-    requestBody: 'buffered',
-    fetch: async (request) => {
-      try {
-        const body = method === 'GET' ? undefined : await readJsonBody(request);
-        const result = await handle(body);
-        return jsonResponse(200, result);
-      } catch (error) {
-        if (error instanceof ApiError) {
-          return jsonResponse(error.status, { error: publicErrorMessage(error) });
+  return definitions.map(([suffix, method, handle]) => {
+    const path = `${ADMIN_API_PREFIX}${suffix}`;
+    return {
+      path,
+      methods: [method],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const body = method === 'GET' ? undefined : await readJsonBody(request);
+          const result = await handle(body);
+          return jsonResponse(200, result);
+        } catch (error) {
+          if (error instanceof ApiError) {
+            return jsonResponse(error.status, { error: publicErrorMessage(error) });
+          }
+          if (error instanceof ConfigValidationError) {
+            return jsonResponse(400, { error: publicErrorMessage(error) });
+          }
+          if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
+            return jsonResponse(error.status, { error: publicErrorMessage(error) });
+          }
+          log.error?.(`[feishu-colleague] 后台接口失败（${method} ${path}）：${publicErrorMessage(error)}`);
+          return jsonResponse(500, { error: '处理请求时出现内部错误，请查看 DSH 日志' });
         }
-        if (error instanceof ConfigValidationError) {
-          return jsonResponse(400, { error: publicErrorMessage(error) });
-        }
-        if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
-          return jsonResponse(error.status, { error: publicErrorMessage(error) });
-        }
-        log.error?.(`[feishu-colleague] 后台接口失败（${route.methods.join(',')} ${route.path}）：${publicErrorMessage(error)}`);
-        return jsonResponse(500, { error: '处理请求时出现内部错误，请查看 DSH 日志' });
-      }
-    },
-  }));
+      },
+    };
+  });
 }
 
 export function installAdminApi(ctx, service, log = console) {

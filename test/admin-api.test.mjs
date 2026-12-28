@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ConfigValidationError } from '../src/shared/config.js';
+import { ADMIN_API_PREFIX, ApiError, buildAdminRoutes } from '../src/host/admin-api.js';
+
+function createService() {
+  const calls = [];
+  return {
+    calls,
+    state: { version: 1, loadError: null, colleagues: [] },
+    async getState() {
+      calls.push(['getState']);
+      return this.state;
+    },
+    async saveColleague(body) {
+      calls.push(['saveColleague', body]);
+      return this.state;
+    },
+    async toggleColleague(body) {
+      calls.push(['toggleColleague', body]);
+      return this.state;
+    },
+    async removeColleague(body) {
+      calls.push(['removeColleague', body]);
+      return this.state;
+    },
+    async testColleague(body) {
+      calls.push(['testColleague', body]);
+      return this.state;
+    },
+    async setGroupAllowed(body) {
+      calls.push(['setGroupAllowed', body]);
+      return this.state;
+    },
+  };
+}
+
+function findRoute(routes, path) {
+  const route = routes.find((entry) => entry.path === path);
+  assert.ok(route, `missing route ${path}`);
+  return route;
+}
+
+test('admin routes expose the expected paths and methods', () => {
+  const routes = buildAdminRoutes(createService());
+  assert.deepEqual(
+    routes.map((route) => [route.path, route.methods.join(','), route.requestBody]),
+    [
+      [`${ADMIN_API_PREFIX}/state`, 'GET', 'buffered'],
+      [`${ADMIN_API_PREFIX}/colleague`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/colleague/toggle`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/colleague/remove`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/colleague/test`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/groups/allow`, 'POST', 'buffered'],
+    ],
+  );
+});
+
+test('GET state returns the service snapshot as JSON without caching', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/state`).fetch(new Request('http://local/api/feishu-colleague/state'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.match(response.headers.get('content-type'), /application\/json/);
+  assert.deepEqual(await response.json(), service.state);
+  assert.deepEqual(service.calls, [['getState']]);
+});
+
+test('POST colleague forwards the parsed body and reports validation errors as 400', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const route = findRoute(routes, `${ADMIN_API_PREFIX}/colleague`);
+  const payload = { label: '小同', feishu: { appId: 'cli_abc123' }, appSecret: 'secret-value' };
+  const ok = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(service.calls, [['saveColleague', payload]]);
+
+  const malformed = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+    method: 'POST',
+    body: '{not json',
+  }));
+  assert.equal(malformed.status, 400);
+  assert.match((await malformed.json()).error, /合法 JSON/);
+
+  service.saveColleague = async () => {
+    throw new ConfigValidationError('label', '不能为空');
+  };
+  const invalid = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+    method: 'POST',
+    body: JSON.stringify({ label: '' }),
+  }));
+  assert.equal(invalid.status, 400);
+  assert.match((await invalid.json()).error, /label: 不能为空/);
+});
+
+test('admin route maps ApiError statuses, hides unexpected internals, and never echoes secrets', async () => {
+  const service = createService();
+  service.toggleColleague = async () => { throw new ApiError(404, '找不到同事：missing'); };
+  const routes = buildAdminRoutes(service);
+  const toggle = findRoute(routes, `${ADMIN_API_PREFIX}/colleague/toggle`);
+  const notFound = await toggle.fetch(new Request('http://local/api/feishu-colleague/colleague/toggle', {
+    method: 'POST', body: JSON.stringify({ id: 'missing', enabled: false }),
+  }));
+  assert.equal(notFound.status, 404);
+  assert.equal((await notFound.json()).error, '找不到同事：missing');
+
+  const logged = [];
+  const log = { error(message) { logged.push(message); } };
+  service.testColleague = async () => { throw new Error('upstream failed Bearer abcdefghijklmnop t-abcdefghijklmnop'); };
+  const withLog = buildAdminRoutes(service, log);
+  const testRoute = findRoute(withLog, `${ADMIN_API_PREFIX}/colleague/test`);
+  const internal = await testRoute.fetch(new Request('http://local/api/feishu-colleague/colleague/test', {
+    method: 'POST', body: JSON.stringify({ id: 'xiaotong' }),
+  }));
+  assert.equal(internal.status, 500);
+  assert.deepEqual(await internal.json(), { error: '处理请求时出现内部错误，请查看 DSH 日志' });
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].includes('abcdefghijklmnop'), false);
+  assert.match(logged[0], /\[已隐藏\]/);
+});
