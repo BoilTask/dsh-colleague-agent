@@ -662,6 +662,7 @@ export class DshAgentRuntime {
           : note;
         const finalPrompt = workspacePrompt ? `${prompt}\n\n${workspacePrompt}` : prompt;
         agent.followup({
+          role: 'user',
           content: [{ type: 'text', text: finalPrompt }],
           source: { kind: 'user' },
         });

@@ -188,6 +188,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(handles[0].agent.followups[0], {
+    role: 'user',
     content: [{ type: 'text', text: '请回复：在吗？' }],
     source: { kind: 'user' },
   });
