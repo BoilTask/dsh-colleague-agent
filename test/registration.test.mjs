@@ -56,7 +56,8 @@ test('start requests a Feishu-only app with prefilled scopes and shows a QR only
   assert.equal(starting.qrSvg, null);
   const captured = env.options.captured;
   assert.equal(captured.createOnly, true);
-  assert.equal(captured.domain, 'feishu');
+  assert.equal(captured.domain, 'accounts.feishu.cn');
+  assert.equal(captured.larkDomain, 'accounts.larksuite.com');
   assert.equal(captured.source, 'dsh-colleague-agent');
   assert.equal(captured.appPreset.name, '{user} 的 AI 同事');
   assert.deepEqual(captured.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
@@ -111,7 +112,7 @@ test('Cancel aborts the SDK attempt, clears the QR and ignores late callbacks', 
   const manager = new RegistrationManager(env.options);
   t.after(() => manager.dispose());
   manager.start({ brand: 'lark' });
-  assert.equal(env.options.captured.domain, 'lark');
+  assert.equal(env.options.captured.domain, 'accounts.larksuite.com');
   env.options.captured.onQRCodeReady({ url: 'https://accounts.larksuite.com/qr/example', expireIn: 300 });
   await waitFor(() => manager.status().state === 'qr_ready');
   const cancelled = manager.cancel();
@@ -214,6 +215,29 @@ test('start validates brand and replaces an active attempt', async (t) => {
   await waitFor(() => manager.status().state === 'cancelled');
   manager.dispose();
   assert.throws(() => manager.start({ brand: 'feishu' }), /已停止/);
+});
+
+test('network and TLS errors map to an actionable message and log a sanitized detail', async (t) => {
+  const warnings = [];
+  const env = baseOptions({
+    logger: { info() {}, error() {}, warn(message) { warnings.push(message); } },
+  });
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'feishu' });
+  env.reject(Object.assign(
+    new Error('Hostname/IP does not match certificate altnames for Bearer abcdefghijklmnop'),
+    { code: 'ERR_TLS_CERT_ALTNAME_INVALID' },
+  ));
+  await waitFor(() => manager.status().state === 'error');
+  const failed = manager.status();
+  assert.equal(failed.error.code, 'network_failed');
+  assert.match(failed.error.message, /无法连接飞书扫码创建服务/);
+  assert.equal(JSON.stringify(failed).includes('abcdefghijklmnop'), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /network_failed/);
+  assert.match(warnings[0], /ERR_TLS_CERT_ALTNAME_INVALID/);
+  assert.equal(warnings[0].includes('abcdefghijklmnop'), false);
 });
 
 test('renderQrSvg produces a self-contained SVG for the official login URL', async () => {

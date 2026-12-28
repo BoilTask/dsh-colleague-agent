@@ -81,6 +81,7 @@ window.__ModuleLoader__.load({
         error: '扫码创建暂时不可用，请稍后重试。',
         errorDenied: '飞书创建授权被拒绝或取消。',
         errorRender: '二维码生成失败，请重试。',
+        errorNetwork: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
         errorSave: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
         errorGeneric: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
         closeHint: '关闭会取消进行中的扫码创建。',
@@ -160,6 +161,7 @@ window.__ModuleLoader__.load({
         error: 'Scan creation is unavailable right now. Try again later.',
         errorDenied: 'The Feishu creation request was denied or cancelled.',
         errorRender: 'Could not render the QR code. Try again.',
+        errorNetwork: 'Could not reach the Feishu QR creation service. Check your network or proxy and try again.',
         errorSave: 'The bot was created, but saving local configuration failed. Check the app in the Feishu developer console and try again.',
         errorGeneric: 'Could not create the bot. Try again later or create it manually in the Feishu developer console.',
         closeHint: 'Closing cancels an in-progress scan creation.',
@@ -500,6 +502,7 @@ window.__ModuleLoader__.load({
         if (code === 'expired') return t('qr.expired');
         if (code === 'access_denied') return t('qr.errorDenied');
         if (code === 'qr_render_failed') return t('qr.errorRender');
+        if (code === 'network_failed') return t('qr.errorNetwork');
         if (code === 'save_failed') return t('qr.errorSave');
         if (code) return t('qr.errorGeneric');
         return '';

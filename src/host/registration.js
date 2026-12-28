@@ -11,6 +11,21 @@ const ACTIVE_STATES = new Set([
   'saving',
 ]);
 const POLLING_STATES = new Set(['polling', 'slow_down', 'domain_switched']);
+const ACCOUNTS_DOMAINS = Object.freeze({
+  feishu: 'accounts.feishu.cn',
+  lark: 'accounts.larksuite.com',
+});
+const NETWORK_ERROR_CODES = new Set([
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_NETWORK',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_RESET',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
 
 export const REGISTRATION_SCOPES = Object.freeze([
   'im:message.group_msg',
@@ -32,6 +47,7 @@ const ERROR_MESSAGES = Object.freeze({
   expired: '二维码已过期，请重新获取。',
   access_denied: '飞书创建授权被拒绝或取消。',
   qr_render_failed: '二维码生成失败，请重试。',
+  network_failed: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
   save_failed: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
   registration_failed: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
 });
@@ -52,9 +68,19 @@ function emptySnapshot() {
 }
 
 function errorInfo(code) {
-  const normalized = code === 'expired_token' ? 'expired' : code;
+  const normalized = code === 'expired_token'
+    ? 'expired'
+    : (NETWORK_ERROR_CODES.has(code) ? 'network_failed' : code);
   const message = ERROR_MESSAGES[normalized] ?? ERROR_MESSAGES.registration_failed;
   return { code: normalized in ERROR_MESSAGES ? normalized : 'registration_failed', message };
+}
+
+function safeErrorDetail(error) {
+  let text = error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? '');
+  text = text.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
+  text = text.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
 }
 
 function isActive(state) {
@@ -149,7 +175,8 @@ export class RegistrationManager {
       brand,
     };
     const options = {
-      domain: brand,
+      domain: ACCOUNTS_DOMAINS[brand],
+      larkDomain: ACCOUNTS_DOMAINS.lark,
       source: 'dsh-colleague-agent',
       createOnly: true,
       signal: run.controller.signal,
@@ -357,6 +384,7 @@ export class RegistrationManager {
     }
     if (run.controller.signal.aborted) return;
     const info = errorInfo(code);
+    this.logger.warn?.(`[colleague-agent] 扫码创建失败（${info.code}${code ? ` / ${code}` : ''}）：${safeErrorDetail(error)}`);
     const state = info.code === 'expired' ? 'expired' : 'error';
     this.#finish(run, state, { error: info });
   }
