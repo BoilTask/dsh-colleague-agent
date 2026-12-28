@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -43,6 +43,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 
 CREATE TABLE IF NOT EXISTS pending_groups (
   chat_id TEXT PRIMARY KEY,
+  added_by TEXT,
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
@@ -137,6 +138,12 @@ function migrate(db, dbPath) {
   db.exec('BEGIN IMMEDIATE');
   try {
     db.exec(SCHEMA_SQL);
+    if (version < 3) {
+      const columns = db.prepare('PRAGMA table_info(pending_groups)').all().map((row) => row.name);
+      if (!columns.includes('added_by')) {
+        db.exec('ALTER TABLE pending_groups ADD COLUMN added_by TEXT');
+      }
+    }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {
@@ -347,15 +354,33 @@ export class ColleagueStore {
     `).all(pattern, bounded).map(mapMessage);
   }
 
-  recordPendingGroup(chatId) {
+  recordPendingGroup(chatId, { addedBy = null } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     const at = this.now();
     this.db.prepare(`
-      INSERT INTO pending_groups(chat_id, first_seen_at, last_seen_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(chat_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
-    `).run(id, at, at);
+      INSERT INTO pending_groups(chat_id, first_seen_at, last_seen_at, added_by)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(chat_id) DO UPDATE SET
+        last_seen_at = excluded.last_seen_at,
+        added_by = COALESCE(excluded.added_by, pending_groups.added_by)
+    `).run(id, at, at, optionalString(addedBy));
+  }
+
+  getPendingGroup(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const row = this.db.prepare(`
+      SELECT chat_id, added_by, first_seen_at, last_seen_at
+      FROM pending_groups WHERE chat_id = ?
+    `).get(id);
+    if (!row) return null;
+    return {
+      chatId: row.chat_id,
+      addedBy: row.added_by ?? null,
+      firstSeenAt: row.first_seen_at,
+      lastSeenAt: row.last_seen_at,
+    };
   }
 
   deletePendingGroup(chatId) {
@@ -368,12 +393,13 @@ export class ColleagueStore {
     this.#assertOpen();
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
     return this.db.prepare(`
-      SELECT chat_id, first_seen_at, last_seen_at
+      SELECT chat_id, added_by, first_seen_at, last_seen_at
       FROM pending_groups
       ORDER BY last_seen_at DESC
       LIMIT ?
     `).all(bounded).map((row) => ({
       chatId: row.chat_id,
+      addedBy: row.added_by ?? null,
       firstSeenAt: row.first_seen_at,
       lastSeenAt: row.last_seen_at,
     }));
@@ -401,7 +427,7 @@ export class ColleagueStore {
     return mapOutbox(this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id));
   }
 
-  updateOutboxStatus(id, status, { providerMessageId = null, error = null } = {}) {
+  updateOutboxStatus(id, status, { providerMessageId = null, error = null, text = null } = {}) {
     this.#assertOpen();
     if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
     const at = this.now();
@@ -409,9 +435,9 @@ export class ColleagueStore {
     const result = this.db.prepare(`
       UPDATE outbox
       SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
-          last_error = ?, updated_at = ?
+          text = COALESCE(?, text), last_error = ?, updated_at = ?
       WHERE id = ?
-    `).run(status, attempt, providerMessageId, error, at, id);
+    `).run(status, attempt, providerMessageId, text, error, at, id);
     if (result.changes === 0) throw new Error(`找不到出站记录 ${id}`);
     return this.getOutbox(id);
   }

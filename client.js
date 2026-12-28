@@ -50,8 +50,22 @@ window.__ModuleLoader__.load({
         enabled: '保存后启用连接',
         diagnostic: '开启诊断回声（仅用于测试）',
         diagnosticHint: '开启后只回复 @ 它的文本消息，用于验证收发链路；关闭时启用正式 AI 判断与回复。',
+        debounce: '合并窗口（毫秒）',
+        debounceHint: '同一聊天的新消息在窗口内合并成一批再判断；私聊最多 1.5 秒（1500 毫秒）。',
+        minInterval: '同聊天最小间隔（毫秒）',
+        minIntervalHint: '同一群或同一私聊两次回复之间的最短间隔。',
+        maxPerHour: '每小时最多回复条数',
+        maxPerHourHint: '按群或私聊分别计数；重启 DSH 后计数重置。',
       },
-      errors: { label: '请填写显示名。', appId: 'App ID 应以 cli_ 开头。', secret: '首次保存需要填写 App Secret。', unknown: '操作失败，请重试。' },
+      errors: {
+        label: '请填写显示名。',
+        appId: 'App ID 应以 cli_ 开头。',
+        secret: '首次保存需要填写 App Secret。',
+        debounce: '合并窗口应为 0 到 60000 的整数毫秒。',
+        minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
+        maxPerHour: '每小时上限应为 1 到 120 的整数。',
+        unknown: '操作失败，请重试。',
+      },
       notice: { saved: '已保存配置。', enabled: '已启用连接。', disabled: '已暂停连接。', tested: '连接测试通过。', testedDisabled: '凭据验证通过；当前已暂停，未建立长连接。', allowed: '已允许这个群。', removed: '已移除同事配置；本地数据库和工作区保留。' },
       confirmRemove: '移除只删除插件配置和 App Secret，不删除本地数据库与工作区。确定移除吗？',
       connectionError: '连接错误：',
@@ -150,8 +164,22 @@ window.__ModuleLoader__.load({
         enabled: 'Enable connection after saving',
         diagnostic: 'Enable diagnostic echo (testing only)',
         diagnosticHint: 'Replies only to text messages that mention it, for verifying the round trip. Turn it off to enable normal AI judgement and replies.',
+        debounce: 'Merge window (ms)',
+        debounceHint: 'New messages in the same chat are merged into one batch within this window; private chats are capped at 1500 ms.',
+        minInterval: 'Minimum interval per chat (ms)',
+        minIntervalHint: 'Shortest gap between two replies in the same group or private chat.',
+        maxPerHour: 'Maximum replies per hour',
+        maxPerHourHint: 'Counted separately per group or private chat; the counter resets when DSH restarts.',
       },
-      errors: { label: 'Enter a display name.', appId: 'App ID must start with cli_.', secret: 'Enter an App Secret for the first save.', unknown: 'Operation failed. Try again.' },
+      errors: {
+        label: 'Enter a display name.',
+        appId: 'App ID must start with cli_.',
+        secret: 'Enter an App Secret for the first save.',
+        debounce: 'Merge window must be an integer between 0 and 60000 ms.',
+        minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
+        maxPerHour: 'Hourly cap must be an integer between 1 and 120.',
+        unknown: 'Operation failed. Try again.',
+      },
       notice: { saved: 'Configuration saved.', enabled: 'Connection enabled.', disabled: 'Connection paused.', tested: 'Connection test passed.', testedDisabled: 'Credentials are valid; the colleague is paused, so no long connection was opened.', allowed: 'Group allowed.', removed: 'Colleague removed; local database and workspace were kept.' },
       confirmRemove: 'Removal deletes only the plugin configuration and App Secret. The local database and workspace are kept. Remove anyway?',
       connectionError: 'Connection error: ',
@@ -284,6 +312,9 @@ window.__ModuleLoader__.load({
       const [workspace, setWorkspace] = useState(editing?.workspace ?? '');
       const [enabled, setEnabled] = useState(editing?.enabled ?? true);
       const [diagnosticEcho, setDiagnosticEcho] = useState(editing?.diagnosticEcho ?? false);
+      const [debounceMs, setDebounceMs] = useState(String(editing?.replyGuard?.debounceMs ?? 5000));
+      const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
+      const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
       const [formError, setFormError] = useState('');
 
       const submit = async (event) => {
@@ -294,6 +325,15 @@ window.__ModuleLoader__.load({
         if (!cleanLabel) { setFormError(t('errors.label')); return; }
         if (!/^cli_[A-Za-z0-9_-]+$/.test(cleanAppId)) { setFormError(t('errors.appId')); return; }
         if (!editing && appSecret.trim() === '') { setFormError(t('errors.secret')); return; }
+        const parseNumber = (value) => (String(value).trim() === '' ? NaN : Number(value));
+        const replyGuard = {
+          debounceMs: parseNumber(debounceMs),
+          minIntervalMs: parseNumber(minIntervalMs),
+          maxAutoPerHour: parseNumber(maxAutoPerHour),
+        };
+        if (!Number.isInteger(replyGuard.debounceMs) || replyGuard.debounceMs < 0 || replyGuard.debounceMs > 60000) { setFormError(t('errors.debounce')); return; }
+        if (!Number.isInteger(replyGuard.minIntervalMs) || replyGuard.minIntervalMs < 0 || replyGuard.minIntervalMs > 3600000) { setFormError(t('errors.minInterval')); return; }
+        if (!Number.isInteger(replyGuard.maxAutoPerHour) || replyGuard.maxAutoPerHour < 1 || replyGuard.maxAutoPerHour > 120) { setFormError(t('errors.maxPerHour')); return; }
         const payload = {
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
@@ -302,6 +342,7 @@ window.__ModuleLoader__.load({
           workspace: workspace.trim(),
           enabled,
           diagnosticEcho,
+          replyGuard,
         };
         if (appSecret.trim() !== '') payload.appSecret = appSecret.trim();
         try {
@@ -328,6 +369,12 @@ window.__ModuleLoader__.load({
             h('textarea', { id: 'fcol-persona', className: 'fcol-input fcol-textarea', value: persona, onChange: (e) => setPersona(e.target.value), placeholder: t('form.personaPlaceholder'), rows: 3, maxLength: 6000 })),
           h(Field, { id: 'fcol-workspace', label: t('form.workspace') },
             h('input', { id: 'fcol-workspace', className: 'fcol-input fcol-mono', value: workspace, onChange: (e) => setWorkspace(e.target.value), placeholder: t('form.workspacePlaceholder'), autoComplete: 'off', spellCheck: false })),
+          h(Field, { id: 'fcol-debounce', label: t('form.debounce'), hint: t('form.debounceHint') },
+            h('input', { id: 'fcol-debounce', className: 'fcol-input', type: 'number', min: 0, max: 60000, step: 500, value: debounceMs, onChange: (e) => setDebounceMs(e.target.value) })),
+          h(Field, { id: 'fcol-mininterval', label: t('form.minInterval'), hint: t('form.minIntervalHint') },
+            h('input', { id: 'fcol-mininterval', className: 'fcol-input', type: 'number', min: 0, max: 3600000, step: 1000, value: minIntervalMs, onChange: (e) => setMinIntervalMs(e.target.value) })),
+          h(Field, { id: 'fcol-maxhour', label: t('form.maxPerHour'), hint: t('form.maxPerHourHint') },
+            h('input', { id: 'fcol-maxhour', className: 'fcol-input', type: 'number', min: 1, max: 120, step: 1, value: maxAutoPerHour, onChange: (e) => setMaxAutoPerHour(e.target.value) })),
         ),
         h('div', { className: 'fcol-checks' },
           h('label', { className: 'fcol-check' },

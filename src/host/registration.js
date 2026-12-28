@@ -27,10 +27,11 @@ const NETWORK_ERROR_CODES = new Set([
   'EAI_AGAIN',
 ]);
 
-// 收发群消息与私聊、撤回/历史读取，以及收发图片和文件所需的最小权限集。
+// 收发群消息与私聊、处理中表情回应、撤回/历史读取，以及收发图片和文件所需的最小权限集。
 export const REGISTRATION_SCOPES = Object.freeze([
   'im:message.group_msg',
   'im:message.p2p_msg:readonly',
+  'im:message.reactions:write_only',
   'im:message:readonly',
   'im:message:send_as_bot',
   'im:resource',

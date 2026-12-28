@@ -71,12 +71,13 @@ class FakeStore {
     this.outbox.set(dedupeKey, entry);
     return { created: true, entry: { ...entry } };
   }
-  updateOutboxStatus(id, status, { providerMessageId = null, error = null } = {}) {
+  updateOutboxStatus(id, status, { providerMessageId = null, error = null, text = null } = {}) {
     const entry = [...this.outbox.values()].find((item) => item.id === id);
     if (!entry) throw new Error(`找不到出站记录 ${id}`);
     if (status === 'sending') entry.attempt += 1;
     entry.status = status;
     if (providerMessageId !== null) entry.providerMessageId = providerMessageId;
+    if (text !== null) entry.text = text;
     entry.lastError = error;
     this.updates.push([id, status]);
     return { ...entry };
@@ -115,6 +116,41 @@ function createGateway(handler) {
       gateway.calls.push({ colleagueId, replyTo, text, options });
       if (typeof handler === 'function') return handler(colleagueId, replyTo, text, options);
       return { providerMessageId: `om_reply_${gateway.calls.length}` };
+    },
+  };
+  return gateway;
+}
+
+function createCardGateway({ onReplyCard, onUpdateCard, onAddReaction, onRemoveReaction } = {}) {
+  const gateway = {
+    calls: [],
+    cardCalls: [],
+    updates: [],
+    reactionsAdded: [],
+    reactionsRemoved: [],
+    async replyText(colleagueId, replyTo, text, options) {
+      gateway.calls.push({ colleagueId, replyTo, text, options });
+      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+    },
+    async replyCard(colleagueId, replyTo, card, options) {
+      gateway.cardCalls.push({ colleagueId, replyTo, card, options });
+      if (onReplyCard) return onReplyCard({ colleagueId, replyTo, card, options });
+      return { providerMessageId: `om_card_${gateway.cardCalls.length}` };
+    },
+    async updateCard(colleagueId, messageId, card) {
+      gateway.updates.push({ colleagueId, messageId, card });
+      if (onUpdateCard) return onUpdateCard({ colleagueId, messageId, card });
+      return { messageId };
+    },
+    async addReaction(colleagueId, messageId, emojiType) {
+      gateway.reactionsAdded.push({ colleagueId, messageId, emojiType });
+      if (onAddReaction) return onAddReaction({ colleagueId, messageId, emojiType });
+      return { reactionId: `reaction_${gateway.reactionsAdded.length}` };
+    },
+    async removeReaction(colleagueId, messageId, reactionId) {
+      gateway.reactionsRemoved.push({ colleagueId, messageId, reactionId });
+      if (onRemoveReaction) return onRemoveReaction({ colleagueId, messageId, reactionId });
+      return { removed: true };
     },
   };
   return gateway;
@@ -561,4 +597,163 @@ test('pausing a colleague during a private-chat batch prevents the reply from be
   await settle();
   assert.equal(gateway.calls.length, 0);
   assert.equal(store.entries().length, 0);
+});
+
+test('progress card is sent as a thinking card and updated in place, with the reaction removed', async (t) => {
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, gate, store, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gate.calls.length, 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.cardCalls[0].replyTo, 'om_1');
+  assert.equal(gateway.cardCalls[0].card.schema, '2.0');
+  assert.equal(gateway.cardCalls[0].card.config.update_multi, true);
+  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '正在思考…');
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
+  assert.equal(gateway.updates[0].card.header.title.content, '小同');
+  assert.equal(gateway.calls.length, 0);
+  const entries = store.entries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].dedupeKey, 'reply:colleague-1:om_1:card');
+  assert.equal(entries[0].text, '可以，部署环境现在正常。');
+  assert.equal(entries[0].status, 'sent');
+  assert.equal(entries[0].providerMessageId, 'om_card_1');
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_1', emojiType: 'OnIt' }]);
+  assert.deepEqual(gateway.reactionsRemoved, [{ colleagueId: 'colleague-1', messageId: 'om_1', reactionId: 'reaction_1' }]);
+});
+
+test('Gate silence shows no thinking card but removes the reaction', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
+  const { pipeline, scheduler, state } = setup(t, { gateway, gate });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.reactionsAdded.length, 1);
+  assert.equal(gateway.cardCalls.length, 0);
+  assert.equal(gateway.updates.length, 0);
+  assert.equal(gateway.calls.length, 0);
+});
+
+test('long answers keep the first chunk in the card and send the rest as text replies', async (t) => {
+  const line = '甲'.repeat(2000);
+  const longText = [line, line, line].join('\n');
+  const gateway = createCardGateway();
+  const actions = createActions({ text: longText });
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_long' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].card.body.elements[0].content, line);
+  assert.deepEqual(gateway.calls.map((call) => call.text), [line, line]);
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
+    'reply:colleague-1:om_long:card',
+    'reply:colleague-1:om_long:1',
+    'reply:colleague-1:om_long:2',
+  ]);
+  assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
+});
+
+test('card update failure falls back to a text reply so the answer still arrives', async (t) => {
+  const gateway = createCardGateway({
+    onUpdateCard() { throw new FeishuGatewayError('更新失败', { outcome: 'unknown' }); },
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
+  assert.match(logger.warnings.join('\n'), /更新回复卡片失败/);
+  const entries = store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_1:card', 'reply:colleague-1:om_1:0']);
+  assert.equal(entries[0].status, 'sent');
+  assert.equal(entries[1].status, 'sent');
+});
+
+test('thinking card send failure falls back to a text reply', async (t) => {
+  const gateway = createCardGateway({
+    onReplyCard() { throw new FeishuGatewayError('卡片发送失败', { outcome: 'failed' }); },
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 0);
+  assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
+  assert.match(logger.warnings.join('\n'), /发送“正在思考”卡片失败/);
+  const entries = store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_1:card', 'reply:colleague-1:om_1:0']);
+  assert.equal(entries[0].status, 'failed');
+  assert.equal(entries[1].status, 'sent');
+});
+
+test('agent failure updates the thinking card to a short failure notice', async (t) => {
+  const gateway = createCardGateway();
+  const actions = createActions(() => { throw new Error('模型暂时不可用'); });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.updates.length === 1);
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.match(gateway.updates[0].card.body.elements[0].content, /没能生成回复/);
+  assert.equal(gateway.calls.length, 0);
+  assert.match(logger.warnings.join('\n'), /回复处理失败/);
+  assert.equal(store.entries()[0].text, '抱歉，这次没能生成回复，请稍后再试。');
+});
+
+test('stopColleague during generation updates the thinking card to cancelled before resolving', async (t) => {
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions(({ signal }) => new Promise((resolve, reject) => {
+    markStarted();
+    signal.addEventListener('abort', () => {
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    }, { once: true });
+  }));
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await started;
+  await pipeline.stopColleague('colleague-1');
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 1);
+  assert.match(gateway.updates[0].card.body.elements[0].content, /已取消/);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(logger.warnings.length, 0);
+  assert.equal(gateway.reactionsRemoved.length, 1);
+  assert.equal(store.entries()[0].text, '已取消这次回复。');
+});
+
+test('private chat with card gateway shows the thinking card, updates it and removes the reaction', async (t) => {
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, gate, store, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), store);
+  assert.equal(scheduler.pending[0].delay, 1500);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gate.calls.length, 0);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.cardCalls[0].replyTo, 'om_dm1');
+  assert.equal(gateway.cardCalls[0].options.replyInThread, false);
+  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '正在思考…');
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
+  assert.equal(gateway.updates[0].card.header.title.content, '小同');
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' }]);
 });

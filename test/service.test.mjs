@@ -13,6 +13,11 @@ class FakeGateway {
     this.statuses = new Map();
     this.calls = [];
     this.replyCalls = [];
+    this.sendCalls = [];
+    this.cardReplyCalls = [];
+    this.cardUpdates = [];
+    this.reactionsAdded = [];
+    this.reactionsRemoved = [];
   }
   getStatus(id) {
     return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
@@ -51,8 +56,25 @@ class FakeGateway {
     this.replyCalls.push({ colleagueId, replyTo, text });
     return { providerMessageId: 'om_reply_1' };
   }
-  async sendText() {
+  async sendText(colleagueId, chatId, text) {
+    this.sendCalls.push({ colleagueId, chatId, text });
     return { providerMessageId: 'om_sent_1' };
+  }
+  async replyCard(colleagueId, replyTo, card, options) {
+    this.cardReplyCalls.push({ colleagueId, replyTo, card, options });
+    return { providerMessageId: 'om_card_1' };
+  }
+  async updateCard(colleagueId, messageId, card) {
+    this.cardUpdates.push({ colleagueId, messageId, card });
+    return { messageId };
+  }
+  async addReaction(colleagueId, messageId, emojiType) {
+    this.reactionsAdded.push({ colleagueId, messageId, emojiType });
+    return { reactionId: 'reaction_1' };
+  }
+  async removeReaction(colleagueId, messageId, reactionId) {
+    this.reactionsRemoved.push({ colleagueId, messageId, reactionId });
+    return { removed: true };
   }
 }
 
@@ -65,11 +87,11 @@ async function waitFor(predicate, timeoutMs = 1500) {
   }
 }
 
-function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true, chatType = 'group' }) {
+function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true, chatType = 'group', senderOpenId = 'ou_alice' }) {
   return {
     event_id: eventId,
     app_id: 'cli_test123',
-    sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user', sender_name: 'Alice' },
+    sender: { sender_id: { open_id: senderOpenId }, sender_type: 'user', sender_name: 'Alice' },
     message: {
       message_id: messageId,
       chat_id: chatId,
@@ -591,4 +613,105 @@ test('service stores and routes private messages without the group allowlist, ev
   assert.equal(accepted.length, 1);
   current = await service.getState();
   assert.equal(current.colleagues[0].recentMessages.length, 2);
+});
+
+test('new groups get onboarding, and only the operator who added the bot can enable the group by messaging in it', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-onboard-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const pipeline = {
+    accept(colleague, message, store) {
+      accepted.push({ colleagueId: colleague.id, message, hasStore: typeof store?.recordInboundMessage === 'function' });
+    },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  // 机器人被 ou_adder 拉进新群：登记待启用群并发送入群指引。
+  await service.handleBotAddedEvent(id, {
+    event_id: 'evt_added_1',
+    chat_id: 'oc_new_1',
+    operator_id: { open_id: 'ou_adder' },
+  });
+  await waitFor(() => gateway.sendCalls.length === 1);
+  assert.equal(gateway.sendCalls[0].chatId, 'oc_new_1');
+  assert.match(gateway.sendCalls[0].text, /小同/);
+  assert.match(gateway.sendCalls[0].text, /启用本群/);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
+  assert.equal(state.colleagues[0].pendingGroups[0].addedBy, 'ou_adder');
+
+  // 其他成员在待启用群发消息：不启用、不处理。
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_other_1', messageId: 'om_other_1', chatId: 'oc_new_1', senderOpenId: 'ou_other', text: '你好', mentions: false,
+  }));
+  assert.equal(accepted.length, 0);
+  assert.equal(gateway.replyCalls.length, 0);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].groups.allow, []);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
+
+  // 添加人发送“启用本群”：自动允许该群、回复确认，命令本身不进入 AI 回复。
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_cmd', messageId: 'om_cmd', chatId: 'oc_new_1', senderOpenId: 'ou_adder', text: '启用本群', mentions: false,
+  }));
+  await waitFor(() => gateway.replyCalls.length === 1);
+  assert.equal(gateway.replyCalls[0].replyTo, 'om_cmd');
+  assert.match(gateway.replyCalls[0].text, /本群已启用/);
+  assert.equal(accepted.length, 0);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1']);
+  assert.deepEqual(state.colleagues[0].pendingGroups, []);
+
+  // 启用后，其他成员的普通 @ 消息正常进入回复管道。
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_after', messageId: 'om_after', chatId: 'oc_new_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
+  }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].message.messageId, 'om_after');
+
+  // 第二个群：添加人 @ 机器人发问题，自动启用并继续处理这条消息。
+  await service.handleBotAddedEvent(id, {
+    event_id: 'evt_added_2',
+    chat_id: 'oc_new_2',
+    operator_id: { open_id: 'ou_adder' },
+  });
+  await waitFor(() => gateway.sendCalls.length === 2);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_q', messageId: 'om_q', chatId: 'oc_new_2', senderOpenId: 'ou_adder', text: '@_user_1 帮我看下部署', mentions: true,
+  }));
+  await waitFor(() => gateway.replyCalls.length === 2);
+  assert.match(gateway.replyCalls[1].text, /本群已启用/);
+  assert.equal(accepted.length, 2);
+  assert.equal(accepted[1].message.messageId, 'om_q');
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1', 'oc_new_2']);
+  assert.deepEqual(state.colleagues[0].pendingGroups, []);
 });

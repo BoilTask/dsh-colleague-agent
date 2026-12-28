@@ -58,6 +58,20 @@ function createFakeSdk({ failHttp = null } = {}) {
               this.calls.push(['create', payload]);
               return { code: 0, data: { message_id: 'om_sent_1' } };
             },
+            patch: async (payload) => {
+              this.calls.push(['patch', payload]);
+              return { code: 0, data: {} };
+            },
+          },
+          messageReaction: {
+            create: async (payload) => {
+              this.calls.push(['reactionCreate', payload]);
+              return { code: 0, data: { reaction_id: 'reaction_1' } };
+            },
+            delete: async (payload) => {
+              this.calls.push(['reactionDelete', payload]);
+              return { code: 0, data: {} };
+            },
           },
         },
       };
@@ -184,4 +198,49 @@ test('credential verification errors hide secrets and connecting failures leave 
   assert.equal(status.state, 'failed');
   assert.equal(status.error.includes('super-secret-value'), false);
   assert.equal(status.error.includes('abcdefghijklmnop'), false);
+});
+
+test('replyCard, updateCard and reactions call the expected SDK methods', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  const card = {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: { title: { tag: 'plain_text', content: '小同' }, template: 'blue' },
+    body: { elements: [{ tag: 'markdown', content: '正在思考…' }] },
+  };
+  const reply = await gateway.replyCard('xiaotong', 'om_1', card, { replyInThread: true });
+  assert.deepEqual(reply, { providerMessageId: 'om_reply_1' });
+  assert.equal(client.calls[0][0], 'reply');
+  assert.equal(client.calls[0][1].path.message_id, 'om_1');
+  assert.equal(client.calls[0][1].data.msg_type, 'interactive');
+  assert.equal(client.calls[0][1].data.reply_in_thread, true);
+  assert.deepEqual(JSON.parse(client.calls[0][1].data.content), card);
+
+  const answer = { ...card, body: { elements: [{ tag: 'markdown', content: '**完成**' }] } };
+  const updated = await gateway.updateCard('xiaotong', 'om_reply_1', answer);
+  assert.deepEqual(updated, { messageId: 'om_reply_1' });
+  assert.equal(client.calls[1][0], 'patch');
+  assert.equal(client.calls[1][1].path.message_id, 'om_reply_1');
+  assert.deepEqual(JSON.parse(client.calls[1][1].data.content), answer);
+
+  const reaction = await gateway.addReaction('xiaotong', 'om_1', 'OnIt');
+  assert.deepEqual(reaction, { reactionId: 'reaction_1' });
+  assert.equal(client.calls[2][0], 'reactionCreate');
+  assert.deepEqual(client.calls[2][1], {
+    path: { message_id: 'om_1' },
+    data: { reaction_type: { emoji_type: 'OnIt' } },
+  });
+  assert.deepEqual(await gateway.removeReaction('xiaotong', 'om_1', 'reaction_1'), { removed: true });
+  assert.equal(client.calls[3][0], 'reactionDelete');
+  assert.deepEqual(client.calls[3][1], { path: { message_id: 'om_1', reaction_id: 'reaction_1' } });
+
+  await assert.rejects(() => gateway.replyCard('xiaotong', 'om_1', null), /卡片内容应为对象/);
+  await assert.rejects(() => gateway.updateCard('xiaotong', 'om_1', { ...card, big: 'x'.repeat(31000) }), /30KB/);
+  await assert.rejects(() => gateway.replyCard('xiaotong', '', card), /回复目标 message_id 为空/);
+  await assert.rejects(() => gateway.addReaction('xiaotong', 'om_1', ''), /表情类型为空/);
+  await assert.rejects(() => gateway.removeReaction('xiaotong', 'om_1', ''), /参数不完整/);
 });

@@ -1,5 +1,14 @@
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { formatMessageForPrompt } from './gate.js';
+import {
+  THINKING_TEXT,
+  FAILURE_TEXT,
+  CANCELLED_TEXT,
+  buildThinkingCard,
+  buildAnswerCard,
+  buildFailureCard,
+  buildCancelledCard,
+} from './cards.js';
 
 const DEFAULT_GUARD = Object.freeze({
   debounceMs: 5000,
@@ -9,6 +18,7 @@ const DEFAULT_GUARD = Object.freeze({
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
+const REACTION_EMOJI = 'OnIt';
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -16,6 +26,12 @@ function safeMessage(error) {
   message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
   message = message.replace(/\s+/g, ' ').trim();
   return message.length > 250 ? `${message.slice(0, 250)}…` : (message || '未知错误');
+}
+
+function abortError() {
+  const error = new Error('会话已取消');
+  error.name = 'AbortError';
+  return error;
 }
 
 export function splitReplyText(text, maxChars = MAX_REPLY_CHARS) {
@@ -61,6 +77,7 @@ export class ReplyPipeline {
   #running = new Set();
   #controllers = new Map();
   #tasks = new Set();
+  #tasksByColleague = new Map();
   #sentTimes = new Map();
   #disposed = false;
 
@@ -153,8 +170,19 @@ export class ReplyPipeline {
       })
       .finally(() => {
         this.#tasks.delete(task);
+        const set = this.#tasksByColleague.get(colleagueId);
+        if (set) {
+          set.delete(task);
+          if (set.size === 0) this.#tasksByColleague.delete(colleagueId);
+        }
       });
     this.#tasks.add(task);
+    let set = this.#tasksByColleague.get(colleagueId);
+    if (!set) {
+      set = new Set();
+      this.#tasksByColleague.set(colleagueId, set);
+    }
+    set.add(task);
   }
 
   async #drain(key) {
@@ -198,6 +226,85 @@ export class ReplyPipeline {
     this.#sentTimes.set(key, times);
   }
 
+  async #addReaction(colleague, message) {
+    if (typeof this.gateway.addReaction !== 'function') return null;
+    try {
+      return await this.gateway.addReaction(colleague.id, message.messageId, REACTION_EMOJI);
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 添加处理中表情失败（已忽略）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      return null;
+    }
+  }
+
+  async #removeReaction(colleagueId, messageId, reaction) {
+    if (!reaction?.reactionId || typeof this.gateway.removeReaction !== 'function') return;
+    try {
+      await this.gateway.removeReaction(colleagueId, messageId, reaction.reactionId);
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 移除处理中表情失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+    }
+  }
+
+  #supportsCards() {
+    return typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function';
+  }
+
+  async #beginProgressReply(colleague, message, store) {
+    if (!this.#supportsCards()) return { mode: 'none' };
+    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey,
+        chatId: message.chatId,
+        replyToMessageId: message.messageId,
+        text: THINKING_TEXT,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录回复卡片意图失败：${safeMessage(error)}`);
+      return { mode: 'none' };
+    }
+    if (!intent.created) {
+      return intent.entry.providerMessageId
+        ? { mode: 'card', intentId: intent.entry.id, messageId: intent.entry.providerMessageId }
+        : { mode: 'none' };
+    }
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+      const result = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
+        replyInThread: Boolean(message.threadId),
+      });
+      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      return { mode: 'card', intentId: intent.entry.id, messageId: result.providerMessageId };
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const status = outcome === 'failed' ? 'failed' : 'unknown';
+      try {
+        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
+      } catch (statusError) {
+        this.logger.warn?.(`[colleague-agent] 更新回复卡片出站状态失败：${safeMessage(statusError)}`);
+      }
+      this.logger.warn?.(`[colleague-agent] 发送“正在思考”卡片失败，将改用文本回复（${status}）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      return { mode: 'none' };
+    }
+  }
+
+  async #finishProgressCard({ progress, colleague, store, card, text }) {
+    if (!progress || progress.mode !== 'card') return false;
+    try {
+      await this.gateway.updateCard(colleague.id, progress.messageId, card);
+      try {
+        store.updateOutboxStatus(progress.intentId, 'sent', { text });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新回复卡片出站记录失败：${safeMessage(error)}`);
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 更新回复卡片失败：${colleague.id} / ${progress.messageId} / ${safeMessage(error)}`);
+      return false;
+    }
+  }
+
   async #processBatch({ key, colleagueId, chatId, chatType = 'group', messages }) {
     const isDirect = chatType === 'p2p';
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
@@ -214,7 +321,11 @@ export class ReplyPipeline {
     if (!store) return;
     const controller = new AbortController();
     this.#controllers.set(key, controller);
+    const last = messages[messages.length - 1];
+    let reaction = null;
+    let progress = { mode: 'none' };
     try {
+      reaction = await this.#addReaction(colleague, last);
       const recent = typeof store.listRecentChatMessages === 'function'
         ? store.listRecentChatMessages(chatId, 20)
         : [];
@@ -235,50 +346,149 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）：${decision.reply ? '回复' : '沉默'}（置信度 ${decision.confidence}）：${decision.reason}`);
         if (!decision.reply) return;
       }
-      if (controller.signal.aborted) throw Object.assign(new Error('会话已取消'), { name: 'AbortError' });
+      if (controller.signal.aborted) throw abortError();
       colleague = this.#activeColleague(colleagueId, chatId, chatType);
       if (!colleague) {
         this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         return;
       }
+      const limitedBeforeStart = this.#limitReason(key, colleague, this.now());
+      if (limitedBeforeStart) {
+        this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（${limitedBeforeStart}）：${colleagueId} / ${chatId}`);
+        return;
+      }
 
       const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, now: this.now(), chatType });
-      const action = await this.actions.runAction({
-        colleague,
-        chatId,
-        store,
-        prompt: actionPrompt,
-        signal: controller.signal,
-        chatType,
-      });
-      if (controller.signal.aborted) throw Object.assign(new Error('会话已取消'), { name: 'AbortError' });
+      progress = await this.#beginProgressReply(colleague, last, store);
+      let action;
+      try {
+        action = await this.actions.runAction({
+          colleague,
+          chatId,
+          store,
+          prompt: actionPrompt,
+          signal: controller.signal,
+          chatType,
+        });
+      } catch (error) {
+        if (progress.mode === 'card') {
+          const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: cancelled ? buildCancelledCard({ label: colleague.label }) : buildFailureCard({ label: colleague.label }),
+            text: cancelled ? CANCELLED_TEXT : FAILURE_TEXT,
+          });
+        }
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        if (progress.mode === 'card') {
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: buildCancelledCard({ label: colleague.label }),
+            text: CANCELLED_TEXT,
+          });
+        }
+        throw abortError();
+      }
       const text = typeof action?.text === 'string' ? action.text.trim() : '';
       if (text === '') {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
+        if (progress.mode === 'card') {
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: buildFailureCard({ label: colleague.label }),
+            text: FAILURE_TEXT,
+          });
+        }
         return;
       }
-      colleague = this.#activeColleague(colleagueId, chatId, chatType);
-      if (!colleague) {
+      const latest = this.#activeColleague(colleagueId, chatId, chatType);
+      if (!latest) {
         this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
+        if (progress.mode === 'card') {
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: buildCancelledCard({ label: colleague.label }),
+            text: CANCELLED_TEXT,
+          });
+        }
         return;
       }
+      colleague = latest;
       const limitedBeforeSend = this.#limitReason(key, colleague, this.now());
       if (limitedBeforeSend) {
         this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（${limitedBeforeSend}）：${colleagueId} / ${chatId}`);
+        if (progress.mode === 'card') {
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: buildCancelledCard({ label: colleague.label }),
+            text: CANCELLED_TEXT,
+          });
+        }
         return;
       }
-      const last = messages[messages.length - 1];
-      const sent = await this.#sendReply(colleague, last, text, store);
+      const sent = progress.mode === 'card'
+        ? await this.#finishCardReply(colleague, last, text, store, progress)
+        : await this.#sendReply(colleague, last, text, store);
       if (sent) this.#recordSent(key, this.now());
     } finally {
+      if (reaction) await this.#removeReaction(colleagueId, last.messageId, reaction);
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
     }
   }
 
+  async #finishCardReply(colleague, message, text, store, progress) {
+    const chunks = splitReplyText(text);
+    if (chunks.length === 0) return false;
+    const updated = await this.#finishProgressCard({
+      progress,
+      colleague,
+      store,
+      card: buildAnswerCard({ label: colleague.label, text: chunks[0] }),
+      text: chunks[0],
+    });
+    let sentAny = false;
+    if (updated) {
+      sentAny = true;
+      if (chunks.length > 1) {
+        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1);
+        if (rest) sentAny = true;
+      }
+    } else {
+      // 卡片更新失败：回退为文本回复，确保答案能送达。
+      this.logger.warn?.(`[colleague-agent] 卡片更新失败，改用文本回复：${colleague.id} / ${message.messageId}`);
+      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0);
+    }
+    if (sentAny) {
+      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
+    }
+    return sentAny;
+  }
+
   async #sendReply(colleague, message, text, store) {
     const chunks = splitReplyText(text);
+    if (chunks.length === 0) return false;
+    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0);
+    if (sentAny) {
+      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
+    }
+    return sentAny;
+  }
+
+  async #sendTextChunks(colleague, message, chunks, store, startIndex) {
     let sentAny = false;
-    for (let index = 0; index < chunks.length; index += 1) {
+    for (let index = startIndex; index < chunks.length; index += 1) {
       const chunk = chunks[index];
       let intent;
       try {
@@ -312,13 +522,10 @@ export class ReplyPipeline {
         break;
       }
     }
-    if (sentAny) {
-      this.logger.info?.(`[colleague-agent] 已回复群消息：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
-    }
     return sentAny;
   }
 
-  stopColleague(colleagueId) {
+  async stopColleague(colleagueId) {
     const prefix = `${colleagueId}:`;
     for (const [key, pending] of [...this.#pending.entries()]) {
       if (!key.startsWith(prefix)) continue;
@@ -335,6 +542,8 @@ export class ReplyPipeline {
     for (const key of [...this.#sentTimes.keys()]) {
       if (key.startsWith(prefix)) this.#sentTimes.delete(key);
     }
+    const tasks = [...(this.#tasksByColleague.get(colleagueId) ?? [])];
+    if (tasks.length > 0) await Promise.allSettled(tasks);
   }
 
   async dispose() {

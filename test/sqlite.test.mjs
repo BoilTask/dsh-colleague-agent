@@ -98,6 +98,14 @@ test('pending groups, simple event dedupe and outbox state machine work', async 
   store.recordPendingGroup('oc_group1');
   store.recordPendingGroup('oc_group2');
   assert.deepEqual(store.listPendingGroups().map((group) => group.chatId).sort(), ['oc_group1', 'oc_group2']);
+  store.recordPendingGroup('oc_group1', { addedBy: 'ou_adder' });
+  assert.equal(store.getPendingGroup('oc_group1').addedBy, 'ou_adder');
+  store.recordPendingGroup('oc_group1');
+  assert.equal(store.getPendingGroup('oc_group1').addedBy, 'ou_adder');
+  store.recordPendingGroup('oc_group1', { addedBy: 'ou_new_adder' });
+  assert.equal(store.getPendingGroup('oc_group1').addedBy, 'ou_new_adder');
+  assert.equal(store.listPendingGroups().find((group) => group.chatId === 'oc_group1').addedBy, 'ou_new_adder');
+  assert.equal(store.getPendingGroup('oc_missing'), null);
   assert.equal(store.deletePendingGroup('oc_group1'), true);
   assert.equal(store.deletePendingGroup('oc_group1'), false);
   assert.deepEqual(store.listPendingGroups().map((group) => group.chatId), ['oc_group2']);
@@ -127,6 +135,9 @@ test('pending groups, simple event dedupe and outbox state machine work', async 
   assert.equal(sent.status, 'sent');
   assert.equal(sent.providerMessageId, 'om_reply_1');
   assert.equal(sent.attempt, 1);
+  const finalized = store.updateOutboxStatus(first.entry.id, 'sent', { text: '最终回答' });
+  assert.equal(finalized.text, '最终回答');
+  assert.equal(finalized.providerMessageId, 'om_reply_1');
 
   const second = store.createOutboxIntent({ dedupeKey: 'second', chatId: 'oc_group1', text: '第二条' });
   const unknown = store.updateOutboxStatus(second.entry.id, 'unknown', { error: '网络超时' });
@@ -207,6 +218,26 @@ test('a version 1 database migrates in place and gains agent_sessions', async (t
     store.setAgentSession('colleague-1:oc_g1', 'session-migrated');
     assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-migrated');
     assert.deepEqual(store.listRecentChatMessages('oc_g1'), []);
+  } finally {
+    store.close();
+  }
+});
+
+test('a version 2 database migrates pending_groups to store the operator who added the bot', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v2-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE pending_groups (chat_id TEXT PRIMARY KEY, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)');
+  raw.exec('PRAGMA user_version = 2');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    store.recordPendingGroup('oc_migrated', { addedBy: 'ou_adder' });
+    const pending = store.getPendingGroup('oc_migrated');
+    assert.equal(pending.addedBy, 'ou_adder');
+    assert.equal(store.listPendingGroups()[0].addedBy, 'ou_adder');
   } finally {
     store.close();
   }
