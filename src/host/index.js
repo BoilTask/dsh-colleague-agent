@@ -608,7 +608,7 @@ export function apply(ctx) {
     agentRuntime,
   });
   const gate = new Gate({
-    llm: new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel }),
+    llm: new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger }),
     logger,
   });
   const pipeline = new ReplyPipeline({

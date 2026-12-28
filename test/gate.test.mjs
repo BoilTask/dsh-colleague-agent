@@ -69,7 +69,8 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   assert.equal(go.reply, true);
   assert.equal(calls.length, 1);
   assert.match(calls[0].system, /只输出一个 JSON/);
-  assert.equal(calls[0].maxTokens, 800);
+  assert.equal(calls[0].maxTokens, 2048);
+  assert.equal(calls[0].lightweight, true);
 
   llm.nextText = '{"reply":true,"confidence":0.3,"reason":"不太确定"}';
   const low = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
@@ -95,7 +96,12 @@ test('DirectLlm streams text through the configured default model and rejects fa
   const defaultModel = {
     currentSelection: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }),
   };
+  const resolved = [];
   const llm = {
+    async resolveModelInfo(provider, model) {
+      resolved.push([provider, model]);
+      return { provider, id: model, name: model, reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }] } };
+    },
     stream(options) {
       requests.push(options);
       return (async function* generate() {
@@ -114,6 +120,16 @@ test('DirectLlm streams text through the configured default model and rejects fa
   assert.equal(requests[0].reasoningEffort, 'high');
   assert.equal(requests[0].maxTokens, 123);
   assert.equal(requests[0].system, 'sys');
+  assert.equal(resolved.length, 0);
+
+  const lightweight = await client.complete({ system: 'sys', prompt: 'judge', lightweight: true });
+  assert.equal(lightweight, '你好');
+  assert.equal(requests[1].reasoningEffort, 'off');
+  assert.equal(requests[1].maxTokens, 2048);
+  assert.deepEqual(resolved, [['p', 'm']]);
+  await client.complete({ system: 'sys', prompt: 'judge again', lightweight: true });
+  assert.equal(resolved.length, 1);
+  assert.equal(requests[2].reasoningEffort, 'off');
 
   const failing = new DirectLlm({
     llm: {
@@ -132,4 +148,24 @@ test('DirectLlm streams text through the configured default model and rejects fa
   });
   const missing = new DirectLlm({ llm, defaultModel: { currentSelection: () => null } });
   await assert.rejects(() => missing.complete({ system: 's', prompt: 'p' }), /没有可用的默认模型/);
+
+  const warnings = [];
+  const fallbackRequests = [];
+  const fallback = new DirectLlm({
+    llm: {
+      async resolveModelInfo() { throw new Error('catalog unavailable'); },
+      stream(options) {
+        fallbackRequests.push(options);
+        return (async function* generate() {
+          yield { type: 'text-delta', index: 0, text: '{"reply":false}' };
+          yield { type: 'finish', reason: { kind: 'max-tokens' } };
+        })();
+      },
+    },
+    defaultModel,
+    logger: { warn(message) { warnings.push(message); } },
+  });
+  assert.equal(await fallback.complete({ system: 's', prompt: 'p', lightweight: true }), '{"reply":false}');
+  assert.equal('reasoningEffort' in fallbackRequests[0], false);
+  assert.match(warnings[0], /读取模型推理档位失败/);
 });

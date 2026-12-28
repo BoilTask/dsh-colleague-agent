@@ -152,7 +152,7 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 
 ### 第二批实现说明（2026-12-28）
 
-- 已实现：`src/host/gate.js` 用 DSH 默认模型做只读结构化判断（`reply`、`confidence`、`reason`），置信度低于 0.5、输出非法或模型调用失败时默认沉默；`src/host/reply-pipeline.js` 负责约 5 秒合并、同群串行、30 秒间隔、每小时最多 6 条（按群独立计数，仅内存、重启重置）、Gate/生成/发送前复核配置、暂停或移除时取消、按 3800 字分段与出站状态机（发送失败按 `failed` 或 `unknown` 记录且不自动重试）；`src/host/agent-runtime.js` 用 `ctx.agents` 为每位同事的每个群创建/恢复 DSH Agent 会话（映射存 `agent_sessions`），继承 DSH 默认模型，通过 `systemPrompt.section` 注入人设，并通过 `tools.restrict({ allow: [] })` 在本批禁用全部工具，避免绕过尚未实现的白名单审批。
+- 已实现：`src/host/gate.js` 用 DSH 默认模型做只读结构化判断（`reply`、`confidence`、`reason`），并优先选用该模型最低推理档（例如当前默认 `deepseek-flash` 的 `off`），避免继承默认的 `max` 档耗尽输出预算；置信度低于 0.5、输出非法或模型调用失败时默认沉默。`src/host/reply-pipeline.js` 负责约 5 秒合并、同群串行、30 秒间隔、每小时最多 6 条（按群独立计数，仅内存、重启重置）、Gate/生成/发送前复核配置、暂停或移除时取消、按 3800 字分段与出站状态机（发送失败按 `failed` 或 `unknown` 记录且不自动重试）；`src/host/agent-runtime.js` 用 `ctx.agents` 为每位同事的每个群创建/恢复 DSH Agent 会话（映射存 `agent_sessions`），继承 DSH 默认模型，通过 `systemPrompt.section` 注入人设，并通过 `tools.restrict({ allow: [] })` 在本批禁用全部工具，避免绕过尚未实现的白名单审批。
 - 与切片 2 的差异/待办：入群补读 100 条可见历史、卡片消息收信与卡片回复、决策与用量的后台落库/观察面、按同事单独配置模型尚未实现。当前 Gate 与 Action 都使用 DSH 默认模型，Gate 决策只写 Host 日志不落库；回复以文本发送到触发消息或原话题。附件收发、摘要检索与工具审批仍按切片 3、4 推进。
 
 依赖确认：实施时要新增 `@larksuiteoapi/node-sdk`；测试用内置 `node --test`，存储用内置 `node:sqlite`，常规开发不新增数据库或测试框架依赖。开始编码前另列逐文件改动清单与安装结果。

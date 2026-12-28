@@ -93,7 +93,8 @@ export class Gate {
         system: GATE_SYSTEM_PROMPT,
         prompt: buildGateUserPrompt({ colleague, chatId, batch, contextMessages, now }),
         signal,
-        maxTokens: 800,
+        maxTokens: 2048,
+        lightweight: true,
       });
     } catch (error) {
       if (signal?.aborted) throw error;
