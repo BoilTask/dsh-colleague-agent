@@ -149,6 +149,19 @@ export class ProgressState {
         if (this.waiting === 0) this.#recomputeStatus();
         else this.status = 'waiting-approval';
         break;
+      case 'workspace-switch': {
+        this.currentText = '';
+        for (const step of this.steps) {
+          if (step.name === 'switch_workspace' && step.status === 'running') step.status = 'done';
+        }
+        const title = typeof event.title === 'string' && event.title.trim() !== '' ? event.title.trim() : '新工作区';
+        const targetCwd = typeof event.cwd === 'string' ? event.cwd.trim() : '';
+        const note = `已切换到工作区「${title}」${targetCwd ? `（${targetCwd}）` : ''}`;
+        this.notes.push(note.slice(0, 500));
+        if (this.notes.length > 3) this.notes = this.notes.slice(-3);
+        this.status = this.waiting > 0 ? 'waiting-approval' : 'thinking';
+        break;
+      }
       case 'turn-end':
         if (this.waiting === 0 && this.status !== 'tool') this.status = 'finalizing';
         break;

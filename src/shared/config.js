@@ -2,12 +2,14 @@ export const CONFIG_VERSION = 1;
 export const MAX_COLLEAGUES = 50;
 export const MAX_GROUPS_PER_COLLEAGUE = 200;
 export const MAX_APPROVERS_PER_COLLEAGUE = 200;
+export const MAX_SWITCHABLE_WORKSPACES = 50;
 
 export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
 export const GROUP_ID_PATTERN = /^oc_[A-Za-z0-9_-]{1,124}$/;
 export const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,124}$/;
 export const WORKSPACE_PATTERN = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
+export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 export const DEFAULT_REPLY_GUARD = Object.freeze({
   debounceMs: 5000,
@@ -90,6 +92,28 @@ function normalizedIdList(raw, field, { maxItems, pattern, label }) {
   return values;
 }
 
+function normalizedWorkspaceOverrides(raw, allowedGroups, field) {
+  if (raw === undefined || raw === null) return {};
+  if (!isRecord(raw)) throw new ConfigValidationError(field, '应为对象');
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_GROUPS_PER_COLLEAGUE) {
+    throw new ConfigValidationError(field, `最多 ${MAX_GROUPS_PER_COLLEAGUE} 项`);
+  }
+  const allowed = new Set(allowedGroups);
+  const overrides = {};
+  for (const [chatId, rawWorkspaceId] of entries) {
+    if (!GROUP_ID_PATTERN.test(chatId)) {
+      throw new ConfigValidationError(field, `群 ID 格式不正确：${chatId || '（空）'}`);
+    }
+    if (typeof rawWorkspaceId !== 'string' || !WORKSPACE_ID_PATTERN.test(rawWorkspaceId.trim())) {
+      throw new ConfigValidationError(field, `工作区 ID 格式不正确：${String(rawWorkspaceId ?? '') || '（空）'}`);
+    }
+    if (!allowed.has(chatId)) continue;
+    overrides[chatId] = rawWorkspaceId.trim();
+  }
+  return overrides;
+}
+
 export function makeAppSecretRef(colleagueId) {
   if (typeof colleagueId !== 'string' || !COLLEAGUE_ID_PATTERN.test(colleagueId)) {
     throw new ConfigValidationError('id', '格式不正确');
@@ -137,6 +161,22 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const approvals = isRecord(input.approvals) ? input.approvals : {};
   const guard = isRecord(input.replyGuard) ? input.replyGuard : {};
   const context = isRecord(input.context) ? input.context : {};
+  const allow = normalizedIdList(groups.allow, 'groups.allow', {
+    maxItems: MAX_GROUPS_PER_COLLEAGUE,
+    pattern: GROUP_ID_PATTERN,
+    label: '群 ID ',
+  });
+  const workspaceId = optionalString(input.workspaceId, 'workspaceId', { max: 128, pattern: WORKSPACE_ID_PATTERN });
+  const switchableWorkspaceIds = workspaceId === ''
+    ? []
+    : normalizedIdList(input.switchableWorkspaceIds, 'switchableWorkspaceIds', {
+      maxItems: MAX_SWITCHABLE_WORKSPACES,
+      pattern: WORKSPACE_ID_PATTERN,
+      label: '工作区 ID ',
+    }).filter((id) => id !== workspaceId);
+  const workspaceOverrides = workspaceId === ''
+    ? {}
+    : normalizedWorkspaceOverrides(groups.workspaceOverrides, allow, 'groups.workspaceOverrides');
 
   const historyMode = context.historyMode === undefined ? 'on-demand' : context.historyMode;
   if (historyMode !== 'on-demand') {
@@ -154,12 +194,11 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     },
     persona: optionalString(input.persona, 'persona', { max: 6000 }),
     workspace,
+    workspaceId,
+    switchableWorkspaceIds,
     groups: {
-      allow: normalizedIdList(groups.allow, 'groups.allow', {
-        maxItems: MAX_GROUPS_PER_COLLEAGUE,
-        pattern: GROUP_ID_PATTERN,
-        label: '群 ID ',
-      }),
+      allow,
+      workspaceOverrides,
     },
     approvals: {
       whitelist: normalizedIdList(approvals.whitelist, 'approvals.whitelist', {

@@ -1,0 +1,428 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { DshAgentRuntime } from '../src/host/agent-runtime.js';
+import { WorkspaceResolver } from '../src/host/workspace-resolver.js';
+
+const quietLogger = { info() {}, warn() {}, error() {} };
+
+async function createHarness(t, { colleague, others = [], behavior, resumeSessions = {} }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'colleague-workspace-runtime-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const makeDir = async (...parts) => {
+    const target = path.join(root, ...parts);
+    await mkdir(target, { recursive: true });
+    return realpath(target);
+  };
+  const ssDir = await makeDir('SS');
+  const ssSubdir = await makeDir('SS', 'Projects', 'main');
+  const otherDir = await makeDir('Other');
+  const otherSubdir = await makeDir('Other', 'sub');
+  const onlyOtherDir = await makeDir('OnlyOther');
+
+  const workspaces = new Map();
+  const environments = new Map();
+  const addWorkspace = (id, title, resources) => {
+    const entity = {
+      id,
+      title,
+      defaultEnvironmentId: `env-${id}`,
+      sessionIds: [],
+      async attachSession(sessionId) {
+        for (const workspace of workspaces.values()) {
+          if (workspace.id !== id && workspace.sessionIds.includes(sessionId)) throw new Error('session already owned');
+        }
+        if (!entity.sessionIds.includes(sessionId)) entity.sessionIds.push(sessionId);
+      },
+      async detachSession(sessionId) {
+        entity.sessionIds = entity.sessionIds.filter((value) => value !== sessionId);
+      },
+    };
+    workspaces.set(id, entity);
+    environments.set(entity.defaultEnvironmentId, { resources: resources.map((resourcePath) => ({ kind: 'dir', path: resourcePath })) });
+  };
+  addWorkspace('ws-ss', 'SS', [ssDir]);
+  addWorkspace('ws-other', 'Other', [otherDir]);
+  addWorkspace('ws-only-other', 'Only Other', [onlyOtherDir]);
+  const registry = {
+    list: () => [...workspaces.values()],
+    get: (id) => workspaces.get(id),
+    environments: {
+      require: (id) => environments.get(id),
+      mainDirectory: (id) => environments.get(id)?.resources?.[0]?.path,
+    },
+  };
+  const dirs = { ssDir, ssSubdir, otherDir, otherSubdir, onlyOtherDir };
+  const resumeSeeds = typeof resumeSessions === 'function' ? resumeSessions({ dirs }) : resumeSessions;
+
+  const cwdByAgent = new Map();
+  const workingDirectory = {
+    setCalls: [],
+    async ensure(agent) {
+      const cwd = cwdByAgent.get(agent.id);
+      if (!cwd) throw new Error(`missing cwd for ${agent.id}`);
+      return cwd;
+    },
+    async set(agent, target, signal) {
+      assert.equal(signal?.aborted === true, false);
+      workingDirectory.setCalls.push({ agentId: agent.id, target });
+      cwdByAgent.set(agent.id, target);
+      return target;
+    },
+  };
+
+  const store = {
+    sessions: new Map(),
+    chatWorkspaces: new Map(),
+    getAgentSession(key) { return store.sessions.get(key) ?? null; },
+    setAgentSession(key, sessionId) { store.sessions.set(key, sessionId); },
+    deleteAgentSession(key) { return store.sessions.delete(key); },
+    getChatWorkspace(key) { return store.chatWorkspaces.get(key) ?? null; },
+    setChatWorkspace(key, workspaceId, configBinding) {
+      store.chatWorkspaces.set(key, { workspaceId, configBinding });
+    },
+  };
+
+  const handles = [];
+  const creates = [];
+  const resumes = [];
+  const setupCtx = {
+    systemPrompt: {
+      getSectionOrder: () => 0,
+      section: () => () => {},
+    },
+    tools: { restrict: () => () => {} },
+  };
+
+  function makeHandle(id, initialCwd) {
+    const events = [];
+    let seq = 0;
+    const listeners = new Map();
+    const tools = new Map();
+    const cancelled = [];
+    let followupTask = null;
+    cwdByAgent.set(id, initialCwd);
+    const agent = {
+      id,
+      session: {
+        id,
+        get seq() { return seq; },
+        async readEvents(fromSeq = 0) { return events.filter((event) => event.seq >= fromSeq); },
+      },
+      ctx: {
+        on(name, handler) {
+          let set = listeners.get(name);
+          if (!set) {
+            set = new Set();
+            listeners.set(name, set);
+          }
+          set.add(handler);
+          return () => set.delete(handler);
+        },
+        tools: {
+          register(tool) {
+            tools.set(tool.name, tool);
+            return () => tools.delete(tool.name);
+          },
+        },
+      },
+      append(type, data) {
+        const event = { seq: seq++, type, data };
+        events.push(event);
+        return event;
+      },
+      async invoke(name, ...args) {
+        const set = listeners.get(name);
+        assert.ok(set && set.size > 0, `缺少 ${name} 监听`);
+        return await [...set][0](...args);
+      },
+      followup(input) {
+        followupTask = Promise.resolve(behavior({ agent, input, tools, cancelled }));
+        return followupTask;
+      },
+      async whenIdle() {
+        if (followupTask) await followupTask;
+      },
+      cancel(cause) {
+        cancelled.push(cause);
+      },
+    };
+    const handle = { agent, disposed: 0, async dispose() { handle.disposed += 1; } };
+    handles.push(handle);
+    return handle;
+  }
+
+  const agents = {
+    async create(request) {
+      creates.push(request);
+      const handle = makeHandle(`session-${handles.length + 1}`, request.meta.cwd);
+      await request.setup(setupCtx);
+      return handle;
+    },
+    async resume(request) {
+      resumes.push(request);
+      const seed = resumeSeeds[request.resumeSessionId];
+      if (!seed) throw new Error('session missing');
+      const handle = makeHandle(request.resumeSessionId, seed.cwd);
+      const workspace = workspaces.get(seed.workspaceId);
+      if (workspace && !workspace.sessionIds.includes(request.resumeSessionId)) {
+        workspace.sessionIds.push(request.resumeSessionId);
+      }
+      await request.setup(setupCtx);
+      return handle;
+    },
+  };
+
+  const runtime = new DshAgentRuntime({
+    agents,
+    defaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+    approval: { setPolicy() {} },
+    agentPresets: { async mount() { return { id: 'standard' }; } },
+    workspaceResolver: new WorkspaceResolver({ registry, logger: quietLogger }),
+    workingDirectory,
+    getColleagues: () => [colleague, ...others],
+    logger: quietLogger,
+  });
+  t.after(() => runtime.dispose());
+  return {
+    runtime,
+    store,
+    handles,
+    creates,
+    resumes,
+    workspaces,
+    workingDirectory,
+    dirs,
+  };
+}
+
+function finish(agent, text) {
+  agent.append('turn/start', { turn: 1 });
+  agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+}
+
+const baseColleague = {
+  id: 'colleague-1',
+  label: '小同',
+  workspace: 'C:/legacy',
+  workspaceId: 'ws-ss',
+  switchableWorkspaceIds: ['ws-other'],
+  groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: {} },
+};
+
+test('DSH workspace binding sets cwd, attaches sessions and lists allowed workspaces in the prompt', async (t) => {
+  const colleague = { ...baseColleague, groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: { oc_g2: 'ws-other' } } };
+  const other = { id: 'colleague-2', workspace: 'C:/legacy-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  let capturedPrompt = '';
+  let policyDenyOther = null;
+  let policyAllowOwn = null;
+  const harness = await createHarness(t, {
+    colleague,
+    others: [other],
+    behavior: async ({ agent, input }) => {
+      capturedPrompt = input.content[0].text;
+      policyDenyOther = await agent.invoke('tools/pre-execute', {
+        name: 'read',
+        arguments: { file_path: path.join(harness.dirs.onlyOtherDir, 'secret.txt') },
+      }, async () => ({ kind: 'allow' }));
+      policyAllowOwn = await agent.invoke('tools/pre-execute', {
+        name: 'read',
+        arguments: { file_path: path.join(harness.dirs.ssDir, 'notes.txt') },
+      }, async () => ({ kind: 'allow' }));
+      finish(agent, `完成-${agent.id}`);
+    },
+  });
+  const group1 = await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '默认群请求' });
+  assert.deepEqual(group1, {
+    text: '完成-session-1',
+    sessionId: 'session-1',
+    workspaceId: 'ws-ss',
+    workspaceTitle: 'SS',
+    cwd: harness.dirs.ssDir,
+  });
+  assert.equal(harness.creates[0].meta.cwd, harness.dirs.ssDir);
+  assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1']);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
+  assert.match(capturedPrompt, /当前工作区：「SS」（id: ws-ss）/);
+  assert.match(capturedPrompt, /允许的工作区：/);
+  assert.match(capturedPrompt, /「Other」id: ws-other/);
+  assert.match(capturedPrompt, /switch_workspace/);
+
+  assert.equal(policyDenyOther.kind, 'deny');
+  assert.equal(policyAllowOwn.kind, 'allow');
+  await harness.runtime.dispose();
+
+  // 群覆盖：oc_g2 默认使用 ws-other
+  const second = await createHarness(t, {
+    colleague,
+    behavior: ({ agent }) => finish(agent, '覆盖完成'),
+  });
+  const group2 = await second.runtime.runAction({ colleague, chatId: 'oc_g2', store: second.store, prompt: '覆盖群请求' });
+  assert.equal(group2.workspaceId, 'ws-other');
+  assert.equal(group2.cwd, second.dirs.otherDir);
+  assert.equal(second.creates[0].meta.cwd, second.dirs.otherDir);
+  assert.deepEqual(second.workspaces.get('ws-other').sessionIds, ['session-1']);
+  assert.deepEqual(second.store.chatWorkspaces.get('colleague-1:oc_g2'), { workspaceId: 'ws-other', configBinding: 'ws-other' });
+  await second.runtime.dispose();
+});
+
+test('switch_workspace changes cwd inside the same workspace immediately and policy follows the new cwd', async (t) => {
+  let toolResult = null;
+  let policyAfterSwitch = null;
+  let agentRef = null;
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, tools }) => {
+      agentRef = agent;
+      agent.append('turn/start', { turn: 1 });
+      const tool = tools.get('switch_workspace');
+      assert.ok(tool, '应注册 switch_workspace 工具');
+      toolResult = await tool.execute({ subdir: 'Projects/main', reason: '进入子项目' }, { signal: undefined });
+      policyAfterSwitch = await agent.invoke('tools/pre-execute', {
+        name: 'read',
+        arguments: { file_path: 'notes.txt' },
+      }, async () => ({ kind: 'allow' }));
+      finish(agent, '已进入子项目');
+    },
+  });
+  const result = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '看子项目',
+  });
+  assert.equal(result.workspaceId, 'ws-ss');
+  assert.equal(result.cwd, harness.dirs.ssSubdir);
+  assert.equal(harness.creates.length, 1);
+  assert.deepEqual(toolResult, {
+    switched: true,
+    workspaceId: 'ws-ss',
+    title: 'SS',
+    cwd: harness.dirs.ssSubdir,
+    message: `已切换到当前工作区的目录：${harness.dirs.ssSubdir}`,
+  });
+  assert.deepEqual(policyAfterSwitch, { kind: 'allow' });
+  assert.deepEqual(harness.workingDirectory.setCalls, [{ agentId: 'session-1', target: harness.dirs.ssSubdir }]);
+  assert.ok(agentRef);
+  await harness.runtime.dispose();
+});
+
+test('switch_workspace to another allowed workspace starts a new attached session and reruns the request', async (t) => {
+  const progress = [];
+  const prompts = [];
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, input, tools, cancelled }) => {
+      prompts.push(input.content[0].text);
+      if (agent.id === 'session-1') {
+        agent.append('turn/start', { turn: 1 });
+        const tool = tools.get('switch_workspace');
+        await tool.execute({ workspace: 'Other', subdir: 'sub', reason: '用户问的是另一个项目' }, { signal: undefined });
+        assert.equal(cancelled.length, 1);
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      finish(agent, '已在 Other 完成');
+    },
+  });
+  const result = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '请处理另一个项目',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.deepEqual(result, {
+    text: '已在 Other 完成',
+    sessionId: 'session-2',
+    workspaceId: 'ws-other',
+    workspaceTitle: 'Other',
+    cwd: harness.dirs.otherSubdir,
+  });
+  assert.equal(harness.creates.length, 2);
+  assert.equal(harness.creates[0].meta.cwd, harness.dirs.ssDir);
+  assert.equal(harness.creates[1].meta.cwd, harness.dirs.otherDir);
+  assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1']);
+  assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-other', configBinding: 'ws-ss' });
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /请处理另一个项目/);
+  assert.match(prompts[1], /已根据你的判断切换到工作区「Other」/);
+  assert.match(prompts[1], new RegExp(harness.dirs.otherSubdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const switchEvent = progress.find((event) => event.type === 'workspace-switch');
+  assert.deepEqual(switchEvent, {
+    type: 'workspace-switch',
+    workspaceId: 'ws-other',
+    title: 'Other',
+    cwd: harness.dirs.otherSubdir,
+    reason: '用户问的是另一个项目',
+  });
+  assert.deepEqual(harness.workingDirectory.setCalls, [{ agentId: 'session-2', target: harness.dirs.otherSubdir }]);
+  await harness.runtime.dispose();
+});
+
+test('switch_workspace rejects targets outside the allowlist and subdirectories outside the workspace', async (t) => {
+  const errors = [];
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, tools }) => {
+      agent.append('turn/start', { turn: 1 });
+      const tool = tools.get('switch_workspace');
+      const attempt = async (args) => {
+        try {
+          await tool.execute(args, { signal: undefined });
+          errors.push(null);
+        } catch (error) {
+          errors.push(error.message);
+        }
+      };
+      await attempt({ workspace: 'Only Other' });
+      await attempt({ subdir: '../Other' });
+      await attempt({ subdir: 'missing' });
+      await attempt({});
+      finish(agent, '参数校验完成');
+    },
+  });
+  const result = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '测试非法切换' });
+  assert.equal(result.text, '参数校验完成');
+  assert.equal(errors.length, 4);
+  assert.match(errors[0], /不在允许列表中/);
+  assert.match(errors[1], /不在工作区内/);
+  assert.match(errors[2], /不存在/);
+  assert.match(errors[3], /需要提供/);
+  assert.equal(harness.creates.length, 1);
+  await harness.runtime.dispose();
+});
+
+test('a stored session for the same chat and workspace resumes with its persisted cwd', async (t) => {
+  let resumeInput = null;
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    resumeSessions: ({ dirs }) => ({ 'session-old': { cwd: dirs.ssSubdir, workspaceId: 'ws-ss' } }),
+    behavior: ({ agent, input }) => {
+      resumeInput = input;
+      finish(agent, `恢复-${agent.id}`);
+    },
+  });
+  harness.store.sessions.set('colleague-1:oc_g1:ws-ss', 'session-old');
+  const result = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '继续子项目',
+  });
+  assert.equal(harness.resumes.length, 1);
+  assert.equal(harness.resumes[0].resumeSessionId, 'session-old');
+  assert.equal(harness.creates.length, 0);
+  assert.equal(result.sessionId, 'session-old');
+  assert.equal(result.cwd, harness.dirs.ssSubdir);
+  assert.match(resumeInput.content[0].text, /当前工作目录：/);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-old');
+  await harness.runtime.dispose();
+});

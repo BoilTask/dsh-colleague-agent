@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS agent_sessions (
   session_key TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_workspaces (
+  chat_key TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  config_binding TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
 `;
@@ -521,5 +528,44 @@ export class ColleagueStore {
     this.#assertOpen();
     const key = requireNonEmptyString(sessionKey, 'sessionKey');
     return this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
+  }
+
+  getChatWorkspace(chatKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const row = this.db.prepare('SELECT workspace_id, config_binding, updated_at FROM chat_workspaces WHERE chat_key = ?').get(key);
+    if (!row) return null;
+    return {
+      workspaceId: row.workspace_id,
+      configBinding: row.config_binding,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  setChatWorkspace(chatKey, workspaceId, configBinding) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const workspace = requireNonEmptyString(workspaceId, 'workspaceId');
+    const binding = requireNonEmptyString(configBinding, 'configBinding');
+    this.db.prepare(`
+      INSERT INTO chat_workspaces(chat_key, workspace_id, config_binding, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(chat_key) DO UPDATE SET
+        workspace_id = excluded.workspace_id,
+        config_binding = excluded.config_binding,
+        updated_at = excluded.updated_at
+    `).run(key, workspace, binding, this.now());
+  }
+
+  deleteChatWorkspace(chatKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    return this.db.prepare('DELETE FROM chat_workspaces WHERE chat_key = ?').run(key).changes > 0;
+  }
+
+  clearColleagueChatWorkspaces(colleagueId) {
+    this.#assertOpen();
+    const prefix = requireNonEmptyString(colleagueId, 'colleagueId');
+    return this.db.prepare('DELETE FROM chat_workspaces WHERE chat_key LIKE ?').run(`${prefix}:%`).changes;
   }
 }

@@ -884,3 +884,91 @@ test('service consumes approval text commands, forwards card actions and cancels
   await service.dispose();
   assert.equal(flags.disposed, true);
 });
+
+test('service exposes DSH workspaces, validates bindings and releases agents when workspace settings change', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-workspaces-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const workspaces = [
+    { id: 'ws-ss', title: 'SS', mainDirectory: 'C:\\work\\primary', directories: ['C:\\work\\primary'], available: true },
+    { id: 'ws-other', title: 'Other', mainDirectory: 'C:\\Other', directories: ['C:\\Other'], available: true },
+    { id: 'ws-missing', title: 'Missing', mainDirectory: 'C:\\Missing', directories: ['C:\\Missing'], available: false },
+  ];
+  const workspaceResolver = {
+    available: true,
+    listWorkspaces: () => workspaces,
+    getWorkspace: (id) => workspaces.find((item) => item.id === id) ?? null,
+  };
+  const gateway = new FakeGateway();
+  const released = [];
+  const agentRuntime = {
+    async releaseColleague(id) { released.push(id); },
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    agentRuntime,
+    workspaceResolver,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    workspaceId: 'ws-ss',
+    switchableWorkspaceIds: ['ws-other'],
+    groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'ws-other' } },
+  });
+  assert.deepEqual(state.dshWorkspaces.map((item) => item.id), ['ws-ss', 'ws-other', 'ws-missing']);
+  assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
+  assert.deepEqual(state.colleagues[0].switchableWorkspaceIds, ['ws-other']);
+  assert.deepEqual(state.colleagues[0].groups.workspaceOverrides, { oc_group1: 'ws-other' });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  await assert.rejects(() => service.saveColleague({
+    id,
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    workspaceId: 'ws-missing',
+    groups: { allow: ['oc_group1'], workspaceOverrides: {} },
+  }), /主目录不可用/);
+  await assert.rejects(() => service.saveColleague({
+    id,
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    workspaceId: 'ws-nope',
+    groups: { allow: ['oc_group1'], workspaceOverrides: {} },
+  }), /工作区不存在/);
+  state = await service.getState();
+  assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
+
+  state = await service.setGroupAllowed({ id, chatId: 'oc_group2', allowed: true });
+  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1', 'oc_group2']);
+  assert.deepEqual(state.colleagues[0].groups.workspaceOverrides, { oc_group1: 'ws-other' });
+
+  state = await service.saveColleague({
+    id,
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    workspaceId: 'ws-other',
+    switchableWorkspaceIds: [],
+    groups: { allow: ['oc_group1', 'oc_group2'], workspaceOverrides: {} },
+  });
+  assert.equal(state.colleagues[0].workspaceId, 'ws-other');
+  assert.equal(released.includes(id), true);
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+});

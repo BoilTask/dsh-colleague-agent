@@ -261,3 +261,30 @@ test('searchMessagesInChat and listThreadMessages stay within one chat and skip 
   store.markMessageDeleted('om_a2');
   assert.deepEqual(store.listThreadMessages('oc_a', { rootId: 'om_root' }), []);
 });
+
+test('chat workspace state persists, can be deleted and is scoped per colleague', async (t) => {
+  const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_900 });
+  assert.equal(store.getChatWorkspace('colleague-1:oc_g1'), null);
+  store.setChatWorkspace('colleague-1:oc_g1', 'ws-a', 'ws-a');
+  store.setChatWorkspace('colleague-1:oc_g2', 'ws-b', 'ws-a');
+  store.setChatWorkspace('colleague-2:oc_g1', 'ws-c', 'ws-c');
+  assert.deepEqual(store.getChatWorkspace('colleague-1:oc_g1'), {
+    workspaceId: 'ws-a',
+    configBinding: 'ws-a',
+    updatedAt: 1_700_000_000_900,
+  });
+  store.setChatWorkspace('colleague-1:oc_g1', 'ws-b', 'ws-a');
+  assert.equal(store.getChatWorkspace('colleague-1:oc_g1').workspaceId, 'ws-b');
+  assert.equal(store.deleteChatWorkspace('colleague-1:oc_g2'), true);
+  assert.equal(store.deleteChatWorkspace('colleague-1:oc_g2'), false);
+  assert.equal(store.clearColleagueChatWorkspaces('colleague-1'), 1);
+  assert.equal(store.getChatWorkspace('colleague-1:oc_g1'), null);
+  assert.equal(store.getChatWorkspace('colleague-2:oc_g1').workspaceId, 'ws-c');
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.getChatWorkspace('colleague-2:oc_g1').workspaceId, 'ws-c');
+  } finally {
+    reopened.close();
+  }
+});

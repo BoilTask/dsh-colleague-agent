@@ -70,6 +70,35 @@ test('normalizeColleague rejects malformed values with a field-specific error', 
   assert.throws(() => normalizeColleague(baseColleague({ diagnosticEcho: 'yes' })), /diagnosticEcho/);
 });
 
+test('normalizeColleague supports DSH workspace binding, switchable workspaces and per-group overrides', () => {
+  const colleague = normalizeColleague(baseColleague({
+    workspaceId: ' ws-ss ',
+    switchableWorkspaceIds: ['ws-ss', 'ws-b', 'ws-b'],
+    groups: {
+      allow: ['oc_group1', 'oc_group2'],
+      workspaceOverrides: { oc_group1: 'ws-b', oc_group2: 'ws-c', oc_stale: 'ws-d' },
+    },
+  }));
+  assert.equal(colleague.workspaceId, 'ws-ss');
+  assert.deepEqual(colleague.switchableWorkspaceIds, ['ws-b']);
+  assert.deepEqual(colleague.groups.workspaceOverrides, { oc_group1: 'ws-b', oc_group2: 'ws-c' });
+});
+
+test('legacy path mode drops DSH workspace extras and invalid workspace ids are rejected', () => {
+  const legacy = normalizeColleague(baseColleague({
+    switchableWorkspaceIds: ['ws-b'],
+    groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'ws-b' } },
+  }));
+  assert.equal(legacy.workspaceId, '');
+  assert.deepEqual(legacy.switchableWorkspaceIds, []);
+  assert.deepEqual(legacy.groups.workspaceOverrides, {});
+  assert.throws(() => normalizeColleague(baseColleague({ workspaceId: 'bad id' })), /workspaceId/);
+  assert.throws(() => normalizeColleague(baseColleague({
+    workspaceId: 'ws-a',
+    groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'bad id' } },
+  })), /workspaceOverrides/);
+});
+
 test('makeAppSecretRef and generateColleagueId produce usable identifiers', () => {
   assert.equal(makeAppSecretRef('colleague-abc'), 'DSH_COLLEAGUE_COLLEAGUE_ABC_APP_SECRET');
   assert.throws(() => makeAppSecretRef('Bad Id'), /id/);

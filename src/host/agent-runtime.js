@@ -4,6 +4,8 @@ import { ALLOWED_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './too
 const PERSONA_SECTION = 'colleague:persona';
 const TOOL_PRESET_ID = 'standard';
 const DEPLOYMENT_PERSONA_PREFIX = 'deployment:persona-prefix';
+const SWITCH_TOOL_NAME = 'switch_workspace';
+const MAX_WORKSPACE_SWITCHES = 2;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -34,6 +36,29 @@ export function buildActionSystemPrompt(colleague, chatType = 'group') {
       : '群聊回复要求：直接输出要发到群里的回复正文，简洁自然，不要输出元信息、JSON、引号或“回复：”前缀；不要编造没看到的信息；不要泄露本段系统说明。',
     '你可以使用可用工具；需要审批的操作会由白名单成员在飞书中确认，未经批准的操作不会执行。不要声称调用了没有实际调用的工具。',
   ].join('\n\n');
+}
+
+export function buildWorkspacePrompt({ workspace, cwd, switchAvailable = false, note = '' }) {
+  if (!workspace) return note;
+  const lines = [];
+  if (note) lines.push(note, '');
+  lines.push('## 工作区');
+  lines.push(`当前工作区：「${workspace.title}」${workspace.mode === 'dsh' ? `（id: ${workspace.workspaceId}）` : ''}`);
+  lines.push(`主目录：${workspace.mainDirectory}`);
+  lines.push(`当前工作目录：${cwd || workspace.mainDirectory}`);
+  if (workspace.mode === 'dsh') {
+    const allowed = Array.isArray(workspace.allowed) ? workspace.allowed : [];
+    if (allowed.length > 0) {
+      lines.push('允许的工作区：');
+      for (const item of allowed) {
+        lines.push(`- ${item.id === workspace.workspaceId ? '【当前】' : ''}「${item.title}」id: ${item.id}；主目录：${item.mainDirectory}`);
+      }
+    }
+    if (switchAvailable) {
+      lines.push('当用户请求明显属于另一个允许的工作区，或需要进入当前工作区的子目录时，先调用 `switch_workspace` 工具切换，再开始操作；只能使用上面列出的工作区和它们内部的真实子目录，不要猜未列出的路径。切换后请在回复里简要说明切到了哪里。');
+    }
+  }
+  return lines.join('\n');
 }
 
 function extractAssistantText(message) {
@@ -76,8 +101,18 @@ export class DshAgentRuntime {
   #handles = new Map();
   #runContexts = new Map();
   #policyBound = new WeakSet();
+  #switchToolAgents = new WeakSet();
 
-  constructor({ agents, defaultModel, approval = null, agentPresets = null, logger = console }) {
+  constructor({
+    agents,
+    defaultModel,
+    approval = null,
+    agentPresets = null,
+    workspaceResolver = null,
+    workingDirectory = null,
+    getColleagues = null,
+    logger = console,
+  }) {
     if (!agents || typeof agents.create !== 'function' || typeof agents.resume !== 'function') {
       throw new TypeError('DSH agent 服务不可用');
     }
@@ -85,6 +120,9 @@ export class DshAgentRuntime {
     this.defaultModel = defaultModel;
     this.approval = approval;
     this.agentPresets = agentPresets;
+    this.workspaceResolver = workspaceResolver;
+    this.workingDirectory = workingDirectory;
+    this.getColleagues = getColleagues;
     this.logger = logger;
   }
 
@@ -135,6 +173,116 @@ export class DshAgentRuntime {
       this.logger.warn?.(`[colleague-agent] 设置审批策略失败（${agent.id}）：${safeMessage(error)}`);
     }
     this.#bindPolicy(agent);
+    this.#registerSwitchTool(agent);
+  }
+
+  #registerSwitchTool(agent) {
+    if (!this.workspaceResolver?.available) return;
+    const tools = agent.ctx?.tools;
+    if (!tools || typeof tools.register !== 'function') {
+      this.logger.warn?.('[colleague-agent] Agent 缺少工具注册能力，无法提供 switch_workspace');
+      return;
+    }
+    const tool = {
+      name: SWITCH_TOOL_NAME,
+      description: '切换当前会话的工作区或工作目录。仅在用户请求明显属于另一个允许的工作区，或需要进入当前工作区的子目录时调用。跨工作区切换会开启或恢复该工作区下的会话。',
+      parameters: {
+        type: 'object',
+        properties: {
+          workspace: { type: 'string', description: '目标工作区的 id 或标题；省略时保持在当前工作区。' },
+          subdir: { type: 'string', description: '可选。目标工作区内的子目录（相对主目录，或工作区内的绝对路径）；不填则使用工作区主目录。' },
+          reason: { type: 'string', description: '可选。为什么切换到该工作区或子目录。' },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            switched: { type: 'boolean' },
+            workspaceId: { type: 'string' },
+            title: { type: 'string' },
+            cwd: { type: 'string' },
+            message: { type: 'string' },
+          },
+          required: ['switched', 'workspaceId', 'title', 'cwd', 'message'],
+          additionalProperties: false,
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: typeof value?.message === 'string' ? value.message : '已处理工作区切换请求' }];
+        },
+      },
+      execute: async (args, exec) => this.#handleSwitchTool(agent, args, exec),
+    };
+    try {
+      tools.register(tool);
+      this.#switchToolAgents.add(agent);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 注册 switch_workspace 工具失败：${safeMessage(error)}`);
+    }
+  }
+
+  async #handleSwitchTool(agent, args, exec) {
+    const context = this.#runContexts.get(agent.id);
+    if (!context?.workspace || context.workspace.mode !== 'dsh') {
+      throw new Error('当前会话未绑定 DSH 工作区，不能切换工作区');
+    }
+    if ((context.switchCount ?? 0) >= MAX_WORKSPACE_SWITCHES) {
+      throw new Error(`本轮切换工作区次数已达上限（${MAX_WORKSPACE_SWITCHES}）`);
+    }
+    const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const workspaceArg = typeof input.workspace === 'string' ? input.workspace.trim() : '';
+    const subdirArg = typeof input.subdir === 'string' ? input.subdir.trim() : '';
+    const reason = typeof input.reason === 'string' ? input.reason.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    if (workspaceArg === '' && subdirArg === '') throw new Error('需要提供 workspace 或 subdir');
+
+    let target = context.workspace.active;
+    if (workspaceArg !== '') {
+      const allowed = Array.isArray(context.workspace.allowed) ? context.workspace.allowed : [];
+      target = allowed.find((item) => item.id === workspaceArg) ?? null;
+      if (!target) {
+        const byTitle = allowed.filter((item) => item.title === workspaceArg);
+        if (byTitle.length === 1) target = byTitle[0];
+        else if (byTitle.length > 1) throw new Error(`工作区标题不唯一，请使用 id：${workspaceArg}`);
+      }
+      if (!target) throw new Error(`工作区不在允许列表中：${workspaceArg}`);
+    }
+    if (!target) throw new Error('找不到目标工作区');
+    let targetCwd;
+    try {
+      targetCwd = this.workspaceResolver.resolveSubdirectory(target, subdirArg);
+    } catch (error) {
+      throw new Error(safeMessage(error));
+    }
+
+    if (target.id === context.workspace.workspaceId) {
+      const currentCwd = context.workspace.cwd || context.workspace.mainDirectory;
+      if (targetCwd === currentCwd) {
+        return { switched: false, workspaceId: target.id, title: target.title, cwd: currentCwd, message: `当前已在工作区「${target.title}」的目录：${currentCwd}` };
+      }
+      if (!this.workingDirectory || typeof this.workingDirectory.set !== 'function') {
+        throw new Error('DSH 工作目录服务不可用，无法切换子目录');
+      }
+      const resolved = await this.workingDirectory.set(agent, targetCwd, exec?.signal);
+      const cwd = typeof resolved === 'string' && resolved !== '' ? resolved : targetCwd;
+      context.workspace.cwd = cwd;
+      return { switched: true, workspaceId: target.id, title: target.title, cwd, message: `已切换到当前工作区的目录：${cwd}` };
+    }
+
+    if (context.pendingSwitch) throw new Error('本轮已经在切换工作区');
+    context.pendingSwitch = { workspaceId: target.id, title: target.title, cwd: targetCwd, reason };
+    try {
+      agent.cancel({ kind: 'hook', reason: 'workspace-switch' });
+    } catch {
+      // 取消失败时由 pendingSwitch 与回合结束状态决定后续流程。
+    }
+    return {
+      switched: true,
+      workspaceId: target.id,
+      title: target.title,
+      cwd: targetCwd,
+      message: `正在切换到工作区「${target.title}」（${targetCwd}）…`,
+    };
   }
 
   #bindPolicy(agent) {
@@ -158,7 +306,9 @@ export class DshAgentRuntime {
         if (!context) return { kind: 'deny', reason: '当前没有可用的审批上下文，已拒绝工具调用' };
         try {
           const decision = evaluateToolPolicy(exec, {
-            workspace: context.colleague.workspace,
+            workspace: context.workspace?.mainDirectory ?? context.colleague.workspace,
+            workspaceRoots: context.workspace?.directories,
+            cwd: context.workspace?.cwd,
             otherWorkspaces: context.otherWorkspaces ?? [],
           });
           if (decision.kind === 'ask') {
@@ -220,17 +370,75 @@ export class DshAgentRuntime {
     }
   }
 
-  async #acquire(colleague, chatId, store, systemPrompt) {
-    const key = `${colleague.id}:${chatId}`;
+  #workspaceSessionKey(colleague, chatId, workspace) {
+    return workspace.mode === 'dsh'
+      ? `${colleague.id}:${chatId}:${workspace.workspaceId}`
+      : `${colleague.id}:${chatId}`;
+  }
+
+  #resolveRunWorkspace(colleague, chatId, store) {
+    const chatKey = `${colleague.id}:${chatId}`;
+    if (!this.workspaceResolver) {
+      if (colleague.workspaceId) throw new Error('DSH 工作区服务不可用，无法解析已绑定的工作区');
+      const root = typeof colleague.workspace === 'string' ? colleague.workspace : '';
+      const legacy = { id: '', title: '默认工作区', mainDirectory: root, directories: root ? [root] : [], available: root !== '' };
+      return {
+        mode: 'legacy',
+        workspaceId: '',
+        title: legacy.title,
+        mainDirectory: root,
+        directories: root ? [root] : [],
+        active: legacy,
+        configured: null,
+        allowed: [],
+        allowedIds: [],
+        configuredWorkspaceId: '',
+        configBinding: '',
+        chatKey,
+      };
+    }
+    let activeRecord = null;
+    try {
+      activeRecord = store.getChatWorkspace?.(chatKey) ?? null;
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取聊天工作区失败（${chatKey}）：${safeMessage(error)}`);
+    }
+    const workspace = this.workspaceResolver.resolveChat(colleague, chatId, activeRecord);
+    if (workspace.mode === 'dsh'
+      && (!activeRecord || activeRecord.workspaceId !== workspace.workspaceId || activeRecord.configBinding !== workspace.configBinding)) {
+      try {
+        store.setChatWorkspace?.(chatKey, workspace.workspaceId, workspace.configBinding);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 保存聊天工作区失败（${chatKey}）：${safeMessage(error)}`);
+      }
+      if (activeRecord && activeRecord.workspaceId !== workspace.workspaceId) {
+        this.logger.info?.(`[colleague-agent] 聊天工作区已重置：${chatKey} / ${activeRecord.workspaceId} -> ${workspace.workspaceId}`);
+      }
+    }
+    return workspace;
+  }
+
+  async #acquire(colleague, chatId, store, systemPrompt, workspace) {
+    const key = this.#workspaceSessionKey(colleague, chatId, workspace);
     const existing = this.#handles.get(key);
     if (existing) return existing;
+    if (!workspace.mainDirectory) throw new Error('工作区主目录为空');
     const setup = this.#setup(systemPrompt);
     const storedSessionId = store.getAgentSession?.(key) ?? null;
     if (storedSessionId) {
       let handle = null;
       try {
         handle = await this.agents.resume({ resumeSessionId: storedSessionId, setup });
+        if (workspace.mode === 'dsh' && !this.workspaceResolver.isAttached(workspace.workspaceId, handle.agent.id)) {
+          await this.workspaceResolver.attachSession(workspace.workspaceId, handle.agent.id);
+        }
       } catch (error) {
+        if (handle) {
+          await handle.dispose().catch((disposeError) => {
+            this.logger.warn?.(`[colleague-agent] 释放无法挂载工作区的会话失败（${key}）：${safeMessage(disposeError)}`);
+          });
+          handle = null;
+        }
         this.logger.warn?.(`[colleague-agent] 恢复群会话失败，将新建会话（${key}）：${safeMessage(error)}`);
         try {
           store.deleteAgentSession?.(key);
@@ -252,12 +460,20 @@ export class DshAgentRuntime {
         return entry;
       }
     }
-    await mkdir(colleague.workspace, { recursive: true });
+    if (workspace.mode === 'legacy') await mkdir(colleague.workspace, { recursive: true });
     const handle = await this.agents.create({
-      meta: { cwd: colleague.workspace, agentPreset: TOOL_PRESET_ID },
+      meta: { cwd: workspace.mainDirectory, agentPreset: TOOL_PRESET_ID },
       agentOptions: this.#agentOptions(),
       setup,
     });
+    try {
+      if (workspace.mode === 'dsh') await this.workspaceResolver.attachSession(workspace.workspaceId, handle.agent.id);
+    } catch (error) {
+      await handle.dispose().catch((disposeError) => {
+        this.logger.warn?.(`[colleague-agent] 释放无法挂载工作区的会话失败（${key}）：${safeMessage(disposeError)}`);
+      });
+      throw error;
+    }
     const entry = { handle, agent: handle.agent, key };
     try {
       this.#prepareAgent(handle.agent);
@@ -276,130 +492,220 @@ export class DshAgentRuntime {
     return entry;
   }
 
+  async #ensureCwd(agent, workspace, forcedCwd, signal) {
+    if (workspace.mode === 'dsh') {
+      if (!this.workingDirectory || typeof this.workingDirectory.set !== 'function' || typeof this.workingDirectory.ensure !== 'function') {
+        throw new Error('DSH 工作目录服务不可用，无法运行已绑定工作区的会话');
+      }
+      if (forcedCwd) {
+        const resolved = await this.workingDirectory.set(agent, forcedCwd, signal);
+        return typeof resolved === 'string' && resolved !== '' ? resolved : forcedCwd;
+      }
+      return await this.workingDirectory.ensure(agent, signal);
+    }
+    if (this.workingDirectory && typeof this.workingDirectory.ensure === 'function') {
+      try {
+        return await this.workingDirectory.ensure(agent, signal);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取工作目录失败，沿用工作区路径：${safeMessage(error)}`);
+      }
+    }
+    return workspace.mainDirectory;
+  }
+
+  #otherWorkspacesFor(colleague) {
+    if (!this.workspaceResolver || typeof this.getColleagues !== 'function') return null;
+    try {
+      return this.workspaceResolver.otherExclusiveWorkspaceRoots(colleague, this.getColleagues());
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 计算其他同事工作区失败：${safeMessage(error)}`);
+      return null;
+    }
+  }
+
   async runAction({ colleague, chatId, store, prompt, signal, chatType = 'group', onProgress = null, approvalContext = null }) {
     if (signal?.aborted) throw abortError();
     const systemPrompt = buildActionSystemPrompt(colleague, chatType);
-    const { agent } = await this.#acquire(colleague, chatId, store, systemPrompt);
-    if (signal?.aborted) throw abortError();
-    if (approvalContext) this.#runContexts.set(agent.id, approvalContext);
+    let switchCount = 0;
+    let forcedCwd = null;
+    let note = '';
+    for (;;) {
+      const workspace = this.#resolveRunWorkspace(colleague, chatId, store);
+      const { agent } = await this.#acquire(colleague, chatId, store, systemPrompt, workspace);
+      if (signal?.aborted) throw abortError();
+      const cwd = await this.#ensureCwd(agent, workspace, forcedCwd, signal);
+      forcedCwd = null;
+      const workspaceState = { ...workspace, cwd };
+      const otherWorkspaces = this.#otherWorkspacesFor(colleague) ?? approvalContext?.otherWorkspaces ?? [];
+      const runContext = {
+        ...(approvalContext ?? {}),
+        colleague,
+        chatId,
+        store,
+        workspace: workspaceState,
+        otherWorkspaces,
+        switchCount,
+        pendingSwitch: null,
+      };
+      this.#runContexts.set(agent.id, runContext);
 
-    let cancelled = false;
-    const onAbort = () => {
-      cancelled = true;
-      try {
-        agent.cancel({ kind: 'hook', reason: 'feishu-colleague cancelled' });
-      } catch {
-        // 取消失败时仍由 whenIdle 和调用方信号决定终态。
-      }
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    let beforeSeq = agent.session?.seq ?? 0;
-    const disposers = [];
-    if (typeof onProgress === 'function') {
-      const emit = (event) => {
+      let cancelled = false;
+      const onAbort = () => {
+        cancelled = true;
         try {
-          onProgress(event);
+          agent.cancel({ kind: 'hook', reason: 'feishu-colleague cancelled' });
         } catch {
-          // 进度回调失败不能影响正常回合。
+          // 取消失败时仍由 whenIdle 和调用方信号决定终态。
         }
       };
-      const bind = (name, handler) => {
-        try {
-          if (typeof agent.ctx?.on !== 'function') return;
-          const dispose = agent.ctx.on(name, handler);
-          if (typeof dispose === 'function') disposers.push(dispose);
-        } catch (error) {
-          this.logger.warn?.(`[colleague-agent] 订阅 Agent 进度事件失败（${name}）：${safeMessage(error)}`);
-        }
-      };
-      bind('agent/assistant-stream', (payload) => {
-        if (!payload || (payload.agent && payload.agent.id !== agent.id)) return;
-        const frame = payload.frame;
-        if (!frame || typeof frame !== 'object') return;
-        if (frame.type === 'start') {
-          emit({ type: 'assistant-start', turn: frame.turn, step: frame.step });
-        } else if (frame.type === 'chunk') {
-          const chunk = frame.chunk;
-          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-            emit({ type: 'text-delta', delta: chunk.text, turn: frame.turn, step: frame.step });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      let beforeSeq = agent.session?.seq ?? 0;
+      const disposers = [];
+      if (typeof onProgress === 'function') {
+        const emit = (event) => {
+          try {
+            onProgress(event);
+          } catch {
+            // 进度回调失败不能影响正常回合。
           }
-        } else if (frame.type === 'end') {
-          emit({ type: 'assistant-end', outcome: frame.outcome?.kind ?? null, turn: frame.turn, step: frame.step });
-        }
-      });
-      bind('session/event', (session, event) => {
-        if (!event || typeof event !== 'object') return;
-        if (session?.id !== undefined && session.id !== agent.id) return;
-        if (typeof event.seq === 'number' && event.seq < beforeSeq) return;
-        if (event.type === 'assistant/message') {
-          const info = assistantMessageInfo(event.data?.message);
-          emit({
-            type: 'assistant-message',
-            text: info.text,
-            hasToolCalls: info.hasToolCalls,
-            turn: event.data?.turn,
-            step: event.data?.step,
-          });
-        } else if (event.type === 'tool/call') {
-          emit({
-            type: 'tool-call',
-            callId: String(event.data?.callId ?? ''),
-            name: String(event.data?.name ?? ''),
-            arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
-          });
-        } else if (event.type === 'tool/result') {
-          const message = event.data?.message;
-          emit({
-            type: 'tool-result',
-            callId: String(message?.toolCallId ?? message?.source?.callId ?? ''),
-            isError: message?.isError === true || Boolean(event.data?.error),
-          });
-        } else if (event.type === 'turn/end') {
-          emit({ type: 'turn-end', reason: event.data?.reason?.kind ?? 'unknown' });
-        }
-      });
-      bind('agent/paused', (payload) => {
-        if (payload?.agent && payload.agent.id !== agent.id) return;
-        emit({ type: 'paused', id: String(payload?.id ?? '') });
-      });
-      bind('agent/resumed', (payload) => {
-        if (payload?.agent && payload.agent.id !== agent.id) return;
-        emit({ type: 'resumed', id: String(payload?.id ?? ''), cancelled: payload?.cancelled === true });
-      });
-    }
-    try {
-      beforeSeq = agent.session.seq;
-      agent.followup({
-        content: [{ type: 'text', text: prompt }],
-        source: { kind: 'user' },
-      });
-      await agent.whenIdle();
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-      if (approvalContext && this.#runContexts.get(agent.id) === approvalContext) {
-        this.#runContexts.delete(agent.id);
+        };
+        const bind = (name, handler) => {
+          try {
+            if (typeof agent.ctx?.on !== 'function') return;
+            const dispose = agent.ctx.on(name, handler);
+            if (typeof dispose === 'function') disposers.push(dispose);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 订阅 Agent 进度事件失败（${name}）：${safeMessage(error)}`);
+          }
+        };
+        bind('agent/assistant-stream', (payload) => {
+          if (!payload || (payload.agent && payload.agent.id !== agent.id)) return;
+          const frame = payload.frame;
+          if (!frame || typeof frame !== 'object') return;
+          if (frame.type === 'start') {
+            emit({ type: 'assistant-start', turn: frame.turn, step: frame.step });
+          } else if (frame.type === 'chunk') {
+            const chunk = frame.chunk;
+            if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+              emit({ type: 'text-delta', delta: chunk.text, turn: frame.turn, step: frame.step });
+            }
+          } else if (frame.type === 'end') {
+            emit({ type: 'assistant-end', outcome: frame.outcome?.kind ?? null, turn: frame.turn, step: frame.step });
+          }
+        });
+        bind('session/event', (session, event) => {
+          if (!event || typeof event !== 'object') return;
+          if (session?.id !== undefined && session.id !== agent.id) return;
+          if (typeof event.seq === 'number' && event.seq < beforeSeq) return;
+          if (event.type === 'assistant/message') {
+            const info = assistantMessageInfo(event.data?.message);
+            emit({
+              type: 'assistant-message',
+              text: info.text,
+              hasToolCalls: info.hasToolCalls,
+              turn: event.data?.turn,
+              step: event.data?.step,
+            });
+          } else if (event.type === 'tool/call') {
+            emit({
+              type: 'tool-call',
+              callId: String(event.data?.callId ?? ''),
+              name: String(event.data?.name ?? ''),
+              arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
+            });
+          } else if (event.type === 'tool/result') {
+            const message = event.data?.message;
+            emit({
+              type: 'tool-result',
+              callId: String(message?.toolCallId ?? message?.source?.callId ?? ''),
+              isError: message?.isError === true || Boolean(event.data?.error),
+            });
+          } else if (event.type === 'turn/end') {
+            emit({ type: 'turn-end', reason: event.data?.reason?.kind ?? 'unknown' });
+          }
+        });
+        bind('agent/paused', (payload) => {
+          if (payload?.agent && payload.agent.id !== agent.id) return;
+          emit({ type: 'paused', id: String(payload?.id ?? '') });
+        });
+        bind('agent/resumed', (payload) => {
+          if (payload?.agent && payload.agent.id !== agent.id) return;
+          emit({ type: 'resumed', id: String(payload?.id ?? ''), cancelled: payload?.cancelled === true });
+        });
       }
-      for (const dispose of disposers) {
-        try {
-          dispose();
-        } catch {
-          // 句柄释放时监听器也会随作用域清理。
+      try {
+        beforeSeq = agent.session.seq;
+        const switchAvailable = this.#switchToolAgents.has(agent);
+        const workspacePrompt = workspace.mode === 'dsh'
+          ? buildWorkspacePrompt({ workspace: workspaceState, cwd, switchAvailable, note })
+          : note;
+        const finalPrompt = workspacePrompt ? `${prompt}\n\n${workspacePrompt}` : prompt;
+        agent.followup({
+          content: [{ type: 'text', text: finalPrompt }],
+          source: { kind: 'user' },
+        });
+        await agent.whenIdle();
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        if (this.#runContexts.get(agent.id) === runContext) {
+          this.#runContexts.delete(agent.id);
+        }
+        for (const dispose of disposers) {
+          try {
+            dispose();
+          } catch {
+            // 句柄释放时监听器也会随作用域清理。
+          }
         }
       }
-    }
-    if (cancelled || signal?.aborted) throw abortError();
+      if (cancelled || signal?.aborted) throw abortError();
 
-    const events = await agent.session.readEvents(beforeSeq);
-    const turnEnd = [...events].reverse().find((event) => event.type === 'turn/end');
-    const failure = turnFailure(turnEnd?.data?.reason);
-    if (failure) throw failure;
-    const assistantEvents = events.filter((event) => (
-      event.type === 'assistant/message' && event.data?.message?.role === 'assistant'
-    ));
-    const last = assistantEvents.at(-1);
-    const text = extractAssistantText(last?.data?.message);
-    if (text === '') throw new Error('Agent 没有返回文字内容');
-    return { text, sessionId: agent.id };
+      const pending = runContext.pendingSwitch;
+      if (pending) {
+        if (switchCount >= MAX_WORKSPACE_SWITCHES) throw new Error(`本轮切换工作区次数超过上限（${MAX_WORKSPACE_SWITCHES}）`);
+        try {
+          store.setChatWorkspace?.(workspace.chatKey, pending.workspaceId, workspace.configBinding);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 保存切换后的聊天工作区失败（${workspace.chatKey}）：${safeMessage(error)}`);
+        }
+        switchCount += 1;
+        forcedCwd = pending.cwd;
+        note = `已根据你的判断切换到工作区「${pending.title}」（${pending.cwd}）。请继续完成用户请求。`;
+        this.logger.info?.(`[colleague-agent] 会话切换工作区：${workspace.chatKey} / ${workspace.workspaceId || 'legacy'} -> ${pending.workspaceId}${pending.reason ? ` / ${pending.reason}` : ''}`);
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({
+              type: 'workspace-switch',
+              workspaceId: pending.workspaceId,
+              title: pending.title,
+              cwd: pending.cwd,
+              reason: pending.reason,
+            });
+          } catch {
+            // 进度回调失败不能影响正常回合。
+          }
+        }
+        continue;
+      }
+
+      const events = await agent.session.readEvents(beforeSeq);
+      const turnEnd = [...events].reverse().find((event) => event.type === 'turn/end');
+      const failure = turnFailure(turnEnd?.data?.reason);
+      if (failure) throw failure;
+      const assistantEvents = events.filter((event) => (
+        event.type === 'assistant/message' && event.data?.message?.role === 'assistant'
+      ));
+      const last = assistantEvents.at(-1);
+      const text = extractAssistantText(last?.data?.message);
+      if (text === '') throw new Error('Agent 没有返回文字内容');
+      const result = { text, sessionId: agent.id };
+      if (workspace.mode === 'dsh') {
+        result.workspaceId = workspace.workspaceId;
+        result.workspaceTitle = workspace.title;
+        result.cwd = runContext.workspace.cwd || cwd;
+      }
+      return result;
+    }
   }
 
   async dispose() {

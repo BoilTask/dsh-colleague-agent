@@ -16,7 +16,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
 
 function isInside(root, target) {
   const rel = path.relative(root, target);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function realResolve(target) {
@@ -83,12 +83,16 @@ export function summarizeToolCall(toolName, args) {
     const queries = Array.isArray(input.queries) ? input.queries.join('；') : '';
     return `搜索：${truncate(queries || safeJson(input), 200)}`;
   }
+  if (toolName === 'switch_workspace') {
+    const target = [input.workspace, input.subdir].filter((value) => typeof value === 'string' && value.trim() !== '').join(' / ');
+    return `切换工作区：${truncate(target || safeJson(input), 200)}`;
+  }
   return truncate(safeJson(input), 200);
 }
 
-function classifyPath(targetPath, workspaceReal, otherWorkspaceReals = []) {
-  const resolved = realResolve(path.resolve(workspaceReal, String(targetPath)));
-  if (isInside(workspaceReal, resolved)) return { kind: 'inside', path: resolved };
+function classifyPath(targetPath, cwdReal, workspaceRootReals, otherWorkspaceReals = []) {
+  const resolved = realResolve(path.resolve(cwdReal, String(targetPath)));
+  if (workspaceRootReals.some((root) => isInside(root, resolved))) return { kind: 'inside', path: resolved };
   const dshHome = realResolve(path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh')));
   if (isInside(dshHome, resolved)) {
     return { kind: 'deny', reason: '该路径属于 DSH 配置或凭据目录，禁止访问' };
@@ -108,12 +112,16 @@ const OUTSIDE_APPROVAL = Object.freeze({
   zh: '访问或修改工作区外路径需要审批',
 });
 
-export function evaluateToolPolicy(exec, { workspace, otherWorkspaces = [] }) {
+export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
   const name = typeof exec?.name === 'string' ? exec.name : '';
   const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
     ? exec.arguments
     : {};
-  const workspaceReal = realResolve(path.resolve(String(workspace || '.')));
+  if (name === 'switch_workspace') return { kind: 'allow' };
+  const rootInputs = (Array.isArray(workspaceRoots) && workspaceRoots.length > 0 ? workspaceRoots : [workspace])
+    .filter((root) => typeof root === 'string' && root.trim() !== '');
+  const workspaceRootReals = [...new Set((rootInputs.length > 0 ? rootInputs : ['.']).map((root) => realResolve(path.resolve(root))))];
+  const cwdReal = realResolve(path.resolve(String(cwd || rootInputs[0] || '.')));
   const otherWorkspaceReals = (Array.isArray(otherWorkspaces) ? otherWorkspaces : [])
     .filter((item) => typeof item === 'string' && item.trim() !== '')
     .map((item) => realResolve(path.resolve(item)));
@@ -128,14 +136,14 @@ export function evaluateToolPolicy(exec, { workspace, otherWorkspaces = [] }) {
   if (name === 'read' || name === 'write' || name === 'edit') {
     const file = typeof args.file_path === 'string' ? args.file_path.trim() : '';
     if (file === '') return { kind: 'deny', reason: '缺少文件路径参数' };
-    const decision = classifyPath(file, workspaceReal, otherWorkspaceReals);
+    const decision = classifyPath(file, cwdReal, workspaceRootReals, otherWorkspaceReals);
     if (decision.kind === 'inside') return { kind: 'allow' };
     if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
     return { kind: 'ask', reason: `访问工作区外路径需要审批：${truncate(file, 160)}`, displayReason: OUTSIDE_APPROVAL };
   }
   if (name === 'glob' || name === 'grep') {
     const target = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '.';
-    const decision = classifyPath(target, workspaceReal, otherWorkspaceReals);
+    const decision = classifyPath(target, cwdReal, workspaceRootReals, otherWorkspaceReals);
     if (decision.kind === 'inside') return { kind: 'allow' };
     if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
     return { kind: 'ask', reason: `搜索工作区外路径需要审批：${truncate(target, 160)}`, displayReason: OUTSIDE_APPROVAL };
@@ -145,7 +153,7 @@ export function evaluateToolPolicy(exec, { workspace, otherWorkspaces = [] }) {
     if (files.length === 0) return { kind: 'deny', reason: '无法识别补丁涉及的文件路径' };
     let outside = null;
     for (const file of files) {
-      const decision = classifyPath(file, workspaceReal, otherWorkspaceReals);
+      const decision = classifyPath(file, cwdReal, workspaceRootReals, otherWorkspaceReals);
       if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
       if (decision.kind === 'outside' && outside === null) outside = file;
     }

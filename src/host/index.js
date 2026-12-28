@@ -25,8 +25,9 @@ import { DirectLlm } from './llm-client.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
+import { WorkspaceResolver } from './workspace-resolver.js';
 
-export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets'];
+export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory'];
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
@@ -129,6 +130,7 @@ export class FeishuColleagueService {
     pipeline = null,
     agentRuntime = null,
     approvalBroker = null,
+    workspaceResolver = null,
     registerApp,
     renderQr,
     now,
@@ -162,6 +164,7 @@ export class FeishuColleagueService {
     this.pipeline = pipeline;
     this.agentRuntime = agentRuntime;
     this.approvalBroker = approvalBroker;
+    this.workspaceResolver = workspaceResolver;
     this.stores = new Map();
     this.disposed = false;
     this.started = false;
@@ -351,8 +354,30 @@ export class FeishuColleagueService {
     return {
       version: 1,
       loadError: this.configStore.loadError,
+      dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
       colleagues,
     };
+  }
+
+  #validateWorkspaceConfig(colleague) {
+    if (!colleague.workspaceId) return;
+    if (!this.workspaceResolver?.available) {
+      throw new ApiError(400, '当前 DSH 没有可用的工作区列表，无法绑定工作区');
+    }
+    const check = (workspaceId, field) => {
+      const workspace = this.workspaceResolver.getWorkspace(workspaceId);
+      if (!workspace) throw new ApiError(400, `${field} 指向的工作区不存在：${workspaceId}`);
+      if (!workspace.available) {
+        throw new ApiError(400, `${field} 指向的工作区主目录不可用：${workspace.title}（${workspace.mainDirectory || '未配置目录'}）`);
+      }
+    };
+    check(colleague.workspaceId, '默认工作区');
+    for (const workspaceId of colleague.switchableWorkspaceIds ?? []) {
+      check(workspaceId, '可切换工作区');
+    }
+    for (const [chatId, workspaceId] of Object.entries(colleague.groups?.workspaceOverrides ?? {})) {
+      check(workspaceId, `群 ${chatId} 的工作区覆盖`);
+    }
   }
 
   #requireColleague(id) {
@@ -377,6 +402,7 @@ export class FeishuColleagueService {
       ? mergeColleaguePatch(existing, { ...input, id })
       : { ...input, id };
     const normalized = normalizeColleague(raw, { defaultWorkspace: this.defaultWorkspace });
+    this.#validateWorkspaceConfig(normalized);
     const secretInput = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
     if (!existing && secretInput === '') {
       throw new ApiError(400, '首次保存需要填写 App Secret');
@@ -409,7 +435,17 @@ export class FeishuColleagueService {
       throw error;
     }
 
-    const identityChanged = Boolean(existing) && (existing.persona !== normalized.persona || existing.workspace !== normalized.workspace);
+    const workspaceBindingChanged = Boolean(existing) && (
+      existing.workspace !== normalized.workspace
+      || existing.workspaceId !== normalized.workspaceId
+      || JSON.stringify(existing.switchableWorkspaceIds ?? []) !== JSON.stringify(normalized.switchableWorkspaceIds ?? [])
+      || JSON.stringify(existing.groups?.workspaceOverrides ?? {}) !== JSON.stringify(normalized.groups?.workspaceOverrides ?? {})
+    );
+    const identityChanged = Boolean(existing) && (
+      existing.persona !== normalized.persona
+      || existing.workspace !== normalized.workspace
+      || workspaceBindingChanged
+    );
     const echoChanged = Boolean(existing) && existing.diagnosticEcho !== normalized.diagnosticEcho;
     if (!normalized.enabled || identityChanged || echoChanged) {
       await this.approvalBroker?.cancelColleague?.(normalized.id);
@@ -512,7 +548,10 @@ export class FeishuColleagueService {
     const allow = new Set(existing.groups.allow);
     if (allowed) allow.add(chatId);
     else allow.delete(chatId);
-    const normalized = normalizeColleague({ ...existing, groups: { allow: [...allow] } }, {
+    const normalized = normalizeColleague({
+      ...existing,
+      groups: { ...(existing.groups ?? {}), allow: [...allow] },
+    }, {
       defaultWorkspace: this.defaultWorkspace,
     });
     try {
@@ -522,7 +561,10 @@ export class FeishuColleagueService {
       throw error;
     }
     const store = this.#tryStore(existing.id);
-    if (store) store.deletePendingGroup(chatId);
+    if (store) {
+      store.deletePendingGroup(chatId);
+      if (!allowed) store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
+    }
     if (allowed) {
       this.#track(this.#backfillGroupHistory(existing.id, chatId), `backfill:${existing.id}:${chatId}`);
     }
@@ -844,11 +886,15 @@ export class FeishuColleagueService {
 
 export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
+  const workspaceResolver = new WorkspaceResolver({ registry: ctx.workspaceRegistry, logger });
   const agentRuntime = new DshAgentRuntime({
     agents: ctx.agents,
     defaultModel: ctx.agentDefaultModel,
     approval: ctx.approval,
     agentPresets: ctx.agentPresets,
+    workspaceResolver,
+    workingDirectory: ctx.workingDirectory,
+    getColleagues: () => service.configStore.snapshot().colleagues,
     logger,
   });
   const service = new FeishuColleagueService({
@@ -856,6 +902,7 @@ export function apply(ctx) {
     credentials: ctx.credentials,
     logger,
     agentRuntime,
+    workspaceResolver,
   });
   const approvalBroker = new ApprovalBroker({ gateway: service.gateway, logger });
   service.setApprovalBroker(approvalBroker);

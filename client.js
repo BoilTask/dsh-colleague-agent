@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
       diagBadge: '诊断回声已开启',
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
-      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '审批人', approversCount: '{count} 人', noApprovers: '未配置（所有需审批操作将被拒绝）', defaultWorkspace: '默认工作区', name: '机器人' },
+      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '审批人', approversCount: '{count} 人', noApprovers: '未配置（所有需审批操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群里的消息还没有被处理。允许后，新消息才会写入该同事的本地记录。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
@@ -45,8 +45,20 @@ window.__ModuleLoader__.load({
         secretPlaceholderEdit: '不修改请留空',
         persona: '人设（可选）',
         personaPlaceholder: '描述它的角色和说话方式，正式 AI 回复时使用。',
-        workspace: '工作区（可选）',
+        defaultWorkspace: '默认工作区',
+        defaultWorkspaceHint: '从 DSH 已有工作区中选择；飞书会话会归到该项目并自动加载 AGENTS.md。',
+        workspaceNone: '未绑定（旧版路径模式）',
+        workspaceUnavailable: '（目录不可用）',
+        workspaceLegacy: '旧版工作区路径（可选）',
+        workspaceLegacyHint: '未绑定 DSH 工作区时使用；留空使用默认的 dsh-colleagues/<id> 目录。',
         workspacePlaceholder: '留空使用默认的 dsh-colleagues/<id> 目录',
+        switchableWorkspaces: '可切换的工作区（可选）',
+        switchableWorkspacesHint: '勾选后 Agent 可在对话中通过 switch_workspace 切换过去；群覆盖引用的工作区自动允许。子目录切换只改变 cwd 与 AGENTS.md，权限仍按整个工作区环境。',
+        noSwitchable: '没有其他可用工作区',
+        groupOverrides: '群工作区覆盖（可选）',
+        groupOverridesHint: '未选择时继承同事默认工作区；选择后该群默认使用此工作区，Agent 仍可切换到允许的工作区。',
+        inheritWorkspace: '继承同事默认',
+        noAllowedGroups: '尚未允许任何群',
         enabled: '保存后启用连接',
         diagnostic: '开启诊断回声（仅用于测试）',
         diagnosticHint: '开启后只回复 @ 它的文本消息，用于验证收发链路；关闭时启用正式 AI 判断与回复。',
@@ -68,6 +80,7 @@ window.__ModuleLoader__.load({
         minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
         maxPerHour: '每小时上限应为 1 到 120 的整数。',
         approvers: '审批人 open_id 应以 ou_ 开头，多个用换行或逗号分隔。',
+        workspaces: '工作区绑定无效：请选择可用的 DSH 工作区。',
         unknown: '操作失败，请重试。',
       },
       notice: { saved: '已保存配置。', enabled: '已启用连接。', disabled: '已暂停连接。', tested: '连接测试通过。', testedDisabled: '凭据验证通过；当前已暂停，未建立长连接。', allowed: '已允许这个群。', removed: '已移除同事配置；本地数据库和工作区保留。' },
@@ -143,7 +156,7 @@ window.__ModuleLoader__.load({
       diagBadge: 'Diagnostic echo on',
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
-      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (all approval-required actions will be denied)', defaultWorkspace: 'Default workspace', name: 'Bot' },
+      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (all approval-required actions will be denied)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'Messages in these groups are not processed yet. Allow a group to start storing that colleague’s local records for new messages.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
@@ -163,8 +176,20 @@ window.__ModuleLoader__.load({
         secretPlaceholderEdit: 'Leave blank to keep it',
         persona: 'Persona (optional)',
         personaPlaceholder: 'Describe its role and tone; used for AI replies.',
-        workspace: 'Workspace (optional)',
+        defaultWorkspace: 'Default workspace',
+        defaultWorkspaceHint: 'Choose an existing DSH workspace; Feishu sessions are attached to that project and load its AGENTS.md automatically.',
+        workspaceNone: 'Not bound (legacy path mode)',
+        workspaceUnavailable: ' (directory unavailable)',
+        workspaceLegacy: 'Legacy workspace path (optional)',
+        workspaceLegacyHint: 'Used when no DSH workspace is bound; leave blank for the default dsh-colleagues/<id> directory.',
         workspacePlaceholder: 'Leave blank for the default dsh-colleagues/<id> directory',
+        switchableWorkspaces: 'Switchable workspaces (optional)',
+        switchableWorkspacesHint: 'The Agent may switch to checked workspaces with switch_workspace. Workspaces referenced by group overrides are allowed automatically. Subdirectory switching changes only cwd and AGENTS.md; permissions still follow the whole workspace environment.',
+        noSwitchable: 'No other available workspaces',
+        groupOverrides: 'Per-group workspace overrides (optional)',
+        groupOverridesHint: 'Unset groups inherit the colleague default. A group override becomes that group’s default workspace; the Agent may still switch to allowed workspaces.',
+        inheritWorkspace: 'Inherit colleague default',
+        noAllowedGroups: 'No groups allowed yet',
         enabled: 'Enable connection after saving',
         diagnostic: 'Enable diagnostic echo (testing only)',
         diagnosticHint: 'Replies only to text messages that mention it, for verifying the round trip. Turn it off to enable normal AI judgement and replies.',
@@ -186,6 +211,7 @@ window.__ModuleLoader__.load({
         minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
         maxPerHour: 'Hourly cap must be an integer between 1 and 120.',
         approvers: 'Approver open_ids must start with ou_; separate multiple ids with new lines or commas.',
+        workspaces: 'Invalid workspace binding: choose an available DSH workspace.',
         unknown: 'Operation failed. Try again.',
       },
       notice: { saved: 'Configuration saved.', enabled: 'Connection enabled.', disabled: 'Connection paused.', tested: 'Connection test passed.', testedDisabled: 'Credentials are valid; the colleague is paused, so no long connection was opened.', allowed: 'Group allowed.', removed: 'Colleague removed; local database and workspace were kept.' },
@@ -311,12 +337,15 @@ window.__ModuleLoader__.load({
         hint ? h('div', { className: 'fcol-hint' }, hint) : null);
     }
 
-    function ColleagueForm({ t, editing, busy, onCancel, onSubmit }) {
+    function ColleagueForm({ t, editing, busy, onCancel, onSubmit, workspaces }) {
       const [label, setLabel] = useState(editing?.label ?? '');
       const [brand, setBrand] = useState(editing?.feishu?.brand ?? 'feishu');
       const [appId, setAppId] = useState(editing?.feishu?.appId ?? '');
       const [appSecret, setAppSecret] = useState('');
       const [persona, setPersona] = useState(editing?.persona ?? '');
+      const [workspaceId, setWorkspaceId] = useState(editing?.workspaceId ?? '');
+      const [switchableIds, setSwitchableIds] = useState(editing?.switchableWorkspaceIds ?? []);
+      const [groupOverrides, setGroupOverrides] = useState(editing?.groups?.workspaceOverrides ?? {});
       const [workspace, setWorkspace] = useState(editing?.workspace ?? '');
       const [enabled, setEnabled] = useState(editing?.enabled ?? true);
       const [diagnosticEcho, setDiagnosticEcho] = useState(editing?.diagnosticEcho ?? false);
@@ -325,6 +354,7 @@ window.__ModuleLoader__.load({
       const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
       const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
       const [formError, setFormError] = useState('');
+      const formAllowedGroups = editing?.groups?.allow ?? [];
 
       const submit = async (event) => {
         event.preventDefault();
@@ -345,12 +375,33 @@ window.__ModuleLoader__.load({
         if (!Number.isInteger(replyGuard.maxAutoPerHour) || replyGuard.maxAutoPerHour < 1 || replyGuard.maxAutoPerHour > 120) { setFormError(t('errors.maxPerHour')); return; }
         const whitelist = [...new Set(approvers.split(/[\s,，]+/).map((value) => value.trim()).filter((value) => value !== ''))];
         if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
+        const workspaceList = Array.isArray(workspaces) ? workspaces : [];
+        const availableWorkspaceIds = new Set(workspaceList.filter((item) => item && item.available).map((item) => item.id));
+        const cleanWorkspaceId = workspaceId && availableWorkspaceIds.has(workspaceId) ? workspaceId : '';
+        if (workspaceId && !cleanWorkspaceId) { setFormError(t('errors.workspaces')); return; }
+        const cleanSwitchableIds = cleanWorkspaceId
+          ? [...new Set(switchableIds)].filter((id) => id !== cleanWorkspaceId && availableWorkspaceIds.has(id))
+          : [];
+        const allowedGroups = editing?.groups?.allow ?? [];
+        const cleanOverrides = {};
+        if (cleanWorkspaceId) {
+          for (const chatId of allowedGroups) {
+            const id = groupOverrides[chatId];
+            if (typeof id === 'string' && id !== '' && availableWorkspaceIds.has(id)) cleanOverrides[chatId] = id;
+          }
+        }
         const payload = {
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
           feishu: { brand, appId: cleanAppId },
           persona: persona.trim(),
           workspace: workspace.trim(),
+          workspaceId: cleanWorkspaceId,
+          switchableWorkspaceIds: cleanSwitchableIds,
+          groups: {
+            allow: allowedGroups,
+            workspaceOverrides: cleanOverrides,
+          },
           enabled,
           diagnosticEcho,
           replyGuard,
@@ -379,8 +430,66 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-secret', className: 'fcol-input', type: 'password', value: appSecret, onChange: (e) => setAppSecret(e.target.value), placeholder: t(editing ? 'form.secretPlaceholderEdit' : 'form.secretPlaceholderNew'), autoComplete: 'new-password' })),
           h(Field, { id: 'fcol-persona', label: t('form.persona') },
             h('textarea', { id: 'fcol-persona', className: 'fcol-input fcol-textarea', value: persona, onChange: (e) => setPersona(e.target.value), placeholder: t('form.personaPlaceholder'), rows: 3, maxLength: 6000 })),
-          h(Field, { id: 'fcol-workspace', label: t('form.workspace') },
-            h('input', { id: 'fcol-workspace', className: 'fcol-input fcol-mono', value: workspace, onChange: (e) => setWorkspace(e.target.value), placeholder: t('form.workspacePlaceholder'), autoComplete: 'off', spellCheck: false })),
+          ...(Array.isArray(workspaces) && workspaces.length > 0 ? [
+            h(Field, { key: 'default-workspace', id: 'fcol-workspace-id', label: t('form.defaultWorkspace'), hint: t('form.defaultWorkspaceHint') },
+              h('select', {
+                id: 'fcol-workspace-id',
+                className: 'fcol-input',
+                value: workspaceId,
+                onChange: (e) => {
+                  const next = e.target.value;
+                  setWorkspaceId(next);
+                  setSwitchableIds((current) => current.filter((id) => id !== next));
+                },
+              },
+                h('option', { value: '' }, t('form.workspaceNone')),
+                ...workspaces.map((item) => h('option', { key: item.id, value: item.id, disabled: !item.available },
+                  `${item.title} — ${item.mainDirectory}${item.available ? '' : t('form.workspaceUnavailable')}`)))),
+            ...(workspaceId !== '' ? [
+              h(Field, { key: 'switchable-workspaces', id: 'fcol-switchable-workspaces', label: t('form.switchableWorkspaces'), hint: t('form.switchableWorkspacesHint') },
+                h('div', { id: 'fcol-switchable-workspaces', className: 'fcol-field', style: { maxHeight: '190px', overflowY: 'auto', gap: '4px' } },
+                  ...workspaces.filter((item) => item.id !== workspaceId).map((item) => h('label', { key: item.id, className: 'fcol-check' },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: switchableIds.includes(item.id),
+                      disabled: !item.available,
+                      onChange: (e) => setSwitchableIds((current) => (e.target.checked
+                        ? [...new Set([...current, item.id])]
+                        : current.filter((id) => id !== item.id))),
+                    }),
+                    h('span', null, `${item.title} — ${item.mainDirectory}${item.available ? '' : t('form.workspaceUnavailable')}`))),
+                  workspaces.filter((item) => item.id !== workspaceId && item.available).length === 0
+                    ? h('div', { className: 'fcol-hint' }, t('form.noSwitchable'))
+                    : null)),
+              ...(formAllowedGroups.length > 0 ? [
+                h(Field, { key: 'group-overrides', id: 'fcol-group-overrides', label: t('form.groupOverrides'), hint: t('form.groupOverridesHint') },
+                  h('div', { id: 'fcol-group-overrides', className: 'fcol-field', style: { gap: '8px' } },
+                    ...formAllowedGroups.map((chatId) => h('div', { key: chatId, className: 'fcol-list-row', style: { flexWrap: 'wrap', gap: '8px' } },
+                      h('span', { className: 'fcol-mono fcol-break' }, chatId),
+                      h('select', {
+                        className: 'fcol-input',
+                        value: groupOverrides[chatId] ?? '',
+                        onChange: (e) => {
+                          const next = e.target.value;
+                          setGroupOverrides((current) => {
+                            const copy = { ...current };
+                            if (next === '') delete copy[chatId];
+                            else copy[chatId] = next;
+                            return copy;
+                          });
+                        },
+                      },
+                        h('option', { value: '' }, t('form.inheritWorkspace')),
+                        ...workspaces.filter((item) => item.available || item.id === groupOverrides[chatId]).map((item) => h('option', {
+                          key: item.id,
+                          value: item.id,
+                          disabled: !item.available,
+                        }, `${item.title} — ${item.mainDirectory}`))))))) ] : null),
+            ] : []),
+          ] : [
+            h(Field, { key: 'legacy-workspace', id: 'fcol-workspace', label: t('form.workspaceLegacy'), hint: t('form.workspaceLegacyHint') },
+              h('input', { id: 'fcol-workspace', className: 'fcol-input fcol-mono', value: workspace, onChange: (e) => setWorkspace(e.target.value), placeholder: t('form.workspacePlaceholder'), autoComplete: 'off', spellCheck: false })),
+          ]),
           h(Field, { id: 'fcol-debounce', label: t('form.debounce'), hint: t('form.debounceHint') },
             h('input', { id: 'fcol-debounce', className: 'fcol-input', type: 'number', min: 0, max: 60000, step: 500, value: debounceMs, onChange: (e) => setDebounceMs(e.target.value) })),
           h(Field, { id: 'fcol-mininterval', label: t('form.minInterval'), hint: t('form.minIntervalHint') },
@@ -743,6 +852,7 @@ window.__ModuleLoader__.load({
         form ? h(ColleagueForm, {
           t,
           editing,
+          workspaces: state?.dshWorkspaces ?? [],
           busy: busyKey === 'save',
           onCancel: () => setForm(null),
           onSubmit: saveColleague,
@@ -756,6 +866,7 @@ window.__ModuleLoader__.load({
         state ? state.colleagues.map((colleague) => {
           const status = colleague.status ?? { state: 'stopped' };
           const working = busyKey === `toggle:${colleague.id}` || busyKey === `test:${colleague.id}` || busyKey === `remove:${colleague.id}` || busyKey.startsWith(`allow:${colleague.id}:`);
+          const boundWorkspace = (state.dshWorkspaces ?? []).find((item) => item.id === colleague.workspaceId);
           return h('section', { key: colleague.id, className: 'fcol-card' },
             h('div', { className: 'fcol-card-head' },
               h('div', { className: 'fcol-card-title-wrap' },
@@ -773,7 +884,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'fcol-meta' },
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.feishu.appId)),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu.brand}`))),
-              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, colleague.workspace)),
+              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, boundWorkspace ? `${boundWorkspace.title}（${boundWorkspace.mainDirectory}）` : colleague.workspace)),
+              boundWorkspace ? h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.switchable')), h('span', null, interpolate(t('meta.switchableCount'), { count: colleague.switchableWorkspaceIds?.length ?? 0 }))) : null,
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.groups')), h('span', { className: 'fcol-mono fcol-break' }, colleague.groups.allow.length ? colleague.groups.allow.join(', ') : t('meta.noGroups')))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.approvers')), h('span', { className: 'fcol-mono fcol-break' }, colleague.approvals?.whitelist?.length ? interpolate(t('meta.approversCount'), { count: colleague.approvals.whitelist.length }) : t('meta.noApprovers'))),
             status.error ? h('div', { className: 'fcol-inline-error', role: 'alert' }, `${t('connectionError')}${status.error}`) : null,

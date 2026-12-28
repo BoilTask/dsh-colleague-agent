@@ -103,6 +103,27 @@ test('other configured colleague workspaces are denied even outside the default 
   assert.equal(evaluate('read', { file_path: 'notes.txt' }).kind, 'allow');
 });
 
+test('relative paths resolve against the session cwd and all workspace environment roots are allowed', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const extraRoot = path.join(dir, 'shared-docs');
+  const subdir = path.join(workspace, 'projects', 'main');
+  await mkdir(extraRoot, { recursive: true });
+  await mkdir(subdir, { recursive: true });
+  const evaluate = (name, args) => evaluateToolPolicy({ name, arguments: args }, {
+    workspace,
+    workspaceRoots: [workspace, extraRoot],
+    cwd: subdir,
+    otherWorkspaces: [path.join(dir, 'other-workspace')],
+  });
+  assert.equal(evaluate('read', { file_path: 'notes.txt' }).kind, 'allow');
+  assert.equal(evaluate('read', { file_path: path.join(extraRoot, 'guide.md') }).kind, 'allow');
+  assert.equal(evaluate('read', { file_path: path.join(workspace, 'root.md') }).kind, 'allow');
+  assert.equal(evaluate('glob', {}).kind, 'allow');
+  assert.equal(evaluate('read', { file_path: '../../../outside.txt' }).kind, 'ask');
+  assert.equal(evaluate('read', { file_path: path.join(dir, 'other-workspace', 'secret.txt') }).kind, 'deny');
+  assert.equal(evaluate('switch_workspace', { workspace: 'SS', subdir: 'Projects/main' }).kind, 'allow');
+});
+
 test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('pwsh', { command: 'npm   test' }), /^命令：npm test$/);
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
