@@ -37,7 +37,7 @@
 | 目的 | 命令 | 说明 |
 | --- | --- | --- |
 | 安装本地开发依赖 | `npm install` | 在仓库根目录执行；不修改 DSH profile |
-| 跑测试 | `npm test` | `node --test`，覆盖配置、SQLite/FTS5/迁移、事件归一化、飞书网关（含卡片/表情）、扫码创建与权限补齐、Gate 判断、群聊/私聊回复管道与护栏、思考卡片与回退、群内自助启用、每聊天 Agent 会话、服务编排、后台路由与 Client 入口冒烟 |
+| 跑测试 | `npm test` | `node --test`，覆盖配置、SQLite/FTS5/迁移、事件归一化、飞书网关（含卡片/表情）、扫码创建与权限补齐、Gate 判断、群聊/私聊回复管道与护栏、思考卡片/节流伪流式/工具步骤与回退、群内自助启用、每聊天 Agent 会话、服务编排、后台路由与 Client 入口冒烟 |
 | 装进 DSH 验证 | DSH 插件页添加本目录，或 `plugin_manager` 的 `install_bundle` 指向仓库根目录 | 会改动当前 profile 的依赖和 bundle 列表；按工具返回的 `application` 判断是否已生效，提示重启时先重启 DSH |
 
 ## 文档读取

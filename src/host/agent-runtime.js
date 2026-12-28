@@ -42,6 +42,14 @@ function extractAssistantText(message) {
     .trim();
 }
 
+function assistantMessageInfo(message) {
+  const content = Array.isArray(message?.content) ? message.content : [];
+  return {
+    text: extractAssistantText(message),
+    hasToolCalls: content.some((block) => block?.type === 'tool-call'),
+  };
+}
+
 function turnFailure(reason) {
   if (!reason || reason.kind === 'completed') return null;
   if (reason.kind === 'aborted') return new Error('Agent 回合被中止');
@@ -129,7 +137,7 @@ export class DshAgentRuntime {
     return entry;
   }
 
-  async runAction({ colleague, chatId, store, prompt, signal, chatType = 'group' }) {
+  async runAction({ colleague, chatId, store, prompt, signal, chatType = 'group', onProgress = null }) {
     if (signal?.aborted) throw abortError();
     const systemPrompt = buildActionSystemPrompt(colleague, chatType);
     const { agent } = await this.#acquire(colleague, chatId, store, systemPrompt);
@@ -145,7 +153,80 @@ export class DshAgentRuntime {
       }
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    let beforeSeq;
+    let beforeSeq = agent.session?.seq ?? 0;
+    const disposers = [];
+    if (typeof onProgress === 'function') {
+      const emit = (event) => {
+        try {
+          onProgress(event);
+        } catch {
+          // 进度回调失败不能影响正常回合。
+        }
+      };
+      const bind = (name, handler) => {
+        try {
+          if (typeof agent.ctx?.on !== 'function') return;
+          const dispose = agent.ctx.on(name, handler);
+          if (typeof dispose === 'function') disposers.push(dispose);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 订阅 Agent 进度事件失败（${name}）：${safeMessage(error)}`);
+        }
+      };
+      bind('agent/assistant-stream', (payload) => {
+        if (!payload || (payload.agent && payload.agent.id !== agent.id)) return;
+        const frame = payload.frame;
+        if (!frame || typeof frame !== 'object') return;
+        if (frame.type === 'start') {
+          emit({ type: 'assistant-start', turn: frame.turn, step: frame.step });
+        } else if (frame.type === 'chunk') {
+          const chunk = frame.chunk;
+          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+            emit({ type: 'text-delta', delta: chunk.text, turn: frame.turn, step: frame.step });
+          }
+        } else if (frame.type === 'end') {
+          emit({ type: 'assistant-end', outcome: frame.outcome?.kind ?? null, turn: frame.turn, step: frame.step });
+        }
+      });
+      bind('session/event', (session, event) => {
+        if (!event || typeof event !== 'object') return;
+        if (session?.id !== undefined && session.id !== agent.id) return;
+        if (typeof event.seq === 'number' && event.seq < beforeSeq) return;
+        if (event.type === 'assistant/message') {
+          const info = assistantMessageInfo(event.data?.message);
+          emit({
+            type: 'assistant-message',
+            text: info.text,
+            hasToolCalls: info.hasToolCalls,
+            turn: event.data?.turn,
+            step: event.data?.step,
+          });
+        } else if (event.type === 'tool/call') {
+          emit({
+            type: 'tool-call',
+            callId: String(event.data?.callId ?? ''),
+            name: String(event.data?.name ?? ''),
+            arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
+          });
+        } else if (event.type === 'tool/result') {
+          const message = event.data?.message;
+          emit({
+            type: 'tool-result',
+            callId: String(message?.toolCallId ?? message?.source?.callId ?? ''),
+            isError: message?.isError === true || Boolean(event.data?.error),
+          });
+        } else if (event.type === 'turn/end') {
+          emit({ type: 'turn-end', reason: event.data?.reason?.kind ?? 'unknown' });
+        }
+      });
+      bind('agent/paused', (payload) => {
+        if (payload?.agent && payload.agent.id !== agent.id) return;
+        emit({ type: 'paused', id: String(payload?.id ?? '') });
+      });
+      bind('agent/resumed', (payload) => {
+        if (payload?.agent && payload.agent.id !== agent.id) return;
+        emit({ type: 'resumed', id: String(payload?.id ?? ''), cancelled: payload?.cancelled === true });
+      });
+    }
     try {
       beforeSeq = agent.session.seq;
       agent.followup({
@@ -155,6 +236,13 @@ export class DshAgentRuntime {
       await agent.whenIdle();
     } finally {
       signal?.removeEventListener('abort', onAbort);
+      for (const dispose of disposers) {
+        try {
+          dispose();
+        } catch {
+          // 句柄释放时监听器也会随作用域清理。
+        }
+      }
     }
     if (cancelled || signal?.aborted) throw abortError();
 

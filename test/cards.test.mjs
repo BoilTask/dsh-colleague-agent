@@ -8,6 +8,9 @@ import {
   buildCancelledCard,
   buildFailureCard,
   buildThinkingCard,
+  buildProgressCard,
+  buildFinalCard,
+  ProgressState,
 } from '../src/host/cards.js';
 
 test('reply cards are shared schema 2.0 cards with markdown content', () => {
@@ -30,4 +33,63 @@ test('answer cards keep markdown but neutralize mention tags from model output',
   assert.equal(card.body.elements[0].content.includes('＜at id=all>'), true);
   assert.equal(buildAnswerCard({ label: '   ', text: 'x' }).header.title.content, 'AI 同事');
   assert.equal(buildAnswerCard({ label: '小同', text: '   ' }).body.elements[0].content, '…');
+});
+
+test('ProgressState streams text, tracks tool steps and reflects waiting states', () => {
+  const state = new ProgressState({ label: '小同' });
+  assert.equal(state.status, 'thinking');
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({ type: 'text-delta', delta: '先查一下' });
+  assert.equal(state.currentText, '先查一下');
+  assert.equal(state.status, 'answering');
+  const streaming = buildProgressCard({ label: '小同', state });
+  assert.equal(streaming.body.elements[0].content, '**正在整理回答…**');
+  assert.equal(streaming.body.elements.at(-1).content, '先查一下');
+
+  state.apply({ type: 'assistant-message', text: '先查一下', hasToolCalls: true });
+  assert.equal(state.currentText, '');
+  assert.deepEqual(state.notes, ['先查一下']);
+  state.apply({ type: 'tool-call', callId: 'call_1', name: 'search_messages' });
+  assert.equal(state.status, 'tool');
+  const toolCard = buildProgressCard({ label: '小同', state });
+  assert.match(toolCard.body.elements[0].content, /正在调用工具/);
+  assert.equal(toolCard.body.elements.some((element) => /search_messages.*进行中/.test(element.content)), true);
+  state.apply({ type: 'paused', id: 'pause-1' });
+  assert.equal(state.status, 'waiting-approval');
+  assert.match(buildProgressCard({ label: '小同', state }).body.elements[0].content, /等待审批或确认/);
+  state.apply({ type: 'resumed', id: 'pause-1' });
+  assert.equal(state.status, 'tool');
+  state.apply({ type: 'tool-result', callId: 'call_1', isError: false });
+  assert.equal(state.steps[0].status, 'done');
+  assert.equal(state.status, 'thinking');
+
+  state.apply({ type: 'tool-call', callId: 'call_2', name: 'run_command' });
+  state.apply({ type: 'tool-result', callId: 'call_2', isError: true });
+  assert.equal(state.steps[1].status, 'failed');
+
+  state.apply({ type: 'assistant-start', turn: 1, step: 2 });
+  state.apply({ type: 'text-delta', delta: '最终结论' });
+  state.apply({ type: 'assistant-message', text: '最终结论', hasToolCalls: false });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  assert.equal(state.status, 'finalizing');
+  const final = buildFinalCard({ label: '小同', state, text: '最终结论' });
+  assert.equal(final.body.elements.some((element) => /search_messages.*完成/.test(element.content)), true);
+  assert.equal(final.body.elements.some((element) => /run_command.*失败/.test(element.content)), true);
+  assert.equal(final.body.elements.at(-1).content, '最终结论');
+  assert.equal(final.body.elements.some((element) => /正在思考|正在整理回答/.test(element.content)), false);
+});
+
+test('progress cards truncate very long streaming text and cap process rows', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'text-delta', delta: '甲'.repeat(4000) });
+  const card = buildProgressCard({ label: '小同', state });
+  assert.match(card.body.elements.at(-1).content, /内容较长，完成后继续发送/);
+  assert.ok(card.body.elements.at(-1).content.length < 3700);
+  for (let index = 0; index < 10; index += 1) {
+    state.apply({ type: 'tool-call', callId: `c${index}`, name: `tool_${index}` });
+    state.apply({ type: 'tool-result', callId: `c${index}`, isError: false });
+  }
+  const withTools = buildProgressCard({ label: '小同', state });
+  assert.match(withTools.body.elements[1].content, /另有 4 步已省略/);
+  assert.equal((withTools.body.elements[1].content.match(/工具 `/g) ?? []).length, 6);
 });

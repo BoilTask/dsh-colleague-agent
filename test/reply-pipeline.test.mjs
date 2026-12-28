@@ -757,3 +757,66 @@ test('private chat with card gateway shows the thinking card, updates it and rem
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
   assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' }]);
 });
+
+test('streaming progress updates the card while the agent runs and finalizes with the final answer', async (t) => {
+  const gateway = createCardGateway();
+  let ctx;
+  const actions = createActions(({ onProgress }) => {
+    assert.equal(typeof onProgress, 'function');
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    onProgress({ type: 'text-delta', delta: '你' });
+    ctx.state.now += 1000;
+    onProgress({ type: 'text-delta', delta: '好' });
+    onProgress({ type: 'assistant-message', text: '你好', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    return { text: '你好' };
+  });
+  ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_1' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.ok(gateway.updates.length >= 2);
+  const streaming = gateway.updates[0];
+  assert.equal(streaming.messageId, 'om_card_1');
+  assert.equal(streaming.card.body.elements[0].content, '**正在整理回答…**');
+  assert.equal(streaming.card.body.elements.at(-1).content, '你好');
+  const final = gateway.updates.at(-1);
+  assert.equal(final.messageId, 'om_card_1');
+  assert.deepEqual(final.card.body.elements, [{ tag: 'markdown', content: '你好' }]);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(ctx.store.entries()[0].text, '你好');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+  assert.equal(ctx.gate.calls.length, 1);
+});
+
+test('tool steps and waiting states are shown during a multi-step agent run', async (t) => {
+  const gateway = createCardGateway();
+  let ctx;
+  const actions = createActions(({ onProgress }) => {
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    onProgress({ type: 'text-delta', delta: '我先查一下。' });
+    onProgress({ type: 'assistant-message', text: '我先查一下。', hasToolCalls: true });
+    onProgress({ type: 'tool-call', callId: 'c1', name: 'search_messages' });
+    onProgress({ type: 'paused', id: 'p1' });
+    onProgress({ type: 'resumed', id: 'p1' });
+    onProgress({ type: 'tool-result', callId: 'c1', isError: false });
+    onProgress({ type: 'assistant-start', turn: 1, step: 2 });
+    onProgress({ type: 'text-delta', delta: '结论是 A。' });
+    onProgress({ type: 'assistant-message', text: '结论是 A。', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    return { text: '结论是 A。' };
+  });
+  ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_multi' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  const contents = gateway.updates.map((update) => update.card.body.elements.map((element) => element.content).join('\n'));
+  assert.ok(contents.some((content) => content.includes('等待审批或确认')));
+  assert.ok(contents.some((content) => /search_messages.*进行中/.test(content)));
+  const finalCard = gateway.updates.at(-1).card;
+  assert.match(finalCard.body.elements[0].content, /search_messages.*完成/);
+  assert.equal(finalCard.body.elements.some((element) => /我先查一下/.test(element.content)), true);
+  assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');
+  assert.equal(finalCard.body.elements.some((element) => /正在思考|正在整理回答|等待审批/.test(element.content)), false);
+  assert.equal(gateway.calls.length, 0);
+});

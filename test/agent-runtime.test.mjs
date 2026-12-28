@@ -15,14 +15,32 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
   function makeHandle(id, seed = []) {
     const events = seed.map((event, seq) => ({ ...event, seq }));
     let seq = events.length;
+    const listeners = new Map();
+    const session = {
+      id,
+      get seq() { return seq; },
+      async readEvents(fromSeq = 0) { return events.filter((event) => event.seq >= fromSeq); },
+    };
     const agent = {
       id,
       followups: [],
       cancels: [],
-      session: {
-        get seq() { return seq; },
-        async readEvents(fromSeq = 0) { return events.filter((event) => event.seq >= fromSeq); },
+      session,
+      ctx: {
+        on(name, handler) {
+          let set = listeners.get(name);
+          if (!set) {
+            set = new Set();
+            listeners.set(name, set);
+          }
+          set.add(handler);
+          return () => set.delete(handler);
+        },
       },
+      emitEvent(name, ...args) {
+        for (const handler of [...(listeners.get(name) ?? [])]) handler(...args);
+      },
+      listenerCount(name) { return listeners.get(name)?.size ?? 0; },
       append(type, data) {
         const event = { seq: seq++, type, data };
         events.push(event);
@@ -304,4 +322,73 @@ test('already aborted signal, missing default model and missing tool restriction
     () => noPrompt.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
     /系统提示词服务不可用/,
   );
+});
+
+test('runAction forwards streaming, tool and pause progress events and disposes listeners', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const progress = [];
+  const { runtime, handles } = createHarness({
+    onFollowup({ agent }) {
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 } });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: '先查一下' } } });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 2, chunk: { type: 'reasoning-delta', index: 0, text: '内部推理' } } });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: 'a1', revision: 1, index: 2, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 } } });
+      agent.emitEvent('session/event', agent.session, {
+        seq: 1,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: '先查一下' }, { type: 'tool-call', id: 'c1', name: 'search_messages', arguments: '{}' }],
+          },
+        },
+      });
+      agent.emitEvent('session/event', agent.session, {
+        seq: 2,
+        type: 'tool/call',
+        data: { turn: 1, step: 1, callId: 'c1', name: 'search_messages', arguments: '{"query":"部署"}' },
+      });
+      agent.emitEvent('agent/paused', { agent, id: 'pause-1' });
+      agent.emitEvent('agent/resumed', { agent, id: 'pause-1' });
+      agent.emitEvent('session/event', agent.session, {
+        seq: 3,
+        type: 'tool/result',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: '结果' }] },
+        },
+      });
+      // 其他 Agent 的事件应被忽略。
+      agent.emitEvent('agent/assistant-stream', {
+        agent: { id: 'other-agent' },
+        frame: { type: 'chunk', attemptId: 'x', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: '别人的' } },
+      });
+      agent.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: '结论是 A。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '查一下部署',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.text, '结论是 A。');
+  assert.deepEqual(progress.map((event) => event.type), [
+    'assistant-start', 'text-delta', 'assistant-end', 'assistant-message', 'tool-call', 'paused', 'resumed', 'tool-result',
+  ]);
+  assert.equal(progress[1].delta, '先查一下');
+  assert.equal(progress[3].hasToolCalls, true);
+  assert.equal(progress[4].name, 'search_messages');
+  assert.equal(progress[7].callId, 'c1');
+  assert.equal(progress[7].isError, false);
+  assert.equal(handles[0].agent.listenerCount('agent/assistant-stream'), 0);
+  assert.equal(handles[0].agent.listenerCount('session/event'), 0);
+  assert.equal(handles[0].agent.listenerCount('agent/paused'), 0);
+  assert.equal(handles[0].agent.listenerCount('agent/resumed'), 0);
+  await runtime.dispose();
 });

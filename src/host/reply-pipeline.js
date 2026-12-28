@@ -6,6 +6,9 @@ import {
   CANCELLED_TEXT,
   buildThinkingCard,
   buildAnswerCard,
+  buildFinalCard,
+  buildProgressCard,
+  ProgressState,
   buildFailureCard,
   buildCancelledCard,
 } from './cards.js';
@@ -19,6 +22,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
 const REACTION_EMOJI = 'OnIt';
+const STREAM_UPDATE_INTERVAL_MS = 800;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -305,6 +309,45 @@ export class ReplyPipeline {
     }
   }
 
+  #createProgressStream({ colleague, progress }) {
+    const state = new ProgressState({ label: colleague.label });
+    let chain = Promise.resolve();
+    let closed = false;
+    let failed = false;
+    let lastQueuedAt = this.now();
+    const queueUpdate = () => {
+      if (closed || failed) return;
+      const card = buildProgressCard({ label: colleague.label, state });
+      chain = chain.then(async () => {
+        if (failed) return;
+        try {
+          await this.gateway.updateCard(colleague.id, progress.messageId, card);
+        } catch (error) {
+          failed = true;
+          this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
+        }
+      }).catch(() => {});
+    };
+    return {
+      state,
+      onEvent: (event) => {
+        if (closed) return;
+        state.apply(event);
+        const important = !['text-delta', 'assistant-start', 'assistant-end'].includes(event?.type);
+        const now = this.now();
+        if (important || now - lastQueuedAt >= STREAM_UPDATE_INTERVAL_MS) {
+          lastQueuedAt = now;
+          queueUpdate();
+        }
+      },
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await chain.catch(() => {});
+      },
+    };
+  }
+
   async #processBatch({ key, colleagueId, chatId, chatType = 'group', messages }) {
     const isDirect = chatType === 'p2p';
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
@@ -324,6 +367,7 @@ export class ReplyPipeline {
     const last = messages[messages.length - 1];
     let reaction = null;
     let progress = { mode: 'none' };
+    let stream = null;
     try {
       reaction = await this.#addReaction(colleague, last);
       const recent = typeof store.listRecentChatMessages === 'function'
@@ -360,6 +404,7 @@ export class ReplyPipeline {
 
       const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, now: this.now(), chatType });
       progress = await this.#beginProgressReply(colleague, last, store);
+      if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
       let action;
       try {
         action = await this.actions.runAction({
@@ -369,8 +414,10 @@ export class ReplyPipeline {
           prompt: actionPrompt,
           signal: controller.signal,
           chatType,
+          ...(stream ? { onProgress: (event) => stream.onEvent(event) } : {}),
         });
       } catch (error) {
+        await stream?.close();
         if (progress.mode === 'card') {
           const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
           await this.#finishProgressCard({
@@ -384,6 +431,7 @@ export class ReplyPipeline {
         throw error;
       }
       if (controller.signal.aborted) {
+        await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
@@ -398,6 +446,7 @@ export class ReplyPipeline {
       const text = typeof action?.text === 'string' ? action.text.trim() : '';
       if (text === '') {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
+        await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
@@ -412,6 +461,7 @@ export class ReplyPipeline {
       const latest = this.#activeColleague(colleagueId, chatId, chatType);
       if (!latest) {
         this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
+        await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
@@ -427,6 +477,7 @@ export class ReplyPipeline {
       const limitedBeforeSend = this.#limitReason(key, colleague, this.now());
       if (limitedBeforeSend) {
         this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（${limitedBeforeSend}）：${colleagueId} / ${chatId}`);
+        await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
@@ -438,24 +489,28 @@ export class ReplyPipeline {
         }
         return;
       }
+      await stream?.close();
       const sent = progress.mode === 'card'
-        ? await this.#finishCardReply(colleague, last, text, store, progress)
+        ? await this.#finishCardReply(colleague, last, text, store, progress, stream?.state ?? null)
         : await this.#sendReply(colleague, last, text, store);
       if (sent) this.#recordSent(key, this.now());
     } finally {
+      if (stream) await stream.close();
       if (reaction) await this.#removeReaction(colleagueId, last.messageId, reaction);
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
     }
   }
 
-  async #finishCardReply(colleague, message, text, store, progress) {
+  async #finishCardReply(colleague, message, text, store, progress, state = null) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
     const updated = await this.#finishProgressCard({
       progress,
       colleague,
       store,
-      card: buildAnswerCard({ label: colleague.label, text: chunks[0] }),
+      card: state
+        ? buildFinalCard({ label: colleague.label, state, text: chunks[0] })
+        : buildAnswerCard({ label: colleague.label, text: chunks[0] }),
       text: chunks[0],
     });
     let sentAny = false;
