@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
 
-function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false } = {}) {
+function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false, breakOn = null } = {}) {
   const records = { sections: [], restricts: [] };
   const ctx = setupCtx ?? {
     systemPrompt: {
@@ -33,6 +33,7 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
       session,
       ctx: {
         on(name, handler) {
+          if (name === breakOn) throw new Error('listener registration refused');
           let set = listeners.get(name);
           if (!set) {
             set = new Set();
@@ -354,6 +355,37 @@ test('already aborted signal, missing default model and missing tool restriction
     /Agent 预设服务不可用/,
   );
   assert.equal(noPresets.records.restricts.length, 0);
+});
+
+test('a failed policy listener binding disposes the agent and never caches an unguarded session', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, handles } = createHarness({ breakOn: 'tools/pre-execute' });
+  await assert.rejects(
+    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '运行命令' }),
+    /注册 tools\/pre-execute 监听失败/,
+  );
+  assert.equal(handles.length, 1);
+  assert.equal(handles[0].disposed, 1);
+  await assert.rejects(
+    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '再试一次' }),
+    /注册 tools\/pre-execute 监听失败/,
+  );
+  assert.equal(handles.length, 2);
+  assert.equal(handles[1].disposed, 1);
+  assert.equal(handles[0].agent.followups.length, 0);
+  await runtime.dispose();
+});
+
+test('a failed approval listener binding rolls back the policy listener and disposes the agent', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, handles } = createHarness({ breakOn: 'approval/request' });
+  await assert.rejects(
+    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '运行命令' }),
+    /注册 approval\/request 监听失败/,
+  );
+  assert.equal(handles[0].disposed, 1);
+  assert.equal(handles[0].agent.listenerCount('tools/pre-execute'), 0);
+  await runtime.dispose();
 });
 
 test('runAction forwards streaming, tool and pause progress events and disposes listeners', async (t) => {

@@ -191,6 +191,7 @@ function setup(t, overrides = {}) {
   const state = { colleague: overrides.colleague ?? { ...baseColleague }, now: overrides.now ?? 1_700_000_000_000 };
   const pipeline = new ReplyPipeline({
     getColleague: () => state.colleague,
+    ...(overrides.getColleagues ? { getColleagues: overrides.getColleagues } : {}),
     gateway,
     storeFor: () => store,
     gate,
@@ -866,7 +867,8 @@ test('action prompt includes same-chat recalled history and thread messages with
 
 test('pipeline passes the approval context to the agent runtime when a broker is configured', async (t) => {
   const broker = { async request() { return 'rejected'; } };
-  const { pipeline, scheduler, actions, state } = setup(t, { approvalBroker: broker });
+  const getColleagues = () => [state.colleague, { id: 'colleague-2', workspace: 'C:\\colleagues\\other' }, { id: 'colleague-3' }];
+  const { pipeline, scheduler, actions, state } = setup(t, { approvalBroker: broker, getColleagues });
   pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
@@ -876,4 +878,5 @@ test('pipeline passes the approval context to the agent runtime when a broker is
   assert.equal(context.replyToMessageId, 'om_1');
   assert.equal(context.requesterName, 'Alice');
   assert.equal(context.replyInThread, false);
+  assert.deepEqual(context.otherWorkspaces, ['C:\\colleagues\\other']);
 });

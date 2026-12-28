@@ -109,6 +109,7 @@ export class ReplyPipeline {
 
   constructor({
     getColleague,
+    getColleagues = null,
     gateway,
     storeFor,
     gate,
@@ -126,6 +127,7 @@ export class ReplyPipeline {
     if (!gate || typeof gate.judge !== 'function') throw new TypeError('ReplyPipeline 需要 Gate');
     if (!actions || typeof actions.runAction !== 'function') throw new TypeError('ReplyPipeline 需要 Agent 运行时');
     this.getColleague = getColleague;
+    this.getColleagues = getColleagues;
     this.gateway = gateway;
     this.storeFor = storeFor;
     this.gate = gate;
@@ -460,6 +462,19 @@ export class ReplyPipeline {
       }
 
       const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, recalledMessages, now: this.now(), chatType });
+      let otherWorkspaces = [];
+      if (typeof this.getColleagues === 'function') {
+        try {
+          const colleagues = this.getColleagues();
+          if (Array.isArray(colleagues)) {
+            otherWorkspaces = colleagues
+              .filter((entry) => entry && entry.id !== colleague.id && typeof entry.workspace === 'string' && entry.workspace !== '')
+              .map((entry) => entry.workspace);
+          }
+        } catch {
+          // 读取同事列表失败时仍按工作区与 DSH 目录规则判断，不阻断回复。
+        }
+      }
       progress = await this.#beginProgressReply(colleague, last, store);
       if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
       let action;
@@ -480,6 +495,7 @@ export class ReplyPipeline {
               replyToMessageId: last.messageId,
               replyInThread: Boolean(last.threadId),
               requesterName: last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'),
+              otherWorkspaces,
             },
           } : {}),
         });

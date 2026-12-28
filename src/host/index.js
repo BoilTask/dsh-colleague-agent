@@ -865,6 +865,7 @@ export function apply(ctx) {
   });
   const pipeline = new ReplyPipeline({
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
+    getColleagues: () => service.configStore.snapshot().colleagues,
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,

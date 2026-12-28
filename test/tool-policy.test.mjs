@@ -86,6 +86,23 @@ test('symlinks escaping the workspace are treated as outside paths', async (t) =
   assert.equal(decision.kind, 'ask');
 });
 
+test('other configured colleague workspaces are denied even outside the default colleagues root', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const otherWorkspace = path.join(dir, 'custom-colleague-workspace');
+  await mkdir(otherWorkspace, { recursive: true });
+  const evaluate = (name, args) => evaluateToolPolicy({ name, arguments: args }, {
+    workspace,
+    otherWorkspaces: [otherWorkspace, ''],
+  });
+  const read = evaluate('read', { file_path: path.join(otherWorkspace, 'notes.txt') });
+  assert.equal(read.kind, 'deny');
+  assert.match(read.reason, /其他同事的工作区/);
+  assert.equal(evaluate('glob', { path: otherWorkspace }).kind, 'deny');
+  const patch = `*** Begin Patch\n*** Update File: ${path.join(otherWorkspace, 'notes.md')}\n@@\n-a\n+b\n*** End Patch`;
+  assert.equal(evaluate('apply_patch', { input: patch }).kind, 'deny');
+  assert.equal(evaluate('read', { file_path: 'notes.txt' }).kind, 'allow');
+});
+
 test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('pwsh', { command: 'npm   test' }), /^命令：npm test$/);
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
