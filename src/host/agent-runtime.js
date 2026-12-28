@@ -602,6 +602,8 @@ export class DshAgentRuntime {
             const chunk = frame.chunk;
             if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
               emit({ type: 'text-delta', delta: chunk.text, turn: frame.turn, step: frame.step });
+            } else if (chunk?.type === 'tool-call-delta') {
+              emit({ type: 'tool-call-streaming', turn: frame.turn, step: frame.step });
             }
           } else if (frame.type === 'end') {
             emit({ type: 'assistant-end', outcome: frame.outcome?.kind ?? null, turn: frame.turn, step: frame.step });

@@ -215,7 +215,7 @@ test('replyCard, updateCard and reactions call the expected SDK methods', async 
     schema: '2.0',
     config: { update_multi: true },
     header: { title: { tag: 'plain_text', content: '小同' }, template: 'blue' },
-    body: { elements: [{ tag: 'markdown', content: '正在思考…' }] },
+    body: { elements: [{ tag: 'markdown', content: '正在处理…' }] },
   };
   const reply = await gateway.replyCard('xiaotong', 'om_1', card, { replyInThread: true });
   assert.deepEqual(reply, { providerMessageId: 'om_reply_1' });

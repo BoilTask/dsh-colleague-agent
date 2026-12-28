@@ -1,58 +1,104 @@
-export const THINKING_TEXT = '正在思考…';
+export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
 export const STATUS_LABELS = Object.freeze({
-  thinking: '正在思考…',
+  thinking: '正在处理…',
   answering: '正在整理回答…',
   tool: '正在调用工具…',
-  'waiting-approval': '等待审批或确认…',
+  'waiting-approval': '等待你的审批…',
   finalizing: '正在整理回答…',
 });
+const STATUS_SHORT_LABELS = Object.freeze({
+  thinking: '正在处理',
+  answering: '正在整理回答',
+  tool: '正在调用工具',
+  'waiting-approval': '等待审批',
+  finalizing: '正在整理回答',
+});
+const TOOL_ACTIONS = Object.freeze({
+  read: '读取',
+  write: '写入',
+  edit: '修改',
+  apply_patch: '修改',
+  glob: '查找文件',
+  grep: '搜索内容',
+  pwsh: '运行命令',
+  web_search: '联网搜索',
+  switch_workspace: '切换工作区',
+});
+const TOOL_TARGET_FIELDS = Object.freeze({
+  read: ['file_path', 'path'],
+  write: ['file_path', 'path'],
+  edit: ['file_path', 'path'],
+  glob: ['pattern', 'path'],
+  grep: ['pattern', 'query'],
+  pwsh: ['command'],
+  web_search: ['query'],
+  switch_workspace: ['workspace', 'subdir'],
+});
+const PATH_TARGET_FIELDS = new Set(['file_path', 'path', 'subdir']);
+const TOOL_TARGET_MAX_CHARS = 28;
+const PROCESS_PANEL_VISIBLE_STEPS = 20;
+
+function normalizeText(value) {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
 
 function neutralizeMentions(text) {
   // 模型输出可能带用户内容里的 <at> 标签，避免在卡片里意外 @ 人。
   return text.replace(/<at\b/gi, '＜at').replace(/<\/at>/gi, '＜/at>');
 }
 
-function buildCardWithElements({ label, elements, template = 'blue' }) {
-  const normalized = typeof label === 'string' ? label.replace(/\s+/g, ' ').trim() : '';
+function buildCardWithElements({ label, elements, template = 'blue', subtitle = '' }) {
+  const normalized = normalizeText(label);
   const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : 'AI 同事';
+  const subtitleText = normalizeText(subtitle);
+  const header = {
+    title: { tag: 'plain_text', content: title },
+    template,
+  };
+  if (subtitleText !== '') {
+    header.subtitle = { tag: 'plain_text', content: [...subtitleText].slice(0, 80).join('') };
+  }
   return {
     schema: '2.0',
     config: { update_multi: true },
-    header: {
-      title: { tag: 'plain_text', content: title },
-      template,
-    },
+    header,
     body: {
       elements,
     },
   };
 }
 
-export function buildCard({ label, content, template = 'blue' }) {
+function colleagueSubtitle(title, colleagueLabel) {
+  const colleague = normalizeText(colleagueLabel);
+  return colleague !== '' && colleague !== normalizeText(title) ? colleague : '';
+}
+
+export function buildCard({ label, content, template = 'blue', subtitle = '' }) {
   const body = neutralizeMentions(String(content ?? '').trim());
   return buildCardWithElements({
     label,
+    subtitle,
     elements: [{ tag: 'markdown', content: body === '' ? '…' : body }],
     template,
   });
 }
 
 export function buildThinkingCard({ label }) {
-  return buildCard({ label, content: THINKING_TEXT, template: 'blue' });
+  return buildCard({ label, content: `**${THINKING_TEXT}**`, template: 'wathet', subtitle: '正在处理' });
 }
 
-export function buildAnswerCard({ label, text }) {
-  return buildCard({ label, content: text, template: 'blue' });
+export function buildAnswerCard({ label, text, colleagueLabel = '' }) {
+  return buildCard({ label, content: text, template: 'blue', subtitle: colleagueSubtitle(label, colleagueLabel) });
 }
 
-export function buildFailureCard({ label }) {
-  return buildCard({ label, content: FAILURE_TEXT, template: 'grey' });
+export function buildFailureCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'red', notice: FAILURE_TEXT });
 }
 
-export function buildCancelledCard({ label }) {
-  return buildCard({ label, content: CANCELLED_TEXT, template: 'grey' });
+export function buildCancelledCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: CANCELLED_TEXT });
 }
 
 function sanitizeToolName(name) {
@@ -60,13 +106,73 @@ function sanitizeToolName(name) {
   return value === '' ? '工具' : value;
 }
 
+function redactToolTarget(text) {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [已隐藏]')
+    .replace(/\b(?:t|sk|pk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9._-]{8,}\b/gi, '[已隐藏]')
+    .replace(/(--?(?:token|secret|password|passwd|api[_-]?key))(?:\s+|=)(\S+)/gi, '$1 [已隐藏]')
+    .replace(/\b(token|secret|password|passwd|api[_-]?key)\b\s*[=:]\s*("[^"]*"|'[^']*'|\S+)/gi, '$1=[已隐藏]');
+}
+
+function sanitizeToolTarget(value, { path = false } = {}) {
+  let text = String(value ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => line !== '') ?? '';
+  if (text === '') return '';
+  text = redactToolTarget(text).replace(/`/g, '｀').replace(/\s+/g, ' ').trim();
+  if (path) {
+    const parts = text.split(/[\\/]+/).filter((part) => part !== '');
+    if (parts.length > 0) text = parts.at(-1);
+  }
+  const chars = Array.from(text);
+  if (chars.length > TOOL_TARGET_MAX_CHARS) text = `${chars.slice(0, TOOL_TARGET_MAX_CHARS).join('')}…`;
+  return text;
+}
+
+function parseToolTarget(name, rawArguments) {
+  let args = rawArguments;
+  if (typeof args === 'string') {
+    const trimmed = args.trim();
+    if (trimmed === '') return null;
+    try {
+      args = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (name === 'apply_patch') {
+    const patch = typeof args.input === 'string' ? args.input : (typeof args.patch === 'string' ? args.patch : '');
+    const files = [...patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)]
+      .map((match) => sanitizeToolTarget(match[1], { path: true }))
+      .filter((file) => file !== '');
+    if (files.length > 0) {
+      return { target: files[0], extra: files.length > 1 ? `等 ${files.length} 个文件` : '' };
+    }
+  }
+  for (const field of TOOL_TARGET_FIELDS[name] ?? []) {
+    const value = args[field];
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    const target = sanitizeToolTarget(value, { path: PATH_TARGET_FIELDS.has(field) });
+    if (target !== '') return { target, extra: '' };
+  }
+  return null;
+}
+
 function truncateForCard(text, maxChars) {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}\n\n…（内容较长，完成后继续发送）`;
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 1000) return '';
+  const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes} 分` : `${minutes} 分 ${seconds} 秒`;
+}
+
 export class ProgressState {
-  constructor({ label }) {
+  constructor({ label, now = Date.now }) {
     this.label = label;
     this.sessionTitle = '';
     this.status = 'thinking';
@@ -74,6 +180,10 @@ export class ProgressState {
     this.notes = [];
     this.currentText = '';
     this.waiting = 0;
+    this.suppressText = false;
+    this.now = typeof now === 'function' ? now : Date.now;
+    this.startedAt = this.now();
+    this.finishedAt = null;
   }
 
   #recomputeStatus() {
@@ -97,36 +207,45 @@ export class ProgressState {
     switch (event.type) {
       case 'assistant-start':
         this.currentText = '';
+        this.suppressText = false;
         this.#recomputeStatus();
         break;
       case 'text-delta':
+        if (this.suppressText) break;
         if (typeof event.delta === 'string' && event.delta !== '') {
           this.currentText += event.delta;
           if (this.waiting === 0) this.status = 'answering';
         }
         break;
+      case 'tool-call-streaming':
+        this.suppressText = true;
+        this.currentText = '';
+        if (this.waiting === 0) this.#recomputeStatus();
+        break;
       case 'assistant-message':
         if (event.hasToolCalls) {
-          const note = (typeof event.text === 'string' ? event.text : this.currentText).replace(/\s+/g, ' ').trim();
-          if (note !== '') {
-            this.notes.push(note.slice(0, 500));
-            if (this.notes.length > 3) this.notes = this.notes.slice(-3);
-          }
           this.currentText = '';
           this.status = this.waiting > 0 ? 'waiting-approval' : 'tool';
         } else if (typeof event.text === 'string' && event.text.trim() !== '') {
           this.currentText = event.text;
+          this.suppressText = false;
           if (this.waiting === 0) this.status = 'finalizing';
         }
         break;
       case 'tool-call': {
         const callId = typeof event.callId === 'string' ? event.callId : '';
+        const name = sanitizeToolName(event.name);
+        const target = parseToolTarget(name, event.arguments);
+        this.suppressText = true;
         this.steps.push({
           callId,
-          name: sanitizeToolName(event.name),
+          name,
+          action: TOOL_ACTIONS[name] ?? `工具 \`${name}\``,
+          known: Boolean(TOOL_ACTIONS[name]),
+          target: target?.target ?? '',
+          targetExtra: target?.extra ?? '',
           status: 'running',
         });
-        if (this.steps.length > 20) this.steps = this.steps.slice(-20);
         if (this.waiting === 0) this.status = 'tool';
         break;
       }
@@ -157,6 +276,7 @@ export class ProgressState {
       case 'workspace-switch': {
         this.sessionTitle = '';
         this.currentText = '';
+        this.suppressText = false;
         for (const step of this.steps) {
           if (step.name === 'switch_workspace' && step.status === 'running') step.status = 'done';
         }
@@ -169,6 +289,7 @@ export class ProgressState {
         break;
       }
       case 'turn-end':
+        this.finishedAt = this.now();
         if (this.waiting === 0 && this.status !== 'tool') this.status = 'finalizing';
         break;
       default:
@@ -177,45 +298,139 @@ export class ProgressState {
   }
 }
 
-function buildProcessElements(state) {
-  const elements = [];
-  if (state.steps.length > 0) {
-    const shown = state.steps.slice(-6);
-    const lines = shown.map((step) => {
-      const mark = step.status === 'done' ? '完成' : (step.status === 'failed' ? '失败' : '进行中');
-      return `- 工具 \`${sanitizeToolName(step.name)}\`：${mark}`;
-    });
-    if (state.steps.length > shown.length) {
-      lines.unshift(`- 另有 ${state.steps.length - shown.length} 步已省略`);
-    }
-    elements.push({ tag: 'markdown', content: neutralizeMentions(lines.join('\n')) });
-  }
-  if (state.notes.length > 0) {
-    const notes = state.notes.slice(-2).map((note) => `> ${note.slice(0, 240)}`);
-    elements.push({ tag: 'markdown', content: neutralizeMentions(notes.join('\n')) });
-  }
-  return elements;
+function runningStep(state) {
+  return [...state.steps].reverse().find((step) => step.status === 'running') ?? null;
 }
 
-export function buildProgressCard({ label, state }) {
-  const statusText = STATUS_LABELS[state.status] ?? STATUS_LABELS.thinking;
-  const elements = [{ tag: 'markdown', content: `**${statusText}**` }];
-  elements.push(...buildProcessElements(state));
+function currentStatusText(state) {
+  if (state.status === 'tool') {
+    const step = runningStep(state);
+    if (step?.known) return `正在${step.action}…`;
+    if (step) return STATUS_LABELS.tool;
+  }
+  return STATUS_LABELS[state.status] ?? STATUS_LABELS.thinking;
+}
+
+function currentStatusShort(state) {
+  if (state.status === 'tool') {
+    const step = runningStep(state);
+    if (step?.known) return `正在${step.action}`;
+    return STATUS_SHORT_LABELS.tool;
+  }
+  return STATUS_SHORT_LABELS[state.status] ?? STATUS_SHORT_LABELS.thinking;
+}
+
+function statusMarkup(status) {
+  if (status === 'failed') return "<font color='red'>失败</font>";
+  if (status === 'done') return "<font color='grey'>完成</font>";
+  return '**进行中**';
+}
+
+function buildProcessPanel(state, { final = false } = {}) {
+  if (state.steps.length === 0 && state.notes.length === 0) return null;
+  const done = state.steps.filter((step) => step.status === 'done').length;
+  const failed = state.steps.filter((step) => step.status === 'failed').length;
+  const running = state.steps.filter((step) => step.status === 'running').length;
+  const summary = [];
+  if (done > 0) summary.push(`${done} 步已完成`);
+  if (running > 0) summary.push(`${running} 步进行中`);
+  if (failed > 0) summary.push(`${failed} 步未成功`);
+  if (final) {
+    const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
+    if (elapsed !== '') summary.push(`用时 ${elapsed}`);
+  }
+  const summaryText = summary.join(' · ');
+  const headerContent = summaryText === ''
+    ? '**执行过程**'
+    : `**执行过程** · <font color='grey'>${summaryText}</font>`;
+  const lines = [];
+  const shown = state.steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
+  const omitted = state.steps.length - shown.length;
+  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
+  for (const step of shown) {
+    const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
+    lines.push(`- ${step.action}${target} · ${statusMarkup(step.status)}`);
+  }
+  for (const note of state.notes.slice(-3)) {
+    lines.push(`> ${note.slice(0, 240)}`);
+  }
+  return {
+    tag: 'collapsible_panel',
+    element_id: 'process_panel',
+    expanded: false,
+    header: {
+      title: { tag: 'markdown', content: headerContent },
+      vertical_align: 'center',
+      icon: {
+        tag: 'standard_icon',
+        token: 'down-small-ccm_outlined',
+        color: 'grey',
+        size: '16px 16px',
+      },
+      icon_position: 'right',
+      icon_expanded_angle: -180,
+    },
+    border: { color: 'grey', corner_radius: '5px' },
+    vertical_spacing: '4px',
+    padding: '8px 8px 8px 8px',
+    elements: [{ tag: 'markdown', content: neutralizeMentions(lines.join('\n')) }],
+  };
+}
+
+function buildStatusLine(state) {
+  const text = currentStatusText(state);
+  const done = state.steps.filter((step) => step.status === 'done').length;
+  if (done > 0) return `**${text}** · <font color='grey'>已完成 ${done} 步</font>`;
+  return `**${text}**`;
+}
+
+function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
+  const elements = [];
+  const panel = state ? buildProcessPanel(state, { final: true }) : null;
+  if (panel) elements.push(panel);
+  elements.push({ tag: 'markdown', content: notice });
+  const title = label || state?.sessionTitle || state?.label || '';
+  const colleague = colleagueLabel || state?.label || '';
+  return buildCardWithElements({ label: title, subtitle: colleagueSubtitle(title, colleague), elements, template });
+}
+
+export function buildProgressCard({ label, state, colleagueLabel = '' }) {
+  const title = label || state.sessionTitle || state.label || '';
+  const colleague = colleagueLabel || state.label || '';
+  const elements = [];
+  const panel = buildProcessPanel(state);
+  if (panel) elements.push(panel);
+  elements.push({ tag: 'markdown', content: buildStatusLine(state) });
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({ tag: 'markdown', content: neutralizeMentions(truncateForCard(current, 3500)) });
   }
-  return buildCardWithElements({ label, elements, template: 'blue' });
+  const shortStatus = currentStatusShort(state);
+  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
+    ? `${colleague} · ${shortStatus}`
+    : shortStatus;
+  return buildCardWithElements({
+    label: title,
+    subtitle,
+    elements,
+    template: state.status === 'waiting-approval' ? 'orange' : 'wathet',
+  });
 }
 
-export function buildFinalCard({ label, state, text }) {
+export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
   const elements = [];
-  if (state && (state.steps.length > 0 || state.notes.length > 0)) {
-    elements.push(...buildProcessElements(state));
-  }
+  const panel = state ? buildProcessPanel(state, { final: true }) : null;
+  if (panel) elements.push(panel);
   const body = neutralizeMentions(String(text ?? '').trim());
   elements.push({ tag: 'markdown', content: body === '' ? '…' : body });
-  return buildCardWithElements({ label, elements, template: 'blue' });
+  const title = label || state?.sessionTitle || state?.label || '';
+  const colleague = colleagueLabel || state?.label || '';
+  return buildCardWithElements({
+    label: title,
+    subtitle: colleagueSubtitle(title, colleague),
+    elements,
+    template: 'blue',
+  });
 }
 
 function safeInline(value, max = 300) {

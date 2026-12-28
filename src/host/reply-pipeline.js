@@ -372,7 +372,7 @@ export class ReplyPipeline {
       } catch (statusError) {
         this.logger.warn?.(`[colleague-agent] 更新回复卡片出站状态失败：${safeMessage(statusError)}`);
       }
-      this.logger.warn?.(`[colleague-agent] 发送“正在思考”卡片失败，将改用文本回复（${status}）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 发送“正在处理”卡片失败，将改用文本回复（${status}）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
       return { mode: 'none' };
     }
   }
@@ -401,7 +401,11 @@ export class ReplyPipeline {
     let lastQueuedAt = this.now();
     const queueUpdate = () => {
       if (closed || failed) return;
-      const card = buildProgressCard({ label: state.sessionTitle || colleague.label, state });
+      const card = buildProgressCard({
+        label: state.sessionTitle || colleague.label,
+        colleagueLabel: colleague.label,
+        state,
+      });
       chain = chain.then(async () => {
         if (failed) return;
         try {
@@ -436,6 +440,15 @@ export class ReplyPipeline {
     const watcher = this.#titleWatchers.get(key);
     if (!watcher) return;
     watcher.stop();
+  }
+
+  #outcomeCard(kind, colleague, state) {
+    const options = {
+      label: state?.sessionTitle || colleague.label,
+      colleagueLabel: colleague.label,
+      state: state ?? null,
+    };
+    return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
   }
 
   #watchCardTitle({ key, colleague, messageId, buildCard, initialTitle = '', sessionId = '' }) {
@@ -587,9 +600,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: cancelled
-              ? buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label })
-              : buildFailureCard({ label: stream?.state?.sessionTitle || colleague.label }),
+            card: this.#outcomeCard(cancelled ? 'cancelled' : 'failure', colleague, stream?.state ?? null),
             text: cancelled ? CANCELLED_TEXT : FAILURE_TEXT,
           });
         }
@@ -602,7 +613,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
+            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
           });
         }
@@ -617,7 +628,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildFailureCard({ label: stream?.state?.sessionTitle || colleague.label }),
+            card: this.#outcomeCard('failure', colleague, stream?.state ?? null),
             text: FAILURE_TEXT,
           });
         }
@@ -632,7 +643,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
+            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
           });
         }
@@ -648,7 +659,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
+            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
           });
         }
@@ -681,8 +692,8 @@ export class ReplyPipeline {
     const buildCard = (title) => {
       const label = title || colleague.label;
       return state
-        ? buildFinalCard({ label, state, text: chunks[0] })
-        : buildAnswerCard({ label, text: chunks[0] });
+        ? buildFinalCard({ label, state, text: chunks[0], colleagueLabel: colleague.label })
+        : buildAnswerCard({ label, text: chunks[0], colleagueLabel: colleague.label });
     };
     const updated = await this.#finishProgressCard({
       progress,

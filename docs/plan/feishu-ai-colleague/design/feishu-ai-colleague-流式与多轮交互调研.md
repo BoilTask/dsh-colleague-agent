@@ -1,22 +1,22 @@
 # 飞书流式回复与多轮工具交互调研
 
-状态：阶段 1 已实现（2026-12-28；无新权限的节流伪流式、工具步骤过程区与等待审批状态）；阶段 2（CardKit 真流式、审批卡片）待确认
+状态：阶段 1 已实现并完成卡片样式优化（2026-12-28；无新权限的节流伪流式、卡片头折叠过程区、工具动作摘要、隐藏思考与中间说明、等待审批状态与语义色）；阶段 2（CardKit 真流式）待确认
 什么时候读我：准备实现流式回复、工具步骤展示或审批卡片交互前读。
 
 ## 当前已实现的交互基线
 
-- 群聊通过 Gate 后、私聊通过合并窗口后，先引用触发消息回一张 `schema: "2.0"`、`config.update_multi: true` 的“正在思考…”卡片；Agent 完成后用 `PATCH /open-apis/im/v1/messages/:message_id` 把同一张卡片原位更新为最终回答（Markdown）。
+- 群聊通过 Gate 后、私聊通过合并窗口后，先引用触发消息回一张 `schema: "2.0"`、`config.update_multi: true` 的“正在处理…”卡片；Agent 完成后用 `PATCH /open-apis/im/v1/messages/:message_id` 把同一张卡片原位更新为最终回答（Markdown）。
 - 生成失败/被暂停取消时把卡片更新为简短说明；卡片发送或更新失败回退为普通文本回复；长回答首段在卡片里、其余分段用文本回复。
 - 处理期间对触发消息添加 `OnIt` 表情回应，结束时移除；需要 `im:message.reactions:write_only`。
 - 以上只使用现有 `im:message:send_as_bot`（卡片发送、更新）与表情权限，不依赖 CardKit 或卡片回调。
 
 ### 阶段 1 补充（2026-12-28 已实现）
 
-- `DshAgentRuntime.runAction` 可传入 `onProgress`：在回合期间通过 `agent.ctx.on` 订阅 `agent/assistant-stream`（`start`/`chunk`/`end`，只转发可见 `text-delta`）、`session/event`（`assistant/message`、`tool/call`、`tool/result`、`turn/end`）以及 `agent/paused`/`agent/resumed`，归一化为进度事件；回合结束在 `finally` 中释放监听器。
-- `ReplyPipeline` 在已有“正在思考…”卡片上用约 800ms 节流（`PATCH /im/v1/messages/:message_id`）更新正文；工具调用、工具结果、步骤完成、等待/恢复审批等重要事件立即排队更新，更新串行执行并保证最终卡片在最后。
-- `ProgressState`（`src/host/cards.js`）维护状态行（正在思考/正在整理回答/正在调用工具/等待审批或确认）、工具步骤列表（最多展示最近 6 步，失败标红为“失败”）、中间步骤说明（最多 2 条）与当前回答文本；最终卡片保留工具过程摘要与最终回答，没有工具时与普通回答卡片一致。
+- `DshAgentRuntime.runAction` 可传入 `onProgress`：在回合期间通过 `agent.ctx.on` 订阅 `agent/assistant-stream`（`start`/`chunk`/`end`，只转发可见 `text-delta`，`tool-call-delta` 归一化为 `tool-call-streaming`）、`session/event`（`assistant/message`、`tool/call`、`tool/result`、`turn/end`）以及 `agent/paused`/`agent/resumed`，归一化为进度事件；回合结束在 `finally` 中释放监听器。
+- `ReplyPipeline` 在已有“正在处理…”卡片上用约 800ms 节流（`PATCH /im/v1/messages/:message_id`）更新正文；工具调用、工具结果、步骤完成、等待/恢复审批等重要事件立即排队更新，更新串行执行并保证最终卡片在最后。
+- `ProgressState`（`src/host/cards.js`）维护进度状态（正在处理/正在读取、修改、运行命令等当前动作/等待你的审批/正在整理回答）、工具步骤（动作 + 短目标摘要，最多展示最近 20 步）、系统注记（切换工作区）与当前可见回答文本；模型思考正文不转发、不展示；调用工具前的中间步骤说明在 `tool-call-streaming` 或 `tool-call` 到达时立即清空，且本步骤后续 `text-delta` 不再追加，不作为过程记录保留。工具步骤与系统注记放在紧贴标题栏下方、默认收起的 `collapsible_panel` 中：进行中显示步数摘要，最终卡片在面板之后直接展示答案并显示步数、未成功步数与用时（≥1 秒时）；无工具调用时不显示过程面板。完成蓝、等待审批橙、失败红、取消灰，失败/取消保留折叠过程。主标题用会话标题（无标题回退同事名），副标题保留同事名与进行中状态。
 - 流式中间更新失败只记一次日志并跳过后续中间更新，最终更新仍会重试；最终更新失败按既有逻辑回退文本回复。超长流式文本在卡片内截断并提示“完成后继续发送”，最终回答仍按 3800 字分段。
-- 限制：工具权限与白名单审批第一阶段（2026-12-28）已把 Action Agent 的工具集从空放开为受控的 8 个工具（挂载 `standard` 预设后裁剪），因此工具步骤与等待审批状态可以由真实工具调用触发；真实审批卡片按钮、白名单校验后的继续执行与 CardKit 真流式仍待联调/验证。
+- 限制：工具权限与白名单审批第一阶段（2026-12-28）已把 Action Agent 的工具集从空放开为受控的 8 个工具（挂载 `standard` 预设后裁剪），因此工具步骤与等待审批状态可以由真实工具调用触发；真实审批卡片按钮、白名单校验后的继续执行、CardKit 真流式与折叠面板在整卡 PATCH 更新后的展开状态仍待联调/验证。
 
 ## 飞书侧能力
 
@@ -46,7 +46,7 @@
 
 - 事件：`agent/assistant-stream`（`@deepseek-ai/dsh-agent`），按 `agent` 作用域分发，payload 为 `{ agent, frame }`。
 - `frame.type`：`start`（`attemptId`、`turn`、`step`）、`chunk`（`chunk: StreamChunk`，含 `text-delta` / `reasoning-delta` / `tool-call-delta` 等）、`end`（`outcome: committed | abandoned`）。
-- 注意：`text-delta` 与 `reasoning-delta` 分开；只把可见 `text` 送入正文，思考过程不展示。中间步骤文本与工具调用参数需要按步骤区分。
+- 注意：`text-delta` 与 `reasoning-delta` 分开；只把可见 `text` 送入正文，思考过程与调用工具前的中间步骤文本均不展示；工具调用参数只提取脱敏短目标摘要。
 
 ### 2. 多轮工具与审批信号
 
@@ -54,34 +54,36 @@
 - 持久化会话事件：`step/start`、`step/end`、`tool/call`（`name`、`arguments` 原始 JSON）、`tool/result`（`isError`、`error`）、`assistant/message`（含 `tool-call` 内容块）、`turn/end`。
 - 一次用户消息可能经历多个步骤：模型先输出文本/工具调用 → 工具执行（可能等待审批）→ 下一模型步骤 → 最终回答。**最终回复应取最后一个不包含工具调用的 assistant 文本；中间步骤文本不能混进最终答案。**
 
-## 优雅的多轮交互设计（提案）
+## 多轮交互设计（2026-12-28 已确认并实现）
 
 ### 1. 一条批次 = 一张“工作卡片”
 
-卡片固定三块区域：
+卡片分为三块区域，按“答案优先、过程降噪、思考隐身”排列：
 
-1. **状态行**：`正在思考…` → `正在调用工具「xxx」…` → `等待审批…` → `正在整理回答…` → `完成 / 失败 / 已取消`。
-2. **过程区**（仅在有工具调用或等待时出现）：按步骤列出工具名与状态（进行中/成功/失败），参数只展示脱敏摘要（如命令截断、文件路径），不展示敏感内容或完整长参数；最多显示最近 N 条，其余折叠。
-3. **回答区**：流式显示最终可见文本；中间步骤的说明文本归入过程区或折叠，不进入最终回答。
+1. **状态行**（仅进行中）：`正在处理…` → `正在读取/修改/运行命令…` → `等待你的审批…` → `正在整理回答…`；等待审批时标题变橙。完成/失败/取消不再显示状态行，改用标题色与简短说明。
+2. **过程区**（仅在有工具调用或系统注记时出现）：紧贴标题栏下方、默认收起的折叠面板，标题摘要显示已完成/进行中/未成功步数（最终态另显示用时）；展开后按步骤列出“动作 + 短目标摘要 + 状态”。文件只显示文件名，命令与搜索词截断到 28 字并遮蔽 Bearer/token/密码样式内容；最多展示最近 20 步，其余提示省略；失败步骤红字。
+3. **回答区**：流式显示最终可见文本；模型思考正文与调用工具前的中间步骤说明不展示，也不进入最终答案；最终答案在折叠过程面板之后。
 
-审批仍使用**独立卡片**（按钮“批准/拒绝”），工作卡片状态行同步显示“等待审批：动作摘要”，审批结束后继续。审批卡片绑定真实工具参数与白名单 `open_id`，工作卡片只展示摘要，不能代替审批。
+审批仍使用**独立卡片**（按钮“批准/拒绝”），工作卡片等待审批时标题变橙、状态行显示“等待你的审批…”，审批结束后继续。审批卡片绑定真实工具参数与白名单 `open_id`，工作卡片只展示摘要，不能代替审批。
 
 ### 2. 事件到卡片状态的映射
 
 | DSH 信号 | 卡片表现 |
 | --- | --- |
-| 开始处理 | 创建卡片，状态“正在思考…”，加 `OnIt` 表情 |
-| `agent/assistant-stream` `text-delta` | 追加到当前步骤文本；节流更新回答区（或当前步骤状态） |
-| `agent/assistant-stream` `reasoning-delta` | 不展示（可只显示“思考中”） |
-| `step/start` | 状态回到“正在思考…”，开启新步骤文本 |
-| `assistant/message` 含 `tool-call` | 当前步骤文本归入过程区，清空回答区等待下一模型步骤 |
-| `tool/call` | 过程区新增一行“工具名 进行中”；状态“正在调用工具…” |
-| `tool/result` | 对应行标记成功/失败（`isError`）；失败保留简短原因 |
-| `agent/paused` | 状态“等待审批/确认…”；审批卡片独立发送 |
-| `agent/resumed` | 状态回到“正在处理…” |
-| `turn/end` `completed` | 用最后一个 assistant 文本定稿；状态“完成”或移除状态行；关闭流式 |
-| `turn/end` `error`/`max-tokens`/`aborted` | 更新为失败/截断/已取消说明；保留过程区以便排查 |
+| 开始处理 | 创建“正在处理…”浅蓝卡片，副标题“正在处理”，加 `OnIt` 表情 |
+| `agent/assistant-stream` `text-delta` | 追加到当前步骤可见文本；节流更新回答区；状态“正在整理回答…” |
+| `agent/assistant-stream` `reasoning-delta` | 不转发、不展示 |
+| `agent/assistant-stream` `tool-call-delta` | 清空当前暂存文本并抑制本步骤后续 `text-delta`，避免中间说明留在卡片 |
+| `step/start` | 状态回到“正在处理…”，开启新步骤文本 |
+| `assistant/message` 含 `tool-call` | 清空当前回答文本；丢弃中间步骤说明，等待下一模型步骤 |
+| `tool/call` | 折叠面板新增一行“动作 + 短目标摘要 · 进行中”；状态行显示当前动作；面板保持默认收起 |
+| `tool/result` | 对应行标记完成（灰）/失败（红）；失败步数计入面板摘要 |
+| `agent/paused` | 标题变橙，状态行“等待你的审批…”；审批卡片独立发送 |
+| `agent/resumed` | 恢复进行中状态 |
+| `turn/end` `completed` | 最终卡片：折叠过程面板置顶（默认收起，摘要显示步数/未成功数/用时）→ 最终回答；移除状态行 |
+| `turn/end` `error`/`max-tokens`/`aborted` | 失败（红）或取消（灰）卡片，简短说明 + 可展开过程明细 |
 | `agent/error` | 记录脱敏错误日志；卡片最终显示简短失败说明 |
+| `session/title` | 更新卡片主标题；副标题保留同事名 |
 
 ### 3. 节流、顺序与落库
 
@@ -92,11 +94,10 @@
 
 ### 4. 分阶段实施建议
 
-- **阶段 1（推荐先做，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 过程区工具步骤 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。工具审批与白名单仍待后续切片，先只展示状态。
-- **阶段 2（需确认）**：申请 `cardkit:card:write` 并改用 CardKit 真流式；同时实现工具审批卡片（长连接 `card.action.trigger` 回调 + 白名单校验 + 超时一次有效）。
+- **阶段 1（已实现，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 卡片头折叠过程区 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。审批卡片与白名单已另行实现。
+- **阶段 2（需确认）**：申请 `cardkit:card:write` 并改用 CardKit 真流式；当前保持 PATCH 伪流式。
 
 ## 待确认
 
-- 是否申请 `cardkit:card:write` 走真流式，还是先用无新权限的 PATCH 伪流式。
-- 工具步骤过程区默认展开还是折叠；失败/审批等待是否保留在最终卡片里。
-- 审批卡片与工作卡片的关系（独立卡片 + 状态行同步）是否认可。
+- 是否申请 `cardkit:card:write` 走真流式，还是继续用无新权限的 PATCH 伪流式。
+- 折叠面板在整卡 PATCH 更新（流式正文或标题更新）后，用户手动展开的状态是否保留，需真机验证；当前每次构建均为默认收起。

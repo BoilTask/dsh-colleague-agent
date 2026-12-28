@@ -3,6 +3,25 @@ import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { ReplyPipeline, buildActionUserPrompt, buildTaskTitleLead, splitReplyText } from '../src/host/reply-pipeline.js';
 
+function cardText(card) {
+  const parts = [];
+  const visit = (node) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (typeof node.content === 'string') parts.push(node.content);
+    if (node.header) visit(node.header);
+    if (node.body) visit(node.body);
+    if (node.elements) visit(node.elements);
+  };
+  visit(card.header);
+  visit(card.body);
+  return parts.join('\n');
+}
+
 const baseColleague = {
   id: 'colleague-1',
   label: '小同',
@@ -651,7 +670,7 @@ test('progress card is sent as a thinking card and updated in place, with the re
   assert.equal(gateway.cardCalls[0].replyTo, 'om_1');
   assert.equal(gateway.cardCalls[0].card.schema, '2.0');
   assert.equal(gateway.cardCalls[0].card.config.update_multi, true);
-  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '正在思考…');
+  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '**正在处理…**');
   assert.equal(gateway.updates.length, 1);
   assert.equal(gateway.updates[0].messageId, 'om_card_1');
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
@@ -800,7 +819,7 @@ test('thinking card send failure falls back to a text reply', async (t) => {
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.updates.length, 0);
   assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
-  assert.match(logger.warnings.join('\n'), /发送“正在思考”卡片失败/);
+  assert.match(logger.warnings.join('\n'), /发送“正在处理”卡片失败/);
   const entries = store.entries();
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_1:card', 'reply:colleague-1:om_1:0']);
   assert.equal(entries[0].status, 'failed');
@@ -859,7 +878,7 @@ test('private chat with card gateway shows the thinking card, updates it and rem
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.cardCalls[0].replyTo, 'om_dm1');
   assert.equal(gateway.cardCalls[0].options.replyInThread, false);
-  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '正在思考…');
+  assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '**正在处理…**');
   assert.equal(gateway.updates.length, 1);
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
@@ -904,7 +923,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
     onProgress({ type: 'assistant-start', turn: 1, step: 1 });
     onProgress({ type: 'text-delta', delta: '我先查一下。' });
     onProgress({ type: 'assistant-message', text: '我先查一下。', hasToolCalls: true });
-    onProgress({ type: 'tool-call', callId: 'c1', name: 'search_messages' });
+    onProgress({ type: 'tool-call', callId: 'c1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
     onProgress({ type: 'paused', id: 'p1' });
     onProgress({ type: 'resumed', id: 'p1' });
     onProgress({ type: 'tool-result', callId: 'c1', isError: false });
@@ -918,15 +937,40 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_multi' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  const contents = gateway.updates.map((update) => update.card.body.elements.map((element) => element.content).join('\n'));
-  assert.ok(contents.some((content) => content.includes('等待审批或确认')));
-  assert.ok(contents.some((content) => /search_messages.*进行中/.test(content)));
+  const contents = gateway.updates.map((update) => cardText(update.card));
+  assert.ok(contents.some((content) => content.includes('等待你的审批')));
+  assert.ok(contents.some((content) => /搜索内容 `部署`.*进行中/.test(content)));
+  assert.equal(contents.some((content) => content.includes('我先查一下')), false);
   const finalCard = gateway.updates.at(-1).card;
-  assert.match(finalCard.body.elements[0].content, /search_messages.*完成/);
-  assert.equal(finalCard.body.elements.some((element) => /我先查一下/.test(element.content)), true);
+  assert.equal(finalCard.header.template, 'blue');
+  const panel = finalCard.body.elements[0];
+  assert.equal(panel.tag, 'collapsible_panel');
+  assert.equal(panel.expanded, false);
+  assert.match(panel.header.title.content, /执行过程/);
+  assert.match(panel.elements[0].content, /搜索内容 `部署`/);
+  assert.match(panel.elements[0].content, /完成/);
   assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');
-  assert.equal(finalCard.body.elements.some((element) => /正在思考|正在整理回答|等待审批/.test(element.content)), false);
+  assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
   assert.equal(gateway.calls.length, 0);
+});
+
+test('a failed agent run keeps the tool process collapsed and marks the card as failed', async (t) => {
+  const gateway = createCardGateway();
+  const actions = createActions(({ onProgress }) => {
+    onProgress({ type: 'tool-call', callId: 'c1', name: 'read', arguments: JSON.stringify({ file_path: 'src/cards.js' }) });
+    onProgress({ type: 'tool-result', callId: 'c1', isError: false });
+    throw new Error('模型暂时不可用');
+  });
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_fail_tools' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  const failedCard = gateway.updates.at(-1).card;
+  assert.equal(failedCard.header.template, 'red');
+  assert.equal(failedCard.body.elements[0].tag, 'collapsible_panel');
+  assert.equal(failedCard.body.elements[0].expanded, false);
+  assert.match(failedCard.body.elements[0].elements[0].content, /读取 `cards\.js`/);
+  assert.match(failedCard.body.elements.at(-1).content, /没能生成回复/);
 });
 
 test('buildActionUserPrompt adds a recalled history section only when present', () => {

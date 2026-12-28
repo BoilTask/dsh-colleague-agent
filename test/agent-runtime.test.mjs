@@ -396,7 +396,8 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
       agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 } });
       agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', index: 0, text: '先查一下' } } });
       agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 2, chunk: { type: 'reasoning-delta', index: 0, text: '内部推理' } } });
-      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: 'a1', revision: 1, index: 2, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 } } });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 2, time: 3, chunk: { type: 'tool-call-delta', index: 0, id: 'c1', name: 'search_messages', argumentsDelta: '{}' } } });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: 'a1', revision: 1, index: 3, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 } } });
       agent.emitEvent('session/event', agent.session, {
         seq: 1,
         type: 'assistant/message',
@@ -443,13 +444,14 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   });
   assert.equal(result.text, '结论是 A。');
   assert.deepEqual(progress.map((event) => event.type), [
-    'assistant-start', 'text-delta', 'assistant-end', 'assistant-message', 'tool-call', 'paused', 'resumed', 'tool-result',
+    'assistant-start', 'text-delta', 'tool-call-streaming', 'assistant-end', 'assistant-message', 'tool-call', 'paused', 'resumed', 'tool-result',
   ]);
   assert.equal(progress[1].delta, '先查一下');
-  assert.equal(progress[3].hasToolCalls, true);
-  assert.equal(progress[4].name, 'search_messages');
-  assert.equal(progress[7].callId, 'c1');
-  assert.equal(progress[7].isError, false);
+  assert.equal(progress[4].hasToolCalls, true);
+  assert.equal(progress[5].name, 'search_messages');
+  assert.equal(progress[8].callId, 'c1');
+  assert.equal(progress[8].isError, false);
+  assert.equal(progress.some((event) => event.type === 'reasoning-delta'), false);
   assert.equal(handles[0].agent.listenerCount('agent/assistant-stream'), 0);
   assert.equal(handles[0].agent.listenerCount('session/event'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/paused'), 0);
