@@ -67,8 +67,56 @@ function previewMessage(message) {
   };
 }
 
+function normalizeHistoryMessage(item, chatId) {
+  if (!item || typeof item !== 'object') return null;
+  const messageId = typeof item.message_id === 'string' && item.message_id.trim() !== '' ? item.message_id.trim() : null;
+  if (!messageId) return null;
+  const msgType = typeof item.msg_type === 'string' && item.msg_type !== '' ? item.msg_type : 'unknown';
+  const rawContent = typeof item.body?.content === 'string' ? item.body.content : null;
+  let contentText = null;
+  if (msgType === 'text' && rawContent) {
+    try {
+      const parsed = JSON.parse(rawContent);
+      if (typeof parsed?.text === 'string' && parsed.text.trim() !== '') contentText = parsed.text;
+    } catch {
+      // 历史里损坏的文本内容按非文本占位处理。
+    }
+  }
+  const senderId = item.sender?.id?.open_id ?? item.sender?.id?.user_id ?? item.sender?.id?.union_id ?? item.sender?.id ?? null;
+  const createdAt = Number(item.create_time);
+  const mentions = Array.isArray(item.mentions)
+    ? item.mentions.map((mention) => ({
+      id: mention?.id?.open_id ?? mention?.id?.user_id ?? mention?.id?.union_id ?? null,
+      key: typeof mention?.key === 'string' ? mention.key : null,
+      ...(typeof mention?.name === 'string' ? { name: mention.name } : {}),
+    })).filter((mention) => typeof mention.id === 'string' && mention.id !== '')
+    : [];
+  return {
+    kind: 'message',
+    eventId: `history:${messageId}`,
+    eventType: 'history',
+    appId: null,
+    messageId,
+    chatId: typeof item.chat_id === 'string' && item.chat_id !== '' ? item.chat_id : chatId,
+    chatType: 'group',
+    threadId: typeof item.thread_id === 'string' ? item.thread_id : null,
+    rootId: typeof item.root_id === 'string' ? item.root_id : null,
+    parentId: typeof item.parent_id === 'string' ? item.parent_id : null,
+    senderId: typeof senderId === 'string' && senderId !== '' ? senderId : 'unknown',
+    senderType: typeof item.sender?.sender_type === 'string' && item.sender.sender_type !== '' ? item.sender.sender_type : 'user',
+    senderName: null,
+    msgType,
+    contentText,
+    rawContent,
+    mentions,
+    mentionedAccount: false,
+    createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.trunc(createdAt) : Date.now(),
+  };
+}
+
 export class FeishuColleagueService {
   #tasks = new Set();
+  #backfilling = new Set();
 
   constructor({
     dataDir,
@@ -208,6 +256,55 @@ export class FeishuColleagueService {
       await this.gateway.ensureConnected(colleague, secret ?? '');
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
+      return;
+    }
+    for (const chatId of colleague.groups?.allow ?? []) {
+      this.#track(this.#backfillGroupHistory(colleague.id, chatId), `backfill:${colleague.id}:${chatId}`);
+    }
+  }
+
+  async #backfillGroupHistory(colleagueId, chatId) {
+    if (this.disposed) return;
+    const key = `${colleagueId}:${chatId}`;
+    if (this.#backfilling.has(key)) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.groups?.allow?.includes(chatId)) return;
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    const marker = `history-backfill:${chatId}`;
+    if (store.hasSimpleEvent?.(marker)) return;
+    this.#backfilling.add(key);
+    try {
+      let items;
+      try {
+        items = await this.gateway.listChatMessages(colleagueId, chatId, { max: 100 });
+      } catch (error) {
+        const code = error instanceof FeishuGatewayError ? error.code : null;
+        if (code === 230050 || code === 230073 || code === 10050) {
+          store.recordSimpleEvent({ eventId: marker, kind: 'history_backfill' });
+          this.logger.info?.(`[colleague-agent] 群历史不可见，之后只从入群后开始：${colleagueId} / ${chatId}`);
+        } else {
+          this.logger.warn?.(`[colleague-agent] 补读群历史失败（${colleagueId} / ${chatId}）：${safeLogMessage(error)}`);
+        }
+        return;
+      }
+      if (this.disposed) return;
+      let inserted = 0;
+      for (const item of items) {
+        if (!item || item.deleted === true) continue;
+        const message = normalizeHistoryMessage(item, chatId);
+        if (!message) continue;
+        try {
+          const result = store.recordInboundMessage({ ...message, source: 'history' });
+          if (result.inserted) inserted += 1;
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 写入历史消息失败（${colleagueId} / ${message.messageId}）：${safeLogMessage(error)}`);
+        }
+      }
+      store.recordSimpleEvent({ eventId: marker, kind: 'history_backfill' });
+      this.logger.info?.(`[colleague-agent] 已补读群历史：${colleagueId} / ${chatId} / 新增 ${inserted} 条（共取 ${items.length} 条）`);
+    } finally {
+      this.#backfilling.delete(key);
     }
   }
 
@@ -412,6 +509,9 @@ export class FeishuColleagueService {
     }
     const store = this.#tryStore(existing.id);
     if (store) store.deletePendingGroup(chatId);
+    if (allowed) {
+      this.#track(this.#backfillGroupHistory(existing.id, chatId), `backfill:${existing.id}:${chatId}`);
+    }
     this.logger.info?.(`[colleague-agent] 群${allowed ? '启用' : '停用'}：${existing.id} / ${chatId}`);
     return this.getState();
   }
@@ -690,6 +790,8 @@ export class FeishuColleagueService {
       if (!existing) {
         this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
       }
+    } else {
+      this.#track(this.#backfillGroupHistory(colleagueId, membership.chatId), `backfill:${colleagueId}:${membership.chatId}`);
     }
   }
 

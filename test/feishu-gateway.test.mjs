@@ -62,6 +62,11 @@ function createFakeSdk({ failHttp = null } = {}) {
               this.calls.push(['patch', payload]);
               return { code: 0, data: {} };
             },
+            list: async (payload) => {
+              this.calls.push(['list', payload]);
+              if (state.listResponder) return state.listResponder(payload);
+              return { code: 0, data: { items: [], has_more: false } };
+            },
           },
           messageReaction: {
             create: async (payload) => {
@@ -243,4 +248,36 @@ test('replyCard, updateCard and reactions call the expected SDK methods', async 
   await assert.rejects(() => gateway.replyCard('xiaotong', '', card), /回复目标 message_id 为空/);
   await assert.rejects(() => gateway.addReaction('xiaotong', 'om_1', ''), /表情类型为空/);
   await assert.rejects(() => gateway.removeReaction('xiaotong', 'om_1', ''), /参数不完整/);
+});
+
+test('listChatMessages pages through chat history and maps errors with the Feishu code', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  state.listResponder = (payload) => {
+    if (!payload.params.page_token) {
+      return { code: 0, data: { items: [{ message_id: 'om_3' }, { message_id: 'om_2' }], has_more: true, page_token: 'next-1' } };
+    }
+    return { code: 0, data: { items: [{ message_id: 'om_1' }], has_more: false } };
+  };
+  const items = await gateway.listChatMessages('xiaotong', 'oc_group1', { max: 3 });
+  assert.deepEqual(items.map((item) => item.message_id), ['om_3', 'om_2', 'om_1']);
+  assert.equal(client.calls[0][0], 'list');
+  assert.deepEqual(client.calls[0][1], {
+    params: { container_id_type: 'chat', container_id: 'oc_group1', sort_type: 'ByCreateTimeDesc', page_size: 3 },
+  });
+  assert.equal(client.calls[1][1].params.page_size, 1);
+  assert.equal(client.calls[1][1].params.page_token, 'next-1');
+
+  state.listResponder = () => ({ code: 230050, msg: 'history invisible' });
+  await assert.rejects(() => gateway.listChatMessages('xiaotong', 'oc_group1'), (error) => {
+    assert.ok(error instanceof FeishuGatewayError);
+    assert.equal(error.code, 230050);
+    assert.equal(error.outcome, 'failed');
+    assert.match(error.message, /230050/);
+    return true;
+  });
+  await assert.rejects(() => gateway.listChatMessages('xiaotong', ''), /chat_id 为空/);
 });

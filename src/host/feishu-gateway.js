@@ -606,4 +606,46 @@ export class FeishuGateway {
       });
     }
   }
+
+  async listChatMessages(colleagueId, chatId, { max = 100 } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      throw new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
+    }
+    const bounded = Math.min(Math.max(Math.trunc(Number(max) || 100), 1), 200);
+    const collected = [];
+    let pageToken;
+    for (let page = 0; page < 10 && collected.length < bounded; page += 1) {
+      let response;
+      try {
+        response = await entry.client.im.v1.message.list({
+          params: {
+            container_id_type: 'chat',
+            container_id: chatId,
+            sort_type: 'ByCreateTimeDesc',
+            page_size: Math.min(50, bounded - collected.length),
+            ...(pageToken ? { page_token: pageToken } : {}),
+          },
+        });
+      } catch (error) {
+        throw new FeishuGatewayError(`读取群历史消息失败：${sanitizeText(error, entry.appSecret)}`, {
+          outcome: 'unknown',
+          cause: error,
+        });
+      }
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`读取群历史消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const items = Array.isArray(response.data?.items) ? response.data.items : [];
+      collected.push(...items);
+      const nextToken = response.data?.page_token;
+      if (response.data?.has_more !== true || typeof nextToken !== 'string' || nextToken === '') break;
+      pageToken = nextToken;
+    }
+    return collected.slice(0, bounded);
+  }
 }

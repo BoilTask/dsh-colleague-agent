@@ -54,25 +54,47 @@ export function splitReplyText(text, maxChars = MAX_REPLY_CHARS) {
   return chunks;
 }
 
-export function buildActionUserPrompt({ chatId, batch, contextMessages = [], now = Date.now(), chatType = 'group' }) {
+function buildRecallQuery(messages) {
+  const parts = [];
+  for (const message of messages) {
+    if (typeof message.contentText !== 'string') continue;
+    const text = message.contentText.replace(/@_user_\d+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (text !== '') parts.push(text);
+  }
+  return parts.join(' ').slice(0, 200);
+}
+
+export function buildActionUserPrompt({ chatId, batch, contextMessages = [], recalledMessages = [], now = Date.now(), chatType = 'group' }) {
   const direct = chatType === 'p2p';
   const context = contextMessages.length > 0
     ? contextMessages.map(formatMessageForPrompt).join('\n')
     : '（没有更早的本地记录）';
   const pending = batch.map(formatMessageForPrompt).join('\n');
-  return [
+  const parts = [
     `飞书${direct ? '私聊' : '群'}：${chatId}；当前时间：${new Date(now).toISOString()}`,
     '',
     direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
     context,
     '',
+  ];
+  if (recalledMessages.length > 0) {
+    parts.push(
+      direct
+        ? '可能相关的历史私聊记录（来自本聊天本地记录，按时间从旧到新；仅作参考）：'
+        : '可能相关的历史群聊记录（来自本群本地记录，按时间从旧到新；仅作参考）：',
+      recalledMessages.map((message) => formatMessageForPrompt(message, { maxContentChars: 800 })).join('\n'),
+      '',
+    );
+  }
+  parts.push(
     '当前需要回复的新消息（按时间从旧到新）：',
     pending,
     '',
     direct
       ? '请直接输出一条要回复给对方的正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。'
       : '请直接输出一条要发到这个群里的回复正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。',
-  ].join('\n');
+  );
+  return parts.join('\n');
 }
 
 export class ReplyPipeline {
@@ -253,6 +275,37 @@ export class ReplyPipeline {
     return typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function';
   }
 
+  #recallMessages(store, chatId, batch, excludeIds) {
+    const recalled = new Map();
+    const add = (message) => {
+      if (!message || typeof message.messageId !== 'string') return;
+      if (message.chatId !== chatId) return;
+      if (message.deleted === true || excludeIds.has(message.messageId)) return;
+      if (!recalled.has(message.messageId)) recalled.set(message.messageId, message);
+    };
+    const query = buildRecallQuery(batch);
+    if (query !== '' && typeof store.searchMessagesInChat === 'function') {
+      try {
+        for (const message of store.searchMessagesInChat(chatId, query, 5)) add(message);
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 历史消息召回失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
+    if (typeof store.listThreadMessages === 'function') {
+      for (const message of batch) {
+        if (!message.threadId && !message.rootId) continue;
+        try {
+          for (const item of store.listThreadMessages(chatId, { threadId: message.threadId, rootId: message.rootId, limit: 10 })) add(item);
+        } catch (error) {
+          this.logger.info?.(`[colleague-agent] 话题上下文读取失败（已忽略）：${safeMessage(error)}`);
+        }
+      }
+    }
+    return [...recalled.values()]
+      .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+      .slice(-8);
+  }
+
   async #beginProgressReply(colleague, message, store) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
@@ -375,6 +428,8 @@ export class ReplyPipeline {
         : [];
       const batchIds = new Set(messages.map((message) => message.messageId));
       const contextMessages = recent.filter((message) => !batchIds.has(message.messageId));
+      const contextIds = new Set([...batchIds, ...contextMessages.map((message) => message.messageId)]);
+      const recalledMessages = this.#recallMessages(store, chatId, messages, contextIds);
       if (isDirect) {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
         this.logger.info?.(`[colleague-agent] 私聊直接进入回复（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）`);
@@ -402,7 +457,7 @@ export class ReplyPipeline {
         return;
       }
 
-      const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, now: this.now(), chatType });
+      const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, recalledMessages, now: this.now(), chatType });
       progress = await this.#beginProgressReply(colleague, last, store);
       if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
       let action;

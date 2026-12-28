@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { FeishuColleagueService } from '../src/host/index.js';
 import { REGISTRATION_SCOPES } from '../src/host/registration.js';
+import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -18,6 +19,8 @@ class FakeGateway {
     this.cardUpdates = [];
     this.reactionsAdded = [];
     this.reactionsRemoved = [];
+    this.listChatCalls = [];
+    this.listChatHandler = null;
   }
   getStatus(id) {
     return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
@@ -75,6 +78,11 @@ class FakeGateway {
   async removeReaction(colleagueId, messageId, reactionId) {
     this.reactionsRemoved.push({ colleagueId, messageId, reactionId });
     return { removed: true };
+  }
+  async listChatMessages(colleagueId, chatId, options) {
+    this.listChatCalls.push({ colleagueId, chatId, options });
+    if (typeof this.listChatHandler === 'function') return this.listChatHandler(colleagueId, chatId, options);
+    return [];
   }
 }
 
@@ -714,4 +722,90 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1', 'oc_new_2']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
+});
+
+test('enabled groups backfill visible history once and handle invisible history', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-history-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  gateway.listChatHandler = (colleagueId, chatId) => {
+    if (chatId === 'oc_visible') {
+      return [
+        {
+          message_id: 'om_h1',
+          chat_id: chatId,
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '历史消息：部署窗口定在周四' }) },
+          create_time: '1700000000000',
+          sender: { id: { open_id: 'ou_old' }, sender_type: 'user' },
+        },
+        {
+          message_id: 'om_h2',
+          chat_id: chatId,
+          msg_type: 'text',
+          body: { content: JSON.stringify({ text: '已撤回的历史消息' }) },
+          create_time: '1700000001000',
+          sender: { id: { open_id: 'ou_old' }, sender_type: 'user' },
+          deleted: true,
+        },
+        {
+          message_id: 'om_h3',
+          chat_id: chatId,
+          msg_type: 'image',
+          body: { content: '{"image_key":"img_x"}' },
+          create_time: '1700000002000',
+          sender: { id: { open_id: 'ou_old' }, sender_type: 'user' },
+        },
+      ];
+    }
+    if (chatId === 'oc_hidden') {
+      throw new FeishuGatewayError('读取群历史消息失败（code 230050）：history invisible', { outcome: 'failed', code: 230050 });
+    }
+    return [];
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_visible', 'oc_hidden'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await waitFor(() => gateway.listChatCalls.length === 2);
+  await waitFor(() => service.getColleagueStore(id).getMessage('om_h1') !== null);
+  const store = service.getColleagueStore(id);
+  assert.equal(store.getMessage('om_h1').source, 'history');
+  assert.equal(store.getMessage('om_h1').contentText, '历史消息：部署窗口定在周四');
+  assert.equal(store.getMessage('om_h1').chatId, 'oc_visible');
+  assert.equal(store.getMessage('om_h3').contentText, null);
+  assert.equal(store.getMessage('om_h2'), null);
+  const current = await service.getState();
+  assert.deepEqual(current.colleagues[0].recentMessages.map((entry) => entry.messageId).sort(), ['om_h1', 'om_h3']);
+  assert.equal(store.hasSimpleEvent('history-backfill:oc_visible'), true);
+  assert.equal(store.hasSimpleEvent('history-backfill:oc_hidden'), true);
+
+  // 重连后不重复补读。
+  await service.toggleColleague({ id, enabled: false });
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gateway.listChatCalls.length, 2);
 });

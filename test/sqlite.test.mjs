@@ -242,3 +242,22 @@ test('a version 2 database migrates pending_groups to store the operator who add
     store.close();
   }
 });
+
+test('searchMessagesInChat and listThreadMessages stay within one chat and skip deleted messages', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound({ eventId: 'e1', messageId: 'om_a1', chatId: 'oc_a', contentText: '部署窗口定在周四下午', createdAt: 1_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'e2', messageId: 'om_b1', chatId: 'oc_b', contentText: '部署窗口定在周四下午', createdAt: 1_100 }));
+  store.recordInboundMessage(inbound({ eventId: 'e3', messageId: 'om_a2', chatId: 'oc_a', contentText: '回滚步骤见文档', createdAt: 1_200, threadId: 'omt_1', rootId: 'om_root' }));
+  store.recordInboundMessage(inbound({ eventId: 'e4', messageId: 'om_a3', chatId: 'oc_a', contentText: '部署窗口改到周五', createdAt: 1_300 }));
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '部署窗口').map((entry) => entry.messageId).sort(), ['om_a1', 'om_a3']);
+  assert.deepEqual(store.searchMessagesInChat('oc_b', '部署窗口').map((entry) => entry.messageId), ['om_b1']);
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '回滚').map((entry) => entry.messageId), ['om_a2']);
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '不存在'), []);
+  store.markMessageDeleted('om_a1');
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '部署窗口').map((entry) => entry.messageId), ['om_a3']);
+  assert.deepEqual(store.listThreadMessages('oc_a', { threadId: 'omt_1', limit: 10 }).map((entry) => entry.messageId), ['om_a2']);
+  assert.deepEqual(store.listThreadMessages('oc_b', { rootId: 'om_root' }), []);
+  assert.deepEqual(store.listThreadMessages('oc_a', {}), []);
+  store.markMessageDeleted('om_a2');
+  assert.deepEqual(store.listThreadMessages('oc_a', { rootId: 'om_root' }), []);
+});

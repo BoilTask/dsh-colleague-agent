@@ -354,6 +354,55 @@ export class ColleagueStore {
     `).all(pattern, bounded).map(mapMessage);
   }
 
+  searchMessagesInChat(chatId, query, limit = 5) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    if (typeof query !== 'string') return [];
+    const text = query.trim();
+    if (text === '') return [];
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 5), 1), 20);
+    const characters = [...text];
+    if (characters.length >= 3) {
+      return this.db.prepare(`
+        SELECT m.* FROM messages_fts f
+        JOIN messages m ON m.message_id = f.message_id
+        WHERE f.content MATCH ? AND m.chat_id = ? AND m.deleted = 0
+        ORDER BY m.created_at DESC
+        LIMIT ?
+      `).all(exactFtsPhrase(text), id, bounded).map(mapMessage);
+    }
+    const pattern = `%${escapeLike(text)}%`;
+    return this.db.prepare(`
+      SELECT * FROM messages
+      WHERE chat_id = ? AND deleted = 0 AND content_text LIKE ? ESCAPE '\\'
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(id, pattern, bounded).map(mapMessage);
+  }
+
+  listThreadMessages(chatId, { threadId = null, rootId = null, limit = 10 } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
+    const keys = [threadId, rootId].filter((value) => typeof value === 'string' && value !== '');
+    if (keys.length === 0) return [];
+    const conditions = keys.map(() => '(thread_id = ? OR root_id = ?)').join(' OR ');
+    const params = keys.flatMap((key) => [key, key]);
+    const rows = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE chat_id = ? AND deleted = 0 AND (${conditions})
+      ORDER BY created_at DESC, received_at DESC
+      LIMIT ?
+    `).all(id, ...params, bounded);
+    return rows.map(mapMessage).reverse();
+  }
+
+  hasSimpleEvent(eventId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(eventId, 'eventId');
+    return Boolean(this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(id));
+  }
+
   recordPendingGroup(chatId, { addedBy = null } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');

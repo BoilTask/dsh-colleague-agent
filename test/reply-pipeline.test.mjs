@@ -820,3 +820,45 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.equal(finalCard.body.elements.some((element) => /正在思考|正在整理回答|等待审批/.test(element.content)), false);
   assert.equal(gateway.calls.length, 0);
 });
+
+test('buildActionUserPrompt adds a recalled history section only when present', () => {
+  const recalled = [message({ messageId: 'om_old', contentText: '旧话题：部署窗口在周四' })];
+  const withRecall = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ messageId: 'om_new' })],
+    recalledMessages: recalled,
+    now: 1_700_000_010_000,
+  });
+  assert.match(withRecall, /可能相关的历史群聊记录/);
+  assert.match(withRecall, /旧话题：部署窗口在周四/);
+  assert.ok(withRecall.indexOf('可能相关的历史群聊记录') < withRecall.indexOf('当前需要回复的新消息'));
+  const without = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ messageId: 'om_new' })],
+    now: 1_700_000_010_000,
+  });
+  assert.equal(without.includes('可能相关的历史群聊记录'), false);
+});
+
+test('action prompt includes same-chat recalled history and thread messages without other chats', async (t) => {
+  const store = new FakeStore([]);
+  const old = message({ messageId: 'om_old', chatId: 'oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
+  const other = message({ messageId: 'om_other', chatId: 'oc_g2', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
+  const thread = message({ messageId: 'om_thread', chatId: 'oc_g1', threadId: 'omt_1', contentText: '话题里的补充说明', createdAt: 2_000 });
+  const deleted = message({ messageId: 'om_deleted', chatId: 'oc_g1', contentText: '已删除的旧消息', deleted: true, createdAt: 1_500 });
+  store.searchMessagesInChat = () => [old, other, deleted, message({ messageId: 'om_now', chatId: 'oc_g1', contentText: '当前消息' })];
+  store.listThreadMessages = (chatId, options) => (chatId === 'oc_g1' && options.threadId === 'omt_1' ? [thread] : []);
+  const { pipeline, scheduler, actions, state } = setup(t, { store });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_now', chatId: 'oc_g1', threadId: 'omt_1', contentText: '部署窗口定在什么时候？',
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const prompt = actions.calls[0].prompt;
+  assert.match(prompt, /可能相关的历史群聊记录/);
+  assert.match(prompt, /\[om_old\].*部署窗口定在周四下午/);
+  assert.match(prompt, /\[om_thread\].*话题里的补充说明/);
+  assert.equal(prompt.includes('[om_other]'), false);
+  assert.equal(prompt.includes('已删除的旧消息'), false);
+  assert.equal((prompt.match(/\[om_now\]/g) ?? []).length, 1);
+});
