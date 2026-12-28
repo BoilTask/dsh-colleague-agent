@@ -2,6 +2,8 @@ import { mkdir } from 'node:fs/promises';
 import { ALLOWED_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './tool-policy.js';
 
 const PERSONA_SECTION = 'colleague:persona';
+const TOOL_PRESET_ID = 'standard';
+const DEPLOYMENT_PERSONA_PREFIX = 'deployment:persona-prefix';
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -75,13 +77,14 @@ export class DshAgentRuntime {
   #runContexts = new Map();
   #policyBound = new WeakSet();
 
-  constructor({ agents, defaultModel, approval = null, logger = console }) {
+  constructor({ agents, defaultModel, approval = null, agentPresets = null, logger = console }) {
     if (!agents || typeof agents.create !== 'function' || typeof agents.resume !== 'function') {
       throw new TypeError('DSH agent 服务不可用');
     }
     this.agents = agents;
     this.defaultModel = defaultModel;
     this.approval = approval;
+    this.agentPresets = agentPresets;
     this.logger = logger;
   }
 
@@ -98,13 +101,23 @@ export class DshAgentRuntime {
   }
 
   #setup(systemPrompt) {
-    return (agentCtx) => {
+    return async (agentCtx) => {
       if (!agentCtx?.systemPrompt || typeof agentCtx.systemPrompt.section !== 'function') {
         throw new Error('DSH 系统提示词服务不可用');
       }
       if (!agentCtx?.tools || typeof agentCtx.tools.restrict !== 'function') {
         throw new Error('DSH 工具限制服务不可用，拒绝创建未限制工具的 Agent');
       }
+      if (!this.agentPresets || typeof this.agentPresets.mount !== 'function') {
+        throw new Error('DSH Agent 预设服务不可用，无法加载工具集');
+      }
+      await this.agentPresets.mount(agentCtx, TOOL_PRESET_ID);
+      // standard 预设自带“coding agent”人设；同事只保留自己的飞书人设与受控工具。
+      agentCtx.systemPrompt.section({
+        name: DEPLOYMENT_PERSONA_PREFIX,
+        order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+        text: '',
+      });
       agentCtx.systemPrompt.section({
         name: PERSONA_SECTION,
         order: 150,
@@ -138,7 +151,7 @@ export class DshAgentRuntime {
         this.logger.warn?.(`[colleague-agent] 注册 ${name} 监听失败：${safeMessage(error)}`);
       }
     };
-    bind('tools/pre-execute', async (exec) => {
+    bind('tools/pre-execute', async (exec, next) => {
       const context = this.#runContexts.get(agent.id);
       if (!context) return { kind: 'deny', reason: '当前没有可用的审批上下文，已拒绝工具调用' };
       try {
@@ -150,7 +163,7 @@ export class DshAgentRuntime {
           return { kind: 'ask', reason: decision.reason, displayReason: decision.displayReason };
         }
         if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
-        return { kind: 'allow' };
+        return await next();
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 工具策略判断失败：${safeMessage(error)}`);
         return { kind: 'deny', reason: '工具策略判断失败，已拒绝' };
@@ -215,7 +228,7 @@ export class DshAgentRuntime {
     }
     await mkdir(colleague.workspace, { recursive: true });
     const handle = await this.agents.create({
-      meta: { cwd: colleague.workspace },
+      meta: { cwd: colleague.workspace, agentPreset: TOOL_PRESET_ID },
       agentOptions: this.#agentOptions(),
       setup,
     });

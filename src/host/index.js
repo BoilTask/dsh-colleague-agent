@@ -26,7 +26,7 @@ import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
 
-export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval'];
+export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets'];
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
@@ -848,6 +848,7 @@ export function apply(ctx) {
     agents: ctx.agents,
     defaultModel: ctx.agentDefaultModel,
     approval: ctx.approval,
+    agentPresets: ctx.agentPresets,
     logger,
   });
   const service = new FeishuColleagueService({

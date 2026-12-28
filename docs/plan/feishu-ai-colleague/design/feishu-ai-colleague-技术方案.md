@@ -1,6 +1,6 @@
 # 飞书群 AI 同事技术方案：多应用、本地索引与白名单审批
 
-状态：已确认（2026-12-28；接入底座、包名统一、扫码创建、统一“补齐权限”、群聊判断与文字回复、私聊直接回复、群内自助启用、思考卡片原地更新、处理中表情与回复节奏设置、流式/多轮交互阶段 1（节流伪流式、工具步骤过程区、等待审批状态）、DSH Desktop 客户端自动热更新、上下文与历史检索第一阶段，以及工具权限与白名单审批第一阶段（受控工具集、前置分级策略、审批卡片+文字指令、白名单校验、超时/取消）已实现并通过 119 个测试（系统 Node 26 与 Electron Node 24）；阶段 2（CardKit 真流式、审批卡片持久化与更细策略）待后续；新包 Host 插件行与设置页插槽已在 DSH active；真实飞书卡片渲染与流式更新、审批卡片按钮、表情回应、新群自助启用、历史补读与真实补齐扫码待验证，摘要与跨群共享记忆、按需检索工具待完成）
+状态：已确认（2026-12-28；接入底座、包名统一、扫码创建、统一“补齐权限”、群聊判断与文字回复、私聊直接回复、群内自助启用、思考卡片原地更新、处理中表情与回复节奏设置、流式/多轮交互阶段 1（节流伪流式、工具步骤过程区、等待审批状态）、DSH Desktop 客户端自动热更新、上下文与历史检索第一阶段，以及工具权限与白名单审批第一阶段（挂载标准预设并按受控工具集裁剪、前置分级策略、审批卡片+文字指令、白名单校验、超时/取消）已实现并通过 119 个测试（系统 Node 26 与 Electron Node 24）；阶段 2（CardKit 真流式、审批卡片持久化与更细策略）待后续；新包 Host 插件行与设置页插槽已在 DSH active；真实飞书卡片渲染与流式更新、审批卡片按钮、表情回应、新群自助启用、历史补读与真实补齐扫码待验证，摘要与跨群共享记忆、按需检索工具待完成）
 什么时候读我：开始编码、拆任务、架构评审或排查设计偏差前读。
 
 方案用 DSH 插件 `dsh-colleague-agent` 承载飞书接入、判断编排、记忆和审批。包名和通用标识（插件行、客户端命名空间、后台路由、数据目录与凭据引用）按未来扩展到其他 IM 平台的同事场景命名；飞书专属模块保持在接入层。每个飞书自建应用对应一位独立同事；插件可同时连接多个应用，每位同事有自己的工作区、SQLite 数据库、群名单和审批白名单。运行时依赖为飞书官方 Node SDK（`@larksuiteoapi/node-sdk`）、二维码生成库 `qrcode`；本地存储使用当前 DSH 自带的 Node SQLite。
@@ -125,7 +125,7 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 
 **首版已实现（2026-12-28，经用户确认采用推荐分级与卡片+文字降级）**
 
-- 受控工具集：飞书同事 Agent 通过 `tools.restrict({ allow: [...] })` 只暴露 `read`、`write`、`edit`、`apply_patch`、`glob`、`grep`、`pwsh`、`web_search`；其他工具（MCP、CUA、子代理等）不显示、默认拒绝。
+- 受控工具集：DSH 根作用域默认不提供文件、命令与搜索工具，这些工具属于内置 `standard` 预设。飞书同事 Agent 在 `setup` 中先调用 `ctx.agentPresets.mount(agentCtx, 'standard')` 挂载预设，再通过 `tools.restrict({ allow: [...] })` 只暴露 `read`、`write`、`edit`、`apply_patch`、`glob`、`grep`、`pwsh`、`web_search`；其他工具（MCP、CUA、子代理等）不显示、默认拒绝。挂载后用空文本覆盖预设的 `deployment:persona-prefix` 段，避免模型收到“coding agent”人设；同事仍使用插件注入的飞书人设。新建会话的 `meta.agentPreset` 记录为 `standard`，恢复旧会话时同样重新挂载并裁剪。`agentPresets` 服务不可用或裁剪失败时拒绝创建 Agent（失败关闭）。
 - 前置策略（`src/host/tool-policy.js`）：在 Agent 作用域 `tools/pre-execute` 监听中按工具与参数返回 `allow / deny / ask`。工作区内的文件读写/搜索/补丁修改与 `web_search` 自动允许；所有 `pwsh` 命令、工作区外路径的读写/搜索/补丁修改返回 `ask`；DSH 配置与凭据目录（`DSH_HOME`，默认 `~/.dsh`）、其他同事工作区（`~/dsh-colleagues/<其他 id>`）直接拒绝；路径解析做工作区边界与真实路径（符号链接）检查；`apply_patch` 检查补丁涉及的全部路径；未知工具拒绝。没有活跃回合上下文时工具调用一律拒绝（失败关闭）。
 - 审批策略：profile 默认权限预设是 `danger-full-access + approval: never`；插件在创建/恢复飞书同事 Agent 后调用 `ctx.approval.setPolicy(agent, 'ask')` 覆盖为 `ask`，使 `ask` 决定进入 `approval/request` 瀑布。沙箱仍为 `danger-full-access`（与当前 DSH 默认一致），边界由插件前置策略与白名单审批守住，不宣称 Windows 容器级隔离。
 - 审批 broker（`src/host/approval-broker.js`）：审批单在内存中保存（id、6 位十六进制短码、同事、chatId、工具名、参数摘要、请求人、白名单快照、过期时间）；`approval/request` 监听按 `callId` 回查会话 `tool/call` 事件取真实参数并生成摘要，然后发送审批卡片并等待结果。仅白名单成员的 `open_id` 有效；无白名单时直接 `rejected`（不发送卡片）；卡片发送失败返回 `unavailable`；2 分钟超时按 `rejected` 结算并把卡片更新为“已过期，未执行”；回合信号中止或同事暂停/移除/改人设时按 `cancelled` 结算并更新卡片为“已取消”；点击“批准一次”返回 `allowed-once`（仅本次有效）。卡片按钮回调走 `card.action.trigger`（EventDispatcher 注册并由长连接返回 toast），同时支持白名单成员在触发对话回复「批准 短码 / 拒绝 短码」的文字降级；非白名单成员的点击/文字被拒绝且不改变审批单。审批卡片与工作卡片分离：工作卡片状态行在审批期间显示“等待审批或确认…”。
@@ -168,7 +168,7 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 
 ### 第二批实现说明（2026-12-28）
 
-- 已实现：`src/host/gate.js` 用 DSH 默认模型做只读结构化判断（`reply`、`confidence`、`reason`），并优先选用该模型最低推理档（例如当前默认 `deepseek-flash` 的 `off`），避免继承默认的 `max` 档耗尽输出预算；置信度低于 0.5、输出非法或模型调用失败时默认沉默。`src/host/reply-pipeline.js` 负责约 5 秒合并、同群串行、30 秒间隔、每小时最多 6 条（按群独立计数，仅内存、重启重置）、Gate/生成/发送前复核配置、暂停或移除时取消、按 3800 字分段与出站状态机（发送失败按 `failed` 或 `unknown` 记录且不自动重试）；`src/host/agent-runtime.js` 用 `ctx.agents` 为每位同事的每个群创建/恢复 DSH Agent 会话（映射存 `agent_sessions`），继承 DSH 默认模型，通过 `systemPrompt.section` 注入人设，并通过 `tools.restrict({ allow: [] })` 在本批禁用全部工具，避免绕过尚未实现的白名单审批。
+- 已实现：`src/host/gate.js` 用 DSH 默认模型做只读结构化判断（`reply`、`confidence`、`reason`），并优先选用该模型最低推理档（例如当前默认 `deepseek-flash` 的 `off`），避免继承默认的 `max` 档耗尽输出预算；置信度低于 0.5、输出非法或模型调用失败时默认沉默。`src/host/reply-pipeline.js` 负责约 5 秒合并、同群串行、30 秒间隔、每小时最多 6 条（按群独立计数，仅内存、重启重置）、Gate/生成/发送前复核配置、暂停或移除时取消、按 3800 字分段与出站状态机（发送失败按 `failed` 或 `unknown` 记录且不自动重试）；`src/host/agent-runtime.js` 用 `ctx.agents` 为每位同事的每个群创建/恢复 DSH Agent 会话（映射存 `agent_sessions`），继承 DSH 默认模型，在 `setup` 中挂载 `standard` 预设获取工具、覆盖预设人设并注入飞书人设，再用 `tools.restrict` 只保留受控工具集；审批策略设为 `ask`，Agent 作用域的 `tools/pre-execute` 按分级返回允许/拒绝/需审批，`approval/request` 交由审批 broker 发飞书卡片并等待白名单成员决定。
 - 与切片 2 的差异/待办：入群补读 100 条可见历史、卡片消息收信与卡片回复、决策与用量的后台落库/观察面、按同事单独配置模型尚未实现。当前 Gate 与 Action 都使用 DSH 默认模型，Gate 决策只写 Host 日志不落库；回复以文本发送到触发消息或原话题。附件收发、摘要检索与工具审批仍按切片 3、4 推进。
 
 依赖确认：实施时要新增 `@larksuiteoapi/node-sdk`；测试用内置 `node --test`，存储用内置 `node:sqlite`，常规开发不新增数据库或测试框架依赖。开始编码前另列逐文件改动清单与安装结果。

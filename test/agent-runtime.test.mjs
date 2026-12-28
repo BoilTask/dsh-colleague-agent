@@ -6,10 +6,13 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
 
-function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [] } = {}) {
+function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false } = {}) {
   const records = { sections: [], restricts: [] };
   const ctx = setupCtx ?? {
-    systemPrompt: { section(section) { records.sections.push(section); return () => {}; } },
+    systemPrompt: {
+      getSectionOrder(name) { return name === 'DEPLOYMENT_PERSONA_PREFIX' ? 0 : 100; },
+      section(section) { records.sections.push(section); return () => {}; },
+    },
     tools: { restrict(filter) { records.restricts.push(filter); return () => {}; } },
   };
   const handles = [];
@@ -100,8 +103,9 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
   const defaultModel = selection === null ? { currentSelection: () => null } : { currentSelection: () => selection };
   const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
-  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, logger });
-  return { runtime, agents, handles, records, logger, approval };
+  const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
+  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, agentPresets: noPresets ? null : presets, logger });
+  return { runtime, agents, handles, records, logger, approval, presets, ctx };
 }
 
 function createStore(initialSessionId = null) {
@@ -146,9 +150,10 @@ test('runAction uses a direct-chat system prompt and separate session for privat
   const direct = await runtime.runAction({ colleague, chatId: 'oc_dm_1', store, prompt: '私聊好', chatType: 'p2p' });
   assert.notEqual(group.sessionId, direct.sessionId);
   assert.equal(agents.creates.length, 2);
-  assert.match(records.sections[0].text, /飞书群里的 AI 同事/);
-  assert.match(records.sections[1].text, /飞书私聊里的 AI 同事/);
-  assert.match(records.sections[1].text, /私聊回复要求/);
+  const personas = records.sections.filter((section) => section.name === 'colleague:persona');
+  assert.match(personas[0].text, /飞书群里的 AI 同事/);
+  assert.match(personas[1].text, /飞书私聊里的 AI 同事/);
+  assert.match(personas[1].text, /私聊回复要求/);
   assert.deepEqual(store.setCalls.map(([key]) => key), ['colleague-1:oc_g1', 'colleague-1:oc_dm_1']);
   await runtime.dispose();
 });
@@ -163,16 +168,21 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-1' });
   assert.equal(agents.creates.length, 1);
   assert.equal(agents.creates[0].meta.cwd, colleague.workspace);
+  assert.equal(agents.creates[0].meta.agentPreset, 'standard');
   assert.deepEqual(agents.creates[0].agentOptions, {
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
   assert.equal((await stat(colleague.workspace)).isDirectory(), true);
-  assert.equal(records.sections.length, 1);
-  assert.equal(records.sections[0].name, 'colleague:persona');
-  assert.equal(records.sections[0].order, 150);
-  assert.equal(records.sections[0].interpolate, false);
-  assert.match(records.sections[0].text, /小同/);
-  assert.match(records.sections[0].text, /冷静、直接，先给结论。/);
+  assert.equal(records.sections.length, 2);
+  assert.deepEqual(records.sections[0], { name: 'deployment:persona-prefix', order: 0, text: '' });
+  assert.equal(records.sections[1].name, 'colleague:persona');
+  assert.equal(records.sections[1].order, 150);
+  assert.equal(records.sections[1].interpolate, false);
+  assert.match(records.sections[1].text, /小同/);
+  assert.match(records.sections[1].text, /冷静、直接，先给结论。/);
+  assert.equal(harness.presets.calls.length, 1);
+  assert.equal(harness.presets.calls[0].id, 'standard');
+  assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
   assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
@@ -217,7 +227,8 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(agents.resumes.length, 1);
   assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
   assert.equal(typeof agents.resumes[0].setup, 'function');
-  assert.equal(records.sections.length, 1);
+  assert.equal(records.sections.length, 2);
+  assert.equal(records.sections[0].name, 'deployment:persona-prefix');
   assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(store.setCalls, []);
@@ -336,6 +347,13 @@ test('already aborted signal, missing default model and missing tool restriction
     () => noPrompt.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
     /系统提示词服务不可用/,
   );
+
+  const noPresets = createHarness({ noPresets: true });
+  await assert.rejects(
+    () => noPresets.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    /Agent 预设服务不可用/,
+  );
+  assert.equal(noPresets.records.restricts.length, 0);
 });
 
 test('runAction forwards streaming, tool and pause progress events and disposes listeners', async (t) => {
@@ -411,6 +429,11 @@ test('tool policy and approval requests are wired per agent and fail closed with
   const { colleague } = await withWorkspace(t);
   let phase = 'first';
   let observed = {};
+  let nextCalls = 0;
+  const nextAllow = async () => {
+    nextCalls += 1;
+    return { kind: 'allow' };
+  };
   const broker = {
     requests: [],
     async request(request) {
@@ -422,10 +445,11 @@ test('tool policy and approval requests are wired per agent and fail closed with
     onFollowup: async ({ agent }) => {
       if (phase === 'test') {
         observed = {
-          read: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, async () => ({ kind: 'allow' })),
-          pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' })),
-          outside: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, async () => ({ kind: 'allow' })),
-          unknown: await agent.invokeEvent('tools/pre-execute', { name: 'cua_run_code', arguments: {} }, async () => ({ kind: 'allow' })),
+          read: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, nextAllow),
+          pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow),
+          outside: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, nextAllow),
+          unknown: await agent.invokeEvent('tools/pre-execute', { name: 'cua_run_code', arguments: {} }, nextAllow),
+          downstreamDeny: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, async () => ({ kind: 'deny', reason: '下游策略拒绝' })),
         };
         agent.append('tool/call', { turn: 2, step: 1, callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'echo hi' }) });
         observed.approval = await agent.invokeEvent('approval/request', {
@@ -462,6 +486,8 @@ test('tool policy and approval requests are wired per agent and fail closed with
     },
   });
   assert.deepEqual(observed.read, { kind: 'allow' });
+  assert.equal(nextCalls, 1);
+  assert.deepEqual(observed.downstreamDeny, { kind: 'deny', reason: '下游策略拒绝' });
   assert.equal(observed.pwsh.kind, 'ask');
   assert.match(observed.pwsh.reason, /运行命令/);
   assert.equal(observed.outside.kind, 'ask');
