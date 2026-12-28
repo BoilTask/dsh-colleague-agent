@@ -1,0 +1,17 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+coverage/
+*.tgz
+*.log
+
+# agent 区的一次性产物
+docs/agent/out/
+docs/agent/evidence/
+
+# 本机配置与系统文件
+.env
+.env.*
+.DS_Store
+Thumbs.db
