@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  REGISTRATION_CALLBACKS,
+  REGISTRATION_EVENTS,
+  REGISTRATION_SCOPES,
+  RegistrationManager,
+  renderQrSvg,
+} from '../src/host/registration.js';
+
+const silentLogger = { info() {}, warn() {}, error() {} };
+
+async function waitFor(predicate, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function baseOptions(overrides = {}) {
+  let resolveRegistration;
+  let rejectRegistration;
+  const calls = [];
+  const options = {
+    logger: silentLogger,
+    renderQr: async (url) => `<svg data-url="${url}"></svg>`,
+    onCompleted: async ({ appId, appSecret, brand }) => {
+      calls.push({ appId, appSecret, brand });
+      return { colleagueId: 'colleague-new', label: '小同', brand };
+    },
+    registerApp: (registerOptions) => new Promise((resolve, reject) => {
+      resolveRegistration = resolve;
+      rejectRegistration = reject;
+      options.captured = registerOptions;
+    }),
+    ...overrides,
+  };
+  return {
+    options,
+    calls,
+    resolve: (value) => resolveRegistration(value),
+    reject: (error) => rejectRegistration(error),
+  };
+}
+
+test('start requests a Feishu-only app with prefilled scopes and shows a QR only after rendering', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  const starting = manager.start({ brand: 'feishu' });
+  assert.equal(starting.attemptId, 'qr-1');
+  assert.equal(starting.state, 'starting');
+  assert.equal(starting.brand, 'feishu');
+  assert.equal(starting.qrSvg, null);
+  const captured = env.options.captured;
+  assert.equal(captured.createOnly, true);
+  assert.equal(captured.domain, 'feishu');
+  assert.equal(captured.source, 'dsh-colleague-agent');
+  assert.equal(captured.appPreset.name, '{user} 的 AI 同事');
+  assert.deepEqual(captured.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
+  assert.deepEqual(captured.addons.events.items.tenant, [...REGISTRATION_EVENTS]);
+  assert.deepEqual(captured.addons.callbacks.items, [...REGISTRATION_CALLBACKS]);
+  assert.equal(captured.addons.preset, false);
+  assert.equal(captured.signal instanceof AbortSignal, true);
+
+  captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/example', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  const ready = manager.status();
+  assert.match(ready.qrSvg, /^<svg/);
+  assert.equal(ready.remainingSeconds, 300);
+  assert.equal(JSON.stringify(ready).includes('client_secret'), false);
+
+  captured.onStatusChange({ status: 'polling' });
+  assert.equal(manager.status().state, 'polling');
+  captured.onStatusChange({ status: 'slow_down' });
+  assert.equal(manager.status().state, 'slow_down');
+  captured.onStatusChange({ status: 'domain_switched' });
+  assert.equal(manager.status().state, 'domain_switched');
+  captured.onStatusChange({ status: 'unrelated' });
+  assert.equal(manager.status().state, 'domain_switched');
+});
+
+test('Scan registration success saves through onCompleted without exposing the app secret', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'feishu' });
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/example', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  env.resolve({
+    client_id: 'cli_created123',
+    client_secret: 'secret-created-value',
+    user_info: { tenant_brand: 'feishu' },
+  });
+  await waitFor(() => manager.status().state === 'succeeded');
+  const final = manager.status();
+  assert.equal(final.appId, 'cli_created123');
+  assert.equal(final.colleagueId, 'colleague-new');
+  assert.equal(final.label, '小同');
+  assert.equal(final.qrSvg, null);
+  assert.equal(final.error, null);
+  assert.equal(JSON.stringify(final).includes('secret-created-value'), false);
+  assert.deepEqual(env.calls, [{ appId: 'cli_created123', appSecret: 'secret-created-value', brand: 'feishu' }]);
+  assert.equal(env.options.captured.signal.aborted, false);
+});
+
+test('Cancel aborts the SDK attempt, clears the QR and ignores late callbacks', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'lark' });
+  assert.equal(env.options.captured.domain, 'lark');
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.larksuite.com/qr/example', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  const cancelled = manager.cancel();
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(cancelled.qrSvg, null);
+  assert.equal(cancelled.error, null);
+  assert.equal(env.options.captured.signal.aborted, true);
+  env.resolve({ client_id: 'cli_late', client_secret: 'secret-late', user_info: { tenant_brand: 'lark' } });
+  env.options.captured.onStatusChange({ status: 'polling' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(manager.status().state, 'cancelled');
+  assert.deepEqual(env.calls, []);
+});
+
+test('QR expiry aborts waiting and late success cannot revive an expired attempt', async (t) => {
+  let currentNow = 10_000;
+  const timers = [];
+  const env = baseOptions({
+    now: () => currentNow,
+    setTimeoutFn: (fn, ms) => {
+      const timer = { fn, ms, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutFn: (timer) => { timer.cleared = true; },
+  });
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'feishu' });
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/example', expireIn: 45 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 45_000);
+  currentNow += 45_001;
+  const expired = manager.status();
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.error.code, 'expired');
+  assert.equal(expired.qrSvg, null);
+  assert.equal(env.options.captured.signal.aborted, true);
+  assert.equal(timers[0].cleared, true);
+  env.resolve({ client_id: 'cli_late', client_secret: 'secret-late' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(manager.status().state, 'expired');
+  assert.deepEqual(env.calls, []);
+});
+
+test('SDK denial, corruption, expiry error and save failures map to safe error states', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+
+  manager.start({ brand: 'feishu' });
+  env.reject(Object.assign(new Error('denied raw'), { code: 'access_denied' }));
+  await waitFor(() => manager.status().state === 'error');
+  assert.equal(manager.status().error.code, 'access_denied');
+  assert.equal(JSON.stringify(manager.status()).includes('denied raw'), false);
+
+  manager.start({ brand: 'feishu' });
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/second', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  env.reject(Object.assign(new Error('expired'), { code: 'expired_token' }));
+  await waitFor(() => manager.status().state === 'expired');
+  assert.equal(manager.status().error.code, 'expired');
+
+  manager.start({ brand: 'feishu' });
+  env.resolve({ client_id: 'cli_missing_secret', client_secret: '' });
+  await waitFor(() => manager.status().state === 'error');
+  assert.equal(manager.status().error.code, 'registration_failed');
+
+  let completed = false;
+  env.options.onCompleted = async () => {
+    completed = true;
+    throw new Error('disk full secret-created-value');
+  };
+  const saveManager = new RegistrationManager(env.options);
+  t.after(() => saveManager.dispose());
+  saveManager.start({ brand: 'feishu' });
+  env.resolve({ client_id: 'cli_saved123', client_secret: 'secret-created-value', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => completed && saveManager.status().state === 'error');
+  const failed = saveManager.status();
+  assert.equal(failed.error.code, 'save_failed');
+  assert.equal(failed.appId, 'cli_saved123');
+  assert.equal(JSON.stringify(failed).includes('secret-created-value'), false);
+  assert.equal(JSON.stringify(failed).includes('disk full'), false);
+});
+
+test('start validates brand and replaces an active attempt', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  assert.throws(() => manager.start({ brand: 'slack' }), /brand/);
+  const first = manager.start({ brand: 'feishu' });
+  const firstSignal = env.options.captured.signal;
+  const second = manager.start({ brand: 'lark' });
+  assert.equal(second.attemptId, 'qr-2');
+  assert.equal(second.state, 'starting');
+  assert.equal(firstSignal.aborted, true);
+  assert.equal(first.attemptId, 'qr-1');
+  env.reject(Object.assign(new Error('aborted'), { code: 'abort' }));
+  await waitFor(() => manager.status().state === 'cancelled');
+  manager.dispose();
+  assert.throws(() => manager.start({ brand: 'feishu' }), /已停止/);
+});
+
+test('renderQrSvg produces a self-contained SVG for the official login URL', async () => {
+  const svg = await renderQrSvg('https://accounts.feishu.cn/qr/example');
+  assert.match(svg, /^<svg /);
+  assert.match(svg, /<path/);
+  assert.equal(svg.includes('https://accounts.feishu.cn'), false);
+});

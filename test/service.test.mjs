@@ -230,3 +230,69 @@ test('service validates save and test inputs and keeps existing secrets on edits
   await assert.rejects(() => service.toggleColleague({ id, enabled: 'yes' }), /enabled/);
   await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'bad' }), /chatId/);
 });
+
+test('QR registration saves the new colleague, stores its secret and connects it', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-qr-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  let captureOptions;
+  let resolveRegistration;
+  const registerApp = (options) => {
+    captureOptions = options;
+    return new Promise((resolve) => { resolveRegistration = resolve; });
+  };
+  const gateway = new FakeGateway();
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    registerApp,
+    renderQr: async () => '<svg data-qr="test"></svg>',
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+
+  assert.equal(service.startRegistration({ brand: 'feishu' }).state, 'starting');
+  assert.equal(captureOptions.createOnly, true);
+  captureOptions.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/test', expireIn: 120 });
+  await waitFor(() => service.getRegistration().state === 'qr_ready');
+  assert.match(service.getRegistration().qrSvg, /^<svg/);
+
+  resolveRegistration({
+    client_id: 'cli_created123',
+    client_secret: 'created-secret-value',
+    user_info: { tenant_brand: 'feishu' },
+  });
+  await waitFor(() => service.getRegistration().state === 'succeeded');
+  const registration = service.getRegistration();
+  const state = await service.getState();
+  assert.equal(state.colleagues.length, 1);
+  const colleague = state.colleagues[0];
+  assert.equal(registration.colleagueId, colleague.id);
+  assert.equal(registration.label, '小同');
+  assert.equal(registration.appId, 'cli_created123');
+  assert.equal(colleague.feishu.appId, 'cli_created123');
+  assert.equal(colleague.label, '小同');
+  assert.equal(colleague.enabled, true);
+  assert.equal(colleague.diagnosticEcho, false);
+  assert.equal(colleague.secretConfigured, true);
+  assert.equal(
+    colleague.feishu.appSecretRef,
+    `DSH_COLLEAGUE_${colleague.id.replaceAll('-', '_').toUpperCase()}_APP_SECRET`,
+  );
+  assert.equal(secrets.get(colleague.feishu.appSecretRef), 'created-secret-value');
+  assert.equal(JSON.stringify(state).includes('created-secret-value'), false);
+  assert.equal(JSON.stringify(registration).includes('created-secret-value'), false);
+  await waitFor(() => gateway.getStatus(colleague.id).state === 'connected');
+  assert.equal(gateway.getStatus(colleague.id).botOpenId, 'ou_bot');
+});

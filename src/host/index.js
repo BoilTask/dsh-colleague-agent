@@ -18,6 +18,7 @@ import {
   normalizeRecallEvent,
 } from './event-normalizer.js';
 import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
+import { RegistrationManager } from './registration.js';
 import { openColleagueStore } from './sqlite.js';
 
 export const inject = ['credentials'];
@@ -70,6 +71,12 @@ export class FeishuColleagueService {
     logger = console,
     defaultWorkspace = defaultValueWorkspace,
     gateway = null,
+    registrationManager = null,
+    registerApp,
+    renderQr,
+    now,
+    setTimeoutFn,
+    clearTimeoutFn,
   }) {
     if (typeof dataDir !== 'string' || dataDir === '') throw new TypeError('dataDir 不能为空');
     this.dataDir = dataDir;
@@ -84,6 +91,16 @@ export class FeishuColleagueService {
       onBotAdded: (colleagueId, payload) => this.handleBotAddedEvent(colleagueId, payload),
       onBotRemoved: (colleagueId, payload) => this.handleBotRemovedEvent(colleagueId, payload),
     });
+    const registrationOptions = {
+      logger,
+      onCompleted: (result) => this.#handleRegistrationCompleted(result),
+    };
+    if (registerApp !== undefined) registrationOptions.registerApp = registerApp;
+    if (renderQr !== undefined) registrationOptions.renderQr = renderQr;
+    if (now !== undefined) registrationOptions.now = now;
+    if (setTimeoutFn !== undefined) registrationOptions.setTimeoutFn = setTimeoutFn;
+    if (clearTimeoutFn !== undefined) registrationOptions.clearTimeoutFn = clearTimeoutFn;
+    this.registrationManager = registrationManager ?? new RegistrationManager(registrationOptions);
     this.stores = new Map();
     this.disposed = false;
     this.started = false;
@@ -102,6 +119,7 @@ export class FeishuColleagueService {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.registrationManager.dispose();
     await this.gateway.stopAll().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止长连接时出错：${safeLogMessage(error)}`);
     });
@@ -358,6 +376,42 @@ export class FeishuColleagueService {
     if (store) store.deletePendingGroup(chatId);
     this.logger.info?.(`[colleague-agent] 群${allowed ? '启用' : '停用'}：${existing.id} / ${chatId}`);
     return this.getState();
+  }
+
+  startRegistration(input = {}) {
+    if (!isRecord(input)) throw new ConfigValidationError('registration', '应为对象');
+    const brand = input.brand === undefined ? 'feishu' : input.brand;
+    return this.registrationManager.start({ brand });
+  }
+
+  getRegistration() {
+    return this.registrationManager.status();
+  }
+
+  cancelRegistration() {
+    return this.registrationManager.cancel();
+  }
+
+  async #handleRegistrationCompleted({ appId, appSecret, brand }) {
+    let label = 'AI 同事';
+    try {
+      const verified = await this.gateway.verifyCredentials({ appId, appSecret, brand });
+      const name = typeof verified?.name === 'string' ? verified.name.trim() : '';
+      if (name) label = name.slice(0, 40);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 扫码创建后验证应用失败，继续保存配置（${appId}）：${safeLogMessage(error)}`);
+    }
+    const state = await this.saveColleague({
+      label,
+      feishu: { brand, appId },
+      appSecret,
+      enabled: true,
+      persona: '',
+    });
+    const created = state.colleagues.find((entry) => entry.feishu.appId === appId);
+    if (!created) throw new Error('保存后未找到新建同事');
+    this.logger.info?.(`[colleague-agent] 扫码创建机器人完成：${created.id} / ${appId} / ${created.label}`);
+    return { colleagueId: created.id, label: created.label, brand: created.feishu.brand };
   }
 
   async handleMessageEvent(colleagueId, payload) {

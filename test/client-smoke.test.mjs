@@ -59,6 +59,8 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredLocales[0].dicts.zh.nav, 'AI 同事');
   assert.equal(registeredLocales[0].dicts.en.nav, 'AI colleagues');
   assert.equal(registeredLocales[0].dicts.zh['status.connected'], '已连接');
+  assert.equal(registeredLocales[0].dicts.zh['qr.open'], '扫码创建机器人');
+  assert.equal(registeredLocales[0].dicts.en['qr.open'], 'Create with QR code');
   assert.deepEqual(
     Object.keys(registeredLocales[0].dicts.zh).sort(),
     Object.keys(registeredLocales[0].dicts.en).sort(),

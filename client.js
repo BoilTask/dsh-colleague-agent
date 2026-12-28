@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useRef, useState } = React;
     const NS = 'colleague-agent';
     const API_BASE = 'api/colleague-agent';
+    const REGISTRATION_ACTIVE = ['starting', 'qr_ready', 'polling', 'slow_down', 'domain_switched', 'saving'];
 
     const ZH = {
       nav: 'AI 同事',
@@ -54,6 +55,36 @@ window.__ModuleLoader__.load({
       notice: { saved: '已保存配置。', enabled: '已启用连接。', disabled: '已暂停连接。', tested: '连接测试通过。', testedDisabled: '凭据验证通过；当前已暂停，未建立长连接。', allowed: '已允许这个群。', removed: '已移除同事配置；本地数据库和工作区保留。' },
       confirmRemove: '移除只删除插件配置和 App Secret，不删除本地数据库与工作区。确定移除吗？',
       connectionError: '连接错误：',
+      qr: {
+        open: '扫码创建机器人',
+        title: '扫码创建新机器人',
+        intro: '扫描二维码并在飞书中确认创建。插件会预填群聊所需权限，创建后自动保存凭据并尝试连接。',
+        note: '扫码不能跳过飞书端的确认、发布或管理员审批；如权限未生效，请在飞书开放平台补全后再测试连接。',
+        brandLabel: '平台',
+        start: '获取二维码',
+        starting: '正在向飞书申请二维码…',
+        scan: '请用飞书扫描二维码，并在手机上确认创建机器人。',
+        polling: '已扫描，等待在飞书中确认…',
+        slow_down: '飞书请求过于频繁，正在放慢轮询…',
+        domain_switched: '创建页面已切换区域，请继续在飞书中确认…',
+        saving: '已确认创建，正在保存凭据并连接…',
+        succeededTitle: '机器人已创建',
+        succeeded: '已保存凭据并尝试连接；请在飞书中完成发布或审批，并把机器人拉进群聊。',
+        cancelled: '已取消扫码创建。',
+        expired: '二维码已过期，请重新获取。',
+        retry: '重新获取二维码',
+        cancel: '取消本次创建',
+        close: '关闭',
+        remaining: '二维码剩余 {seconds} 秒',
+        createdAs: '同事：{label}（App ID：{appId}）',
+        notice: '扫码创建的机器人已保存并开始连接。',
+        error: '扫码创建暂时不可用，请稍后重试。',
+        errorDenied: '飞书创建授权被拒绝或取消。',
+        errorRender: '二维码生成失败，请重试。',
+        errorSave: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
+        errorGeneric: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+        closeHint: '关闭会取消进行中的扫码创建。',
+      },
     };
 
     const EN = {
@@ -103,6 +134,36 @@ window.__ModuleLoader__.load({
       notice: { saved: 'Configuration saved.', enabled: 'Connection enabled.', disabled: 'Connection paused.', tested: 'Connection test passed.', testedDisabled: 'Credentials are valid; the colleague is paused, so no long connection was opened.', allowed: 'Group allowed.', removed: 'Colleague removed; local database and workspace were kept.' },
       confirmRemove: 'Removal deletes only the plugin configuration and App Secret. The local database and workspace are kept. Remove anyway?',
       connectionError: 'Connection error: ',
+      qr: {
+        open: 'Create with QR code',
+        title: 'Create a new bot by scanning',
+        intro: 'Scan the QR code and confirm in Feishu. The plugin prefills group-chat permissions, then saves the credentials and tries to connect.',
+        note: 'Scanning cannot skip confirmation, publishing, or admin approval in Feishu. If permissions are not active, complete them in the Feishu developer console and test the connection again.',
+        brandLabel: 'Platform',
+        start: 'Show QR code',
+        starting: 'Requesting a QR code from Feishu…',
+        scan: 'Scan the QR code with Feishu and confirm the new bot on your phone.',
+        polling: 'Scanned; waiting for confirmation in Feishu…',
+        slow_down: 'Feishu asked us to slow down; waiting…',
+        domain_switched: 'The creation page switched region; continue in Feishu…',
+        saving: 'Created; saving credentials and connecting…',
+        succeededTitle: 'Bot created',
+        succeeded: 'Credentials saved and connection started. Finish publishing or approval in Feishu, then add the bot to a group.',
+        cancelled: 'Scan creation cancelled.',
+        expired: 'The QR code expired. Request a new one.',
+        retry: 'Get a new QR code',
+        cancel: 'Cancel creation',
+        close: 'Close',
+        remaining: 'QR code expires in {seconds} seconds',
+        createdAs: 'Colleague: {label} (App ID: {appId})',
+        notice: 'The scanned bot was saved and is connecting.',
+        error: 'Scan creation is unavailable right now. Try again later.',
+        errorDenied: 'The Feishu creation request was denied or cancelled.',
+        errorRender: 'Could not render the QR code. Try again.',
+        errorSave: 'The bot was created, but saving local configuration failed. Check the app in the Feishu developer console and try again.',
+        errorGeneric: 'Could not create the bot. Try again later or create it manually in the Feishu developer console.',
+        closeHint: 'Closing cancels an in-progress scan creation.',
+      },
     };
 
     function flattenDictionary(source, prefix = '', target = {}) {
@@ -116,6 +177,12 @@ window.__ModuleLoader__.load({
 
     const FLAT_ZH = flattenDictionary(ZH);
     const FLAT_EN = flattenDictionary(EN);
+
+    function interpolate(template, values) {
+      return String(template).replace(/\{(\w+)\}/g, (match, key) => (
+        Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : match
+      ));
+    }
 
     async function apiRequest(path, options = {}) {
       const { method = 'GET', body } = options;
@@ -244,6 +311,11 @@ window.__ModuleLoader__.load({
       const [busyKey, setBusyKey] = useState('');
       const [removeArmed, setRemoveArmed] = useState('');
       const [reloadKey, setReloadKey] = useState(0);
+      const [qrOpen, setQrOpen] = useState(false);
+      const [qrBrand, setQrBrand] = useState('feishu');
+      const [registration, setRegistration] = useState(null);
+      const [qrBusy, setQrBusy] = useState(false);
+      const [qrError, setQrError] = useState('');
       const loadedRef = useRef(false);
       const tRef = useRef(t);
       tRef.current = t;
@@ -276,6 +348,37 @@ window.__ModuleLoader__.load({
           clearInterval(timer);
         };
       }, [reloadKey]);
+
+      useEffect(() => {
+        if (!qrOpen || !registration || !REGISTRATION_ACTIVE.includes(registration.state)) return undefined;
+        let cancelled = false;
+        let timer = null;
+        const poll = async () => {
+          try {
+            const next = await apiRequest('/registration/status');
+            if (cancelled) return;
+            setQrError('');
+            setRegistration(next);
+            if (next?.state === 'succeeded') {
+              setNotice(tRef.current('qr.notice'));
+              reload();
+              return;
+            }
+            if (REGISTRATION_ACTIVE.includes(next?.state)) {
+              timer = setTimeout(poll, 1000);
+            }
+          } catch (error) {
+            if (cancelled) return;
+            setQrError(error instanceof Error ? error.message : tRef.current('qr.error'));
+            timer = setTimeout(poll, 2000);
+          }
+        };
+        timer = setTimeout(poll, 700);
+        return () => {
+          cancelled = true;
+          if (timer) clearTimeout(timer);
+        };
+      }, [qrOpen, registration?.attemptId, registration?.state, reload]);
 
       const runAction = async (key, operation, successKey) => {
         setActionError('');
@@ -331,7 +434,148 @@ window.__ModuleLoader__.load({
         }), 'notice.removed');
       };
 
+      const openQrPanel = () => {
+        setQrOpen(true);
+        setQrBrand('feishu');
+        setRegistration(null);
+        setQrError('');
+        setActionError('');
+        setNotice('');
+        setForm(null);
+        setRemoveArmed('');
+      };
+
+      const closeQrPanel = () => {
+        if (registration && REGISTRATION_ACTIVE.includes(registration.state)) {
+          void apiRequest('/registration/cancel', { method: 'POST', body: {} }).catch(() => {});
+        }
+        setQrOpen(false);
+        setRegistration(null);
+        setQrError('');
+        setQrBusy(false);
+      };
+
+      const startRegistration = async () => {
+        setQrBusy(true);
+        setQrError('');
+        try {
+          const next = await apiRequest('/registration/start', { method: 'POST', body: { brand: qrBrand } });
+          setRegistration(next);
+        } catch (error) {
+          setQrError(error instanceof Error ? error.message : t('qr.error'));
+        } finally {
+          setQrBusy(false);
+        }
+      };
+
+      const cancelRegistration = async () => {
+        setQrBusy(true);
+        setQrError('');
+        try {
+          const next = await apiRequest('/registration/cancel', { method: 'POST', body: {} });
+          setRegistration(next);
+        } catch (error) {
+          setQrError(error instanceof Error ? error.message : t('qr.error'));
+        } finally {
+          setQrBusy(false);
+        }
+      };
+
       const editing = form?.kind === 'edit' ? form.colleague : null;
+
+      const registrationStatusText = (reg) => {
+        if (!reg || reg.state === 'idle') return '';
+        if (reg.state === 'starting') return t('qr.starting');
+        if (reg.state === 'qr_ready') return t('qr.scan');
+        if (reg.state === 'polling') return t('qr.polling');
+        if (reg.state === 'slow_down') return t('qr.slow_down');
+        if (reg.state === 'domain_switched') return t('qr.domain_switched');
+        if (reg.state === 'saving') return t('qr.saving');
+        if (reg.state === 'cancelled') return t('qr.cancelled');
+        return '';
+      };
+
+      const registrationErrorText = (reg) => {
+        const code = reg?.error?.code;
+        if (code === 'expired') return t('qr.expired');
+        if (code === 'access_denied') return t('qr.errorDenied');
+        if (code === 'qr_render_failed') return t('qr.errorRender');
+        if (code === 'save_failed') return t('qr.errorSave');
+        if (code) return t('qr.errorGeneric');
+        return '';
+      };
+
+      const renderQrPanel = () => {
+        const reg = registration;
+        const active = Boolean(reg && REGISTRATION_ACTIVE.includes(reg.state));
+        const showBrandChooser = !active && (!reg || reg.state !== 'succeeded');
+        const statusText = registrationStatusText(reg);
+        const errorText = qrError || registrationErrorText(reg);
+        const children = [
+          h('div', { className: 'fcol-card-head', key: 'head' },
+            h('h3', { className: 'fcol-card-title' }, t('qr.title')),
+            h('div', { className: 'fcol-actions' },
+              active ? h('button', {
+                type: 'button', className: 'fcol-btn', disabled: qrBusy, onClick: () => void cancelRegistration(),
+              }, t('qr.cancel')) : null,
+              h('button', { type: 'button', className: 'fcol-btn', onClick: closeQrPanel }, t('qr.close')))),
+          h('p', { className: 'fcol-subtitle', key: 'intro' }, t('qr.intro')),
+        ];
+        if (showBrandChooser) {
+          children.push(h('div', { className: 'fcol-qr-controls', key: 'controls' },
+            h(Field, { id: 'fcol-qr-brand', label: t('qr.brandLabel') },
+              h('select', {
+                id: 'fcol-qr-brand',
+                className: 'fcol-input',
+                value: qrBrand,
+                disabled: qrBusy,
+                onChange: (event) => setQrBrand(event.target.value),
+              },
+              h('option', { value: 'feishu' }, t('brand.feishu')),
+              h('option', { value: 'lark' }, t('brand.lark')))),
+            h('button', {
+              type: 'button',
+              className: 'fcol-btn fcol-btn-primary',
+              disabled: qrBusy,
+              onClick: () => void startRegistration(),
+            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : 'qr.start'))));
+        }
+        if (reg && reg.qrSvg) {
+          children.push(h('div', { className: 'fcol-qr-stage', key: 'qr' },
+            h('div', {
+              className: 'fcol-qr-frame',
+              role: 'img',
+              'aria-label': t('qr.scan'),
+              dangerouslySetInnerHTML: { __html: reg.qrSvg },
+            }),
+            reg.remainingSeconds !== null && reg.remainingSeconds !== undefined
+              ? h('div', { className: 'fcol-hint' }, interpolate(t('qr.remaining'), { seconds: reg.remainingSeconds }))
+              : null));
+        }
+        if (statusText) {
+          children.push(h('div', { className: 'fcol-banner', role: 'status', key: 'status' }, statusText));
+        }
+        if (reg && reg.state === 'succeeded') {
+          children.push(h('div', { className: 'fcol-banner fcol-banner-success', role: 'status', key: 'success' },
+            h('strong', null, t('qr.succeededTitle')),
+            h('div', null, t('qr.succeeded')),
+            h('div', { className: 'fcol-mono fcol-break' }, interpolate(t('qr.createdAs'), {
+              label: reg.label ?? '',
+              appId: reg.appId ?? '',
+            }))));
+        }
+        if (errorText) {
+          children.push(h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert', key: 'error' }, errorText));
+          if (reg && reg.appId && reg.error?.code === 'save_failed') {
+            children.push(h('div', { className: 'fcol-mono fcol-break', key: 'appid' }, `App ID: ${reg.appId}`));
+          }
+        }
+        children.push(h('div', { className: 'fcol-hint', key: 'note' }, t('qr.note')));
+        if (active) {
+          children.push(h('div', { className: 'fcol-hint', key: 'close-hint' }, t('qr.closeHint')));
+        }
+        return h('section', { className: 'fcol-card fcol-qr-card' }, children);
+      };
 
       const renderRecent = (colleague) => {
         const messageRows = colleague.recentMessages.map((message) => {
@@ -358,6 +602,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'fcol-subtitle' }, t('subtitle'))),
           h('div', { className: 'fcol-actions' },
             h('button', { type: 'button', className: 'fcol-btn', onClick: reload }, t('refresh')),
+            h('button', { type: 'button', className: 'fcol-btn', onClick: openQrPanel }, t('qr.open')),
             h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: () => { setForm({ kind: 'new' }); setRemoveArmed(''); setActionError(''); setNotice(''); } }, t('add')))),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
@@ -372,6 +617,7 @@ window.__ModuleLoader__.load({
           onCancel: () => setForm(null),
           onSubmit: saveColleague,
         }) : null,
+        qrOpen ? renderQrPanel() : null,
         loading ? h('div', { className: 'fcol-empty' }, t('loading')) : null,
         !loading && state && state.colleagues.length === 0 && !form ? h('div', { className: 'fcol-empty' },
           h('h3', { className: 'fcol-card-title' }, t('emptyTitle')),
@@ -470,6 +716,11 @@ window.__ModuleLoader__.load({
       '.fcol-checks { display: flex; flex-direction: column; gap: 8px; }',
       '.fcol-check { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.5; cursor: pointer; }',
       '.fcol-check input { margin-top: 3px; accent-color: var(--dsw-alias-brand-primary); }',
+      '.fcol-qr-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }',
+      '.fcol-qr-controls .fcol-field { min-width: 160px; }',
+      '.fcol-qr-stage { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }',
+      '.fcol-qr-frame { width: fit-content; padding: 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; background: #ffffff; }',
+      '.fcol-qr-frame svg { display: block; width: 220px; height: 220px; }',
     ].join('\n');
 
     return {

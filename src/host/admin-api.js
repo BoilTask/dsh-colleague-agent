@@ -50,6 +50,9 @@ export function buildAdminRoutes(service, log = console) {
     ['/colleague/remove', 'POST', (body) => service.removeColleague(body)],
     ['/colleague/test', 'POST', (body) => service.testColleague(body)],
     ['/groups/allow', 'POST', (body) => service.setGroupAllowed(body)],
+    ['/registration/start', 'POST', (body) => service.startRegistration(body)],
+    ['/registration/status', 'GET', () => service.getRegistration()],
+    ['/registration/cancel', 'POST', () => service.cancelRegistration()],
   ];
   return definitions.map(([suffix, method, handle]) => {
     const path = `${ADMIN_API_PREFIX}${suffix}`;

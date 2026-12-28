@@ -32,6 +32,18 @@ function createService() {
       calls.push(['setGroupAllowed', body]);
       return this.state;
     },
+    async startRegistration(body) {
+      calls.push(['startRegistration', body]);
+      return { attemptId: 'qr-1', state: 'starting', brand: body?.brand ?? 'feishu', qrSvg: null };
+    },
+    async getRegistration() {
+      calls.push(['getRegistration']);
+      return { attemptId: 'qr-1', state: 'qr_ready', brand: 'feishu', qrSvg: '<svg></svg>' };
+    },
+    async cancelRegistration() {
+      calls.push(['cancelRegistration']);
+      return { attemptId: 'qr-1', state: 'cancelled', brand: 'feishu', qrSvg: null };
+    },
   };
 }
 
@@ -52,6 +64,9 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/colleague/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/colleague/test`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/groups/allow`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
+      [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
     ],
   );
 });
@@ -122,4 +137,33 @@ test('admin route maps ApiError statuses, hides unexpected internals, and never 
   assert.equal(logged.length, 1);
   assert.equal(logged[0].includes('abcdefghijklmnop'), false);
   assert.match(logged[0], /\[已隐藏\]/);
+});
+
+test('registration routes forward start, status and cancel to the service', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const start = await findRoute(routes, `${ADMIN_API_PREFIX}/registration/start`).fetch(
+    new Request('http://local/api/colleague-agent/registration/start', {
+      method: 'POST', body: JSON.stringify({ brand: 'lark' }),
+    }),
+  );
+  assert.equal(start.status, 200);
+  assert.equal((await start.json()).state, 'starting');
+  const status = await findRoute(routes, `${ADMIN_API_PREFIX}/registration/status`).fetch(
+    new Request('http://local/api/colleague-agent/registration/status'),
+  );
+  assert.equal(status.status, 200);
+  assert.equal((await status.json()).state, 'qr_ready');
+  const cancel = await findRoute(routes, `${ADMIN_API_PREFIX}/registration/cancel`).fetch(
+    new Request('http://local/api/colleague-agent/registration/cancel', {
+      method: 'POST', body: JSON.stringify({}),
+    }),
+  );
+  assert.equal(cancel.status, 200);
+  assert.equal((await cancel.json()).state, 'cancelled');
+  assert.deepEqual(service.calls, [
+    ['startRegistration', { brand: 'lark' }],
+    ['getRegistration'],
+    ['cancelRegistration'],
+  ]);
 });
