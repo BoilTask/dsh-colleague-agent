@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  ConfigValidationError,
+  generateColleagueId,
+  makeAppSecretRef,
+  mergeColleaguePatch,
+  normalizeColleague,
+  normalizeConfig,
+} from '../src/shared/config.js';
+import { ConfigStore } from '../src/host/config-store.js';
+import { CredentialStore } from '../src/host/credentials.js';
+
+function baseColleague(overrides = {}) {
+  return {
+    id: 'xiaotong',
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_abc123' },
+    workspace: 'C:/dsh-colleagues/xiaotong',
+    groups: { allow: ['oc_group1'] },
+    approvals: { whitelist: ['ou_user1'] },
+    ...overrides,
+  };
+}
+
+test('normalizeColleague trims values, deduplicates lists and fills defaults', () => {
+  const colleague = normalizeColleague(baseColleague({
+    label: '  小同  ',
+    groups: { allow: [' oc_group1 ', 'oc_group1', 'oc_group2'] },
+    replyGuard: { debounceMs: 3000 },
+    diagnosticEcho: true,
+  }));
+  assert.equal(colleague.label, '小同');
+  assert.equal(colleague.enabled, true);
+  assert.equal(colleague.feishu.brand, 'feishu');
+  assert.equal(colleague.feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+  assert.deepEqual(colleague.groups.allow, ['oc_group1', 'oc_group2']);
+  assert.deepEqual(colleague.approvals.whitelist, ['ou_user1']);
+  assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000, maxAutoPerHour: 6 });
+  assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand' });
+  assert.equal(colleague.diagnosticEcho, true);
+  assert.equal(colleague.persona, '');
+});
+
+test('normalizeColleague applies the default workspace and never trusts a supplied secret ref', () => {
+  const raw = baseColleague({ feishu: { appId: 'cli_abc123', appSecretRef: 'OTHER_SECRET' } });
+  delete raw.workspace;
+  const colleague = normalizeColleague(raw, { defaultWorkspace: (id) => `C:/colleagues/${id}` });
+  assert.equal(colleague.workspace, 'C:/colleagues/xiaotong');
+  assert.equal(colleague.feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+});
+
+test('normalizeColleague rejects malformed values with a field-specific error', () => {
+  assert.throws(() => normalizeColleague(baseColleague({ label: '   ' })), (error) => {
+    assert.ok(error instanceof ConfigValidationError);
+    assert.equal(error.field, 'label');
+    return true;
+  });
+  assert.throws(() => normalizeColleague(baseColleague({ feishu: { appId: 'not-an-app-id' } })), /feishu\.appId/);
+  assert.throws(() => normalizeColleague(baseColleague({ feishu: { brand: 'slack', appId: 'cli_abc123' } })), /feishu\.brand/);
+  assert.throws(() => normalizeColleague(baseColleague({ groups: { allow: ['not-a-chat'] } })), /groups\.allow/);
+  assert.throws(() => normalizeColleague(baseColleague({ approvals: { whitelist: ['alice'] } })), /approvals\.whitelist/);
+  assert.throws(() => normalizeColleague(baseColleague({ workspace: 'relative/path' })), /workspace/);
+  assert.throws(() => normalizeColleague(baseColleague({ context: { initialBackfill: 101 } })), /context\.initialBackfill/);
+  assert.throws(() => normalizeColleague(baseColleague({ context: { historyMode: 'time-window' } })), /context\.historyMode/);
+  assert.throws(() => normalizeColleague(baseColleague({ replyGuard: { maxAutoPerHour: 0 } })), /replyGuard\.maxAutoPerHour/);
+  assert.throws(() => normalizeColleague(baseColleague({ diagnosticEcho: 'yes' })), /diagnosticEcho/);
+});
+
+test('makeAppSecretRef and generateColleagueId produce usable identifiers', () => {
+  assert.equal(makeAppSecretRef('colleague-abc'), 'DSH_FEISHU_COLLEAGUE_COLLEAGUE_ABC_APP_SECRET');
+  assert.throws(() => makeAppSecretRef('Bad Id'), /id/);
+  const existing = ['colleague-aaa'];
+  const id = generateColleagueId(existing);
+  assert.match(id, /^[a-z0-9][a-z0-9-]{0,31}$/);
+  assert.equal(existing.includes(id), false);
+});
+
+test('mergeColleaguePatch preserves identity and nested settings while allowing partial updates', () => {
+  const current = normalizeColleague(baseColleague({ replyGuard: { debounceMs: 3000 } }));
+  const merged = mergeColleaguePatch(current, { id: 'ignored', enabled: false, replyGuard: { maxAutoPerHour: 8 } });
+  const next = normalizeColleague(merged);
+  assert.equal(next.id, 'xiaotong');
+  assert.equal(next.enabled, false);
+  assert.deepEqual(next.replyGuard, { debounceMs: 3000, minIntervalMs: 30000, maxAutoPerHour: 8 });
+  assert.deepEqual(next.groups.allow, ['oc_group1']);
+});
+
+test('normalizeConfig rejects duplicate colleague ids and reports the failing entry', () => {
+  const config = normalizeConfig({ version: 1, colleagues: [baseColleague(), baseColleague({ id: 'xiaolan', label: '小蓝' })] });
+  assert.equal(config.colleagues.length, 2);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [baseColleague(), baseColleague()] }), /colleagues\[1\]\.id/);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [baseColleague({ label: '' })] }), /colleagues\[0\]\.label/);
+  assert.throws(() => normalizeConfig({ version: 2, colleagues: [] }), /version/);
+  assert.deepEqual(normalizeConfig(undefined), { version: 1, colleagues: [] });
+});
+
+test('ConfigStore persists normalized config, keeps default workspace and backs up corrupt files', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-config-test-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir, defaultWorkspace: (id) => `C:/colleagues/${id}` });
+  await store.load();
+  assert.deepEqual(store.snapshot().colleagues, []);
+
+  const raw = baseColleague();
+  delete raw.workspace;
+  await store.upsertColleague(raw);
+  const saved = store.findColleague('xiaotong');
+  assert.equal(saved.workspace, 'C:/colleagues/xiaotong');
+  const persisted = JSON.parse(await readFile(path.join(dataDir, 'config.json'), 'utf8'));
+  assert.equal(persisted.colleagues[0].feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+  assert.equal(JSON.stringify(persisted).includes('appSecret"'), false);
+
+  await store.upsertColleague({ ...saved, label: '小同改' });
+  assert.equal(store.findColleague('xiaotong').label, '小同改');
+  assert.equal(await store.removeColleague('missing'), false);
+  assert.equal(await store.removeColleague('xiaotong'), true);
+  assert.deepEqual(store.snapshot().colleagues, []);
+
+  const brokenDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-config-broken-'));
+  t.after(() => rm(brokenDir, { recursive: true, force: true }));
+  await writeFile(path.join(brokenDir, 'config.json'), '{not json', 'utf8');
+  const broken = new ConfigStore({ dataDir: brokenDir });
+  await broken.load();
+  assert.ok(broken.loadError);
+  assert.match(broken.loadError.message, /备份/);
+  assert.ok(broken.loadError.backupPath);
+  assert.equal(await readFile(broken.loadError.backupPath, 'utf8'), '{not json');
+  assert.deepEqual(broken.snapshot().colleagues, []);
+  const rewritten = JSON.parse(await readFile(path.join(brokenDir, 'config.json'), 'utf8'));
+  assert.deepEqual(rewritten, { version: 1, colleagues: [] });
+});
+
+test('CredentialStore stores, describes and removes secrets without exposing them', async () => {
+  const entries = new Map();
+  const provider = {
+    async resolve(ref) { return entries.has(ref) ? { value: entries.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return entries.has(ref) ? { configured: true, source: 'stored', writable: true, masked: '****' } : { configured: false, writable: true }; },
+    async set(ref, value) { entries.set(ref, value); },
+    async unset(ref) { entries.delete(ref); },
+  };
+  const credentials = new CredentialStore(provider);
+  const ref = credentials.refFor('xiaotong');
+  await credentials.save(ref, '  super-secret-value  ');
+  assert.equal(await credentials.resolve(ref), 'super-secret-value');
+  const info = await credentials.describe(ref);
+  assert.deepEqual(info, { configured: true, source: 'stored', writable: true, masked: '****' });
+  assert.equal(JSON.stringify(info).includes('super-secret-value'), false);
+  await credentials.remove(ref);
+  assert.equal(await credentials.resolve(ref), null);
+  await assert.rejects(() => credentials.save(ref, '   '), /App Secret 不能为空/);
+  assert.throws(() => new CredentialStore({}), /DSH 凭据服务缺少方法/);
+});

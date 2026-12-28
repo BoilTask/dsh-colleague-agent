@@ -1,6 +1,6 @@
 # 飞书群 AI 同事技术方案：多应用、本地索引与白名单审批
 
-状态：待评审（2026-12-28；基于已确认需求，实现前须确认操作分级与验收阈值）
+状态：已确认（2026-12-28；第一批接入底座已实现并通过单测，待重启 DSH 后做真实接入验证）
 什么时候读我：开始编码、拆任务、架构评审或排查设计偏差前读。
 
 方案用 DSH 插件承载飞书接入、判断编排、记忆和审批。每个飞书自建应用对应一位独立同事；插件可同时连接多个应用，每位同事有自己的工作区、SQLite 数据库、群名单和审批白名单。计划新增的运行时依赖只有飞书官方 Node SDK（`@larksuiteoapi/node-sdk`）；本地存储使用当前 DSH 自带的 Node SQLite。
@@ -42,7 +42,7 @@
 - 后台是主入口：每位同事关联一个飞书自建应用（App ID、品牌域名、密钥引用），应用密钥存 DSH 凭据库，界面只显示掩码，日志与接口不回传密钥。
 - 每个应用维护独立长连接和重连状态；一个应用凭据失效或断线，不影响其他同事。断线重连采用退避，状态在后台可见。
 - 机器人名称和头像在飞书应用设置里维护；插件后台的“显示名”用于本机列表与日志，不伪称能改飞书头像。
-- 非敏感配置保存在插件数据目录，支持导出/导入 YAML；示例数据形状见下文。每位同事的数据目录默认为 `<DSH_HOME>/integrations/feishu-colleagues/<id>/`，内含 SQLite、媒体缓存和审计；工作区路径单独配置。
+- 非敏感配置保存在插件数据目录，支持导出/导入 YAML；示例数据形状见下文。插件数据目录默认为 `<DSH_HOME>/integrations/feishu-colleague/`，每位同事的 SQLite 在 `colleagues/<id>/state.sqlite`；媒体缓存和审计后续同目录扩展；工作区路径单独配置。
 - 飞书开发者后台需要：机器人能力、长连接事件订阅、接收消息与撤回事件、机器人群成员变化事件、卡片回调；敏感权限从 `im:message.group_msg`（读取群内所有用户消息）开始，另按需申请消息读取/附件下载、资源上传与发消息所需权限。应用配置页给出逐项核对和“测试连接”，但最终以飞书后台实际审批结果为准。
 
 ### 消息收发可靠性
@@ -72,7 +72,7 @@ colleagues:
     feishu:
       brand: feishu
       appId: cli_xxx
-      appSecretRef: colleagues/xiaotong/app-secret
+      appSecretRef: DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET   # 由同事 id 自动生成，后台无需填写
     persona: 团队项目协作同事；先判断是否在找你，再决定是否发言；简洁、有依据、不确定就明说
     workspace: C:/dsh-colleagues/xiaotong
     groups: { allow: [oc_xxx] }
@@ -83,7 +83,7 @@ colleagues:
     feishu:
       brand: feishu
       appId: cli_yyy
-      appSecretRef: colleagues/xiaolan/app-secret
+      appSecretRef: DSH_FEISHU_COLLEAGUE_XIAOLAN_APP_SECRET
     persona: 测试与发布支持同事；先确认是否被请求，结论可核对，不擅自发布
     workspace: C:/dsh-colleagues/xiaolan
     groups: { allow: [oc_zzz] }

@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { openColleagueStore } from '../src/host/sqlite.js';
+
+function inbound(overrides = {}) {
+  return {
+    eventId: 'evt_message_1',
+    messageId: 'om_message_1',
+    chatId: 'oc_group1',
+    chatType: 'group',
+    senderId: 'ou_alice',
+    senderType: 'user',
+    senderName: 'Alice',
+    msgType: 'text',
+    contentText: '部署窗口定在周四下午，发布负责人是小王。',
+    rawContent: JSON.stringify({ text: '部署窗口定在周四下午，发布负责人是小王。' }),
+    mentions: [],
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+async function withStore(t, { now = () => 1_700_000_000_500 } = {}) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-test-'));
+  const dbPath = path.join(dir, 'colleague', 'state.sqlite');
+  const store = openColleagueStore({ dbPath, now });
+  t.after(async () => {
+    try {
+      store.close();
+    } catch {
+      // Already closed by the test.
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { store, dir, dbPath };
+}
+
+test('recordInboundMessage deduplicates by event and message id and keeps recency ordering', async (t) => {
+  const { store } = await withStore(t);
+  assert.deepEqual(store.recordInboundMessage(inbound()), { inserted: true });
+  assert.deepEqual(store.recordInboundMessage(inbound()), { inserted: false, reason: 'duplicate_event' });
+  assert.deepEqual(store.recordInboundMessage(inbound({ eventId: 'evt_another' })), {
+    inserted: false,
+    reason: 'duplicate_message',
+  });
+  assert.equal(store.recordInboundMessage(inbound({
+    eventId: 'evt_message_2',
+    messageId: 'om_message_2',
+    contentText: '第二条消息：周五复盘。',
+    createdAt: 1_700_000_010_000,
+    senderName: null,
+  })).inserted, true);
+  const recent = store.listRecentMessages(5);
+  assert.deepEqual(recent.map((entry) => entry.messageId), ['om_message_2', 'om_message_1']);
+  assert.equal(recent[1].contentText, '部署窗口定在周四下午，发布负责人是小王。');
+  assert.equal(recent[1].mentionsJson, '[]');
+  assert.equal(recent[1].deleted, false);
+  assert.throws(() => store.recordInboundMessage(inbound({ messageId: '', eventId: 'evt_bad' })), /messageId/);
+});
+
+test('FTS5 trigram search finds Chinese substrings and short queries fall back safely', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound());
+  store.recordInboundMessage(inbound({
+    eventId: 'evt_message_2',
+    messageId: 'om_message_2',
+    contentText: '发布清单包含回滚步骤和联系人。',
+    createdAt: 1_700_000_001_000,
+  }));
+  assert.deepEqual(store.searchMessages('部署窗口').map((entry) => entry.messageId), ['om_message_1']);
+  assert.deepEqual(store.searchMessages('部署').map((entry) => entry.messageId), ['om_message_1']);
+  assert.deepEqual(store.searchMessages('回滚步骤').map((entry) => entry.messageId), ['om_message_2']);
+  assert.deepEqual(store.searchMessages('"不存在" OR *'), []);
+  assert.deepEqual(store.searchMessages('   '), []);
+  assert.deepEqual(store.searchMessages('%'), []);
+});
+
+test('markMessageDeleted hides messages from listings and full-text search', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound());
+  assert.equal(store.markMessageDeleted('om_message_1'), true);
+  assert.equal(store.markMessageDeleted('om_missing'), false);
+  assert.equal(store.getMessage('om_message_1').deleted, true);
+  assert.deepEqual(store.listRecentMessages(5), []);
+  assert.deepEqual(store.searchMessages('部署窗口'), []);
+  assert.equal(store.markMessageDeleted('om_message_1'), true);
+});
+
+test('pending groups, simple event dedupe and outbox state machine work', async (t) => {
+  const { store } = await withStore(t);
+  assert.equal(store.recordSimpleEvent({ eventId: 'evt_recall_1', kind: 'recall', messageId: 'om_message_1' }), true);
+  assert.equal(store.recordSimpleEvent({ eventId: 'evt_recall_1', kind: 'recall', messageId: 'om_message_1' }), false);
+
+  store.recordPendingGroup('oc_group1');
+  store.recordPendingGroup('oc_group1');
+  store.recordPendingGroup('oc_group2');
+  assert.deepEqual(store.listPendingGroups().map((group) => group.chatId).sort(), ['oc_group1', 'oc_group2']);
+  assert.equal(store.deletePendingGroup('oc_group1'), true);
+  assert.equal(store.deletePendingGroup('oc_group1'), false);
+  assert.deepEqual(store.listPendingGroups().map((group) => group.chatId), ['oc_group2']);
+
+  const first = store.createOutboxIntent({
+    dedupeKey: 'diagnostic-echo:om_message_1',
+    chatId: 'oc_group1',
+    replyToMessageId: 'om_message_1',
+    text: '回声',
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.entry.status, 'pending');
+  const duplicate = store.createOutboxIntent({
+    dedupeKey: 'diagnostic-echo:om_message_1',
+    chatId: 'oc_group1',
+    replyToMessageId: 'om_message_1',
+    text: '另一条不应覆盖',
+  });
+  assert.equal(duplicate.created, false);
+  assert.equal(duplicate.entry.id, first.entry.id);
+  assert.equal(duplicate.entry.text, '回声');
+
+  const sending = store.updateOutboxStatus(first.entry.id, 'sending');
+  assert.equal(sending.status, 'sending');
+  assert.equal(sending.attempt, 1);
+  const sent = store.updateOutboxStatus(first.entry.id, 'sent', { providerMessageId: 'om_reply_1' });
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.providerMessageId, 'om_reply_1');
+  assert.equal(sent.attempt, 1);
+
+  const second = store.createOutboxIntent({ dedupeKey: 'second', chatId: 'oc_group1', text: '第二条' });
+  const unknown = store.updateOutboxStatus(second.entry.id, 'unknown', { error: '网络超时' });
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.lastError, '网络超时');
+  assert.equal(store.listOutbox().length, 2);
+  assert.throws(() => store.updateOutboxStatus(second.entry.id, 'invented'), /未知的出站状态/);
+  assert.throws(() => store.updateOutboxStatus(999999, 'sent'), /找不到出站记录/);
+});
+
+test('database survives reopen and rejects use after close', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-reopen-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const first = openColleagueStore({ dbPath });
+  first.recordInboundMessage(inbound());
+  first.close();
+  first.close();
+  assert.throws(() => first.listRecentMessages(1), /数据库已关闭/);
+
+  const second = openColleagueStore({ dbPath });
+  try {
+    assert.equal(second.getMessage('om_message_1').deleted, false);
+    assert.deepEqual(second.searchMessages('部署窗口').map((entry) => entry.messageId), ['om_message_1']);
+  } finally {
+    second.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,517 @@
+import os from 'node:os';
+import path from 'node:path';
+import {
+  COLLEAGUE_ID_PATTERN,
+  ConfigValidationError,
+  GROUP_ID_PATTERN,
+  generateColleagueId,
+  mergeColleaguePatch,
+  normalizeColleague,
+} from '../shared/config.js';
+import { ApiError, installAdminApi } from './admin-api.js';
+import { ConfigStore, ConfigStoreError } from './config-store.js';
+import { CredentialStore } from './credentials.js';
+import {
+  EventNormalizationError,
+  normalizeBotMembershipEvent,
+  normalizeMessageEvent,
+  normalizeRecallEvent,
+} from './event-normalizer.js';
+import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
+import { openColleagueStore } from './sqlite.js';
+
+export const inject = ['credentials'];
+
+const RECENT_MESSAGE_LIMIT = 5;
+const PREVIEW_LENGTH = 160;
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function safeLogMessage(error) {
+  let message = error instanceof Error ? error.message : String(error ?? '未知错误');
+  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
+  message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+  message = message.replace(/\s+/g, ' ').trim();
+  if (message === '') return '未知错误';
+  return message.length > 300 ? `${message.slice(0, 300)}…` : message;
+}
+
+function resolveDataDir() {
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  return path.join(dshHome, 'integrations', 'feishu-colleague');
+}
+
+function defaultValueWorkspace(colleagueId) {
+  return path.join(os.homedir(), 'dsh-colleagues', colleagueId);
+}
+
+function previewMessage(message) {
+  const text = typeof message.contentText === 'string' ? message.contentText : '';
+  return {
+    messageId: message.messageId,
+    chatId: message.chatId,
+    msgType: message.msgType,
+    contentText: text === '' ? null : text.slice(0, PREVIEW_LENGTH),
+    senderName: message.senderName,
+    senderId: message.senderId,
+    threadId: message.threadId,
+    createdAt: message.createdAt,
+  };
+}
+
+export class FeishuColleagueService {
+  #tasks = new Set();
+
+  constructor({
+    dataDir,
+    credentials,
+    logger = console,
+    defaultWorkspace = defaultValueWorkspace,
+    gateway = null,
+  }) {
+    if (typeof dataDir !== 'string' || dataDir === '') throw new TypeError('dataDir 不能为空');
+    this.dataDir = dataDir;
+    this.logger = logger;
+    this.defaultWorkspace = defaultWorkspace;
+    this.configStore = new ConfigStore({ dataDir, defaultWorkspace });
+    this.credentials = new CredentialStore(credentials);
+    this.gateway = gateway ?? new FeishuGateway({
+      logger,
+      onMessage: (colleagueId, payload) => this.handleMessageEvent(colleagueId, payload),
+      onRecall: (colleagueId, payload) => this.handleRecallEvent(colleagueId, payload),
+      onBotAdded: (colleagueId, payload) => this.handleBotAddedEvent(colleagueId, payload),
+      onBotRemoved: (colleagueId, payload) => this.handleBotRemovedEvent(colleagueId, payload),
+    });
+    this.stores = new Map();
+    this.disposed = false;
+    this.started = false;
+  }
+
+  async start() {
+    if (this.started) return;
+    this.started = true;
+    await this.configStore.load();
+    const config = this.configStore.snapshot();
+    for (const colleague of config.colleagues) {
+      if (colleague.enabled) this.#scheduleConnection(colleague);
+    }
+  }
+
+  async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    await this.gateway.stopAll().catch((error) => {
+      this.logger.warn?.(`[feishu-colleague] 停止长连接时出错：${safeLogMessage(error)}`);
+    });
+    await Promise.allSettled([...this.#tasks]);
+    for (const store of this.stores.values()) {
+      try {
+        store.close();
+      } catch (error) {
+        this.logger.warn?.(`[feishu-colleague] 关闭数据库时出错：${safeLogMessage(error)}`);
+      }
+    }
+    this.stores.clear();
+  }
+
+  #track(promise, label) {
+    const tracked = Promise.resolve(promise)
+      .catch((error) => {
+        this.logger.warn?.(`[feishu-colleague] 后台任务失败（${label}）：${safeLogMessage(error)}`);
+      })
+      .finally(() => {
+        this.#tasks.delete(tracked);
+      });
+    this.#tasks.add(tracked);
+    return tracked;
+  }
+
+  #store(colleagueId) {
+    let store = this.stores.get(colleagueId);
+    if (!store) {
+      store = openColleagueStore({
+        dbPath: path.join(this.dataDir, 'colleagues', colleagueId, 'state.sqlite'),
+      });
+      this.stores.set(colleagueId, store);
+    }
+    return store;
+  }
+
+  #tryStore(colleagueId) {
+    try {
+      return this.#store(colleagueId);
+    } catch (error) {
+      this.logger.warn?.(`[feishu-colleague] 无法打开本地数据库（${colleagueId}）：${safeLogMessage(error)}`);
+      return null;
+    }
+  }
+
+  #scheduleConnection(colleague) {
+    if (this.disposed) return;
+    this.#track(this.#connectColleague(colleague), `connect:${colleague.id}`);
+  }
+
+  async #connectColleague(colleague) {
+    if (this.disposed) return;
+    let secret;
+    try {
+      secret = await this.credentials.resolve(colleague.feishu.appSecretRef);
+    } catch (error) {
+      this.logger.warn?.(`[feishu-colleague] 读取凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
+      await this.gateway.connect(colleague, '').catch(() => {});
+      return;
+    }
+    try {
+      await this.gateway.ensureConnected(colleague, secret ?? '');
+    } catch (error) {
+      this.logger.warn?.(`[feishu-colleague] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
+  }
+
+  async getState() {
+    const config = this.configStore.snapshot();
+    const colleagues = [];
+    for (const colleague of config.colleagues) {
+      let secretConfigured = false;
+      let secretSource = null;
+      try {
+        const info = await this.credentials.describe(colleague.feishu.appSecretRef);
+        secretConfigured = info.configured;
+        secretSource = info.source;
+      } catch (error) {
+        this.logger.warn?.(`[feishu-colleague] 查询凭据状态失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+      const store = this.#tryStore(colleague.id);
+      const pendingGroups = store
+        ? store.listPendingGroups().filter((group) => !colleague.groups.allow.includes(group.chatId))
+        : [];
+      const recentMessages = store
+        ? store.listRecentMessages(RECENT_MESSAGE_LIMIT).map(previewMessage)
+        : [];
+      colleagues.push({
+        ...colleague,
+        secretConfigured,
+        secretSource,
+        status: this.gateway.getStatus(colleague.id),
+        pendingGroups,
+        recentMessages,
+      });
+    }
+    return {
+      version: 1,
+      loadError: this.configStore.loadError,
+      colleagues,
+    };
+  }
+
+  #requireColleague(id) {
+    if (typeof id !== 'string' || !COLLEAGUE_ID_PATTERN.test(id)) {
+      throw new ConfigValidationError('id', '格式不正确');
+    }
+    const colleague = this.configStore.findColleague(id);
+    if (!colleague) throw new ApiError(404, `找不到同事：${id}`);
+    return colleague;
+  }
+
+  async saveColleague(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('colleague', '应为对象');
+    const current = this.configStore.snapshot();
+    const requestedId = typeof input.id === 'string' && input.id.trim() !== '' ? input.id.trim() : null;
+    if (requestedId !== null && !COLLEAGUE_ID_PATTERN.test(requestedId)) {
+      throw new ConfigValidationError('id', '格式不正确');
+    }
+    const existing = requestedId ? current.colleagues.find((entry) => entry.id === requestedId) ?? null : null;
+    const id = requestedId ?? generateColleagueId(current.colleagues.map((entry) => entry.id));
+    const raw = existing
+      ? mergeColleaguePatch(existing, { ...input, id })
+      : { ...input, id };
+    const normalized = normalizeColleague(raw, { defaultWorkspace: this.defaultWorkspace });
+    const secretInput = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
+    if (!existing && secretInput === '') {
+      throw new ApiError(400, '首次保存需要填写 App Secret');
+    }
+
+    const ref = normalized.feishu.appSecretRef;
+    let previousSecret = null;
+    if (secretInput !== '') {
+      previousSecret = await this.credentials.resolve(ref).catch((error) => {
+        throw new ApiError(500, `读取现有凭据失败：${safeLogMessage(error)}`);
+      });
+      try {
+        await this.credentials.save(ref, secretInput);
+      } catch (error) {
+        throw new ApiError(500, `保存 App Secret 失败：${safeLogMessage(error)}`);
+      }
+    }
+    try {
+      await this.configStore.upsertColleague(normalized);
+    } catch (error) {
+      if (secretInput !== '') {
+        try {
+          if (previousSecret) await this.credentials.save(ref, previousSecret);
+          else await this.credentials.remove(ref);
+        } catch (restoreError) {
+          this.logger.warn?.(`[feishu-colleague] 回滚凭据失败（${normalized.id}）：${safeLogMessage(restoreError)}`);
+        }
+      }
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+
+    if (normalized.enabled) this.#scheduleConnection(normalized);
+    else await this.gateway.disconnect(normalized.id);
+    this.logger.info?.(`[feishu-colleague] 已保存同事配置：${normalized.id}（${existing ? '更新' : '新增'}）`);
+    return this.getState();
+  }
+
+  async toggleColleague(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('toggle', '应为对象');
+    const existing = this.#requireColleague(input.id);
+    if (typeof input.enabled !== 'boolean') throw new ConfigValidationError('enabled', '应为布尔值');
+    const normalized = normalizeColleague({ ...existing, enabled: input.enabled }, {
+      defaultWorkspace: this.defaultWorkspace,
+    });
+    try {
+      await this.configStore.upsertColleague(normalized);
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    if (normalized.enabled) this.#scheduleConnection(normalized);
+    else await this.gateway.disconnect(normalized.id);
+    this.logger.info?.(`[feishu-colleague] 同事${normalized.enabled ? '启用' : '暂停'}：${normalized.id}`);
+    return this.getState();
+  }
+
+  async removeColleague(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('remove', '应为对象');
+    const existing = this.#requireColleague(input.id);
+    await this.gateway.disconnect(existing.id);
+    let removed;
+    try {
+      removed = await this.configStore.removeColleague(existing.id);
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    if (!removed) throw new ApiError(404, `找不到同事：${existing.id}`);
+    try {
+      await this.credentials.remove(existing.feishu.appSecretRef);
+    } catch (error) {
+      this.logger.warn?.(`[feishu-colleague] 移除凭据失败（${existing.id}）：${safeLogMessage(error)}`);
+    }
+    this.logger.info?.(`[feishu-colleague] 已移除同事配置：${existing.id}（本地数据库和工作区保留）`);
+    return this.getState();
+  }
+
+  async testColleague(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('test', '应为对象');
+    const existing = this.#requireColleague(input.id);
+    let secret;
+    try {
+      secret = await this.credentials.resolve(existing.feishu.appSecretRef);
+    } catch (error) {
+      throw new ApiError(500, `读取 App Secret 失败：${safeLogMessage(error)}`);
+    }
+    if (!secret) throw new ApiError(400, '尚未保存这个应用的 App Secret');
+    try {
+      if (!existing.enabled) {
+        await this.gateway.verifyCredentials({
+          appId: existing.feishu.appId,
+          appSecret: secret,
+          brand: existing.feishu.brand,
+        });
+      } else {
+        await this.gateway.connect(existing, secret);
+      }
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) {
+        throw new ApiError(502, `连接测试失败：${safeLogMessage(error)}`);
+      }
+      throw error;
+    }
+    return this.getState();
+  }
+
+  async setGroupAllowed(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('group', '应为对象');
+    const existing = this.#requireColleague(input.id);
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
+    const allowed = input.allowed === undefined ? true : input.allowed;
+    if (typeof allowed !== 'boolean') throw new ConfigValidationError('allowed', '应为布尔值');
+    const allow = new Set(existing.groups.allow);
+    if (allowed) allow.add(chatId);
+    else allow.delete(chatId);
+    const normalized = normalizeColleague({ ...existing, groups: { allow: [...allow] } }, {
+      defaultWorkspace: this.defaultWorkspace,
+    });
+    try {
+      await this.configStore.upsertColleague(normalized);
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    const store = this.#tryStore(existing.id);
+    if (store) store.deletePendingGroup(chatId);
+    this.logger.info?.(`[feishu-colleague] 群${allowed ? '启用' : '停用'}：${existing.id} / ${chatId}`);
+    return this.getState();
+  }
+
+  async handleMessageEvent(colleagueId, payload) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return;
+    const botOpenId = this.gateway.getStatus(colleagueId).botOpenId;
+    let message;
+    try {
+      message = normalizeMessageEvent(payload, { botOpenId });
+    } catch (error) {
+      if (error instanceof EventNormalizationError) {
+        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的消息事件（${colleagueId}）：${error.message}`);
+        return;
+      }
+      throw error;
+    }
+    if (message.chatType !== 'group' || message.senderType !== 'user') return;
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    if (!colleague.groups.allow.includes(message.chatId)) {
+      store.recordPendingGroup(message.chatId);
+      this.logger.info?.(`[feishu-colleague] 未允许的群消息，已登记待启用群：${colleagueId} / ${message.chatId}`);
+      return;
+    }
+    const result = store.recordInboundMessage({ ...message, source: 'event' });
+    if (!result.inserted) {
+      this.logger.info?.(`[feishu-colleague] 忽略重复消息：${colleagueId} / ${message.messageId}`);
+      return;
+    }
+    this.logger.info?.(`[feishu-colleague] 收到群消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+    if (colleague.diagnosticEcho && message.msgType === 'text' && message.contentText && message.mentionedAccount) {
+      this.#enqueueDiagnosticEcho(colleague, message, store);
+    }
+  }
+
+  #enqueueDiagnosticEcho(colleague, message, store) {
+    const text = `诊断回声：${colleague.label} 已收到这条群消息，飞书收发链路正常。正式回复逻辑尚未接入。`;
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey: `diagnostic-echo:${message.messageId}`,
+        chatId: message.chatId,
+        replyToMessageId: message.messageId,
+        text,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[feishu-colleague] 记录诊断回声失败：${safeLogMessage(error)}`);
+      return;
+    }
+    if (!intent.created) return;
+    this.#track(
+      this.#sendOutboxIntent(colleague.id, intent.entry, { replyInThread: Boolean(message.threadId) }),
+      `diagnostic-echo:${message.messageId}`,
+    );
+  }
+
+  async #sendOutboxIntent(colleagueId, entry, options) {
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    try {
+      store.updateOutboxStatus(entry.id, 'sending');
+      const sent = await this.gateway.replyText(colleagueId, entry.replyToMessageId, entry.text, options);
+      store.updateOutboxStatus(entry.id, 'sent', { providerMessageId: sent.providerMessageId });
+      this.logger.info?.(`[feishu-colleague] 诊断回声已发送：${colleagueId} / ${entry.replyToMessageId}`);
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const status = outcome === 'failed' ? 'failed' : 'unknown';
+      try {
+        store.updateOutboxStatus(entry.id, status, { error: safeLogMessage(error) });
+      } catch (statusError) {
+        this.logger.warn?.(`[feishu-colleague] 更新出站状态失败：${safeLogMessage(statusError)}`);
+      }
+      this.logger.warn?.(`[feishu-colleague] 诊断回声发送失败：${colleagueId} / ${safeLogMessage(error)}`);
+    }
+  }
+
+  async handleRecallEvent(colleagueId, payload) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return;
+    let recall;
+    try {
+      recall = normalizeRecallEvent(payload);
+    } catch (error) {
+      if (error instanceof EventNormalizationError) {
+        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的撤回事件（${colleagueId}）：${error.message}`);
+        return;
+      }
+      throw error;
+    }
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    if (!store.recordSimpleEvent({ eventId: recall.eventId, kind: 'recall', messageId: recall.messageId })) return;
+    const found = store.markMessageDeleted(recall.messageId);
+    this.logger.info?.(`[feishu-colleague] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已标记删除' : '不在缓存中'}`);
+  }
+
+  async handleBotAddedEvent(colleagueId, payload) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague) return;
+    let membership;
+    try {
+      membership = normalizeBotMembershipEvent(payload, { kind: 'bot_added' });
+    } catch (error) {
+      if (error instanceof EventNormalizationError) {
+        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的入群事件（${colleagueId}）：${error.message}`);
+        return;
+      }
+      throw error;
+    }
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_added' })) return;
+    if (!colleague.groups.allow.includes(membership.chatId)) {
+      store.recordPendingGroup(membership.chatId);
+      this.logger.info?.(`[feishu-colleague] 机器人加入新群，等待后台启用：${colleagueId} / ${membership.chatId}`);
+    }
+  }
+
+  async handleBotRemovedEvent(colleagueId, payload) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague) return;
+    let membership;
+    try {
+      membership = normalizeBotMembershipEvent(payload, { kind: 'bot_removed' });
+    } catch (error) {
+      if (error instanceof EventNormalizationError) {
+        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的离群事件（${colleagueId}）：${error.message}`);
+        return;
+      }
+      throw error;
+    }
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_removed' })) return;
+    this.logger.info?.(`[feishu-colleague] 机器人离开群聊：${colleagueId} / ${membership.chatId}`);
+  }
+}
+
+export function apply(ctx) {
+  const logger = typeof ctx.logger === 'function' ? ctx.logger('feishu-colleague') : (ctx.logger ?? console);
+  const service = new FeishuColleagueService({
+    dataDir: resolveDataDir(),
+    credentials: ctx.credentials,
+    logger,
+  });
+  installAdminApi(ctx, service, logger);
+  ctx.effect(() => {
+    void service.start().catch((error) => {
+      logger.error?.(`[feishu-colleague] 启动失败：${safeLogMessage(error)}`);
+    });
+    return () => service.dispose();
+  }, 'feishu-colleague: runtime');
+}

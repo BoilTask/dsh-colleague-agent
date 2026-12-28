@@ -1,0 +1,94 @@
+import { ConfigValidationError } from '../shared/config.js';
+
+export const ADMIN_API_PREFIX = '/api/feishu-colleague';
+
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function publicErrorMessage(error) {
+  let message = error instanceof Error ? error.message : String(error ?? '未知错误');
+  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
+  message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+  message = message.replace(/\s+/g, ' ').trim();
+  if (message === '') message = '未知错误';
+  return message.length > 300 ? `${message.slice(0, 300)}…` : message;
+}
+
+async function readJsonBody(request) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    throw new ApiError(400, '请求体应为合法 JSON');
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError(400, '请求体应为 JSON 对象');
+  }
+  return body;
+}
+
+export function buildAdminRoutes(service, log = console) {
+  const definitions = [
+    ['/state', 'GET', () => service.getState()],
+    ['/colleague', 'POST', (body) => service.saveColleague(body)],
+    ['/colleague/toggle', 'POST', (body) => service.toggleColleague(body)],
+    ['/colleague/remove', 'POST', (body) => service.removeColleague(body)],
+    ['/colleague/test', 'POST', (body) => service.testColleague(body)],
+    ['/groups/allow', 'POST', (body) => service.setGroupAllowed(body)],
+  ];
+  return definitions.map(([suffix, method, handle]) => ({
+    path: `${ADMIN_API_PREFIX}${suffix}`,
+    methods: [method],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = method === 'GET' ? undefined : await readJsonBody(request);
+        const result = await handle(body);
+        return jsonResponse(200, result);
+      } catch (error) {
+        if (error instanceof ApiError) {
+          return jsonResponse(error.status, { error: publicErrorMessage(error) });
+        }
+        if (error instanceof ConfigValidationError) {
+          return jsonResponse(400, { error: publicErrorMessage(error) });
+        }
+        if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
+          return jsonResponse(error.status, { error: publicErrorMessage(error) });
+        }
+        log.error?.(`[feishu-colleague] 后台接口失败（${route.methods.join(',')} ${route.path}）：${publicErrorMessage(error)}`);
+        return jsonResponse(500, { error: '处理请求时出现内部错误，请查看 DSH 日志' });
+      }
+    },
+  }));
+}
+
+export function installAdminApi(ctx, service, log = console) {
+  ctx.inject(['connection'], (connectionCtx) => {
+    const register = connectionCtx.connection?.fetch?.register;
+    if (typeof register !== 'function') {
+      log.warn?.('[feishu-colleague] 当前 DSH 缺少 connection.fetch 路由能力，后台接口不可用');
+      return;
+    }
+    for (const route of buildAdminRoutes(service, log)) {
+      connectionCtx.effect(
+        () => register(route),
+        `feishu-colleague: ${route.methods.join(',')} ${route.path}`,
+      );
+    }
+  });
+}

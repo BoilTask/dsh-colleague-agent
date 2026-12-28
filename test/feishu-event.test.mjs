@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  EventNormalizationError,
+  normalizeBotMembershipEvent,
+  normalizeMessageEvent,
+  normalizeRecallEvent,
+} from '../src/host/event-normalizer.js';
+
+function flatMessage(overrides = {}) {
+  return {
+    event_id: 'evt_1',
+    app_id: 'cli_abc123',
+    sender: {
+      sender_id: { open_id: 'ou_alice' },
+      sender_type: 'user',
+      sender_name: 'Alice',
+    },
+    message: {
+      message_id: 'om_1',
+      chat_id: 'oc_group1',
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text: '@_user_1 部署窗口定了吗？' }),
+      create_time: '1700000000000',
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: '小同' }],
+      ...overrides.message,
+    },
+    ...overrides.root,
+  };
+}
+
+test('normalizeMessageEvent handles flattened Feishu WS payloads and marks mentions', () => {
+  const message = normalizeMessageEvent(flatMessage(), { botOpenId: 'ou_bot' });
+  assert.deepEqual(message, {
+    kind: 'message',
+    eventId: 'evt_1',
+    eventType: 'im.message.receive_v1',
+    appId: 'cli_abc123',
+    messageId: 'om_1',
+    chatId: 'oc_group1',
+    chatType: 'group',
+    threadId: null,
+    rootId: null,
+    parentId: null,
+    senderId: 'ou_alice',
+    senderType: 'user',
+    senderName: 'Alice',
+    msgType: 'text',
+    contentText: '@_user_1 部署窗口定了吗？',
+    rawContent: JSON.stringify({ text: '@_user_1 部署窗口定了吗？' }),
+    mentions: [{ id: 'ou_bot', key: '@_user_1', name: '小同' }],
+    mentionedAccount: true,
+    createdAt: 1_700_000_000_000,
+  });
+  const selfMention = normalizeMessageEvent(flatMessage(), { botOpenId: 'ou_other' });
+  assert.equal(selfMention.mentionedAccount, false);
+});
+
+test('normalizeMessageEvent accepts an event envelope and handles non-text messages', () => {
+  const base = flatMessage();
+  const envelope = {
+    schema: '2.0',
+    header: { event_id: 'evt_envelope', event_type: 'im.message.receive_v1', app_id: 'cli_abc123' },
+    event: { sender: base.sender, message: base.message },
+  };
+  const normalized = normalizeMessageEvent(envelope);
+  assert.equal(normalized.eventId, 'evt_envelope');
+  assert.equal(normalized.messageId, 'om_1');
+  assert.equal(normalized.mentionedAccount, false);
+
+  const image = normalizeMessageEvent({
+    event_id: 'evt_image',
+    sender: base.sender,
+    message: {
+      ...base.message,
+      message_id: 'om_image',
+      message_type: 'image',
+      content: JSON.stringify({ image_key: 'img_abc' }),
+      mentions: undefined,
+    },
+  });
+  assert.equal(image.msgType, 'image');
+  assert.equal(image.contentText, null);
+  assert.equal(image.rawContent, JSON.stringify({ image_key: 'img_abc' }));
+  assert.deepEqual(image.mentions, []);
+});
+
+test('normalizeMessageEvent rejects malformed payloads without echoing secrets', () => {
+  assert.throws(() => normalizeMessageEvent(null), EventNormalizationError);
+  assert.throws(() => normalizeMessageEvent({ event_id: 'evt', message: { message_id: 'om_1' } }), /sender/);
+  assert.throws(() => normalizeMessageEvent(flatMessage({ message: { content: '{broken' } })), /content/);
+  assert.throws(() => normalizeMessageEvent(flatMessage({ message: { chat_id: '' } })), /chat_id/);
+  assert.throws(() => normalizeMessageEvent(flatMessage({ message: { mentions: 'not-an-array' } })), /mentions/);
+  assert.throws(() => normalizeMessageEvent(flatMessage({ message: { create_time: 'not-a-number' } })), /create_time/);
+  assert.throws(() => normalizeMessageEvent({
+    header: { event_id: 'e', event_type: 'im.chat.updated_v1' },
+    event: {},
+  }), /不是接收消息事件/);
+});
+
+test('normalizeRecallEvent accepts flat and envelope payloads and derives a fallback event id', () => {
+  const flat = normalizeRecallEvent({
+    event_id: 'evt_recall',
+    message_id: 'om_1',
+    chat_id: 'oc_group1',
+    operator_id: { open_id: 'ou_alice' },
+    recall_time: '1700000005000',
+  });
+  assert.deepEqual(flat, {
+    kind: 'recall',
+    eventId: 'evt_recall',
+    eventType: 'im.message.recalled_v1',
+    messageId: 'om_1',
+    chatId: 'oc_group1',
+    operatorId: 'ou_alice',
+    recallTime: 1_700_000_005_000,
+  });
+  const envelope = normalizeRecallEvent({
+    header: { event_id: 'evt_recall_2', event_type: 'im.message.recalled_v1' },
+    event: { message_id: 'om_2' },
+  });
+  assert.equal(envelope.chatId, null);
+  assert.equal(envelope.recallTime, null);
+  const fallback = normalizeRecallEvent({ message_id: 'om_3' });
+  assert.equal(fallback.eventId, 'recall:om_3');
+  assert.throws(() => normalizeRecallEvent({ chat_id: 'oc_group1' }), /message_id/);
+  assert.throws(() => normalizeRecallEvent({
+    header: { event_type: 'im.message.receive_v1', event_id: 'evt_x' },
+    event: { message_id: 'om_1' },
+  }), /不是撤回消息事件/);
+});
+
+test('normalizeBotMembershipEvent normalizes added and removed events', () => {
+  const added = normalizeBotMembershipEvent({
+    event_id: 'evt_added',
+    chat_id: 'oc_group9',
+    operator_id: { open_id: 'ou_alice' },
+  }, { kind: 'bot_added' });
+  assert.deepEqual(added, {
+    kind: 'bot_added',
+    eventId: 'evt_added',
+    eventType: 'im.chat.member.bot.added_v1',
+    chatId: 'oc_group9',
+    operatorId: 'ou_alice',
+  });
+  const removed = normalizeBotMembershipEvent({
+    header: { event_type: 'im.chat.member.bot.deleted_v1', event_id: 'evt_removed' },
+    event: { chat_id: 'oc_group9' },
+  }, { kind: 'bot_removed' });
+  assert.equal(removed.kind, 'bot_removed');
+  assert.equal(removed.operatorId, null);
+  assert.equal(normalizeBotMembershipEvent({ chat_id: 'oc_group9' }, { kind: 'bot_added' }).eventId,
+    'im.chat.member.bot.added_v1:oc_group9');
+  assert.throws(() => normalizeBotMembershipEvent({
+    header: { event_type: 'im.chat.member.bot.added_v1', event_id: 'evt_wrong' },
+    event: { chat_id: 'oc_group9' },
+  }, { kind: 'bot_removed' }), /不是预期的机器人成员事件/);
+  assert.throws(() => normalizeBotMembershipEvent({ event_id: 'evt' }, { kind: 'bot_added' }), /chat_id/);
+});

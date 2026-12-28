@@ -1,0 +1,469 @@
+import * as defaultSdk from '@larksuiteoapi/node-sdk';
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 20000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+const MAX_TEXT_LENGTH = 4000;
+
+export class FeishuGatewayError extends Error {
+  constructor(message, { outcome = 'failed', code = null, cause } = {}) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'FeishuGatewayError';
+    this.outcome = outcome;
+    this.code = code;
+  }
+}
+
+function sanitizeText(error, secret = '') {
+  let text = error instanceof Error ? error.message : String(error ?? '');
+  if (secret) text = text.replaceAll(secret, '[已隐藏]');
+  text = text.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
+  text = text.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+  text = text.trim().replace(/\s+/g, ' ');
+  if (text === '') return '未知错误';
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
+
+function feishuOrigin(brand) {
+  return brand === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+}
+
+function checkTokenBody(body, operation) {
+  if (!body || typeof body !== 'object' || body.code !== 0) {
+    const code = body?.code ?? 'unknown';
+    const message = typeof body?.msg === 'string' && body.msg ? body.msg : '飞书未返回错误说明';
+    throw new FeishuGatewayError(`${operation}失败（code ${code}）：${message}`);
+  }
+  return body;
+}
+
+export async function verifyFeishuCredentials({
+  sdk = defaultSdk,
+  appId,
+  appSecret,
+  brand = 'feishu',
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  signal,
+}) {
+  const http = sdk.defaultHttpInstance;
+  if (!http || typeof http.request !== 'function') {
+    throw new FeishuGatewayError('飞书 SDK 缺少 HTTP 客户端，无法验证凭据');
+  }
+  if (typeof appId !== 'string' || appId.trim() === '' || typeof appSecret !== 'string' || appSecret.trim() === '') {
+    throw new FeishuGatewayError('App ID 或 App Secret 为空，无法验证凭据', { outcome: 'failed' });
+  }
+  const deadline = AbortSignal.timeout(Math.max(1000, timeoutMs));
+  const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const origin = feishuOrigin(brand);
+  let tokenBody;
+  try {
+    tokenBody = await http.request({
+      method: 'POST',
+      url: `${origin}/open-apis/auth/v3/tenant_access_token/internal`,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      data: { app_id: appId, app_secret: appSecret },
+      signal: requestSignal,
+      timeout: Math.max(1000, timeoutMs),
+    });
+  } catch (error) {
+    throw new FeishuGatewayError(`飞书身份验证失败：${sanitizeText(error, appSecret)}`, {
+      outcome: 'failed',
+      cause: error,
+    });
+  }
+  const checkedToken = checkTokenBody(tokenBody, '飞书身份验证');
+  if (typeof checkedToken.tenant_access_token !== 'string' || checkedToken.tenant_access_token === '') {
+    throw new FeishuGatewayError('飞书身份验证未返回访问令牌');
+  }
+  let botBody;
+  try {
+    botBody = await http.request({
+      method: 'GET',
+      url: `${origin}/open-apis/bot/v3/info/`,
+      headers: { authorization: `Bearer ${checkedToken.tenant_access_token}` },
+      signal: requestSignal,
+      timeout: Math.max(1000, timeoutMs),
+    });
+  } catch (error) {
+    throw new FeishuGatewayError(`读取机器人信息失败：${sanitizeText(error, appSecret)}`, {
+      outcome: 'failed',
+      cause: error,
+    });
+  }
+  const checkedBot = checkTokenBody(botBody, '读取机器人信息');
+  const bot = checkedBot.bot ?? {};
+  return {
+    appId,
+    name: bot.app_name ?? bot.bot_name ?? null,
+    openId: bot.open_id ?? null,
+    activated: bot.activate_status ?? null,
+  };
+}
+
+function emptyStatus() {
+  return {
+    state: 'stopped',
+    error: null,
+    botName: null,
+    botOpenId: null,
+    appId: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export class FeishuGateway {
+  #entries = new Map();
+  #statuses = new Map();
+  #nextGeneration = 0;
+
+  constructor({
+    sdk = defaultSdk,
+    logger = console,
+    onMessage = () => {},
+    onRecall = () => {},
+    onBotAdded = () => {},
+    onBotRemoved = () => {},
+    connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  } = {}) {
+    if (!sdk || typeof sdk.Client !== 'function' || typeof sdk.WSClient !== 'function') {
+      throw new TypeError('飞书 SDK 缺少 Client 或 WSClient');
+    }
+    this.sdk = sdk;
+    this.logger = logger;
+    this.onMessage = onMessage;
+    this.onRecall = onRecall;
+    this.onBotAdded = onBotAdded;
+    this.onBotRemoved = onBotRemoved;
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.requestTimeoutMs = requestTimeoutMs;
+  }
+
+  getStatus(colleagueId) {
+    const status = this.#statuses.get(colleagueId);
+    return status ? { ...status } : emptyStatus();
+  }
+
+  getStatuses() {
+    return Object.fromEntries(Array.from(this.#statuses.entries(), ([id, status]) => [id, { ...status }]));
+  }
+
+  #setStatus(colleagueId, patch) {
+    const current = this.#statuses.get(colleagueId) ?? emptyStatus();
+    const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    this.#statuses.set(colleagueId, next);
+    return next;
+  }
+
+  async verifyCredentials({ appId, appSecret, brand = 'feishu', timeoutMs = this.requestTimeoutMs, signal }) {
+    return verifyFeishuCredentials({
+      sdk: this.sdk,
+      appId,
+      appSecret,
+      brand,
+      timeoutMs,
+      signal,
+    });
+  }
+
+  async ensureConnected(colleague, appSecret) {
+    const existing = this.#entries.get(colleague.id);
+    if (existing
+      && existing.appId === colleague.feishu.appId
+      && existing.brand === colleague.feishu.brand
+      && existing.appSecret === appSecret
+      && ['connecting', 'connected', 'reconnecting'].includes(this.getStatus(colleague.id).state)) {
+      return this.getStatus(colleague.id);
+    }
+    return this.connect(colleague, appSecret);
+  }
+
+  async connect(colleague, appSecret) {
+    if (typeof appSecret !== 'string' || appSecret.trim() === '') {
+      this.#setStatus(colleague.id, { state: 'failed', error: 'App Secret 未配置', appId: colleague.feishu.appId });
+      throw new FeishuGatewayError('App Secret 未配置');
+    }
+    await this.disconnect(colleague.id);
+
+    const generation = ++this.#nextGeneration;
+    const entry = {
+      generation,
+      colleagueId: colleague.id,
+      appId: colleague.feishu.appId,
+      brand: colleague.feishu.brand,
+      appSecret,
+      client: null,
+      wsClient: null,
+      stopping: false,
+    };
+    this.#entries.set(colleague.id, entry);
+    this.#setStatus(colleague.id, {
+      state: 'connecting',
+      error: null,
+      botName: null,
+      botOpenId: null,
+      appId: colleague.feishu.appId,
+    });
+
+    let verified;
+    try {
+      verified = await this.verifyCredentials({
+        appId: colleague.feishu.appId,
+        appSecret,
+        brand: colleague.feishu.brand,
+      });
+    } catch (error) {
+      if (this.#entries.get(colleague.id)?.generation === generation) {
+        this.#entries.delete(colleague.id);
+        this.#setStatus(colleague.id, { state: 'failed', error: sanitizeText(error, appSecret) });
+      }
+      throw error instanceof FeishuGatewayError
+        ? error
+        : new FeishuGatewayError(sanitizeText(error, appSecret), { cause: error });
+    }
+    if (this.#entries.get(colleague.id)?.generation !== generation) {
+      throw new FeishuGatewayError('连接已被新的连接尝试替换');
+    }
+    entry.botOpenId = verified.openId;
+    this.#setStatus(colleague.id, {
+      state: 'connecting',
+      botName: verified.name,
+      botOpenId: verified.openId,
+    });
+
+    let resolveReady;
+    let rejectReady;
+    let readySettled = false;
+    const ready = new Promise((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    const settleReady = () => {
+      if (readySettled) return;
+      readySettled = true;
+      resolveReady();
+    };
+    const settleFailed = (error) => {
+      if (readySettled) return;
+      readySettled = true;
+      rejectReady(error);
+    };
+
+    const dispatch = async (callback) => {
+      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+      try {
+        await callback();
+      } catch (error) {
+        this.logger.warn?.(`[feishu-colleague] 事件处理失败（${colleague.id}）：${sanitizeText(error, appSecret)}`);
+      }
+    };
+
+    const failConnection = (error) => {
+      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+      this.logger.warn?.(`[feishu-colleague] 长连接异常（${colleague.id}）：${sanitizeText(error, appSecret)}`);
+      this.#entries.delete(colleague.id);
+      try {
+        entry.wsClient?.close?.({ force: true });
+      } catch {
+        // The connection has already failed; cleanup errors are not actionable.
+      }
+      this.#setStatus(colleague.id, { state: 'failed', error: sanitizeText(error, appSecret) });
+      settleFailed(error);
+    };
+
+    try {
+      const sdkDomain = colleague.feishu.brand === 'lark'
+        ? this.sdk.Domain.Lark
+        : this.sdk.Domain.Feishu;
+      const loggerLevel = this.sdk.LoggerLevel?.warn;
+      const client = new this.sdk.Client({
+        appId: colleague.feishu.appId,
+        appSecret,
+        domain: sdkDomain,
+        ...(loggerLevel === undefined ? {} : { loggerLevel }),
+      });
+      entry.client = client;
+      const dispatcher = new this.sdk.EventDispatcher(
+        loggerLevel === undefined ? {} : { loggerLevel: this.sdk.LoggerLevel?.error },
+      ).register({
+        'im.message.receive_v1': (payload) => dispatch(() => this.onMessage(colleague.id, payload)),
+        'im.message.recalled_v1': (payload) => dispatch(() => this.onRecall(colleague.id, payload)),
+        'im.chat.member.bot.added_v1': (payload) => dispatch(() => this.onBotAdded(colleague.id, payload)),
+        'im.chat.member.bot.deleted_v1': (payload) => dispatch(() => this.onBotRemoved(colleague.id, payload)),
+      });
+      entry.dispatcher = dispatcher;
+
+      const wsClient = new this.sdk.WSClient({
+        appId: colleague.feishu.appId,
+        appSecret,
+        domain: sdkDomain,
+        ...(loggerLevel === undefined ? {} : { loggerLevel }),
+        autoReconnect: true,
+        handshakeTimeoutMs: this.connectTimeoutMs,
+        onReady: () => {
+          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          this.#setStatus(colleague.id, { state: 'connected', error: null });
+          settleReady();
+        },
+        onError: (error) => failConnection(error),
+        onReconnecting: () => {
+          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          this.#setStatus(colleague.id, { state: 'reconnecting', error: null });
+        },
+        onReconnected: () => {
+          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          this.#setStatus(colleague.id, { state: 'connected', error: null });
+        },
+      });
+      entry.wsClient = wsClient;
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new FeishuGatewayError(`飞书长连接在 ${this.connectTimeoutMs}ms 内未就绪`));
+        }, this.connectTimeoutMs);
+      });
+      const startPromise = Promise.resolve()
+        .then(() => wsClient.start({ eventDispatcher: dispatcher }))
+        .catch((error) => {
+          settleFailed(error);
+          throw error;
+        });
+      try {
+        await Promise.race([Promise.all([startPromise, ready]), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
+        throw new FeishuGatewayError('连接在就绪前被停止');
+      }
+      this.logger.info?.(`[feishu-colleague] 长连接已就绪：${colleague.id}（${verified.name ?? '未命名机器人'}）`);
+      return this.getStatus(colleague.id);
+    } catch (error) {
+      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
+        throw error instanceof FeishuGatewayError ? error : new FeishuGatewayError(sanitizeText(error, appSecret), { cause: error });
+      }
+      this.#entries.delete(colleague.id);
+      try {
+        entry.wsClient?.close?.({ force: true });
+      } catch {
+        // Keep the original connection failure.
+      }
+      const safe = sanitizeText(error, appSecret);
+      this.#setStatus(colleague.id, { state: 'failed', error: safe });
+      throw error instanceof FeishuGatewayError
+        ? error
+        : new FeishuGatewayError(safe, { cause: error });
+    }
+  }
+
+  async disconnect(colleagueId) {
+    const entry = this.#entries.get(colleagueId);
+    if (entry) {
+      entry.stopping = true;
+      this.#entries.delete(colleagueId);
+      try {
+        entry.wsClient?.close?.({ force: true });
+      } catch (error) {
+        this.logger.warn?.(`[feishu-colleague] 关闭长连接失败（${colleagueId}）：${sanitizeText(error, entry.appSecret)}`);
+      }
+    }
+    const current = this.#statuses.get(colleagueId);
+    if (current) {
+      this.#setStatus(colleagueId, { state: 'stopped', error: null });
+    }
+  }
+
+  async stopAll() {
+    const ids = [...new Set([...this.#entries.keys(), ...this.#statuses.keys()])];
+    await Promise.allSettled(ids.map((id) => this.disconnect(id)));
+  }
+
+  #requireEntry(colleagueId) {
+    const entry = this.#entries.get(colleagueId);
+    if (!entry || !entry.client) {
+      throw new FeishuGatewayError('机器人尚未连接', { outcome: 'failed' });
+    }
+    return entry;
+  }
+
+  async replyText(colleagueId, replyToMessageId, text, { replyInThread = false } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
+      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
+    }
+    if (typeof text !== 'string' || text.trim() === '') {
+      throw new FeishuGatewayError('回复内容为空', { outcome: 'failed' });
+    }
+    if (text.length > MAX_TEXT_LENGTH) {
+      throw new FeishuGatewayError(`回复内容超过 ${MAX_TEXT_LENGTH} 个字符`, { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.im.v1.message.reply({
+        path: { message_id: replyToMessageId },
+        data: {
+          msg_type: 'text',
+          content: JSON.stringify({ text }),
+          ...(replyInThread ? { reply_in_thread: true } : {}),
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`发送消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const providerMessageId = response.data?.message_id ?? null;
+      if (!providerMessageId) {
+        throw new FeishuGatewayError('飞书已响应，但未返回回复的 message_id', { outcome: 'unknown' });
+      }
+      return { providerMessageId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`发送消息失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async sendText(colleagueId, chatId, text) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      throw new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
+    }
+    if (typeof text !== 'string' || text.trim() === '') {
+      throw new FeishuGatewayError('消息内容为空', { outcome: 'failed' });
+    }
+    if (text.length > MAX_TEXT_LENGTH) {
+      throw new FeishuGatewayError(`消息内容超过 ${MAX_TEXT_LENGTH} 个字符`, { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.im.v1.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'text',
+          content: JSON.stringify({ text }),
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`发送消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const providerMessageId = response.data?.message_id ?? null;
+      if (!providerMessageId) {
+        throw new FeishuGatewayError('飞书已响应，但未返回消息的 message_id', { outcome: 'unknown' });
+      }
+      return { providerMessageId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`发送消息失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+}

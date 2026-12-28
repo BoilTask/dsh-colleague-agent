@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { FeishuColleagueService } from '../src/host/index.js';
+
+const silentLogger = { info() {}, warn() {}, error() {} };
+
+class FakeGateway {
+  constructor() {
+    this.statuses = new Map();
+    this.calls = [];
+    this.replyCalls = [];
+  }
+  getStatus(id) {
+    return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
+  }
+  getStatuses() {
+    return Object.fromEntries(Array.from(this.statuses.entries(), ([id, status]) => [id, { ...status }]));
+  }
+  async stopAll() {
+    await Promise.allSettled([...this.statuses.keys()].map((id) => this.disconnect(id)));
+  }
+  async disconnect(id) {
+    this.calls.push(['disconnect', id]);
+    const current = this.getStatus(id);
+    this.statuses.set(id, { ...current, state: 'stopped', error: null });
+  }
+  async connect(colleague, secret) {
+    this.calls.push(['connect', colleague.id]);
+    if (!secret) {
+      this.statuses.set(colleague.id, { state: 'failed', error: 'App Secret 未配置', botName: null, botOpenId: null, appId: colleague.feishu.appId });
+      throw new Error('App Secret 未配置');
+    }
+    this.statuses.set(colleague.id, {
+      state: 'connected', error: null, botName: '小同', botOpenId: 'ou_bot', appId: colleague.feishu.appId,
+    });
+    return this.getStatus(colleague.id);
+  }
+  async ensureConnected(colleague, secret) {
+    this.calls.push(['ensure', colleague.id]);
+    return this.connect(colleague, secret);
+  }
+  async verifyCredentials({ appId }) {
+    if (appId === 'cli_bad') throw new Error('bad credentials');
+    return { appId, name: '小同', openId: 'ou_bot', activated: 2 };
+  }
+  async replyText(colleagueId, replyTo, text) {
+    this.replyCalls.push({ colleagueId, replyTo, text });
+    return { providerMessageId: 'om_reply_1' };
+  }
+  async sendText() {
+    return { providerMessageId: 'om_sent_1' };
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true }) {
+  return {
+    event_id: eventId,
+    app_id: 'cli_test123',
+    sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user', sender_name: 'Alice' },
+    message: {
+      message_id: messageId,
+      chat_id: chatId,
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text }),
+      create_time: '1700000000000',
+      ...(mentions ? { mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: '小同' }] } : {}),
+    },
+  };
+}
+
+test('service saves, connects, stores allowed messages, echoes mentions and removes configuration', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-test-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    diagnosticEcho: true,
+    groups: { allow: ['oc_group1'] },
+  });
+  assert.equal(state.colleagues.length, 1);
+  const colleague = state.colleagues[0];
+  const id = colleague.id;
+  assert.match(id, /^colleague-/);
+  assert.equal(colleague.workspace, `C:/colleagues/${id}`);
+  assert.equal(colleague.secretConfigured, true);
+  assert.equal(colleague.diagnosticEcho, true);
+  assert.equal(secrets.size, 1);
+  assert.ok([...secrets.values()].includes('secret-value'));
+
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  state = await service.getState();
+  assert.equal(state.colleagues[0].status.state, 'connected');
+  assert.equal(state.colleagues[0].status.botOpenId, 'ou_bot');
+
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await waitFor(() => gateway.replyCalls.length === 1);
+  assert.deepEqual(gateway.replyCalls[0], {
+    colleagueId: id,
+    replyTo: 'om_1',
+    text: '诊断回声：小同 已收到这条群消息，飞书收发链路正常。正式回复逻辑尚未接入。',
+  });
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(gateway.replyCalls.length, 1);
+
+  state = await service.getState();
+  assert.equal(state.colleagues[0].recentMessages.length, 1);
+  assert.equal(state.colleagues[0].recentMessages[0].messageId, 'om_1');
+  assert.match(state.colleagues[0].recentMessages[0].contentText, /帮我看下部署/);
+
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_other', messageId: 'om_other', chatId: 'oc_other', text: '未允许群里的消息',
+  }));
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_other']);
+  assert.equal(state.colleagues[0].recentMessages.length, 1);
+
+  state = await service.setGroupAllowed({ id, chatId: 'oc_other', allowed: true });
+  assert.deepEqual(state.colleagues[0].pendingGroups, []);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1', 'oc_other']);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_other_2', messageId: 'om_other_2', chatId: 'oc_other', text: '普通消息，没有 @', mentions: false,
+  }));
+  state = await service.getState();
+  assert.equal(state.colleagues[0].recentMessages.length, 2);
+  assert.equal(gateway.replyCalls.length, 1);
+
+  await service.handleRecallEvent(id, {
+    event_id: 'evt_recall_1',
+    message_id: 'om_1',
+    chat_id: 'oc_group1',
+    operator_id: { open_id: 'ou_alice' },
+  });
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].recentMessages.map((message) => message.messageId), ['om_other_2']);
+
+  await service.handleBotAddedEvent(id, { event_id: 'evt_bot_added', chat_id: 'oc_new_group' });
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_group']);
+
+  state = await service.toggleColleague({ id, enabled: false });
+  assert.equal(state.colleagues[0].enabled, false);
+  assert.equal(state.colleagues[0].status.state, 'stopped');
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_disabled', messageId: 'om_disabled' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  state = await service.getState();
+  assert.equal(state.colleagues[0].recentMessages.length, 1);
+
+  state = await service.removeColleague({ id });
+  assert.equal(state.colleagues.length, 0);
+  assert.equal(secrets.size, 0);
+});
+
+test('service validates save and test inputs and keeps existing secrets on edits', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-test-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const service = new FeishuColleagueService({
+    dataDir, credentials, logger: silentLogger, defaultWorkspace: (id) => `C:/colleagues/${id}`, gateway,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+
+  await assert.rejects(
+    () => service.saveColleague({ label: '小同', feishu: { appId: 'cli_test123' } }),
+    /首次保存需要填写 App Secret/,
+  );
+  const created = await service.saveColleague({
+    label: '小同', feishu: { appId: 'cli_test123' }, appSecret: 'first-secret',
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const secretRef = created.colleagues[0].feishu.appSecretRef;
+
+  const updated = await service.saveColleague({ id, label: '小同改', enabled: false });
+  assert.equal(updated.colleagues[0].label, '小同改');
+  assert.equal(secrets.get(secretRef), 'first-secret');
+
+  const tested = await service.testColleague({ id });
+  assert.equal(tested.colleagues[0].status.state, 'stopped');
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const testedConnected = await service.testColleague({ id });
+  assert.equal(testedConnected.colleagues[0].status.state, 'connected');
+
+  await assert.rejects(() => service.testColleague({ id: 'missing' }), /找不到同事/);
+  await assert.rejects(() => service.toggleColleague({ id, enabled: 'yes' }), /enabled/);
+  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'bad' }), /chatId/);
+});

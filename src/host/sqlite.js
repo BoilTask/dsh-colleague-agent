@@ -1,0 +1,405 @@
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const SCHEMA_VERSION = 1;
+const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS seen_events (
+  event_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  message_id TEXT,
+  received_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  message_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  chat_type TEXT NOT NULL,
+  thread_id TEXT,
+  root_id TEXT,
+  parent_id TEXT,
+  sender_id TEXT NOT NULL,
+  sender_type TEXT NOT NULL,
+  sender_name TEXT,
+  msg_type TEXT NOT NULL,
+  content_text TEXT,
+  raw_content TEXT,
+  mentions_json TEXT,
+  created_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'event'
+);
+
+CREATE INDEX IF NOT EXISTS messages_chat_created_idx ON messages(chat_id, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  message_id UNINDEXED,
+  content,
+  tokenize = 'trigram'
+);
+
+CREATE TABLE IF NOT EXISTS pending_groups (
+  chat_id TEXT PRIMARY KEY,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  chat_id TEXT NOT NULL,
+  reply_to_message_id TEXT,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  provider_message_id TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+function requireNonEmptyString(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new TypeError(`${field} 不能为空`);
+  }
+  return value;
+}
+
+function optionalString(value) {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function mapMessage(row) {
+  if (!row) return null;
+  return {
+    messageId: row.message_id,
+    chatId: row.chat_id,
+    chatType: row.chat_type,
+    threadId: row.thread_id ?? null,
+    rootId: row.root_id ?? null,
+    parentId: row.parent_id ?? null,
+    senderId: row.sender_id,
+    senderType: row.sender_type,
+    senderName: row.sender_name ?? null,
+    msgType: row.msg_type,
+    contentText: row.content_text ?? null,
+    rawContent: row.raw_content ?? null,
+    mentionsJson: row.mentions_json ?? null,
+    createdAt: row.created_at,
+    receivedAt: row.received_at,
+    deleted: row.deleted === 1,
+    source: row.source,
+  };
+}
+
+function mapOutbox(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    dedupeKey: row.dedupe_key,
+    chatId: row.chat_id,
+    replyToMessageId: row.reply_to_message_id ?? null,
+    text: row.text,
+    status: row.status,
+    attempt: row.attempt,
+    providerMessageId: row.provider_message_id ?? null,
+    lastError: row.last_error ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function exactFtsPhrase(query) {
+  return `"${query.replaceAll('"', '""')}"`;
+}
+
+function escapeLike(query) {
+  return query.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+function migrate(db, dbPath) {
+  const row = db.prepare('PRAGMA user_version').get();
+  const version = Number(row?.user_version ?? 0);
+  if (version > SCHEMA_VERSION) {
+    throw new Error(`数据库版本 ${version} 高于支持的版本 ${SCHEMA_VERSION}：${dbPath}`);
+  }
+  if (version === SCHEMA_VERSION) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(SCHEMA_SQL);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // The original migration error is more useful than a rollback failure.
+    }
+    throw new Error(`数据库迁移失败（${dbPath}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+export function openColleagueStore({ dbPath, now = Date.now }) {
+  if (typeof dbPath !== 'string' || dbPath === '') throw new TypeError('dbPath 不能为空');
+  mkdirSync(path.dirname(dbPath), { recursive: true });
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    migrate(db, dbPath);
+  } catch (error) {
+    try {
+      db?.close();
+    } catch {
+      // Keep the opening or migration error as the reported failure.
+    }
+    throw error;
+  }
+  return new ColleagueStore({ db, dbPath, now });
+}
+
+export class ColleagueStore {
+  #closed = false;
+
+  constructor({ db, dbPath, now = Date.now }) {
+    this.db = db;
+    this.dbPath = dbPath;
+    this.now = now;
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.db.close();
+  }
+
+  #assertOpen() {
+    if (this.#closed) throw new Error('数据库已关闭');
+  }
+
+  #transaction(operation) {
+    this.#assertOpen();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Preserve the operation error.
+      }
+      throw error;
+    }
+  }
+
+  recordInboundMessage(message) {
+    const messageId = requireNonEmptyString(message?.messageId, 'message.messageId');
+    const chatId = requireNonEmptyString(message?.chatId, 'message.chatId');
+    const senderId = requireNonEmptyString(message?.senderId, 'message.senderId');
+    const msgType = requireNonEmptyString(message?.msgType, 'message.msgType');
+    const chatType = requireNonEmptyString(message?.chatType, 'message.chatType');
+    const senderType = requireNonEmptyString(message?.senderType, 'message.senderType');
+    const createdAt = Number(message?.createdAt);
+    if (!Number.isFinite(createdAt) || createdAt <= 0) throw new TypeError('message.createdAt 应为毫秒时间戳');
+    const eventId = optionalString(message.eventId);
+    const receivedAt = this.now();
+
+    return this.#transaction(() => {
+      if (eventId) {
+        const seen = this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(eventId);
+        if (seen) return { inserted: false, reason: 'duplicate_event' };
+      }
+      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(messageId);
+      if (existing) {
+        if (eventId) {
+          this.db.prepare('INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
+            .run(eventId, 'message', messageId, receivedAt);
+        }
+        return { inserted: false, reason: 'duplicate_message' };
+      }
+      if (eventId) {
+        this.db.prepare('INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
+          .run(eventId, 'message', messageId, receivedAt);
+      }
+      const contentText = typeof message.contentText === 'string' && message.contentText !== ''
+        ? message.contentText
+        : null;
+      this.db.prepare(`
+        INSERT INTO messages(
+          message_id, chat_id, chat_type, thread_id, root_id, parent_id,
+          sender_id, sender_type, sender_name, msg_type, content_text, raw_content,
+          mentions_json, created_at, received_at, deleted, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(
+        messageId,
+        chatId,
+        chatType,
+        optionalString(message.threadId),
+        optionalString(message.rootId),
+        optionalString(message.parentId),
+        senderId,
+        senderType,
+        optionalString(message.senderName),
+        msgType,
+        contentText,
+        optionalString(message.rawContent),
+        Array.isArray(message.mentions) ? JSON.stringify(message.mentions) : null,
+        Math.trunc(createdAt),
+        receivedAt,
+        typeof message.source === 'string' && message.source !== '' ? message.source : 'event',
+      );
+      if (contentText) {
+        this.db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)')
+          .run(messageId, contentText);
+      }
+      return { inserted: true };
+    });
+  }
+
+  recordSimpleEvent({ eventId, kind, messageId = null }) {
+    const id = requireNonEmptyString(eventId, 'eventId');
+    const eventKind = requireNonEmptyString(kind, 'kind');
+    return this.#transaction(() => {
+      const seen = this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(id);
+      if (seen) return false;
+      this.db.prepare('INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
+        .run(id, eventKind, optionalString(messageId), this.now());
+      return true;
+    });
+  }
+
+  markMessageDeleted(messageId) {
+    const id = requireNonEmptyString(messageId, 'messageId');
+    return this.#transaction(() => {
+      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
+      if (!existing) return false;
+      this.db.prepare('UPDATE messages SET deleted = 1 WHERE message_id = ?').run(id);
+      this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
+      return true;
+    });
+  }
+
+  getMessage(messageId) {
+    this.#assertOpen();
+    return mapMessage(this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId));
+  }
+
+  listRecentMessages(limit = 5) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 5), 1), 50);
+    return this.db.prepare(`
+      SELECT * FROM messages
+      WHERE deleted = 0
+      ORDER BY created_at DESC, received_at DESC
+      LIMIT ?
+    `).all(bounded).map(mapMessage);
+  }
+
+  searchMessages(query, limit = 10) {
+    this.#assertOpen();
+    if (typeof query !== 'string') return [];
+    const text = query.trim();
+    if (text === '') return [];
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
+    const characters = [...text];
+    if (characters.length >= 3) {
+      return this.db.prepare(`
+        SELECT m.* FROM messages_fts f
+        JOIN messages m ON m.message_id = f.message_id
+        WHERE f.content MATCH ? AND m.deleted = 0
+        ORDER BY m.created_at DESC
+        LIMIT ?
+      `).all(exactFtsPhrase(text), bounded).map(mapMessage);
+    }
+    const pattern = `%${escapeLike(text)}%`;
+    return this.db.prepare(`
+      SELECT * FROM messages
+      WHERE deleted = 0 AND content_text LIKE ? ESCAPE '\\'
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(pattern, bounded).map(mapMessage);
+  }
+
+  recordPendingGroup(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const at = this.now();
+    this.db.prepare(`
+      INSERT INTO pending_groups(chat_id, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(chat_id) DO UPDATE SET last_seen_at = excluded.last_seen_at
+    `).run(id, at, at);
+  }
+
+  deletePendingGroup(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    return this.db.prepare('DELETE FROM pending_groups WHERE chat_id = ?').run(id).changes > 0;
+  }
+
+  listPendingGroups(limit = 50) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
+    return this.db.prepare(`
+      SELECT chat_id, first_seen_at, last_seen_at
+      FROM pending_groups
+      ORDER BY last_seen_at DESC
+      LIMIT ?
+    `).all(bounded).map((row) => ({
+      chatId: row.chat_id,
+      firstSeenAt: row.first_seen_at,
+      lastSeenAt: row.last_seen_at,
+    }));
+  }
+
+  createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {
+    const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
+    const targetChatId = requireNonEmptyString(chatId, 'chatId');
+    const body = requireNonEmptyString(text, 'text');
+    return this.#transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(key);
+      if (existing) return { created: false, entry: mapOutbox(existing) };
+      const at = this.now();
+      const result = this.db.prepare(`
+        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+      `).run(key, targetChatId, optionalString(replyToMessageId), body, at, at);
+      const entry = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(Number(result.lastInsertRowid));
+      return { created: true, entry: mapOutbox(entry) };
+    });
+  }
+
+  getOutbox(id) {
+    this.#assertOpen();
+    return mapOutbox(this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id));
+  }
+
+  updateOutboxStatus(id, status, { providerMessageId = null, error = null } = {}) {
+    this.#assertOpen();
+    if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
+    const at = this.now();
+    const attempt = status === 'sending' ? 1 : 0;
+    const result = this.db.prepare(`
+      UPDATE outbox
+      SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
+          last_error = ?, updated_at = ?
+      WHERE id = ?
+    `).run(status, attempt, providerMessageId, error, at, id);
+    if (result.changes === 0) throw new Error(`找不到出站记录 ${id}`);
+    return this.getOutbox(id);
+  }
+
+  listOutbox(limit = 20) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
+    return this.db.prepare('SELECT * FROM outbox ORDER BY id DESC LIMIT ?').all(bounded).map(mapOutbox);
+  }
+}

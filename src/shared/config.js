@@ -1,0 +1,245 @@
+export const CONFIG_VERSION = 1;
+export const MAX_COLLEAGUES = 50;
+export const MAX_GROUPS_PER_COLLEAGUE = 200;
+export const MAX_APPROVERS_PER_COLLEAGUE = 200;
+
+export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
+export const GROUP_ID_PATTERN = /^oc_[A-Za-z0-9_-]{1,124}$/;
+export const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,124}$/;
+export const WORKSPACE_PATTERN = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
+
+export const DEFAULT_REPLY_GUARD = Object.freeze({
+  debounceMs: 5000,
+  minIntervalMs: 30000,
+  maxAutoPerHour: 6,
+});
+
+export const DEFAULT_CONTEXT = Object.freeze({
+  initialBackfill: 100,
+  historyMode: 'on-demand',
+});
+
+export const DEFAULT_APPROVALS = Object.freeze({
+  whitelist: [],
+});
+
+export class ConfigValidationError extends Error {
+  constructor(field, message) {
+    super(`${field}: ${message}`);
+    this.name = 'ConfigValidationError';
+    this.field = field;
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requireRecord(value, field) {
+  if (!isRecord(value)) throw new ConfigValidationError(field, '应为对象');
+  return value;
+}
+
+function optionalString(raw, field, { max = 8000, pattern } = {}) {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') throw new ConfigValidationError(field, '应为字符串');
+  const value = raw.trim();
+  if (value.length > max) throw new ConfigValidationError(field, `长度不能超过 ${max}`);
+  if (pattern && value !== '' && !pattern.test(value)) {
+    throw new ConfigValidationError(field, '格式不正确');
+  }
+  return value;
+}
+
+function requiredString(raw, field, { max = 128, pattern } = {}) {
+  const value = optionalString(raw, field, { max, pattern });
+  if (value === '') throw new ConfigValidationError(field, '不能为空');
+  return value;
+}
+
+function integerInRange(raw, field, fallback, min, max) {
+  const value = raw === undefined || raw === null ? fallback : raw;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new ConfigValidationError(field, `应为 ${min} 到 ${max} 的整数`);
+  }
+  return value;
+}
+
+function booleanValue(raw, field, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw !== 'boolean') throw new ConfigValidationError(field, '应为布尔值');
+  return raw;
+}
+
+function normalizedIdList(raw, field, { maxItems, pattern, label }) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new ConfigValidationError(field, '应为数组');
+  if (raw.length > maxItems) throw new ConfigValidationError(field, `最多 ${maxItems} 项`);
+  const seen = new Set();
+  const values = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') throw new ConfigValidationError(field, `${label}应为字符串`);
+    const value = item.trim();
+    if (!pattern.test(value)) throw new ConfigValidationError(field, `${label}格式不正确：${value || '（空）'}`);
+    if (!seen.has(value)) {
+      seen.add(value);
+      values.push(value);
+    }
+  }
+  return values;
+}
+
+export function makeAppSecretRef(colleagueId) {
+  if (typeof colleagueId !== 'string' || !COLLEAGUE_ID_PATTERN.test(colleagueId)) {
+    throw new ConfigValidationError('id', '格式不正确');
+  }
+  return `DSH_FEISHU_COLLEAGUE_${colleagueId.replaceAll('-', '_').toUpperCase()}_APP_SECRET`;
+}
+
+export function generateColleagueId(existingIds = []) {
+  const taken = new Set(existingIds);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const bytes = new Uint8Array(4);
+    globalThis.crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes, (byte) => byte.toString(36).padStart(2, '0'))
+      .join('')
+      .slice(0, 6);
+    const id = `colleague-${suffix}`;
+    if (!taken.has(id)) return id;
+  }
+  throw new ConfigValidationError('id', '无法生成唯一同事 ID，请稍后重试');
+}
+
+export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
+  const input = requireRecord(raw, 'colleague');
+  const id = optionalString(input.id, 'id', { max: 32, pattern: COLLEAGUE_ID_PATTERN })
+    || generateColleagueId();
+  if (!COLLEAGUE_ID_PATTERN.test(id)) throw new ConfigValidationError('id', '格式不正确');
+  const label = requiredString(input.label, 'label', { max: 40 });
+  const feishu = requireRecord(input.feishu, 'feishu');
+  const brand = feishu.brand === undefined ? 'feishu' : feishu.brand;
+  if (brand !== 'feishu' && brand !== 'lark') {
+    throw new ConfigValidationError('feishu.brand', '只能是 feishu 或 lark');
+  }
+  const appId = requiredString(feishu.appId, 'feishu.appId', { max: 128, pattern: APP_ID_PATTERN });
+  const fallbackWorkspace = typeof defaultWorkspace === 'function'
+    ? defaultWorkspace(id)
+    : defaultWorkspace;
+  const workspaceInput = optionalString(input.workspace, 'workspace', { max: 500 });
+  const workspace = workspaceInput === '' ? optionalString(fallbackWorkspace, 'workspace', { max: 500 }) : workspaceInput;
+  if (workspace === '') throw new ConfigValidationError('workspace', '不能为空');
+  if (!WORKSPACE_PATTERN.test(workspace)) {
+    throw new ConfigValidationError('workspace', '应为绝对路径');
+  }
+
+  const groups = isRecord(input.groups) ? input.groups : {};
+  const approvals = isRecord(input.approvals) ? input.approvals : {};
+  const guard = isRecord(input.replyGuard) ? input.replyGuard : {};
+  const context = isRecord(input.context) ? input.context : {};
+
+  const historyMode = context.historyMode === undefined ? 'on-demand' : context.historyMode;
+  if (historyMode !== 'on-demand') {
+    throw new ConfigValidationError('context.historyMode', '首版只支持 on-demand');
+  }
+
+  return {
+    id,
+    label,
+    enabled: booleanValue(input.enabled, 'enabled', true),
+    feishu: {
+      brand,
+      appId,
+      appSecretRef: makeAppSecretRef(id),
+    },
+    persona: optionalString(input.persona, 'persona', { max: 6000 }),
+    workspace,
+    groups: {
+      allow: normalizedIdList(groups.allow, 'groups.allow', {
+        maxItems: MAX_GROUPS_PER_COLLEAGUE,
+        pattern: GROUP_ID_PATTERN,
+        label: '群 ID ',
+      }),
+    },
+    approvals: {
+      whitelist: normalizedIdList(approvals.whitelist, 'approvals.whitelist', {
+        maxItems: MAX_APPROVERS_PER_COLLEAGUE,
+        pattern: OPEN_ID_PATTERN,
+        label: '审批人 open_id ',
+      }),
+    },
+    replyGuard: {
+      debounceMs: integerInRange(guard.debounceMs, 'replyGuard.debounceMs', DEFAULT_REPLY_GUARD.debounceMs, 0, 60000),
+      minIntervalMs: integerInRange(guard.minIntervalMs, 'replyGuard.minIntervalMs', DEFAULT_REPLY_GUARD.minIntervalMs, 0, 3600000),
+      maxAutoPerHour: integerInRange(guard.maxAutoPerHour, 'replyGuard.maxAutoPerHour', DEFAULT_REPLY_GUARD.maxAutoPerHour, 1, 120),
+    },
+    context: {
+      initialBackfill: integerInRange(context.initialBackfill, 'context.initialBackfill', DEFAULT_CONTEXT.initialBackfill, 0, 100),
+      historyMode,
+    },
+    diagnosticEcho: booleanValue(input.diagnosticEcho, 'diagnosticEcho', false),
+  };
+}
+
+export function mergeColleaguePatch(base, patch) {
+  const current = requireRecord(base, 'colleague');
+  const update = requireRecord(patch, 'colleague patch');
+  const merged = {
+    ...current,
+    ...update,
+    id: current.id,
+    feishu: {
+      ...(isRecord(current.feishu) ? current.feishu : {}),
+      ...(isRecord(update.feishu) ? update.feishu : {}),
+    },
+    groups: {
+      ...(isRecord(current.groups) ? current.groups : {}),
+      ...(isRecord(update.groups) ? update.groups : {}),
+    },
+    approvals: {
+      ...(isRecord(current.approvals) ? current.approvals : {}),
+      ...(isRecord(update.approvals) ? update.approvals : {}),
+    },
+    replyGuard: {
+      ...(isRecord(current.replyGuard) ? current.replyGuard : {}),
+      ...(isRecord(update.replyGuard) ? update.replyGuard : {}),
+    },
+    context: {
+      ...(isRecord(current.context) ? current.context : {}),
+      ...(isRecord(update.context) ? update.context : {}),
+    },
+  };
+  return merged;
+}
+
+export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
+  if (raw === undefined || raw === null) return { version: CONFIG_VERSION, colleagues: [] };
+  if (!isRecord(raw)) throw new ConfigValidationError('config', '应为对象');
+  const version = raw.version === undefined ? CONFIG_VERSION : raw.version;
+  if (version !== CONFIG_VERSION) {
+    throw new ConfigValidationError('version', `只支持配置版本 ${CONFIG_VERSION}`);
+  }
+  const colleaguesInput = raw.colleagues === undefined ? [] : raw.colleagues;
+  if (!Array.isArray(colleaguesInput)) throw new ConfigValidationError('colleagues', '应为数组');
+  if (colleaguesInput.length > MAX_COLLEAGUES) {
+    throw new ConfigValidationError('colleagues', `最多 ${MAX_COLLEAGUES} 位同事`);
+  }
+  const seen = new Set();
+  const colleagues = colleaguesInput.map((entry, index) => {
+    let normalized;
+    try {
+      normalized = normalizeColleague(entry, { defaultWorkspace });
+    } catch (error) {
+      if (error instanceof ConfigValidationError) {
+        throw new ConfigValidationError(`colleagues[${index}].${error.field}`, error.message.slice(error.message.indexOf(': ') + 2));
+      }
+      throw error;
+    }
+    if (seen.has(normalized.id)) {
+      throw new ConfigValidationError(`colleagues[${index}].id`, `同事 ID 重复：${normalized.id}`);
+    }
+    seen.add(normalized.id);
+    return normalized;
+  });
+  return { version: CONFIG_VERSION, colleagues };
+}
