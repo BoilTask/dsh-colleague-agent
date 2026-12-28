@@ -1,0 +1,94 @@
+# 飞书流式回复与多轮工具交互调研
+
+状态：调研与设计提案（2026-12-28；尚未实现流式，等待确认实施阶段）
+什么时候读我：准备实现流式回复、工具步骤展示或审批卡片交互前读。
+
+## 当前已实现的交互基线
+
+- 群聊通过 Gate 后、私聊通过合并窗口后，先引用触发消息回一张 `schema: "2.0"`、`config.update_multi: true` 的“正在思考…”卡片；Agent 完成后用 `PATCH /open-apis/im/v1/messages/:message_id` 把同一张卡片原位更新为最终回答（Markdown）。
+- 生成失败/被暂停取消时把卡片更新为简短说明；卡片发送或更新失败回退为普通文本回复；长回答首段在卡片里、其余分段用文本回复。
+- 处理期间对触发消息添加 `OnIt` 表情回应，结束时移除；需要 `im:message.reactions:write_only`。
+- 以上只使用现有 `im:message:send_as_bot`（卡片发送、更新）与表情权限，不依赖 CardKit 或卡片回调。
+
+## 飞书侧能力
+
+### 1. 消息卡片 PATCH（当前方案）
+
+- 接口：`PATCH /open-apis/im/v1/messages/:message_id`，只更新 `interactive` 卡片；要求更新前后卡片都声明 `config.update_multi: true`。
+- 权限：`im:message:send_as_bot`、`im:message` 或 `im:message:update` 任一即可，当前已具备。
+- 限制：单条消息更新频控 5 QPS、14 天内可更新、卡片 JSON ≤30KB。
+- 结论：**无需新权限即可实现“节流伪流式”**（每约 0.8–1 秒 PATCH 一次累积文本），但不是飞书原生打字机效果。
+
+### 2. CardKit 流式更新（真流式）
+
+- 流程：`POST /open-apis/cardkit/v1/cards` 创建开启 `streaming_mode` 的卡片实体 → 发送引用 `card_id` 的消息 → `PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content` 传**全量文本**并带严格递增 `sequence` → 结束后调用 `PUT /open-apis/cardkit/v1/cards/:card_id/settings` 关闭 `streaming_mode`（并保留 `update_multi`）。
+- 权限：`cardkit:card:write`（创建与更新卡片），当前**未申请**；需要加入权限清单并通过“补齐权限”扫码、发布/审批后生效。
+- 特点：飞书原生打字机效果、增量渲染更平滑；`sequence` 必须严格递增，需处理并发与失败重试。
+- 结论：真流式体验最好，但多一个租户权限与一次发布/审批；需确认是否值得。
+
+### 3. 卡片按钮回调（审批卡片前置）
+
+- `card.action.trigger` 回调可在**长连接**上接收（开发者后台“回调配置 → 使用长连接接收回调”并订阅该回调；需发布生效）。
+- 回调必须在 3 秒内响应（toast / 更新卡片）；操作者身份取 `event.operator.open_id`，按钮值取 `event.action.value`，会话取 `event.context.open_chat_id`。
+- 可用于后续工具审批卡片与群启用卡片；本批群内启用先用群消息完成，不依赖回调配置。
+
+## DSH 侧多轮与流式信号
+
+### 1. 实时流式文本
+
+- 事件：`agent/assistant-stream`（`@deepseek-ai/dsh-agent`），按 `agent` 作用域分发，payload 为 `{ agent, frame }`。
+- `frame.type`：`start`（`attemptId`、`turn`、`step`）、`chunk`（`chunk: StreamChunk`，含 `text-delta` / `reasoning-delta` / `tool-call-delta` 等）、`end`（`outcome: committed | abandoned`）。
+- 注意：`text-delta` 与 `reasoning-delta` 分开；只把可见 `text` 送入正文，思考过程不展示。中间步骤文本与工具调用参数需要按步骤区分。
+
+### 2. 多轮工具与审批信号
+
+- 实时/生命周期事件：`agent/status`、`agent/paused`、`agent/resumed`、`agent/error`；其中 `agent/paused`/`agent/resumed` 标记一次阻塞等待（如等待工具审批或用户回答）的开始与结束。
+- 持久化会话事件：`step/start`、`step/end`、`tool/call`（`name`、`arguments` 原始 JSON）、`tool/result`（`isError`、`error`）、`assistant/message`（含 `tool-call` 内容块）、`turn/end`。
+- 一次用户消息可能经历多个步骤：模型先输出文本/工具调用 → 工具执行（可能等待审批）→ 下一模型步骤 → 最终回答。**最终回复应取最后一个不包含工具调用的 assistant 文本；中间步骤文本不能混进最终答案。**
+
+## 优雅的多轮交互设计（提案）
+
+### 1. 一条批次 = 一张“工作卡片”
+
+卡片固定三块区域：
+
+1. **状态行**：`正在思考…` → `正在调用工具「xxx」…` → `等待审批…` → `正在整理回答…` → `完成 / 失败 / 已取消`。
+2. **过程区**（仅在有工具调用或等待时出现）：按步骤列出工具名与状态（进行中/成功/失败），参数只展示脱敏摘要（如命令截断、文件路径），不展示敏感内容或完整长参数；最多显示最近 N 条，其余折叠。
+3. **回答区**：流式显示最终可见文本；中间步骤的说明文本归入过程区或折叠，不进入最终回答。
+
+审批仍使用**独立卡片**（按钮“批准/拒绝”），工作卡片状态行同步显示“等待审批：动作摘要”，审批结束后继续。审批卡片绑定真实工具参数与白名单 `open_id`，工作卡片只展示摘要，不能代替审批。
+
+### 2. 事件到卡片状态的映射
+
+| DSH 信号 | 卡片表现 |
+| --- | --- |
+| 开始处理 | 创建卡片，状态“正在思考…”，加 `OnIt` 表情 |
+| `agent/assistant-stream` `text-delta` | 追加到当前步骤文本；节流更新回答区（或当前步骤状态） |
+| `agent/assistant-stream` `reasoning-delta` | 不展示（可只显示“思考中”） |
+| `step/start` | 状态回到“正在思考…”，开启新步骤文本 |
+| `assistant/message` 含 `tool-call` | 当前步骤文本归入过程区，清空回答区等待下一模型步骤 |
+| `tool/call` | 过程区新增一行“工具名 进行中”；状态“正在调用工具…” |
+| `tool/result` | 对应行标记成功/失败（`isError`）；失败保留简短原因 |
+| `agent/paused` | 状态“等待审批/确认…”；审批卡片独立发送 |
+| `agent/resumed` | 状态回到“正在处理…” |
+| `turn/end` `completed` | 用最后一个 assistant 文本定稿；状态“完成”或移除状态行；关闭流式 |
+| `turn/end` `error`/`max-tokens`/`aborted` | 更新为失败/截断/已取消说明；保留过程区以便排查 |
+| `agent/error` | 记录脱敏错误日志；卡片最终显示简短失败说明 |
+
+### 3. 节流、顺序与落库
+
+- 流式更新节流约 800ms（或遇到换行/句末提前刷新），最终必定刷新一次；CardKit 的 `sequence` 严格递增，PATCH 方案受 5 QPS 限制。
+- 一张批次只有一条出站消息：`outbox` 记录 `provider_message_id`、最终文本与状态；流式中间态不落库、不重复计数。长回答超出卡片预算时，首段卡片、其余分段文本回复。
+- 崩溃/重启时卡片可能停在中间态：可在启动时按 outbox 中“处理中”记录补一条“已中断”更新（后续实现）。
+- 流式失败降级顺序：CardKit 流式失败 → 退化为 PATCH 更新 → 再失败 → 最终文本回复；任何一层失败都不丢最终答案。
+
+### 4. 分阶段实施建议
+
+- **阶段 1（推荐先做，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 过程区工具步骤 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。工具审批与白名单仍待后续切片，先只展示状态。
+- **阶段 2（需确认）**：申请 `cardkit:card:write` 并改用 CardKit 真流式；同时实现工具审批卡片（长连接 `card.action.trigger` 回调 + 白名单校验 + 超时一次有效）。
+
+## 待确认
+
+- 是否申请 `cardkit:card:write` 走真流式，还是先用无新权限的 PATCH 伪流式。
+- 工具步骤过程区默认展开还是折叠；失败/审批等待是否保留在最终卡片里。
+- 审批卡片与工作卡片的关系（独立卡片 + 状态行同步）是否认可。
