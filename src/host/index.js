@@ -27,7 +27,7 @@ import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
 import { WorkspaceResolver } from './workspace-resolver.js';
 
-export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory'];
+export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
@@ -894,6 +894,7 @@ export function apply(ctx) {
     agentPresets: ctx.agentPresets,
     workspaceResolver,
     workingDirectory: ctx.workingDirectory,
+    sessionTitle: ctx.sessionTitle,
     getColleagues: () => service.configStore.snapshot().colleagues,
     logger,
   });

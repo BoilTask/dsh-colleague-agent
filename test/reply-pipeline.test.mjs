@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
-import { ReplyPipeline, buildActionUserPrompt, splitReplyText } from '../src/host/reply-pipeline.js';
+import { ReplyPipeline, buildActionUserPrompt, buildTaskTitleLead, splitReplyText } from '../src/host/reply-pipeline.js';
 
 const baseColleague = {
   id: 'colleague-1',
@@ -229,6 +229,45 @@ test('buildActionUserPrompt renders context and pending batch separately', () =>
   assert.match(prompt, /当前需要回复的新消息/);
   assert.match(prompt, /新问题/);
   assert.match(prompt, /直接输出一条要发到这个群里的回复正文/);
+});
+
+function dshFallbackTitle(prompt) {
+  const words = prompt.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).slice(0, 5);
+  let title = '';
+  for (const character of words.join(' ')) {
+    if (Buffer.byteLength(title + character) > 40) break;
+    title += character;
+  }
+  return title.trimEnd();
+}
+
+test('action prompt starts with a task line that DSH fallback title derives from the user message', () => {
+  for (const [contentText, expected] of [
+    ['你好', '任务： 你好 飞书 群聊 消息'],
+    ['请帮我检查部署脚本为什么失败', '任务： 请帮我检查部署脚本为'],
+    ['deploy now', '任务： deploy now 飞书 群聊'],
+  ]) {
+    const prompt = buildActionUserPrompt({
+      chatId: 'oc_secret_group_id',
+      batch: [message({ contentText })],
+      now: 1_700_000_010_000,
+    });
+    const title = dshFallbackTitle(prompt);
+    assert.equal(title, expected);
+    assert.equal(title.includes('oc_secret_group_id'), false);
+  }
+  const p2p = buildActionUserPrompt({
+    chatId: 'oc_secret_chat_id',
+    batch: [message({ contentText: '你好' })],
+    chatType: 'p2p',
+    now: 1_700_000_010_000,
+  });
+  assert.equal(dshFallbackTitle(p2p), '任务： 你好 飞书 私聊 消息');
+  assert.equal(buildTaskTitleLead([message({ contentText: '   ', mentionedAccount: true }), message({ contentText: null })]), '任务： 飞书 群聊 消息 请回复');
+  assert.equal(buildTaskTitleLead([
+    message({ contentText: '旧问题' }),
+    message({ contentText: '@_user_1 <at id="all"></at> 新问题' }),
+  ]), '任务： 新问题 飞书 群聊 消息');
 });
 
 test('accept filters non-group, bot, disallowed and disabled colleagues', async (t) => {
@@ -626,6 +665,73 @@ test('progress card is sent as a thinking card and updated in place, with the re
   assert.equal(entries[0].providerMessageId, 'om_card_1');
   assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_1', emojiType: 'OnIt' }]);
   assert.deepEqual(gateway.reactionsRemoved, [{ colleagueId: 'colleague-1', messageId: 'om_1', reactionId: 'reaction_1' }]);
+});
+
+test('reply card title follows DSH session title updates during generation', async (t) => {
+  const gateway = createCardGateway();
+  const actions = createActions(({ onProgress }) => {
+    onProgress({ type: 'session-title', title: '排查部署失败' });
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    onProgress({ type: 'text-delta', delta: '结论' });
+    onProgress({ type: 'assistant-message', text: '结论', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    return { text: '结论', sessionId: 'session-1' };
+  });
+  actions.watchSessionTitle = () => ({ title: '排查部署失败', dispose() {} });
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.cardCalls[0].card.header.title.content, '小同');
+  assert.ok(gateway.updates.some((update) => update.card.header.title.content === '排查部署失败'));
+  const final = gateway.updates.at(-1);
+  assert.equal(final.messageId, 'om_card_1');
+  assert.equal(final.card.header.title.content, '排查部署失败');
+  assert.equal(final.card.body.elements.at(-1).content, '结论');
+});
+
+test('a finished reply card keeps following DSH session title changes until the next card', async (t) => {
+  const gateway = createCardGateway();
+  const titleCallbacks = [];
+  let disposed = 0;
+  const actions = createActions(({ onProgress }) => {
+    onProgress({ type: 'session-title', title: '初始标题' });
+    onProgress({ type: 'assistant-message', text: '最终回答', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    return { text: '最终回答', sessionId: 'session-1' };
+  });
+  actions.watchSessionTitle = (sessionId, onTitleChange) => {
+    assert.equal(sessionId, 'session-1');
+    titleCallbacks.push(onTitleChange);
+    return { title: '初始标题', dispose() { disposed += 1; } };
+  };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(typeof titleCallbacks[0], 'function');
+  assert.equal(gateway.updates.at(-1).card.header.title.content, '初始标题');
+
+  const before = gateway.updates.length;
+  titleCallbacks[0]('部署排查完成');
+  await waitFor(() => gateway.updates.length > before && gateway.updates.at(-1).card.header.title.content === '部署排查完成');
+  assert.equal(gateway.updates.at(-1).messageId, 'om_card_1');
+  assert.equal(gateway.updates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(gateway.cardCalls.length, 1);
+
+  state.now += 40_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.equal(gateway.cardCalls.length, 2);
+  assert.equal(disposed, 1);
+  const afterNextCard = gateway.updates.length;
+  titleCallbacks[0]('不应再更新旧卡片');
+  await settle();
+  assert.equal(gateway.updates.length, afterNextCard);
+
+  await pipeline.stopColleague('colleague-1');
+  assert.equal(disposed, 2);
 });
 
 test('Gate silence shows no thinking card but removes the reaction', async (t) => {

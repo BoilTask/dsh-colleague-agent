@@ -64,6 +64,30 @@ function buildRecallQuery(messages) {
   return parts.join(' ').slice(0, 200);
 }
 
+function cleanTaskTitleText(text) {
+  return String(text ?? '')
+    .replace(/@_user_\d+/g, ' ')
+    .replace(/<at\b[^>]*>/gi, ' ')
+    .replace(/<\/at>/gi, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildTaskTitleLead(batch, chatType = 'group') {
+  // DSH 的回退标题默认取首条用户消息的前 5 个词、最多 40 字节；首行固定为 5 个词，
+  // 既让标题来自用户消息，也不把后面的群 ID 和时间写进标题。
+  const latest = [...(Array.isArray(batch) ? batch : [])].reverse()
+    .find((message) => cleanTaskTitleText(message?.contentText) !== '');
+  const words = latest ? cleanTaskTitleText(latest.contentText).split(' ') : [];
+  const fillers = chatType === 'p2p' ? ['飞书', '私聊', '消息', '请回复'] : ['飞书', '群聊', '消息', '请回复'];
+  const selected = words.slice(0, 4);
+  for (let index = 0; selected.length < 4; index += 1) {
+    selected.push(fillers[index % fillers.length]);
+  }
+  return `任务： ${selected.join(' ')}`;
+}
+
 export function buildActionUserPrompt({ chatId, batch, contextMessages = [], recalledMessages = [], now = Date.now(), chatType = 'group' }) {
   const direct = chatType === 'p2p';
   const context = contextMessages.length > 0
@@ -71,6 +95,7 @@ export function buildActionUserPrompt({ chatId, batch, contextMessages = [], rec
     : '（没有更早的本地记录）';
   const pending = batch.map(formatMessageForPrompt).join('\n');
   const parts = [
+    buildTaskTitleLead(batch, chatType),
     `飞书${direct ? '私聊' : '群'}：${chatId}；当前时间：${new Date(now).toISOString()}`,
     '',
     direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
@@ -105,6 +130,7 @@ export class ReplyPipeline {
   #tasks = new Set();
   #tasksByColleague = new Map();
   #sentTimes = new Map();
+  #titleWatchers = new Map();
   #disposed = false;
 
   constructor({
@@ -336,6 +362,7 @@ export class ReplyPipeline {
         replyInThread: Boolean(message.threadId),
       });
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
       return { mode: 'card', intentId: intent.entry.id, messageId: result.providerMessageId };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
@@ -374,7 +401,7 @@ export class ReplyPipeline {
     let lastQueuedAt = this.now();
     const queueUpdate = () => {
       if (closed || failed) return;
-      const card = buildProgressCard({ label: colleague.label, state });
+      const card = buildProgressCard({ label: state.sessionTitle || colleague.label, state });
       chain = chain.then(async () => {
         if (failed) return;
         try {
@@ -403,6 +430,59 @@ export class ReplyPipeline {
         await chain.catch(() => {});
       },
     };
+  }
+
+  #stopTitleWatcher(key) {
+    const watcher = this.#titleWatchers.get(key);
+    if (!watcher) return;
+    watcher.stop();
+  }
+
+  #watchCardTitle({ key, colleague, messageId, buildCard, initialTitle = '', sessionId = '' }) {
+    this.#stopTitleWatcher(key);
+    if (!sessionId || typeof this.actions.watchSessionTitle !== 'function') return;
+    let active = true;
+    let lastTitle = typeof initialTitle === 'string' ? initialTitle.trim() : '';
+    let subscription = null;
+    let chain = Promise.resolve();
+    const entry = {};
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      if (this.#titleWatchers.get(key) === entry) this.#titleWatchers.delete(key);
+      try {
+        subscription?.dispose?.();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 释放卡片标题监听失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
+      }
+    };
+    entry.stop = stop;
+    const applyTitle = (value) => {
+      if (!active) return;
+      const title = typeof value === 'string' ? value.trim() : '';
+      if (title === lastTitle) return;
+      lastTitle = title;
+      chain = chain.then(async () => {
+        if (!active) return;
+        try {
+          await this.gateway.updateCard(colleague.id, messageId, buildCard(title));
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 更新回复卡片标题失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
+          stop();
+        }
+      }).catch(() => {});
+    };
+    try {
+      subscription = this.actions.watchSessionTitle(sessionId, applyTitle);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 监听会话标题失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
+      return;
+    }
+    if (!subscription || typeof subscription.dispose !== 'function') return;
+    this.#titleWatchers.set(key, entry);
+    if (typeof subscription.title === 'string' && subscription.title.trim() !== '') {
+      applyTitle(subscription.title);
+    }
   }
 
   async #processBatch({ key, colleagueId, chatId, chatType = 'group', messages }) {
@@ -507,7 +587,9 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: cancelled ? buildCancelledCard({ label: colleague.label }) : buildFailureCard({ label: colleague.label }),
+            card: cancelled
+              ? buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label })
+              : buildFailureCard({ label: stream?.state?.sessionTitle || colleague.label }),
             text: cancelled ? CANCELLED_TEXT : FAILURE_TEXT,
           });
         }
@@ -520,7 +602,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: colleague.label }),
+            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
             text: CANCELLED_TEXT,
           });
         }
@@ -535,7 +617,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildFailureCard({ label: colleague.label }),
+            card: buildFailureCard({ label: stream?.state?.sessionTitle || colleague.label }),
             text: FAILURE_TEXT,
           });
         }
@@ -550,7 +632,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: colleague.label }),
+            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
             text: CANCELLED_TEXT,
           });
         }
@@ -566,7 +648,7 @@ export class ReplyPipeline {
             progress,
             colleague,
             store,
-            card: buildCancelledCard({ label: colleague.label }),
+            card: buildCancelledCard({ label: stream?.state?.sessionTitle || colleague.label }),
             text: CANCELLED_TEXT,
           });
         }
@@ -574,7 +656,15 @@ export class ReplyPipeline {
       }
       await stream?.close();
       const sent = progress.mode === 'card'
-        ? await this.#finishCardReply(colleague, last, text, store, progress, stream?.state ?? null)
+        ? await this.#finishCardReply({
+          colleague,
+          message: last,
+          text,
+          store,
+          progress,
+          state: stream?.state ?? null,
+          sessionId: typeof action?.sessionId === 'string' ? action.sessionId : '',
+        })
         : await this.#sendReply(colleague, last, text, store);
       if (sent) this.#recordSent(key, this.now());
     } finally {
@@ -584,21 +674,34 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishCardReply(colleague, message, text, store, progress, state = null) {
+  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '' }) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
+    const initialTitle = state?.sessionTitle || '';
+    const buildCard = (title) => {
+      const label = title || colleague.label;
+      return state
+        ? buildFinalCard({ label, state, text: chunks[0] })
+        : buildAnswerCard({ label, text: chunks[0] });
+    };
     const updated = await this.#finishProgressCard({
       progress,
       colleague,
       store,
-      card: state
-        ? buildFinalCard({ label: colleague.label, state, text: chunks[0] })
-        : buildAnswerCard({ label: colleague.label, text: chunks[0] }),
+      card: buildCard(initialTitle),
       text: chunks[0],
     });
     let sentAny = false;
     if (updated) {
       sentAny = true;
+      this.#watchCardTitle({
+        key: this.#chatKey(colleague.id, message.chatId),
+        colleague,
+        messageId: progress.messageId,
+        buildCard,
+        initialTitle,
+        sessionId,
+      });
       if (chunks.length > 1) {
         const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1);
         if (rest) sentAny = true;
@@ -665,6 +768,9 @@ export class ReplyPipeline {
 
   async stopColleague(colleagueId) {
     const prefix = `${colleagueId}:`;
+    for (const key of [...this.#titleWatchers.keys()]) {
+      if (key.startsWith(prefix)) this.#stopTitleWatcher(key);
+    }
     for (const [key, pending] of [...this.#pending.entries()]) {
       if (!key.startsWith(prefix)) continue;
       if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
@@ -687,6 +793,7 @@ export class ReplyPipeline {
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     for (const pending of this.#pending.values()) {
       if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
     }

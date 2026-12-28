@@ -110,6 +110,7 @@ export class DshAgentRuntime {
     agentPresets = null,
     workspaceResolver = null,
     workingDirectory = null,
+    sessionTitle = null,
     getColleagues = null,
     logger = console,
   }) {
@@ -122,6 +123,7 @@ export class DshAgentRuntime {
     this.agentPresets = agentPresets;
     this.workspaceResolver = workspaceResolver;
     this.workingDirectory = workingDirectory;
+    this.sessionTitle = sessionTitle;
     this.getColleagues = getColleagues;
     this.logger = logger;
   }
@@ -523,6 +525,17 @@ export class DshAgentRuntime {
     }
   }
 
+  #sessionTitleOf(agent) {
+    if (!this.sessionTitle || typeof this.sessionTitle.get !== 'function') return '';
+    try {
+      const snapshot = this.sessionTitle.get(agent.session);
+      return typeof snapshot?.title === 'string' ? snapshot.title.trim() : '';
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取会话标题失败（${agent.id}）：${safeMessage(error)}`);
+      return '';
+    }
+  }
+
   async runAction({ colleague, chatId, store, prompt, signal, chatType = 'group', onProgress = null, approvalContext = null }) {
     if (signal?.aborted) throw abortError();
     const systemPrompt = buildActionSystemPrompt(colleague, chatType);
@@ -561,8 +574,9 @@ export class DshAgentRuntime {
       signal?.addEventListener('abort', onAbort, { once: true });
       let beforeSeq = agent.session?.seq ?? 0;
       const disposers = [];
+      let emit = null;
       if (typeof onProgress === 'function') {
-        const emit = (event) => {
+        emit = (event) => {
           try {
             onProgress(event);
           } catch {
@@ -620,6 +634,9 @@ export class DshAgentRuntime {
               callId: String(message?.toolCallId ?? message?.source?.callId ?? ''),
               isError: message?.isError === true || Boolean(event.data?.error),
             });
+          } else if (event.type === 'session/title') {
+            const title = typeof event.data?.title === 'string' ? event.data.title.trim() : '';
+            emit({ type: 'session-title', title, sessionId: agent.id });
           } else if (event.type === 'turn/end') {
             emit({ type: 'turn-end', reason: event.data?.reason?.kind ?? 'unknown' });
           }
@@ -634,6 +651,8 @@ export class DshAgentRuntime {
         });
       }
       try {
+        const initialTitle = this.#sessionTitleOf(agent);
+        if (emit && initialTitle !== '') emit({ type: 'session-title', title: initialTitle, sessionId: agent.id });
         beforeSeq = agent.session.seq;
         const switchAvailable = this.#switchToolAgents.has(agent);
         const workspacePrompt = workspace.mode === 'dsh'
@@ -706,6 +725,49 @@ export class DshAgentRuntime {
       }
       return result;
     }
+  }
+
+  watchSessionTitle(sessionId, onChange) {
+    const noop = () => {};
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof onChange !== 'function') {
+      return { title: '', dispose: noop };
+    }
+    const agent = [...this.#handles.values()].find((entry) => entry.agent.id === sessionId)?.agent;
+    if (!agent || typeof agent.ctx?.on !== 'function') {
+      return { title: '', dispose: noop };
+    }
+    let active = true;
+    let current = this.#sessionTitleOf(agent);
+    let disposeEvent;
+    try {
+      disposeEvent = agent.ctx.on('session/event', (session, event) => {
+        if (!active || !event || event.type !== 'session/title') return;
+        if (session?.id !== undefined && session.id !== agent.id) return;
+        const title = typeof event.data?.title === 'string' ? event.data.title.trim() : '';
+        if (title === current) return;
+        current = title;
+        try {
+          onChange(title);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 处理会话标题更新失败（${agent.id}）：${safeMessage(error)}`);
+        }
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 监听会话标题失败（${agent.id}）：${safeMessage(error)}`);
+      return { title: current, dispose: noop };
+    }
+    return {
+      title: current,
+      dispose: () => {
+        if (!active) return;
+        active = false;
+        try {
+          disposeEvent?.();
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 释放会话标题监听失败（${agent.id}）：${safeMessage(error)}`);
+        }
+      },
+    };
   }
 
   async dispose() {

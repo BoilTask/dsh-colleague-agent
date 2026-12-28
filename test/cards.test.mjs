@@ -36,6 +36,12 @@ test('answer cards keep markdown but neutralize mention tags from model output',
   assert.equal(buildAnswerCard({ label: '小同', text: '   ' }).body.elements[0].content, '…');
 });
 
+test('card titles normalize whitespace and cap the DSH session title at 60 characters', () => {
+  const card = buildAnswerCard({ label: '  标题\n换行  第二行  ', text: 'x' });
+  assert.equal(card.header.title.content, '标题 换行 第二行');
+  assert.equal(buildAnswerCard({ label: '甲'.repeat(80), text: 'x' }).header.title.content.length, 60);
+});
+
 test('ProgressState streams text, tracks tool steps and reflects waiting states', () => {
   const state = new ProgressState({ label: '小同' });
   assert.equal(state.status, 'thinking');
@@ -152,4 +158,16 @@ test('workspace switch progress marks the switch tool done and shows the new wor
   const text = card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /已切换到工作区「Other」/);
   assert.match(text, /已在 Other 继续处理。/);
+});
+
+test('progress state tracks DSH session titles and resets them on workspace switch', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'session-title', title: '  排查\n部署  ' });
+  assert.equal(state.sessionTitle, '排查 部署');
+  state.apply({ type: 'workspace-switch', workspaceId: 'ws-other', title: 'Other', cwd: 'C:\\Other' });
+  assert.equal(state.sessionTitle, '');
+  state.apply({ type: 'session-title', title: '新工作区任务' });
+  assert.equal(state.sessionTitle, '新工作区任务');
+  state.apply({ type: 'session-title', title: '   ' });
+  assert.equal(state.sessionTitle, '');
 });

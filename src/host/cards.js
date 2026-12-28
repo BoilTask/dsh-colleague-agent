@@ -15,7 +15,8 @@ function neutralizeMentions(text) {
 }
 
 function buildCardWithElements({ label, elements, template = 'blue' }) {
-  const title = typeof label === 'string' && label.trim() !== '' ? label.trim().slice(0, 60) : 'AI 同事';
+  const normalized = typeof label === 'string' ? label.replace(/\s+/g, ' ').trim() : '';
+  const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : 'AI 同事';
   return {
     schema: '2.0',
     config: { update_multi: true },
@@ -67,6 +68,7 @@ function truncateForCard(text, maxChars) {
 export class ProgressState {
   constructor({ label }) {
     this.label = label;
+    this.sessionTitle = '';
     this.status = 'thinking';
     this.steps = [];
     this.notes = [];
@@ -149,7 +151,11 @@ export class ProgressState {
         if (this.waiting === 0) this.#recomputeStatus();
         else this.status = 'waiting-approval';
         break;
+      case 'session-title':
+        this.sessionTitle = typeof event.title === 'string' ? event.title.replace(/\s+/g, ' ').trim() : '';
+        break;
       case 'workspace-switch': {
+        this.sessionTitle = '';
         this.currentText = '';
         for (const step of this.steps) {
           if (step.name === 'switch_workspace' && step.status === 'running') step.status = 'done';

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime } from '../src/host/agent-runtime.js';
+import { ProgressState } from '../src/host/cards.js';
 import { WorkspaceResolver } from '../src/host/workspace-resolver.js';
 
 const quietLogger = { info() {}, warn() {}, error() {} };
@@ -175,6 +176,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     },
   };
 
+  const titles = new Map();
   const runtime = new DshAgentRuntime({
     agents,
     defaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
@@ -182,6 +184,9 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     agentPresets: { async mount() { return { id: 'standard' }; } },
     workspaceResolver: new WorkspaceResolver({ registry, logger: quietLogger }),
     workingDirectory,
+    sessionTitle: {
+      get: (session) => (titles.has(session.id) ? { title: titles.get(session.id) } : undefined),
+    },
     getColleagues: () => [colleague, ...others],
     logger: quietLogger,
   });
@@ -195,6 +200,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     workspaces,
     workingDirectory,
     dirs,
+    titles,
   };
 }
 
@@ -329,12 +335,18 @@ test('switch_workspace to another allowed workspace starts a new attached sessio
       finish(agent, '已在 Other 完成');
     },
   });
+  harness.titles.set('session-1', '旧任务标题');
+  harness.titles.set('session-2', '新任务标题');
+  const titleState = new ProgressState({ label: '小同' });
   const result = await harness.runtime.runAction({
     colleague: baseColleague,
     chatId: 'oc_g1',
     store: harness.store,
     prompt: '请处理另一个项目',
-    onProgress: (event) => progress.push(event),
+    onProgress: (event) => {
+      progress.push(event);
+      titleState.apply(event);
+    },
   });
   assert.deepEqual(result, {
     text: '已在 Other 完成',
@@ -363,6 +375,11 @@ test('switch_workspace to another allowed workspace starts a new attached sessio
     cwd: harness.dirs.otherSubdir,
     reason: '用户问的是另一个项目',
   });
+  assert.deepEqual(
+    progress.filter((event) => event.type === 'session-title').map((event) => [event.sessionId, event.title]),
+    [['session-1', '旧任务标题'], ['session-2', '新任务标题']],
+  );
+  assert.equal(titleState.sessionTitle, '新任务标题');
   assert.deepEqual(harness.workingDirectory.setCalls, [{ agentId: 'session-2', target: harness.dirs.otherSubdir }]);
   await harness.runtime.dispose();
 });

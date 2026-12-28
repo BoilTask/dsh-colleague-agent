@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
 
-function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false, breakOn = null } = {}) {
+function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false, breakOn = null, sessionTitle = null } = {}) {
   const records = { sections: [], restricts: [] };
   const ctx = setupCtx ?? {
     systemPrompt: {
@@ -105,7 +105,7 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
   const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
   const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
-  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, agentPresets: noPresets ? null : presets, logger });
+  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
   return { runtime, agents, handles, records, logger, approval, presets, ctx };
 }
 
@@ -454,6 +454,76 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   assert.equal(handles[0].agent.listenerCount('session/event'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/paused'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/resumed'), 0);
+  await runtime.dispose();
+});
+
+test('runAction emits the current session title and follows session/title events', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const titles = new Map();
+  const sessionTitle = {
+    get(session) { return titles.has(session.id) ? { title: titles.get(session.id) } : undefined; },
+  };
+  const progress = [];
+  const { runtime, handles } = createHarness({
+    sessionTitle,
+    onFollowup({ agent }) {
+      titles.set(agent.id, '部署检查');
+      agent.emitEvent('session/event', agent.session, { seq: 1, type: 'session/title', data: { title: '部署检查' } });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '好了' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '检查部署',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.deepEqual(progress.filter((event) => event.type === 'session-title'), [
+    { type: 'session-title', title: '部署检查', sessionId: 'session-1' },
+  ]);
+  assert.equal(handles[0].agent.listenerCount('session/event'), 0);
+
+  const updates = [];
+  const subscription = runtime.watchSessionTitle('session-1', (title) => updates.push(title));
+  assert.equal(subscription.title, '部署检查');
+  handles[0].agent.emitEvent('session/event', handles[0].agent.session, {
+    seq: 2, type: 'session/title', data: { title: '部署检查（更新）' },
+  });
+  assert.deepEqual(updates, ['部署检查（更新）']);
+  subscription.dispose();
+  handles[0].agent.emitEvent('session/event', handles[0].agent.session, {
+    seq: 3, type: 'session/title', data: { title: '不应收到' },
+  });
+  assert.deepEqual(updates, ['部署检查（更新）']);
+  await runtime.dispose();
+});
+
+test('runAction emits an existing session title before the new turn starts', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const titles = new Map([['session-old', '已有任务标题']]);
+  const sessionTitle = {
+    get(session) { return titles.has(session.id) ? { title: titles.get(session.id) } : undefined; },
+  };
+  const progress = [];
+  const { runtime } = createHarness({
+    sessionTitle,
+    onFollowup({ agent }) {
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '继续完成' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore('session-old'),
+    prompt: '继续',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.sessionId, 'session-old');
+  assert.deepEqual(progress[0], { type: 'session-title', title: '已有任务标题', sessionId: 'session-old' });
   await runtime.dispose();
 });
 
