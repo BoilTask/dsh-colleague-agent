@@ -94,7 +94,7 @@ export function makeAppSecretRef(colleagueId) {
   if (typeof colleagueId !== 'string' || !COLLEAGUE_ID_PATTERN.test(colleagueId)) {
     throw new ConfigValidationError('id', '格式不正确');
   }
-  return `DSH_FEISHU_COLLEAGUE_${colleagueId.replaceAll('-', '_').toUpperCase()}_APP_SECRET`;
+  return `DSH_COLLEAGUE_${colleagueId.replaceAll('-', '_').toUpperCase()}_APP_SECRET`;
 }
 
 export function generateColleagueId(existingIds = []) {

@@ -253,13 +253,13 @@ export class FeishuGateway {
       try {
         await callback();
       } catch (error) {
-        this.logger.warn?.(`[feishu-colleague] 事件处理失败（${colleague.id}）：${sanitizeText(error, appSecret)}`);
+        this.logger.warn?.(`[colleague-agent] 事件处理失败（${colleague.id}）：${sanitizeText(error, appSecret)}`);
       }
     };
 
     const failConnection = (error) => {
       if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
-      this.logger.warn?.(`[feishu-colleague] 长连接异常（${colleague.id}）：${sanitizeText(error, appSecret)}`);
+      this.logger.warn?.(`[colleague-agent] 长连接异常（${colleague.id}）：${sanitizeText(error, appSecret)}`);
       this.#entries.delete(colleague.id);
       try {
         entry.wsClient?.close?.({ force: true });
@@ -335,7 +335,7 @@ export class FeishuGateway {
       if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
         throw new FeishuGatewayError('连接在就绪前被停止');
       }
-      this.logger.info?.(`[feishu-colleague] 长连接已就绪：${colleague.id}（${verified.name ?? '未命名机器人'}）`);
+      this.logger.info?.(`[colleague-agent] 长连接已就绪：${colleague.id}（${verified.name ?? '未命名机器人'}）`);
       return this.getStatus(colleague.id);
     } catch (error) {
       if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
@@ -363,7 +363,7 @@ export class FeishuGateway {
       try {
         entry.wsClient?.close?.({ force: true });
       } catch (error) {
-        this.logger.warn?.(`[feishu-colleague] 关闭长连接失败（${colleagueId}）：${sanitizeText(error, entry.appSecret)}`);
+        this.logger.warn?.(`[colleague-agent] 关闭长连接失败（${colleagueId}）：${sanitizeText(error, entry.appSecret)}`);
       }
     }
     const current = this.#statuses.get(colleagueId);

@@ -59,7 +59,7 @@ test('admin routes expose the expected paths and methods', () => {
 test('GET state returns the service snapshot as JSON without caching', async () => {
   const service = createService();
   const routes = buildAdminRoutes(service);
-  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/state`).fetch(new Request('http://local/api/feishu-colleague/state'));
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/state`).fetch(new Request('http://local/api/colleague-agent/state'));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.match(response.headers.get('content-type'), /application\/json/);
@@ -72,7 +72,7 @@ test('POST colleague forwards the parsed body and reports validation errors as 4
   const routes = buildAdminRoutes(service);
   const route = findRoute(routes, `${ADMIN_API_PREFIX}/colleague`);
   const payload = { label: '小同', feishu: { appId: 'cli_abc123' }, appSecret: 'secret-value' };
-  const ok = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+  const ok = await route.fetch(new Request('http://local/api/colleague-agent/colleague', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -80,7 +80,7 @@ test('POST colleague forwards the parsed body and reports validation errors as 4
   assert.equal(ok.status, 200);
   assert.deepEqual(service.calls, [['saveColleague', payload]]);
 
-  const malformed = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+  const malformed = await route.fetch(new Request('http://local/api/colleague-agent/colleague', {
     method: 'POST',
     body: '{not json',
   }));
@@ -90,7 +90,7 @@ test('POST colleague forwards the parsed body and reports validation errors as 4
   service.saveColleague = async () => {
     throw new ConfigValidationError('label', '不能为空');
   };
-  const invalid = await route.fetch(new Request('http://local/api/feishu-colleague/colleague', {
+  const invalid = await route.fetch(new Request('http://local/api/colleague-agent/colleague', {
     method: 'POST',
     body: JSON.stringify({ label: '' }),
   }));
@@ -103,7 +103,7 @@ test('admin route maps ApiError statuses, hides unexpected internals, and never 
   service.toggleColleague = async () => { throw new ApiError(404, '找不到同事：missing'); };
   const routes = buildAdminRoutes(service);
   const toggle = findRoute(routes, `${ADMIN_API_PREFIX}/colleague/toggle`);
-  const notFound = await toggle.fetch(new Request('http://local/api/feishu-colleague/colleague/toggle', {
+  const notFound = await toggle.fetch(new Request('http://local/api/colleague-agent/colleague/toggle', {
     method: 'POST', body: JSON.stringify({ id: 'missing', enabled: false }),
   }));
   assert.equal(notFound.status, 404);
@@ -114,7 +114,7 @@ test('admin route maps ApiError statuses, hides unexpected internals, and never 
   service.testColleague = async () => { throw new Error('upstream failed Bearer abcdefghijklmnop t-abcdefghijklmnop'); };
   const withLog = buildAdminRoutes(service, log);
   const testRoute = findRoute(withLog, `${ADMIN_API_PREFIX}/colleague/test`);
-  const internal = await testRoute.fetch(new Request('http://local/api/feishu-colleague/colleague/test', {
+  const internal = await testRoute.fetch(new Request('http://local/api/colleague-agent/colleague/test', {
     method: 'POST', body: JSON.stringify({ id: 'xiaotong' }),
   }));
   assert.equal(internal.status, 500);

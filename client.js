@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-feishu-colleague',
+  id: 'dsh-colleague-agent',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
     const { useCallback, useEffect, useRef, useState } = React;
-    const NS = 'feishu-colleague';
-    const API_BASE = 'api/feishu-colleague';
+    const NS = 'colleague-agent';
+    const API_BASE = 'api/colleague-agent';
 
     const ZH = {
       nav: 'AI 同事',
@@ -475,11 +475,11 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        ctx.effect(() => ctx.locale.register(NS, { zh: FLAT_ZH, en: FLAT_EN }), 'feishu-colleague: locale dictionaries');
+        ctx.effect(() => ctx.locale.register(NS, { zh: FLAT_ZH, en: FLAT_EN }), 'dsh-colleague-agent: locale dictionaries');
         const t = ctx.locale.bind(NS);
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
-          id: 'feishu-colleague',
+          id: 'colleague-agent',
           order: 22,
           label: () => t('nav'),
           locale: NS,

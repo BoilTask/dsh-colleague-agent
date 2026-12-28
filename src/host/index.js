@@ -40,7 +40,7 @@ function safeLogMessage(error) {
 
 function resolveDataDir() {
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-  return path.join(dshHome, 'integrations', 'feishu-colleague');
+  return path.join(dshHome, 'integrations', 'colleague-agent');
 }
 
 function defaultValueWorkspace(colleagueId) {
@@ -103,14 +103,14 @@ export class FeishuColleagueService {
     if (this.disposed) return;
     this.disposed = true;
     await this.gateway.stopAll().catch((error) => {
-      this.logger.warn?.(`[feishu-colleague] 停止长连接时出错：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 停止长连接时出错：${safeLogMessage(error)}`);
     });
     await Promise.allSettled([...this.#tasks]);
     for (const store of this.stores.values()) {
       try {
         store.close();
       } catch (error) {
-        this.logger.warn?.(`[feishu-colleague] 关闭数据库时出错：${safeLogMessage(error)}`);
+        this.logger.warn?.(`[colleague-agent] 关闭数据库时出错：${safeLogMessage(error)}`);
       }
     }
     this.stores.clear();
@@ -119,7 +119,7 @@ export class FeishuColleagueService {
   #track(promise, label) {
     const tracked = Promise.resolve(promise)
       .catch((error) => {
-        this.logger.warn?.(`[feishu-colleague] 后台任务失败（${label}）：${safeLogMessage(error)}`);
+        this.logger.warn?.(`[colleague-agent] 后台任务失败（${label}）：${safeLogMessage(error)}`);
       })
       .finally(() => {
         this.#tasks.delete(tracked);
@@ -143,7 +143,7 @@ export class FeishuColleagueService {
     try {
       return this.#store(colleagueId);
     } catch (error) {
-      this.logger.warn?.(`[feishu-colleague] 无法打开本地数据库（${colleagueId}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 无法打开本地数据库（${colleagueId}）：${safeLogMessage(error)}`);
       return null;
     }
   }
@@ -159,14 +159,14 @@ export class FeishuColleagueService {
     try {
       secret = await this.credentials.resolve(colleague.feishu.appSecretRef);
     } catch (error) {
-      this.logger.warn?.(`[feishu-colleague] 读取凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 读取凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
       await this.gateway.connect(colleague, '').catch(() => {});
       return;
     }
     try {
       await this.gateway.ensureConnected(colleague, secret ?? '');
     } catch (error) {
-      this.logger.warn?.(`[feishu-colleague] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
   }
 
@@ -181,7 +181,7 @@ export class FeishuColleagueService {
         secretConfigured = info.configured;
         secretSource = info.source;
       } catch (error) {
-        this.logger.warn?.(`[feishu-colleague] 查询凭据状态失败（${colleague.id}）：${safeLogMessage(error)}`);
+        this.logger.warn?.(`[colleague-agent] 查询凭据状态失败（${colleague.id}）：${safeLogMessage(error)}`);
       }
       const store = this.#tryStore(colleague.id);
       const pendingGroups = store
@@ -253,7 +253,7 @@ export class FeishuColleagueService {
           if (previousSecret) await this.credentials.save(ref, previousSecret);
           else await this.credentials.remove(ref);
         } catch (restoreError) {
-          this.logger.warn?.(`[feishu-colleague] 回滚凭据失败（${normalized.id}）：${safeLogMessage(restoreError)}`);
+          this.logger.warn?.(`[colleague-agent] 回滚凭据失败（${normalized.id}）：${safeLogMessage(restoreError)}`);
         }
       }
       if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
@@ -262,7 +262,7 @@ export class FeishuColleagueService {
 
     if (normalized.enabled) this.#scheduleConnection(normalized);
     else await this.gateway.disconnect(normalized.id);
-    this.logger.info?.(`[feishu-colleague] 已保存同事配置：${normalized.id}（${existing ? '更新' : '新增'}）`);
+    this.logger.info?.(`[colleague-agent] 已保存同事配置：${normalized.id}（${existing ? '更新' : '新增'}）`);
     return this.getState();
   }
 
@@ -281,7 +281,7 @@ export class FeishuColleagueService {
     }
     if (normalized.enabled) this.#scheduleConnection(normalized);
     else await this.gateway.disconnect(normalized.id);
-    this.logger.info?.(`[feishu-colleague] 同事${normalized.enabled ? '启用' : '暂停'}：${normalized.id}`);
+    this.logger.info?.(`[colleague-agent] 同事${normalized.enabled ? '启用' : '暂停'}：${normalized.id}`);
     return this.getState();
   }
 
@@ -300,9 +300,9 @@ export class FeishuColleagueService {
     try {
       await this.credentials.remove(existing.feishu.appSecretRef);
     } catch (error) {
-      this.logger.warn?.(`[feishu-colleague] 移除凭据失败（${existing.id}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 移除凭据失败（${existing.id}）：${safeLogMessage(error)}`);
     }
-    this.logger.info?.(`[feishu-colleague] 已移除同事配置：${existing.id}（本地数据库和工作区保留）`);
+    this.logger.info?.(`[colleague-agent] 已移除同事配置：${existing.id}（本地数据库和工作区保留）`);
     return this.getState();
   }
 
@@ -356,7 +356,7 @@ export class FeishuColleagueService {
     }
     const store = this.#tryStore(existing.id);
     if (store) store.deletePendingGroup(chatId);
-    this.logger.info?.(`[feishu-colleague] 群${allowed ? '启用' : '停用'}：${existing.id} / ${chatId}`);
+    this.logger.info?.(`[colleague-agent] 群${allowed ? '启用' : '停用'}：${existing.id} / ${chatId}`);
     return this.getState();
   }
 
@@ -370,7 +370,7 @@ export class FeishuColleagueService {
       message = normalizeMessageEvent(payload, { botOpenId });
     } catch (error) {
       if (error instanceof EventNormalizationError) {
-        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的消息事件（${colleagueId}）：${error.message}`);
+        this.logger.warn?.(`[colleague-agent] 忽略无法解析的消息事件（${colleagueId}）：${error.message}`);
         return;
       }
       throw error;
@@ -380,15 +380,15 @@ export class FeishuColleagueService {
     if (!store) return;
     if (!colleague.groups.allow.includes(message.chatId)) {
       store.recordPendingGroup(message.chatId);
-      this.logger.info?.(`[feishu-colleague] 未允许的群消息，已登记待启用群：${colleagueId} / ${message.chatId}`);
+      this.logger.info?.(`[colleague-agent] 未允许的群消息，已登记待启用群：${colleagueId} / ${message.chatId}`);
       return;
     }
     const result = store.recordInboundMessage({ ...message, source: 'event' });
     if (!result.inserted) {
-      this.logger.info?.(`[feishu-colleague] 忽略重复消息：${colleagueId} / ${message.messageId}`);
+      this.logger.info?.(`[colleague-agent] 忽略重复消息：${colleagueId} / ${message.messageId}`);
       return;
     }
-    this.logger.info?.(`[feishu-colleague] 收到群消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+    this.logger.info?.(`[colleague-agent] 收到群消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
     if (colleague.diagnosticEcho && message.msgType === 'text' && message.contentText && message.mentionedAccount) {
       this.#enqueueDiagnosticEcho(colleague, message, store);
     }
@@ -405,7 +405,7 @@ export class FeishuColleagueService {
         text,
       });
     } catch (error) {
-      this.logger.warn?.(`[feishu-colleague] 记录诊断回声失败：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 记录诊断回声失败：${safeLogMessage(error)}`);
       return;
     }
     if (!intent.created) return;
@@ -422,16 +422,16 @@ export class FeishuColleagueService {
       store.updateOutboxStatus(entry.id, 'sending');
       const sent = await this.gateway.replyText(colleagueId, entry.replyToMessageId, entry.text, options);
       store.updateOutboxStatus(entry.id, 'sent', { providerMessageId: sent.providerMessageId });
-      this.logger.info?.(`[feishu-colleague] 诊断回声已发送：${colleagueId} / ${entry.replyToMessageId}`);
+      this.logger.info?.(`[colleague-agent] 诊断回声已发送：${colleagueId} / ${entry.replyToMessageId}`);
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
       const status = outcome === 'failed' ? 'failed' : 'unknown';
       try {
         store.updateOutboxStatus(entry.id, status, { error: safeLogMessage(error) });
       } catch (statusError) {
-        this.logger.warn?.(`[feishu-colleague] 更新出站状态失败：${safeLogMessage(statusError)}`);
+        this.logger.warn?.(`[colleague-agent] 更新出站状态失败：${safeLogMessage(statusError)}`);
       }
-      this.logger.warn?.(`[feishu-colleague] 诊断回声发送失败：${colleagueId} / ${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 诊断回声发送失败：${colleagueId} / ${safeLogMessage(error)}`);
     }
   }
 
@@ -444,7 +444,7 @@ export class FeishuColleagueService {
       recall = normalizeRecallEvent(payload);
     } catch (error) {
       if (error instanceof EventNormalizationError) {
-        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的撤回事件（${colleagueId}）：${error.message}`);
+        this.logger.warn?.(`[colleague-agent] 忽略无法解析的撤回事件（${colleagueId}）：${error.message}`);
         return;
       }
       throw error;
@@ -453,7 +453,7 @@ export class FeishuColleagueService {
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: recall.eventId, kind: 'recall', messageId: recall.messageId })) return;
     const found = store.markMessageDeleted(recall.messageId);
-    this.logger.info?.(`[feishu-colleague] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已标记删除' : '不在缓存中'}`);
+    this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已标记删除' : '不在缓存中'}`);
   }
 
   async handleBotAddedEvent(colleagueId, payload) {
@@ -465,7 +465,7 @@ export class FeishuColleagueService {
       membership = normalizeBotMembershipEvent(payload, { kind: 'bot_added' });
     } catch (error) {
       if (error instanceof EventNormalizationError) {
-        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的入群事件（${colleagueId}）：${error.message}`);
+        this.logger.warn?.(`[colleague-agent] 忽略无法解析的入群事件（${colleagueId}）：${error.message}`);
         return;
       }
       throw error;
@@ -475,7 +475,7 @@ export class FeishuColleagueService {
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_added' })) return;
     if (!colleague.groups.allow.includes(membership.chatId)) {
       store.recordPendingGroup(membership.chatId);
-      this.logger.info?.(`[feishu-colleague] 机器人加入新群，等待后台启用：${colleagueId} / ${membership.chatId}`);
+      this.logger.info?.(`[colleague-agent] 机器人加入新群，等待后台启用：${colleagueId} / ${membership.chatId}`);
     }
   }
 
@@ -488,7 +488,7 @@ export class FeishuColleagueService {
       membership = normalizeBotMembershipEvent(payload, { kind: 'bot_removed' });
     } catch (error) {
       if (error instanceof EventNormalizationError) {
-        this.logger.warn?.(`[feishu-colleague] 忽略无法解析的离群事件（${colleagueId}）：${error.message}`);
+        this.logger.warn?.(`[colleague-agent] 忽略无法解析的离群事件（${colleagueId}）：${error.message}`);
         return;
       }
       throw error;
@@ -496,12 +496,12 @@ export class FeishuColleagueService {
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_removed' })) return;
-    this.logger.info?.(`[feishu-colleague] 机器人离开群聊：${colleagueId} / ${membership.chatId}`);
+    this.logger.info?.(`[colleague-agent] 机器人离开群聊：${colleagueId} / ${membership.chatId}`);
   }
 }
 
 export function apply(ctx) {
-  const logger = typeof ctx.logger === 'function' ? ctx.logger('feishu-colleague') : (ctx.logger ?? console);
+  const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
   const service = new FeishuColleagueService({
     dataDir: resolveDataDir(),
     credentials: ctx.credentials,
@@ -510,8 +510,8 @@ export function apply(ctx) {
   installAdminApi(ctx, service, logger);
   ctx.effect(() => {
     void service.start().catch((error) => {
-      logger.error?.(`[feishu-colleague] 启动失败：${safeLogMessage(error)}`);
+      logger.error?.(`[colleague-agent] 启动失败：${safeLogMessage(error)}`);
     });
     return () => service.dispose();
-  }, 'feishu-colleague: runtime');
+  }, 'colleague-agent: runtime');
 }

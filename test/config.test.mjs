@@ -36,7 +36,7 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.equal(colleague.label, '小同');
   assert.equal(colleague.enabled, true);
   assert.equal(colleague.feishu.brand, 'feishu');
-  assert.equal(colleague.feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+  assert.equal(colleague.feishu.appSecretRef, 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET');
   assert.deepEqual(colleague.groups.allow, ['oc_group1', 'oc_group2']);
   assert.deepEqual(colleague.approvals.whitelist, ['ou_user1']);
   assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000, maxAutoPerHour: 6 });
@@ -50,7 +50,7 @@ test('normalizeColleague applies the default workspace and never trusts a suppli
   delete raw.workspace;
   const colleague = normalizeColleague(raw, { defaultWorkspace: (id) => `C:/colleagues/${id}` });
   assert.equal(colleague.workspace, 'C:/colleagues/xiaotong');
-  assert.equal(colleague.feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+  assert.equal(colleague.feishu.appSecretRef, 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET');
 });
 
 test('normalizeColleague rejects malformed values with a field-specific error', () => {
@@ -71,7 +71,7 @@ test('normalizeColleague rejects malformed values with a field-specific error', 
 });
 
 test('makeAppSecretRef and generateColleagueId produce usable identifiers', () => {
-  assert.equal(makeAppSecretRef('colleague-abc'), 'DSH_FEISHU_COLLEAGUE_COLLEAGUE_ABC_APP_SECRET');
+  assert.equal(makeAppSecretRef('colleague-abc'), 'DSH_COLLEAGUE_COLLEAGUE_ABC_APP_SECRET');
   assert.throws(() => makeAppSecretRef('Bad Id'), /id/);
   const existing = ['colleague-aaa'];
   const id = generateColleagueId(existing);
@@ -111,7 +111,7 @@ test('ConfigStore persists normalized config, keeps default workspace and backs 
   const saved = store.findColleague('xiaotong');
   assert.equal(saved.workspace, 'C:/colleagues/xiaotong');
   const persisted = JSON.parse(await readFile(path.join(dataDir, 'config.json'), 'utf8'));
-  assert.equal(persisted.colleagues[0].feishu.appSecretRef, 'DSH_FEISHU_COLLEAGUE_XIAOTONG_APP_SECRET');
+  assert.equal(persisted.colleagues[0].feishu.appSecretRef, 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET');
   assert.equal(JSON.stringify(persisted).includes('appSecret"'), false);
 
   await store.upsertColleague({ ...saved, label: '小同改' });

@@ -10,7 +10,7 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
     window: { __ModuleLoader__: { load(definition) { loaded = definition; } } },
     console,
   }, { filename: 'client.js' });
-  assert.equal(loaded.id, 'dsh-feishu-colleague');
+  assert.equal(loaded.id, 'dsh-colleague-agent');
 
   const fakeReact = {
     createElement: () => null,
@@ -55,7 +55,7 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   plugin.apply(ctx);
 
   assert.equal(registeredLocales.length, 1);
-  assert.equal(registeredLocales[0].namespace, 'feishu-colleague');
+  assert.equal(registeredLocales[0].namespace, 'colleague-agent');
   assert.equal(registeredLocales[0].dicts.zh.nav, 'AI 同事');
   assert.equal(registeredLocales[0].dicts.en.nav, 'AI colleagues');
   assert.equal(registeredLocales[0].dicts.zh['status.connected'], '已连接');
@@ -65,9 +65,9 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   );
   assert.equal(registeredSlots.length, 1);
   assert.equal(registeredSlots[0].definition.name, 'settings.section');
-  assert.equal(registeredSlots[0].definition.id, 'feishu-colleague');
+  assert.equal(registeredSlots[0].definition.id, 'colleague-agent');
   assert.equal(registeredSlots[0].definition.order, 22);
-  assert.equal(registeredSlots[0].definition.label(), 'feishu-colleague:nav');
-  assert.equal(registeredSlots[0].definition.locale, 'feishu-colleague');
+  assert.equal(registeredSlots[0].definition.label(), 'colleague-agent:nav');
+  assert.equal(registeredSlots[0].definition.locale, 'colleague-agent');
   assert.equal(typeof registeredSlots[0].component, 'function');
 });

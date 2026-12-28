@@ -1,6 +1,6 @@
 import { ConfigValidationError } from '../shared/config.js';
 
-export const ADMIN_API_PREFIX = '/api/feishu-colleague';
+export const ADMIN_API_PREFIX = '/api/colleague-agent';
 
 export class ApiError extends Error {
   constructor(status, message) {
@@ -72,7 +72,7 @@ export function buildAdminRoutes(service, log = console) {
           if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
             return jsonResponse(error.status, { error: publicErrorMessage(error) });
           }
-          log.error?.(`[feishu-colleague] 后台接口失败（${method} ${path}）：${publicErrorMessage(error)}`);
+          log.error?.(`[colleague-agent] 后台接口失败（${method} ${path}）：${publicErrorMessage(error)}`);
           return jsonResponse(500, { error: '处理请求时出现内部错误，请查看 DSH 日志' });
         }
       },
@@ -84,13 +84,13 @@ export function installAdminApi(ctx, service, log = console) {
   ctx.inject(['connection'], (connectionCtx) => {
     const register = connectionCtx.connection?.fetch?.register;
     if (typeof register !== 'function') {
-      log.warn?.('[feishu-colleague] 当前 DSH 缺少 connection.fetch 路由能力，后台接口不可用');
+      log.warn?.('[colleague-agent] 当前 DSH 缺少 connection.fetch 路由能力，后台接口不可用');
       return;
     }
     for (const route of buildAdminRoutes(service, log)) {
       connectionCtx.effect(
         () => register(route),
-        `feishu-colleague: ${route.methods.join(',')} ${route.path}`,
+        `colleague-agent: ${route.methods.join(',')} ${route.path}`,
       );
     }
   });

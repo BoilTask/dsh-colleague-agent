@@ -1,4 +1,4 @@
-# dsh-feishu-colleague
+# dsh-colleague-agent
 
 让 AI 同事以飞书机器人身份参与群聊的 DSH 插件。每位飞书自建应用对应一位独立同事，插件可同时配置多个应用。
 
@@ -9,7 +9,7 @@
 - 在 DSH 设置 → **AI 同事** 中添加、编辑、启停、移除多个飞书自建应用；App Secret 只存 DSH 凭据库，不回显、不写入配置文件。
 - 用飞书官方 Node SDK 建立长连接，验证应用凭据并显示连接状态、机器人与错误。
 - 入站群消息先落 SQLite 再处理，按消息 ID 去重；未允许的群只记为“待启用群”，不处理其消息；白名单与工具审批在后续批次接入。
-- 每位同事独立数据目录：`<DSH_HOME>/integrations/feishu-colleague/colleagues/<id>/state.sqlite`，验证了 FTS5/trigram 中文子串检索（短词走关键词过滤）。
+- 每位同事独立数据目录：`<DSH_HOME>/integrations/colleague-agent/colleagues/<id>/state.sqlite`，验证了 FTS5/trigram 中文子串检索（短词走关键词过滤）。
 - 订阅撤回事件并标记删除、移出全文索引；诊断回声开启时只回复 @ 机器人的文本消息，默认关闭。
 
 ## 安装与配置
