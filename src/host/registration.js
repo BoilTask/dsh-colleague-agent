@@ -27,11 +27,12 @@ const NETWORK_ERROR_CODES = new Set([
   'EAI_AGAIN',
 ]);
 
-// 只申请当前收发与撤回/历史读取所需；发文件所需的 im:resource 等实现附件回传时再加。
+// 收发群消息、撤回/历史读取，以及收发图片和文件所需的最小权限集。
 export const REGISTRATION_SCOPES = Object.freeze([
   'im:message.group_msg',
   'im:message:readonly',
   'im:message:send_as_bot',
+  'im:resource',
 ]);
 
 export const REGISTRATION_EVENTS = Object.freeze([
