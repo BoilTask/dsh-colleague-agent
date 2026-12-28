@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
+
+function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [] } = {}) {
+  const records = { sections: [], restricts: [] };
+  const ctx = setupCtx ?? {
+    systemPrompt: { section(section) { records.sections.push(section); return () => {}; } },
+    tools: { restrict(filter) { records.restricts.push(filter); return () => {}; } },
+  };
+  const handles = [];
+  function makeHandle(id, seed = []) {
+    const events = seed.map((event, seq) => ({ ...event, seq }));
+    let seq = events.length;
+    const agent = {
+      id,
+      followups: [],
+      cancels: [],
+      session: {
+        get seq() { return seq; },
+        async readEvents(fromSeq = 0) { return events.filter((event) => event.seq >= fromSeq); },
+      },
+      append(type, data) {
+        const event = { seq: seq++, type, data };
+        events.push(event);
+        return event;
+      },
+      followup(input) {
+        agent.followups.push(input);
+        if (onFollowup) return onFollowup({ agent, input });
+        agent.append('turn/start', { turn: 1 });
+        agent.append('assistant/message', {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'reasoning', text: '内部思考' }, { type: 'text', text: '好的，' }, { type: 'text', text: '我来看看。' }],
+          },
+        });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      },
+      async whenIdle() {},
+      cancel(cause) { agent.cancels.push(cause); },
+    };
+    const handle = { agent, disposed: 0, async dispose() { handle.disposed += 1; } };
+    return handle;
+  }
+  const agents = {
+    creates: [],
+    resumes: [],
+    async create(request) {
+      agents.creates.push(request);
+      const handle = makeHandle(`session-${handles.length + 1}`);
+      handles.push(handle);
+      await request.setup?.(ctx);
+      return handle;
+    },
+    async resume(request) {
+      agents.resumes.push(request);
+      if (resumeBehavior === 'fail') throw new Error('session missing');
+      const handle = makeHandle(request.resumeSessionId, handles.length === 0 ? seedEvents : []);
+      handles.push(handle);
+      await request.setup?.(ctx);
+      return handle;
+    },
+  };
+  const defaultModel = selection === null ? { currentSelection: () => null } : { currentSelection: () => selection };
+  const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
+  const runtime = new DshAgentRuntime({ agents, defaultModel, logger });
+  return { runtime, agents, handles, records, logger };
+}
+
+function createStore(initialSessionId = null) {
+  const sessions = new Map();
+  if (initialSessionId) sessions.set('colleague-1:oc_g1', initialSessionId);
+  return {
+    sessions,
+    setCalls: [],
+    deleteCalls: [],
+    getAgentSession(key) { return sessions.get(key) ?? null; },
+    setAgentSession(key, id) { this.setCalls.push([key, id]); sessions.set(key, id); },
+    deleteAgentSession(key) { this.deleteCalls.push(key); return sessions.delete(key); },
+  };
+}
+
+async function withWorkspace(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-agent-runtime-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const workspace = path.join(dir, 'colleague-workspace');
+  return { dir, workspace, colleague: { id: 'colleague-1', label: '小同', persona: '冷静、直接，先给结论。', workspace } };
+}
+
+test('buildActionSystemPrompt includes label, persona and a neutral default', () => {
+  const withPersona = buildActionSystemPrompt({ label: '小同', persona: '  冷静、直接  ' });
+  assert.match(withPersona, /小同/);
+  assert.match(withPersona, /冷静、直接/);
+  const fallback = buildActionSystemPrompt({ label: '阿简', persona: '  ' });
+  assert.match(fallback, /阿简/);
+  assert.match(fallback, /简洁、真诚、直接/);
+});
+
+test('runAction creates one restricted agent per chat, injects persona and extracts assistant text', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const harness = createHarness();
+  const { runtime, agents, handles, records } = harness;
+  const store = createStore();
+
+  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '请回复：在吗？' });
+  assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-1' });
+  assert.equal(agents.creates.length, 1);
+  assert.equal(agents.creates[0].meta.cwd, colleague.workspace);
+  assert.deepEqual(agents.creates[0].agentOptions, {
+    provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
+  });
+  assert.equal((await stat(colleague.workspace)).isDirectory(), true);
+  assert.equal(records.sections.length, 1);
+  assert.equal(records.sections[0].name, 'colleague:persona');
+  assert.equal(records.sections[0].order, 150);
+  assert.equal(records.sections[0].interpolate, false);
+  assert.match(records.sections[0].text, /小同/);
+  assert.match(records.sections[0].text, /冷静、直接，先给结论。/);
+  assert.deepEqual(records.restricts, [{ allow: [] }]);
+  assert.equal(handles[0].agent.followups.length, 1);
+  assert.deepEqual(handles[0].agent.followups[0], {
+    content: [{ type: 'text', text: '请回复：在吗？' }],
+    source: { kind: 'user' },
+  });
+  assert.deepEqual(store.setCalls, [['colleague-1:oc_g1', 'session-1']]);
+
+  // 同群复用已缓存的句柄，不同群各自创建会话。
+  const second = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二问' });
+  assert.equal(second.text, '好的，我来看看。');
+  assert.equal(agents.creates.length, 1);
+  assert.equal(handles[0].agent.followups.length, 2);
+  const otherChat = await runtime.runAction({ colleague, chatId: 'oc_g2', store, prompt: '另一个群' });
+  assert.equal(agents.creates.length, 2);
+  assert.equal(otherChat.sessionId, 'session-2');
+  assert.deepEqual(store.setCalls, [
+    ['colleague-1:oc_g1', 'session-1'],
+    ['colleague-1:oc_g2', 'session-2'],
+  ]);
+
+  await runtime.releaseColleague('colleague-1');
+  assert.equal(handles[0].disposed, 1);
+  assert.equal(handles[1].disposed, 1);
+  await runtime.dispose();
+  assert.equal(handles[0].disposed, 1);
+});
+
+test('runAction resumes a stored session, applies setup again and ignores older events', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const seedEvents = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '旧回复' }] } } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ];
+  const { runtime, agents, handles, records } = createHarness({ seedEvents });
+  const store = createStore('session-old');
+  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '继续' });
+  assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-old' });
+  assert.equal(agents.creates.length, 0);
+  assert.equal(agents.resumes.length, 1);
+  assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
+  assert.equal(typeof agents.resumes[0].setup, 'function');
+  assert.equal(records.sections.length, 1);
+  assert.deepEqual(records.restricts, [{ allow: [] }]);
+  assert.equal(handles[0].agent.followups.length, 1);
+  assert.deepEqual(store.setCalls, []);
+  await runtime.dispose();
+  assert.equal(handles[0].disposed, 1);
+});
+
+test('a failed resume falls back to a fresh session and replaces the stored mapping', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, agents, logger } = createHarness({ resumeBehavior: 'fail' });
+  const store = createStore('session-missing');
+  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '你好' });
+  assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-1' });
+  assert.equal(agents.resumes.length, 1);
+  assert.equal(agents.creates.length, 1);
+  assert.deepEqual(store.deleteCalls, ['colleague-1:oc_g1']);
+  assert.deepEqual(store.setCalls, [['colleague-1:oc_g1', 'session-1']]);
+  assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-1');
+  assert.match(logger.warnings[0], /恢复群会话失败/);
+  await runtime.dispose();
+});
+
+test('turn failures and empty assistant output reject instead of sending stale text', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const cases = [
+    {
+      name: 'error',
+      followup: ({ agent }) => {
+        agent.append('turn/start', { turn: 1 });
+        agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '半截回答' }] } });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'HTTP_500', message: 'provider down' } } });
+      },
+      pattern: /provider down/,
+    },
+    {
+      name: 'max-tokens',
+      followup: ({ agent }) => {
+        agent.append('turn/end', { turn: 1, reason: { kind: 'max-tokens' } });
+      },
+      pattern: /达到上限/,
+    },
+    {
+      name: 'empty',
+      followup: ({ agent }) => {
+        agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '只有思考' }, { type: 'text', text: '   ' }] } });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      },
+      pattern: /没有返回文字内容/,
+    },
+  ];
+  for (const entry of cases) {
+    const { runtime } = createHarness({ onFollowup: entry.followup });
+    const store = createStore();
+    await assert.rejects(
+      () => runtime.runAction({ colleague, chatId: `oc_${entry.name}`, store, prompt: '测试' }),
+      entry.pattern,
+      entry.name,
+    );
+    await runtime.dispose();
+  }
+});
+
+test('aborting the signal cancels the live agent turn and rejects with AbortError', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  let releaseIdle;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const { runtime, handles } = createHarness({
+    onFollowup({ agent }) {
+      agent.whenIdle = () => new Promise((resolve) => { releaseIdle = resolve; });
+      const originalCancel = agent.cancel.bind(agent);
+      agent.cancel = (cause) => {
+        originalCancel(cause);
+        releaseIdle?.();
+      };
+      markStarted();
+    },
+  });
+  const controller = new AbortController();
+  const promise = runtime.runAction({
+    colleague, chatId: 'oc_g1', store: createStore(), prompt: '慢慢想', signal: controller.signal,
+  });
+  await started;
+  controller.abort();
+  await assert.rejects(promise, (error) => error.name === 'AbortError');
+  assert.deepEqual(handles[0].agent.cancels, [{ kind: 'hook', reason: 'feishu-colleague cancelled' }]);
+  await runtime.dispose();
+});
+
+test('already aborted signal, missing default model and missing tool restriction fail closed', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const preAborted = createHarness();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => preAborted.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x', signal: controller.signal }),
+    (error) => error.name === 'AbortError',
+  );
+  assert.equal(preAborted.agents.creates.length, 0);
+
+  const noModel = createHarness({ selection: null });
+  await assert.rejects(
+    () => noModel.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    /没有可用的默认模型/,
+  );
+  assert.equal(noModel.agents.creates.length, 0);
+
+  const noTools = createHarness({ setupCtx: { systemPrompt: { section() {} }, tools: {} } });
+  await assert.rejects(
+    () => noTools.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    /工具限制服务不可用，拒绝创建未限制工具的 Agent/,
+  );
+
+  const noPrompt = createHarness({ setupCtx: { systemPrompt: {}, tools: { restrict() {} } } });
+  await assert.rejects(
+    () => noPrompt.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    /系统提示词服务不可用/,
+  );
+});

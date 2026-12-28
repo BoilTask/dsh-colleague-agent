@@ -18,10 +18,14 @@ import {
   normalizeRecallEvent,
 } from './event-normalizer.js';
 import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
+import { DshAgentRuntime } from './agent-runtime.js';
+import { Gate } from './gate.js';
+import { DirectLlm } from './llm-client.js';
 import { RegistrationManager } from './registration.js';
+import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
 
-export const inject = ['credentials'];
+export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel'];
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
@@ -72,6 +76,8 @@ export class FeishuColleagueService {
     defaultWorkspace = defaultValueWorkspace,
     gateway = null,
     registrationManager = null,
+    pipeline = null,
+    agentRuntime = null,
     registerApp,
     renderQr,
     now,
@@ -101,6 +107,8 @@ export class FeishuColleagueService {
     if (setTimeoutFn !== undefined) registrationOptions.setTimeoutFn = setTimeoutFn;
     if (clearTimeoutFn !== undefined) registrationOptions.clearTimeoutFn = clearTimeoutFn;
     this.registrationManager = registrationManager ?? new RegistrationManager(registrationOptions);
+    this.pipeline = pipeline;
+    this.agentRuntime = agentRuntime;
     this.stores = new Map();
     this.disposed = false;
     this.started = false;
@@ -119,7 +127,13 @@ export class FeishuColleagueService {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    await this.pipeline?.dispose().catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
+    });
     this.registrationManager.dispose();
+    await this.agentRuntime?.dispose().catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 释放群会话时出错：${safeLogMessage(error)}`);
+    });
     await this.gateway.stopAll().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止长连接时出错：${safeLogMessage(error)}`);
     });
@@ -155,6 +169,14 @@ export class FeishuColleagueService {
       this.stores.set(colleagueId, store);
     }
     return store;
+  }
+
+  getColleagueStore(colleagueId) {
+    return this.#tryStore(colleagueId);
+  }
+
+  setPipeline(pipeline) {
+    this.pipeline = pipeline;
   }
 
   #tryStore(colleagueId) {
@@ -280,6 +302,14 @@ export class FeishuColleagueService {
 
     if (normalized.enabled) this.#scheduleConnection(normalized);
     else await this.gateway.disconnect(normalized.id);
+    const identityChanged = Boolean(existing) && (existing.persona !== normalized.persona || existing.workspace !== normalized.workspace);
+    const echoChanged = Boolean(existing) && existing.diagnosticEcho !== normalized.diagnosticEcho;
+    if (!normalized.enabled || identityChanged || echoChanged) {
+      this.pipeline?.stopColleague(normalized.id);
+    }
+    if (!normalized.enabled || (normalized.enabled && identityChanged)) {
+      await this.agentRuntime?.releaseColleague?.(normalized.id);
+    }
     this.logger.info?.(`[colleague-agent] 已保存同事配置：${normalized.id}（${existing ? '更新' : '新增'}）`);
     return this.getState();
   }
@@ -299,6 +329,10 @@ export class FeishuColleagueService {
     }
     if (normalized.enabled) this.#scheduleConnection(normalized);
     else await this.gateway.disconnect(normalized.id);
+    if (!normalized.enabled) {
+      this.pipeline?.stopColleague(normalized.id);
+      await this.agentRuntime?.releaseColleague?.(normalized.id);
+    }
     this.logger.info?.(`[colleague-agent] 同事${normalized.enabled ? '启用' : '暂停'}：${normalized.id}`);
     return this.getState();
   }
@@ -306,6 +340,8 @@ export class FeishuColleagueService {
   async removeColleague(input) {
     if (!isRecord(input)) throw new ConfigValidationError('remove', '应为对象');
     const existing = this.#requireColleague(input.id);
+    this.pipeline?.stopColleague(existing.id);
+    await this.agentRuntime?.releaseColleague?.(existing.id);
     await this.gateway.disconnect(existing.id);
     let removed;
     try {
@@ -443,13 +479,17 @@ export class FeishuColleagueService {
       return;
     }
     this.logger.info?.(`[colleague-agent] 收到群消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
-    if (colleague.diagnosticEcho && message.msgType === 'text' && message.contentText && message.mentionedAccount) {
-      this.#enqueueDiagnosticEcho(colleague, message, store);
+    if (colleague.diagnosticEcho) {
+      if (message.msgType === 'text' && message.contentText && message.mentionedAccount) {
+        this.#enqueueDiagnosticEcho(colleague, message, store);
+      }
+    } else if (this.pipeline) {
+      this.pipeline.accept(colleague, message, store);
     }
   }
 
   #enqueueDiagnosticEcho(colleague, message, store) {
-    const text = `诊断回声：${colleague.label} 已收到这条群消息，飞书收发链路正常。正式回复逻辑尚未接入。`;
+    const text = `诊断回声：${colleague.label} 已收到这条群消息，飞书收发链路正常。`;
     let intent;
     try {
       intent = store.createOutboxIntent({
@@ -556,11 +596,30 @@ export class FeishuColleagueService {
 
 export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
+  const agentRuntime = new DshAgentRuntime({
+    agents: ctx.agents,
+    defaultModel: ctx.agentDefaultModel,
+    logger,
+  });
   const service = new FeishuColleagueService({
     dataDir: resolveDataDir(),
     credentials: ctx.credentials,
     logger,
+    agentRuntime,
   });
+  const gate = new Gate({
+    llm: new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel }),
+    logger,
+  });
+  const pipeline = new ReplyPipeline({
+    getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
+    gateway: service.gateway,
+    storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
+    gate,
+    actions: agentRuntime,
+    logger,
+  });
+  service.setPipeline(pipeline);
   installAdminApi(ctx, service, logger);
   ctx.effect(() => {
     void service.start().catch((error) => {

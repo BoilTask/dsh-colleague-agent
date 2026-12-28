@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Gate, buildGateUserPrompt, formatMessageForPrompt, parseGateDecision } from '../src/host/gate.js';
+import { DirectLlm, LlmError } from '../src/host/llm-client.js';
+
+const colleague = { id: 'xiaotong', label: '小同', persona: '项目协作同事' };
+
+function message(overrides = {}) {
+  return {
+    messageId: 'om_1',
+    chatId: 'oc_g1',
+    senderId: 'ou_alice',
+    senderName: 'Alice',
+    msgType: 'text',
+    contentText: '小同，测试环境现在能用吗？',
+    mentionedAccount: false,
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+test('message formatting and gate prompt include mention markers and separate context from pending batch', () => {
+  const mention = formatMessageForPrompt(message({ mentionedAccount: true }));
+  assert.match(mention, /\[直接@了这位同事\]/);
+  assert.match(mention, /om_1/);
+  assert.match(formatMessageForPrompt(message({ contentText: null, msgType: 'image' })), /image 消息/);
+  const long = formatMessageForPrompt(message({ contentText: '长'.repeat(2000) }));
+  assert.equal(long.includes('长'.repeat(1500) + '…（内容已截断）'), true);
+  assert.equal(long.includes('长'.repeat(1501)), false);
+  const prompt = buildGateUserPrompt({
+    colleague,
+    chatId: 'oc_g1',
+    contextMessages: [message({ messageId: 'om_old', contentText: '旧消息' })],
+    batch: [message({ messageId: 'om_new' })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(prompt, /AI 同事「小同」/);
+  assert.match(prompt, /旧消息/);
+  assert.match(prompt, /om_new/);
+  assert.match(prompt, /默认不回复|默认不回/);
+});
+
+test('parseGateDecision accepts plain and fenced JSON, clamps confidence and rejects malformed output', () => {
+  assert.deepEqual(parseGateDecision('{"reply":true,"confidence":0.9,"reason":"在问我"}'), {
+    reply: true, confidence: 0.9, reason: '在问我',
+  });
+  assert.deepEqual(parseGateDecision('```json\n{"reply":false,"confidence":3,"reason":"  别人在聊天  "}\n```'), {
+    reply: false, confidence: 1, reason: '别人在聊天',
+  });
+  assert.equal(parseGateDecision('not json'), null);
+  assert.equal(parseGateDecision('{"reply":"true"}'), null);
+  assert.equal(parseGateDecision('{"confidence":0.8}'), null);
+  assert.equal(parseGateDecision('{"reply":false}').confidence, 0.5);
+});
+
+test('Gate returns model decisions, defaults low-confidence or invalid output to silence', async () => {
+  const calls = [];
+  const warnings = [];
+  const llm = {
+    async complete(request) {
+      calls.push(request);
+      if (llm.nextError) throw llm.nextError;
+      return llm.nextText;
+    },
+    nextText: '{"reply":true,"confidence":0.88,"reason":"明确在问它"}',
+  };
+  const gate = new Gate({ llm, logger: { warn(message) { warnings.push(message); } } });
+  const go = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()], contextMessages: [], now: 1_700_000_000_000 });
+  assert.equal(go.reply, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].system, /只输出一个 JSON/);
+  assert.equal(calls[0].maxTokens, 800);
+
+  llm.nextText = '{"reply":true,"confidence":0.3,"reason":"不太确定"}';
+  const low = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
+  assert.equal(low.reply, false);
+  assert.match(low.reason, /置信度 0.3 偏低/);
+
+  llm.nextText = '{"reply":true}'; // default confidence 0.5 is enough
+  assert.equal((await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] })).reply, true);
+  llm.nextText = 'maybe';
+  const invalid = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
+  assert.equal(invalid.reply, false);
+  assert.equal(invalid.reason, 'gate_invalid_output');
+  assert.ok(warnings.length >= 1);
+
+  llm.nextError = new Error('provider down');
+  const failed = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
+  assert.equal(failed.reply, false);
+  assert.equal(failed.reason, 'gate_error');
+});
+
+test('DirectLlm streams text through the configured default model and rejects failed finishes', async () => {
+  const requests = [];
+  const defaultModel = {
+    currentSelection: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }),
+  };
+  const llm = {
+    stream(options) {
+      requests.push(options);
+      return (async function* generate() {
+        yield { type: 'text-delta', index: 0, text: '你' };
+        yield { type: 'text-delta', index: 0, text: '好' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  const client = new DirectLlm({ llm, defaultModel });
+  const text = await client.complete({ system: 'sys', prompt: 'hi', maxTokens: 123 });
+  assert.equal(text, '你好');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].provider, 'p');
+  assert.equal(requests[0].model, 'm');
+  assert.equal(requests[0].reasoningEffort, 'high');
+  assert.equal(requests[0].maxTokens, 123);
+  assert.equal(requests[0].system, 'sys');
+
+  const failing = new DirectLlm({
+    llm: {
+      stream() {
+        return (async function* generate() {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'X', message: 'upstream broke' } } };
+        })();
+      },
+    },
+    defaultModel,
+  });
+  await assert.rejects(() => failing.complete({ system: 's', prompt: 'p' }), (error) => {
+    assert.ok(error instanceof LlmError);
+    assert.match(error.message, /upstream broke/);
+    return true;
+  });
+  const missing = new DirectLlm({ llm, defaultModel: { currentSelection: () => null } });
+  await assert.rejects(() => missing.complete({ system: 's', prompt: 'p' }), /没有可用的默认模型/);
+});

@@ -155,3 +155,59 @@ test('database survives reopen and rejects use after close', async (t) => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('listRecentChatMessages scopes to one chat, excludes deleted and returns oldest first', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound({ eventId: 'evt_1', messageId: 'om_1', chatId: 'oc_a', createdAt: 1_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'evt_2', messageId: 'om_2', chatId: 'oc_b', createdAt: 2_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'evt_3', messageId: 'om_3', chatId: 'oc_a', createdAt: 3_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'evt_4', messageId: 'om_4', chatId: 'oc_a', createdAt: 4_000 }));
+  assert.deepEqual(store.listRecentChatMessages('oc_a', 20).map((entry) => entry.messageId), ['om_1', 'om_3', 'om_4']);
+  assert.deepEqual(store.listRecentChatMessages('oc_a', 2).map((entry) => entry.messageId), ['om_3', 'om_4']);
+  store.markMessageDeleted('om_3');
+  assert.deepEqual(store.listRecentChatMessages('oc_a', 20).map((entry) => entry.messageId), ['om_1', 'om_4']);
+  assert.deepEqual(store.listRecentChatMessages('oc_none', 20), []);
+  assert.throws(() => store.listRecentChatMessages('', 20), /chatId/);
+});
+
+test('agent session mappings upsert, delete and survive reopen', async (t) => {
+  const { store, dbPath } = await withStore(t);
+  assert.equal(store.getAgentSession('colleague-1:oc_g1'), null);
+  store.setAgentSession('colleague-1:oc_g1', 'session-a');
+  assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-a');
+  store.setAgentSession('colleague-1:oc_g1', 'session-b');
+  assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-b');
+  assert.equal(store.deleteAgentSession('colleague-1:oc_g1'), true);
+  assert.equal(store.deleteAgentSession('colleague-1:oc_g1'), false);
+  assert.equal(store.getAgentSession('colleague-1:oc_g1'), null);
+  assert.throws(() => store.setAgentSession('', 'x'), /sessionKey/);
+  assert.throws(() => store.setAgentSession('k', ''), /sessionId/);
+  store.setAgentSession('colleague-1:oc_g2', 'session-c');
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.getAgentSession('colleague-1:oc_g2'), 'session-c');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('a version 1 database migrates in place and gains agent_sessions', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)');
+  raw.exec('PRAGMA user_version = 1');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.getAgentSession('colleague-1:oc_g1'), null);
+    store.setAgentSession('colleague-1:oc_g1', 'session-migrated');
+    assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-migrated');
+    assert.deepEqual(store.listRecentChatMessages('oc_g1'), []);
+  } finally {
+    store.close();
+  }
+});

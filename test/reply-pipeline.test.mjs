@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
+import { ReplyPipeline, buildActionUserPrompt, splitReplyText } from '../src/host/reply-pipeline.js';
+
+const baseColleague = {
+  id: 'colleague-1',
+  label: '小同',
+  persona: '冷静、可靠的工程同事',
+  enabled: true,
+  diagnosticEcho: false,
+  groups: { allow: ['oc_g1', 'oc_g2'] },
+  replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 6 },
+  workspace: 'C:/colleagues/colleague-1',
+};
+
+function message(overrides = {}) {
+  return {
+    messageId: 'om_1',
+    chatId: 'oc_g1',
+    chatType: 'group',
+    senderId: 'ou_alice',
+    senderType: 'user',
+    senderName: 'Alice',
+    msgType: 'text',
+    contentText: '小同，部署现在能用吗？',
+    mentionedAccount: false,
+    threadId: null,
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+class FakeScheduler {
+  timers = [];
+  setTimeout = (fn, delay) => {
+    const timer = { fn, delay, cleared: false, unref() {} };
+    this.timers.push(timer);
+    return timer;
+  };
+  clearTimeout = (timer) => {
+    timer.cleared = true;
+  };
+  get pending() {
+    return this.timers.filter((timer) => !timer.cleared);
+  }
+  async runPending() {
+    const due = this.timers.splice(0);
+    for (const timer of due) {
+      if (!timer.cleared) await timer.fn();
+    }
+  }
+}
+
+class FakeStore {
+  constructor(recent = []) {
+    this.recent = recent;
+    this.outbox = new Map();
+    this.nextId = 1;
+    this.updates = [];
+  }
+  listRecentChatMessages(chatId, limit = 20) {
+    return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
+  }
+  createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {
+    if (this.outbox.has(dedupeKey)) return { created: false, entry: { ...this.outbox.get(dedupeKey) } };
+    const entry = {
+      id: this.nextId++, dedupeKey, chatId, replyToMessageId, text,
+      status: 'pending', attempt: 0, providerMessageId: null, lastError: null,
+    };
+    this.outbox.set(dedupeKey, entry);
+    return { created: true, entry: { ...entry } };
+  }
+  updateOutboxStatus(id, status, { providerMessageId = null, error = null } = {}) {
+    const entry = [...this.outbox.values()].find((item) => item.id === id);
+    if (!entry) throw new Error(`找不到出站记录 ${id}`);
+    if (status === 'sending') entry.attempt += 1;
+    entry.status = status;
+    if (providerMessageId !== null) entry.providerMessageId = providerMessageId;
+    entry.lastError = error;
+    this.updates.push([id, status]);
+    return { ...entry };
+  }
+  entries() {
+    return [...this.outbox.values()].map((entry) => ({ ...entry }));
+  }
+}
+
+function createGate(handler = { reply: true, confidence: 0.9, reason: '明确在问我' }) {
+  const gate = {
+    calls: [],
+    async judge(request) {
+      gate.calls.push(request);
+      return typeof handler === 'function' ? handler(request) : handler;
+    },
+  };
+  return gate;
+}
+
+function createActions(handler = { text: '可以，部署环境现在正常。' }) {
+  const actions = {
+    calls: [],
+    async runAction(request) {
+      actions.calls.push(request);
+      return typeof handler === 'function' ? handler(request) : handler;
+    },
+  };
+  return actions;
+}
+
+function createGateway(handler) {
+  const gateway = {
+    calls: [],
+    async replyText(colleagueId, replyTo, text, options) {
+      gateway.calls.push({ colleagueId, replyTo, text, options });
+      if (typeof handler === 'function') return handler(colleagueId, replyTo, text, options);
+      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+    },
+  };
+  return gateway;
+}
+
+function createLogger() {
+  const logger = {
+    infos: [],
+    warnings: [],
+    info(text) { logger.infos.push(text); },
+    warn(text) { logger.warnings.push(text); },
+    error(text) { logger.warnings.push(text); },
+  };
+  return logger;
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function settle() {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+function setup(t, overrides = {}) {
+  const scheduler = overrides.scheduler ?? new FakeScheduler();
+  const store = overrides.store ?? new FakeStore();
+  const gate = overrides.gate ?? createGate();
+  const actions = overrides.actions ?? createActions();
+  const gateway = overrides.gateway ?? createGateway();
+  const logger = overrides.logger ?? createLogger();
+  const state = { colleague: overrides.colleague ?? { ...baseColleague }, now: overrides.now ?? 1_700_000_000_000 };
+  const pipeline = new ReplyPipeline({
+    getColleague: () => state.colleague,
+    gateway,
+    storeFor: () => store,
+    gate,
+    actions,
+    logger,
+    now: () => state.now,
+    setTimeoutFn: scheduler.setTimeout,
+    clearTimeoutFn: scheduler.clearTimeout,
+  });
+  t.after(() => pipeline.dispose());
+  return { pipeline, scheduler, store, gate, actions, gateway, logger, state };
+}
+
+test('splitReplyText splits at newlines or hard limits and drops empty input', () => {
+  assert.deepEqual(splitReplyText('  你好  '), ['你好']);
+  assert.deepEqual(splitReplyText('   '), []);
+  assert.deepEqual(splitReplyText(''), []);
+  const text = '第一段内容\n第二段内容\n第三段内容';
+  assert.deepEqual(splitReplyText(text, 10), ['第一段内容', '第二段内容', '第三段内容']);
+  const hard = 'abcdefghij';
+  assert.deepEqual(splitReplyText(hard, 4), ['abcd', 'efgh', 'ij']);
+  assert.deepEqual(splitReplyText('a'.repeat(4000)).map((chunk) => chunk.length), [3800, 200]);
+});
+
+test('buildActionUserPrompt renders context and pending batch separately', () => {
+  const prompt = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    contextMessages: [message({ messageId: 'om_old', contentText: '旧上下文' })],
+    batch: [message({ messageId: 'om_new', contentText: '新问题' })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(prompt, /最近的群聊上下文/);
+  assert.match(prompt, /旧上下文/);
+  assert.match(prompt, /当前需要回复的新消息/);
+  assert.match(prompt, /新问题/);
+  assert.match(prompt, /直接输出一条要发到这个群里的回复正文/);
+});
+
+test('accept filters non-group, bot, disallowed and disabled colleagues', async (t) => {
+  const { pipeline, scheduler, state } = setup(t);
+  pipeline.accept(state.colleague, message({ chatId: 'oc_not_allowed' }), null);
+  pipeline.accept(state.colleague, message({ chatType: 'p2p' }), null);
+  pipeline.accept(state.colleague, message({ senderType: 'app' }), null);
+  pipeline.accept({ ...state.colleague, enabled: false }, message(), null);
+  assert.equal(scheduler.pending.length, 0);
+});
+
+test('debounces bursts into one batch, resets the timer and excludes the batch from context', async (t) => {
+  const recent = [
+    message({ messageId: 'om_old', contentText: '更早的上下文' }),
+    message({ messageId: 'om_1', contentText: '第一条' }),
+    message({ messageId: 'om_2', contentText: '第二条' }),
+    message({ messageId: 'om_3', contentText: '第三条', threadId: 'omt_thread' }),
+  ];
+  const store = new FakeStore(recent);
+  const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store });
+  pipeline.accept(state.colleague, recent[1], store);
+  pipeline.accept(state.colleague, recent[2], store);
+  pipeline.accept(state.colleague, recent[3], store);
+  assert.equal(scheduler.timers.length, 3);
+  assert.equal(scheduler.timers[0].cleared, true);
+  assert.equal(scheduler.timers[1].cleared, true);
+  assert.equal(scheduler.pending.length, 1);
+  assert.equal(scheduler.pending[0].delay, 5000);
+
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gate.calls.length, 1);
+  assert.deepEqual(gate.calls[0].batch.map((entry) => entry.messageId), ['om_1', 'om_2', 'om_3']);
+  assert.deepEqual(gate.calls[0].contextMessages.map((entry) => entry.messageId), ['om_old']);
+  assert.equal(gate.calls[0].colleague.id, 'colleague-1');
+  assert.equal(gate.calls[0].chatId, 'oc_g1');
+  assert.equal(actions.calls.length, 1);
+  assert.equal(actions.calls[0].prompt.includes('更早的上下文'), true);
+  assert.equal(actions.calls[0].prompt.includes('第三条'), true);
+  assert.deepEqual(gateway.calls[0], {
+    colleagueId: 'colleague-1',
+    replyTo: 'om_3',
+    text: '可以，部署环境现在正常。',
+    options: { replyInThread: true },
+  });
+  const entries = store.entries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].status, 'sent');
+  assert.equal(entries[0].dedupeKey, 'reply:colleague-1:om_3:0');
+  assert.equal(entries[0].providerMessageId, 'om_reply_1');
+  assert.deepEqual(store.updates, [[1, 'sending'], [1, 'sent']]);
+});
+
+test('silence and failed judgement never call the Agent or send a message', async (t) => {
+  const gate = createGate({ reply: false, confidence: 0.85, reason: '别人在聊天' });
+  const first = setup(t, { gate });
+  first.pipeline.accept(first.state.colleague, message(), first.store);
+  await first.scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(first.actions.calls.length, 0);
+  assert.equal(first.gateway.calls.length, 0);
+  assert.equal(first.store.entries().length, 0);
+  assert.match(first.logger.infos.at(-1), /沉默/);
+
+  const failingGate = createGate(() => { throw new Error('gate down'); });
+  const second = setup(t, { gate: failingGate });
+  second.pipeline.accept(second.state.colleague, message(), second.store);
+  await second.scheduler.runPending();
+  await waitFor(() => second.logger.warnings.some((line) => line.includes('回复处理失败')));
+  assert.equal(second.actions.calls.length, 0);
+  assert.equal(second.gateway.calls.length, 0);
+});
+
+test('rate guard enforces the minimum interval and hourly cap per chat', async (t) => {
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 2 } };
+  const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { now: 1_000_000, colleague });
+  const run = async (overrides) => {
+    pipeline.accept(state.colleague, message(overrides), null);
+    await scheduler.runPending();
+    await settle();
+  };
+  await run({ messageId: 'om_1' });
+  await waitFor(() => gateway.calls.length === 1);
+
+  state.now = 1_020_000;
+  await run({ messageId: 'om_2' });
+  await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
+  assert.equal(gate.calls.length, 1);
+  assert.equal(gateway.calls.length, 1);
+
+  state.now = 1_040_000;
+  await run({ messageId: 'om_3' });
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gate.calls.length, 2);
+
+  state.now = 1_045_000;
+  await run({ messageId: 'om_4' });
+  await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
+  assert.equal(gate.calls.length, 2);
+  assert.equal(gateway.calls.length, 2);
+
+  // 另一个群有自己的配额，不受 oc_g1 影响。
+  await run({ messageId: 'om_5', chatId: 'oc_g2' });
+  await waitFor(() => gateway.calls.length === 3);
+  assert.equal(gate.calls.length, 3);
+  assert.equal(gateway.calls[2].replyTo, 'om_5');
+});
+
+test('hourly cap blocks after the configured number of replies even when intervals are short', async (t) => {
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 1 } };
+  const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  state.now += 60_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  await scheduler.runPending();
+  await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
+  assert.equal(gate.calls.length, 1);
+  assert.equal(gateway.calls.length, 1);
+  assert.match(logger.infos.find((line) => line.includes('hourly_limit')), /om_2/);
+});
+
+test('empty Agent output is skipped and long replies are split into deduped outbox chunks', async (t) => {
+  const empty = setup(t, { actions: createActions({ text: '   ' }) });
+  empty.pipeline.accept(empty.state.colleague, message(), empty.store);
+  await empty.scheduler.runPending();
+  await waitFor(() => empty.logger.warnings.some((line) => line.includes('没有生成可发送的文字回复')));
+  assert.equal(empty.gateway.calls.length, 0);
+
+  const line = '甲'.repeat(2000);
+  const longText = [line, line, line].join('\n');
+  const longActions = createActions({ text: longText });
+  const long = setup(t, { actions: longActions });
+  long.pipeline.accept(long.state.colleague, message({ messageId: 'om_long' }), long.store);
+  await long.scheduler.runPending();
+  await waitFor(() => long.gateway.calls.length === 3);
+  assert.deepEqual(long.gateway.calls.map((call) => call.text), [line, line, line]);
+  assert.deepEqual(
+    long.store.entries().map((entry) => entry.dedupeKey),
+    ['reply:colleague-1:om_long:0', 'reply:colleague-1:om_long:1', 'reply:colleague-1:om_long:2'],
+  );
+  assert.equal(long.store.entries().every((entry) => entry.status === 'sent'), true);
+});
+
+test('send failures mark the outbox and never retry automatically', async (t) => {
+  let attempts = 0;
+  const gateway = createGateway(() => {
+    attempts += 1;
+    if (attempts === 1) throw new FeishuGatewayError('网络超时，结果未知', { outcome: 'unknown' });
+    throw new FeishuGatewayError('飞书拒绝了请求', { outcome: 'failed' });
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  await waitFor(() => store.entries()[0]?.status === 'unknown');
+  assert.equal(gateway.calls.length, 1);
+  assert.match(logger.warnings[0], /回复发送失败（unknown）/);
+  assert.equal(store.entries()[0].lastError.includes('网络超时'), true);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  await waitFor(() => store.entries()[1]?.status === 'failed');
+  assert.equal(gateway.calls.length, 2);
+  assert.match(logger.warnings[1], /回复发送失败（failed）/);
+});
+
+test('existing outbox intent is skipped without calling the gateway', async (t) => {
+  const store = new FakeStore();
+  const gateway = createGateway();
+  const { pipeline, scheduler, state } = setup(t, { store, gateway });
+  store.createOutboxIntent({ dedupeKey: 'reply:colleague-1:om_1:0', chatId: 'oc_g1', replyToMessageId: 'om_1', text: '旧回复' });
+  pipeline.accept(state.colleague, message(), store);
+  await scheduler.runPending();
+  await waitFor(() => store.entries()[0].status === 'pending');
+  await settle();
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(store.entries()[0].status, 'pending');
+});
+
+test('batches are serial per chat while different chats proceed independently', async (t) => {
+  const pending = [];
+  const gate = createGate((request) => new Promise((resolve) => {
+    pending.push({ request, resolve });
+  }));
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, gateway, state } = setup(t, { gate, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_a1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => pending.length === 1);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_a2' }), null);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].request.batch.map((entry) => entry.messageId), ['om_a1']);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_b1', chatId: 'oc_g2' }), null);
+  await scheduler.runPending();
+  await waitFor(() => pending.length === 2);
+  assert.deepEqual(pending[1].request.batch.map((entry) => entry.messageId), ['om_b1']);
+
+  pending[0].resolve({ reply: true, confidence: 0.9, reason: 'g1 第一条' });
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gateway.calls[0].replyTo, 'om_a1');
+  await waitFor(() => pending.length === 3);
+  assert.deepEqual(pending[2].request.batch.map((entry) => entry.messageId), ['om_a2']);
+  pending[1].resolve({ reply: false, confidence: 0.9, reason: '不回' });
+  pending[2].resolve({ reply: true, confidence: 0.9, reason: 'g1 第二条' });
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gateway.calls[1].replyTo, 'om_a2');
+});
+
+test('stopColleague cancels pending timers and in-flight work, and dispose drains tasks', async (t) => {
+  let started;
+  const actionsStarted = new Promise((resolve) => { started = resolve; });
+  const actions = createActions(({ signal }) => new Promise((resolve, reject) => {
+    started();
+    signal.addEventListener('abort', () => {
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    }, { once: true });
+  }));
+  const { pipeline, scheduler, gateway, logger, state } = setup(t, { actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await actionsStarted;
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  const pendingTimer = scheduler.pending[0];
+  assert.ok(pendingTimer);
+  pipeline.stopColleague('colleague-1');
+  assert.equal(pendingTimer.cleared, true);
+  assert.equal(scheduler.pending.length, 0);
+  await pipeline.dispose();
+  assert.equal(actions.calls.length, 1);
+  assert.equal(actions.calls[0].signal.aborted, true);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(logger.warnings.length, 0);
+
+  // dispose 之后不再接受新消息，也不会重新安排定时器。
+  pipeline.accept(state.colleague, message({ messageId: 'om_3' }), null);
+  assert.equal(scheduler.pending.length, 0);
+});
+
+test('config changes during a batch prevent the reply from being sent', async (t) => {
+  let releaseAction;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '不应发送' });
+  }));
+  const { pipeline, scheduler, store, gateway, logger, state } = setup(t, { actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  state.colleague = { ...state.colleague, groups: { allow: [] } };
+  releaseAction();
+  await waitFor(() => logger.infos.some((line) => line.includes('回复发送前取消')));
+  await settle();
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(store.entries().length, 0);
+});

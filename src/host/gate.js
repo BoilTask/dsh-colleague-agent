@@ -1,0 +1,117 @@
+const GATE_SYSTEM_PROMPT = [
+  '你是一个飞书群聊中的 AI 同事的发言判断器。',
+  '你只判断此刻是否应该由这位 AI 同事在群里发言，不负责起草具体回复。',
+  '严格只输出一个 JSON 对象，不要 Markdown 代码块、不要额外解释。',
+  'JSON 格式：{"reply": true 或 false, "confidence": 0 到 1 的数字, "reason": "不超过 80 字的简短理由"}。',
+].join('\n');
+
+function safeMessage(error) {
+  let message = error instanceof Error ? error.message : String(error ?? '未知错误');
+  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
+  message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+  message = message.replace(/\s+/g, ' ').trim();
+  return message.length > 250 ? `${message.slice(0, 250)}…` : (message || '未知错误');
+}
+
+function formatTime(ms) {
+  if (!Number.isFinite(ms)) return '未知时间';
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return '未知时间';
+  }
+}
+
+export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {}) {
+  const sender = message.senderName || message.senderId || '未知发送者';
+  const mention = message.mentionedAccount ? ' [直接@了这位同事]' : '';
+  let content = typeof message.contentText === 'string' && message.contentText.trim() !== ''
+    ? message.contentText.trim()
+    : `[${message.msgType ?? '未知类型'} 消息，内容未展开]`;
+  if (content.length > maxContentChars) content = `${content.slice(0, maxContentChars)}…（内容已截断）`;
+  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${sender}${mention}: ${content}`;
+}
+
+export function buildGateUserPrompt({ colleague, chatId, batch, contextMessages = [], now = Date.now() }) {
+  const context = contextMessages.length > 0
+    ? contextMessages.map(formatMessageForPrompt).join('\n')
+    : '（没有更早的本地记录）';
+  const pending = batch.map(formatMessageForPrompt).join('\n');
+  return [
+    `你是群里的 AI 同事「${colleague.label}」。`,
+    `群：${chatId}；当前时间：${formatTime(now)}`,
+    '',
+    '最近的群聊上下文（按时间从旧到新）：',
+    context,
+    '',
+    '当前需要判断的新消息（按时间从旧到新）：',
+    pending,
+    '',
+    '判断标准：',
+    '- 只有消息确实在向这位同事提问、请求帮助、期待它接话、需要它提醒或协调时，reply 才为 true。',
+    '- 只是顺带提到、@ 了它但实际在问别人、别人之间的对话、寒暄/附和/表情，不应回复。',
+    '- 不确定时默认不回复；confidence 表示你对判断的把握，拿不准时 reply=false。',
+    '- 输出必须是一个合法 JSON 对象：{"reply": boolean, "confidence": number, "reason": "简短理由"}。',
+  ].join('\n');
+}
+
+export function parseGateDecision(text) {
+  if (typeof text !== 'string') return null;
+  let body = text.trim();
+  const fence = body.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fence) body = fence[1].trim();
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || typeof parsed.reply !== 'boolean') return null;
+  const confidence = typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+    ? Math.min(1, Math.max(0, parsed.confidence))
+    : 0.5;
+  const reason = typeof parsed.reason === 'string'
+    ? parsed.reason.replace(/\s+/g, ' ').trim().slice(0, 200)
+    : '';
+  return { reply: parsed.reply, confidence, reason: reason || '未提供理由' };
+}
+
+export class Gate {
+  constructor({ llm, logger = console }) {
+    if (!llm || typeof llm.complete !== 'function') throw new TypeError('Gate 需要 llm 客户端');
+    this.llm = llm;
+    this.logger = logger;
+  }
+
+  async judge({ colleague, chatId, batch, contextMessages = [], signal, now = Date.now() }) {
+    let raw;
+    try {
+      raw = await this.llm.complete({
+        system: GATE_SYSTEM_PROMPT,
+        prompt: buildGateUserPrompt({ colleague, chatId, batch, contextMessages, now }),
+        signal,
+        maxTokens: 800,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      this.logger.warn?.(`[colleague-agent] Gate 模型调用失败（${colleague.id} / ${chatId}）：${safeMessage(error)}`);
+      return { reply: false, confidence: 0, reason: 'gate_error', degraded: true };
+    }
+    const decision = parseGateDecision(raw);
+    if (!decision) {
+      this.logger.warn?.(`[colleague-agent] Gate 输出不是合法判断 JSON（${colleague.id} / ${chatId}），按不回复处理`);
+      return { reply: false, confidence: 0, reason: 'gate_invalid_output', degraded: true };
+    }
+    if (decision.reply && decision.confidence < 0.5) {
+      return {
+        ...decision,
+        reply: false,
+        reason: `置信度 ${decision.confidence} 偏低，默认不回；${decision.reason}`.slice(0, 200),
+      };
+    }
+    return decision;
+  }
+}

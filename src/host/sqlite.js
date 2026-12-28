@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS outbox (
   provider_message_id TEXT,
   last_error TEXT,
   created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  session_key TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
 `;
@@ -303,6 +309,19 @@ export class ColleagueStore {
     `).all(bounded).map(mapMessage);
   }
 
+  listRecentChatMessages(chatId, limit = 20) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
+    const rows = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE chat_id = ? AND deleted = 0
+      ORDER BY created_at DESC, received_at DESC
+      LIMIT ?
+    `).all(id, bounded);
+    return rows.map(mapMessage).reverse();
+  }
+
   searchMessages(query, limit = 10) {
     this.#assertOpen();
     if (typeof query !== 'string') return [];
@@ -401,5 +420,31 @@ export class ColleagueStore {
     this.#assertOpen();
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
     return this.db.prepare('SELECT * FROM outbox ORDER BY id DESC LIMIT ?').all(bounded).map(mapOutbox);
+  }
+
+  getAgentSession(sessionKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    const row = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
+    return typeof row?.session_id === 'string' && row.session_id !== '' ? row.session_id : null;
+  }
+
+  setAgentSession(sessionKey, sessionId) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    const id = requireNonEmptyString(sessionId, 'sessionId');
+    this.db.prepare(`
+      INSERT INTO agent_sessions(session_key, session_id, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(session_key) DO UPDATE SET
+        session_id = excluded.session_id,
+        updated_at = excluded.updated_at
+    `).run(key, id, this.now());
+  }
+
+  deleteAgentSession(sessionKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    return this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
   }
 }

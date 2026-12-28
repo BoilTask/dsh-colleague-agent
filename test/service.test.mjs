@@ -131,7 +131,7 @@ test('service saves, connects, stores allowed messages, echoes mentions and remo
   assert.deepEqual(gateway.replyCalls[0], {
     colleagueId: id,
     replyTo: 'om_1',
-    text: '诊断回声：小同 已收到这条群消息，飞书收发链路正常。正式回复逻辑尚未接入。',
+    text: '诊断回声：小同 已收到这条群消息，飞书收发链路正常。',
   });
   await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
   await new Promise((resolve) => setImmediate(resolve));
@@ -295,4 +295,106 @@ test('QR registration saves the new colleague, stores its secret and connects it
   assert.equal(JSON.stringify(registration).includes('created-secret-value'), false);
   await waitFor(() => gateway.getStatus(colleague.id).state === 'connected');
   assert.equal(gateway.getStatus(colleague.id).botOpenId, 'ou_bot');
+});
+
+test('service forwards allowed messages to the reply pipeline and releases it on edit, pause and removal', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-pipeline-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const stopped = [];
+  const released = [];
+  const flags = { pipelineDisposed: false, runtimeDisposed: false };
+  const pipeline = {
+    accept(colleague, message, store) {
+      accepted.push({ colleagueId: colleague.id, message, hasStore: typeof store?.recordInboundMessage === 'function' });
+    },
+    stopColleague(id) { stopped.push(id); },
+    async dispose() { flags.pipelineDisposed = true; },
+  };
+  const agentRuntime = {
+    async releaseColleague(id) { released.push(id); },
+    async dispose() { flags.runtimeDisposed = true; },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+    agentRuntime,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].colleagueId, id);
+  assert.equal(accepted[0].message.messageId, 'om_1');
+  assert.equal(accepted[0].message.chatId, 'oc_group1');
+  assert.equal(accepted[0].message.senderName, 'Alice');
+  assert.equal(accepted[0].hasStore, true);
+  assert.equal(gateway.replyCalls.length, 0);
+
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  assert.equal(accepted.length, 1);
+
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_2', messageId: 'om_2', chatId: 'oc_other' }));
+  assert.equal(accepted.length, 1);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_other']);
+
+  await service.saveColleague({ id, persona: '新的说话方式' });
+  assert.deepEqual(stopped, [id]);
+  assert.deepEqual(released, [id]);
+
+  await service.toggleColleague({ id, enabled: false });
+  assert.deepEqual(stopped, [id, id]);
+  assert.deepEqual(released, [id, id]);
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_3', messageId: 'om_3' }));
+  assert.equal(accepted.length, 1);
+
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await service.saveColleague({ id, diagnosticEcho: true });
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_4', messageId: 'om_4', text: '普通消息，没有 @', mentions: false,
+  }));
+  assert.equal(accepted.length, 1);
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_5', messageId: 'om_5' }));
+  await waitFor(() => gateway.replyCalls.length === 1);
+  assert.equal(accepted.length, 1);
+
+  const stopsBeforeSaveDisable = stopped.length;
+  const releasesBeforeSaveDisable = released.length;
+  await service.saveColleague({ id, enabled: false });
+  assert.equal(stopped.length, stopsBeforeSaveDisable + 1);
+  assert.equal(released.length, releasesBeforeSaveDisable + 1);
+
+  const stopsBeforeRemove = stopped.length;
+  const releasesBeforeRemove = released.length;
+  await service.removeColleague({ id });
+  assert.equal(stopped.length, stopsBeforeRemove + 1);
+  assert.equal(released.length, releasesBeforeRemove + 1);
+  await service.dispose();
+  assert.equal(flags.pipelineDisposed, true);
+  assert.equal(flags.runtimeDisposed, true);
 });
