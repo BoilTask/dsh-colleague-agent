@@ -281,3 +281,26 @@ test('listChatMessages pages through chat history and maps errors with the Feish
   });
   await assert.rejects(() => gateway.listChatMessages('xiaotong', ''), /chat_id 为空/);
 });
+
+test('card action callbacks are routed to onCardAction and return its toast response', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const actions = [];
+  const gateway = new FeishuGateway({
+    sdk,
+    logger: silentLogger,
+    connectTimeoutMs: 1000,
+    onCardAction: async (colleagueId, payload) => {
+      actions.push({ colleagueId, payload });
+      return { toast: { type: 'success', content: '已批准' } };
+    },
+  });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const result = await state.websockets[0].emit('card.action.trigger', {
+    event: { operator: { open_id: 'ou_1' }, action: { value: { decision: 'allow' } } },
+  });
+  assert.deepEqual(result, { toast: { type: 'success', content: '已批准' } });
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].colleagueId, 'xiaotong');
+  assert.equal(actions[0].payload.event.operator.open_id, 'ou_1');
+});

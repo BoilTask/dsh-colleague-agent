@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
       diagBadge: '诊断回声已开启',
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
-      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', defaultWorkspace: '默认工作区', name: '机器人' },
+      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '审批人', approversCount: '{count} 人', noApprovers: '未配置（所有需审批操作将被拒绝）', defaultWorkspace: '默认工作区', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群里的消息还没有被处理。允许后，新消息才会写入该同事的本地记录。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
@@ -56,6 +56,9 @@ window.__ModuleLoader__.load({
         minIntervalHint: '同一群或同一私聊两次回复之间的最短间隔。',
         maxPerHour: '每小时最多回复条数',
         maxPerHourHint: '按群或私聊分别计数；重启 DSH 后计数重置。',
+        approvers: '审批人 open_id（可选）',
+        approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；只有这些人能批准敏感操作。留空时所有需要审批的操作一律拒绝。可从“最近入站消息”里复制发送者的 open_id。',
+        approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
       },
       errors: {
         label: '请填写显示名。',
@@ -64,6 +67,7 @@ window.__ModuleLoader__.load({
         debounce: '合并窗口应为 0 到 60000 的整数毫秒。',
         minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
         maxPerHour: '每小时上限应为 1 到 120 的整数。',
+        approvers: '审批人 open_id 应以 ou_ 开头，多个用换行或逗号分隔。',
         unknown: '操作失败，请重试。',
       },
       notice: { saved: '已保存配置。', enabled: '已启用连接。', disabled: '已暂停连接。', tested: '连接测试通过。', testedDisabled: '凭据验证通过；当前已暂停，未建立长连接。', allowed: '已允许这个群。', removed: '已移除同事配置；本地数据库和工作区保留。' },
@@ -139,7 +143,7 @@ window.__ModuleLoader__.load({
       diagBadge: 'Diagnostic echo on',
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
-      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', defaultWorkspace: 'Default workspace', name: 'Bot' },
+      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (all approval-required actions will be denied)', defaultWorkspace: 'Default workspace', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'Messages in these groups are not processed yet. Allow a group to start storing that colleague’s local records for new messages.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
@@ -170,6 +174,9 @@ window.__ModuleLoader__.load({
         minIntervalHint: 'Shortest gap between two replies in the same group or private chat.',
         maxPerHour: 'Maximum replies per hour',
         maxPerHourHint: 'Counted separately per group or private chat; the counter resets when DSH restarts.',
+        approvers: 'Approver open_ids (optional)',
+        approversHint: 'One open_id starting with ou_ per line or comma-separated. Only these people can approve sensitive actions. If empty, every approval-required action is denied. Copy sender open_ids from “Recent inbound messages”.',
+        approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
       },
       errors: {
         label: 'Enter a display name.',
@@ -178,6 +185,7 @@ window.__ModuleLoader__.load({
         debounce: 'Merge window must be an integer between 0 and 60000 ms.',
         minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
         maxPerHour: 'Hourly cap must be an integer between 1 and 120.',
+        approvers: 'Approver open_ids must start with ou_; separate multiple ids with new lines or commas.',
         unknown: 'Operation failed. Try again.',
       },
       notice: { saved: 'Configuration saved.', enabled: 'Connection enabled.', disabled: 'Connection paused.', tested: 'Connection test passed.', testedDisabled: 'Credentials are valid; the colleague is paused, so no long connection was opened.', allowed: 'Group allowed.', removed: 'Colleague removed; local database and workspace were kept.' },
@@ -315,6 +323,7 @@ window.__ModuleLoader__.load({
       const [debounceMs, setDebounceMs] = useState(String(editing?.replyGuard?.debounceMs ?? 5000));
       const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
       const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
+      const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
       const [formError, setFormError] = useState('');
 
       const submit = async (event) => {
@@ -334,6 +343,8 @@ window.__ModuleLoader__.load({
         if (!Number.isInteger(replyGuard.debounceMs) || replyGuard.debounceMs < 0 || replyGuard.debounceMs > 60000) { setFormError(t('errors.debounce')); return; }
         if (!Number.isInteger(replyGuard.minIntervalMs) || replyGuard.minIntervalMs < 0 || replyGuard.minIntervalMs > 3600000) { setFormError(t('errors.minInterval')); return; }
         if (!Number.isInteger(replyGuard.maxAutoPerHour) || replyGuard.maxAutoPerHour < 1 || replyGuard.maxAutoPerHour > 120) { setFormError(t('errors.maxPerHour')); return; }
+        const whitelist = [...new Set(approvers.split(/[\s,，]+/).map((value) => value.trim()).filter((value) => value !== ''))];
+        if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
         const payload = {
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
@@ -343,6 +354,7 @@ window.__ModuleLoader__.load({
           enabled,
           diagnosticEcho,
           replyGuard,
+          approvals: { whitelist },
         };
         if (appSecret.trim() !== '') payload.appSecret = appSecret.trim();
         try {
@@ -375,6 +387,8 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-mininterval', className: 'fcol-input', type: 'number', min: 0, max: 3600000, step: 1000, value: minIntervalMs, onChange: (e) => setMinIntervalMs(e.target.value) })),
           h(Field, { id: 'fcol-maxhour', label: t('form.maxPerHour'), hint: t('form.maxPerHourHint') },
             h('input', { id: 'fcol-maxhour', className: 'fcol-input', type: 'number', min: 1, max: 120, step: 1, value: maxAutoPerHour, onChange: (e) => setMaxAutoPerHour(e.target.value) })),
+          h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
+            h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
         ),
         h('div', { className: 'fcol-checks' },
           h('label', { className: 'fcol-check' },
@@ -761,6 +775,7 @@ window.__ModuleLoader__.load({
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu.brand}`))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, colleague.workspace)),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.groups')), h('span', { className: 'fcol-mono fcol-break' }, colleague.groups.allow.length ? colleague.groups.allow.join(', ') : t('meta.noGroups')))),
+              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.approvers')), h('span', { className: 'fcol-mono fcol-break' }, colleague.approvals?.whitelist?.length ? interpolate(t('meta.approversCount'), { count: colleague.approvals.whitelist.length }) : t('meta.noApprovers'))),
             status.error ? h('div', { className: 'fcol-inline-error', role: 'alert' }, `${t('connectionError')}${status.error}`) : null,
             colleague.diagnosticEcho ? h('div', { className: 'fcol-hint fcol-section-note' }, t('diagHint')) : null,
             removeArmed === colleague.id ? h('div', { className: 'fcol-confirm', role: 'alert' },

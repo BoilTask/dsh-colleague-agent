@@ -198,3 +198,86 @@ export function buildFinalCard({ label, state, text }) {
   elements.push({ tag: 'markdown', content: body === '' ? '…' : body });
   return buildCardWithElements({ label, elements, template: 'blue' });
 }
+
+function safeInline(value, max = 300) {
+  return neutralizeMentions(String(value ?? '').replace(/`/g, '｀').replace(/\s+/g, ' ').trim()).slice(0, max);
+}
+
+function formatClock(ms) {
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return '未知时间';
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+const APPROVAL_TEMPLATES = Object.freeze({
+  pending: 'orange',
+  approved: 'green',
+  rejected: 'red',
+  expired: 'grey',
+  cancelled: 'grey',
+});
+
+const APPROVAL_STATUS_TEXT = Object.freeze({
+  approved: '已批准（仅本次有效）',
+  rejected: '已拒绝',
+  expired: '已过期，未执行',
+  cancelled: '已取消',
+});
+
+export function buildApprovalCard({
+  label,
+  requester = '',
+  toolName = '',
+  summary = '',
+  reason = '',
+  code = '',
+  expiresAt = 0,
+  status = 'pending',
+  decidedBy = null,
+  approvalId = '',
+}) {
+  const colleagueLabel = safeInline(label || 'AI 同事', 60);
+  const lines = [
+    `**同事**：${colleagueLabel}`,
+    `**请求人**：${safeInline(requester || '未知', 80)}`,
+    `**工具**：\`${safeInline(toolName || '未知工具', 60)}\``,
+    `**操作**：${safeInline(summary || '（无参数摘要）', 320)}`,
+  ];
+  if (reason) lines.push(`**原因**：${safeInline(reason, 200)}`);
+  if (status === 'pending') {
+    lines.push(`**审批码**：**${safeInline(code, 12)}**（${formatClock(expiresAt)} 前有效，仅本次有效）`);
+  }
+  const elements = [{ tag: 'markdown', content: lines.join('\n') }];
+  if (status === 'pending') {
+    elements.push(
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '批准一次' },
+        type: 'primary',
+        behaviors: [{ type: 'callback', value: { action: 'approve_tool', approvalId, decision: 'allow' } }],
+      },
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '拒绝' },
+        type: 'default',
+        behaviors: [{ type: 'callback', value: { action: 'deny_tool', approvalId, decision: 'deny' } }],
+      },
+      {
+        tag: 'markdown',
+        content: `仅审批白名单成员可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
+      },
+    );
+  } else {
+    const statusLine = APPROVAL_STATUS_TEXT[status] ?? '已结束';
+    elements.push({
+      tag: 'markdown',
+      content: `**状态**：${statusLine}${decidedBy ? `\n**操作者**：${safeInline(decidedBy, 80)}` : ''}`,
+    });
+  }
+  return buildCardWithElements({
+    label: colleagueLabel,
+    elements,
+    template: APPROVAL_TEMPLATES[status] ?? 'orange',
+  });
+}

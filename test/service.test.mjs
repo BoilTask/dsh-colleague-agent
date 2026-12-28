@@ -809,3 +809,78 @@ test('enabled groups backfill visible history once and handle invisible history'
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(gateway.listChatCalls.length, 2);
 });
+
+test('service consumes approval text commands, forwards card actions and cancels pending approvals', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-approval-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const commands = [];
+  const cancels = [];
+  const flags = { disposed: false };
+  const pipeline = {
+    accept(colleague, message, store) { accepted.push(message.messageId); },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const approvalBroker = {
+    async handleTextCommand(colleague, message) {
+      commands.push({ colleagueId: colleague.id, messageId: message.messageId });
+      return message.contentText === '批准 ABCDEF';
+    },
+    async decideFromCard(colleagueId) {
+      return { toast: { type: 'success', content: `ok:${colleagueId}` } };
+    },
+    async cancelColleague(id) { cancels.push(id); },
+    async dispose() { flags.disposed = true; },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+    approvalBroker,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_group1'] },
+    approvals: { whitelist: ['ou_approver'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_cmd', messageId: 'om_cmd', chatId: 'oc_group1', text: '批准 ABCDEF', mentions: false,
+  }));
+  assert.deepEqual(commands.map((entry) => entry.messageId), ['om_cmd']);
+  assert.deepEqual(accepted, []);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_normal', messageId: 'om_normal', chatId: 'oc_group1', text: '@_user_1 你好',
+  }));
+  assert.deepEqual(accepted, ['om_normal']);
+  assert.deepEqual(await service.handleCardAction(id, { event: { action: { value: {} } } }), {
+    toast: { type: 'success', content: `ok:${id}` },
+  });
+  await service.toggleColleague({ id, enabled: false });
+  assert.deepEqual(cancels, [id]);
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await service.removeColleague({ id });
+  assert.deepEqual(cancels, [id, id]);
+  await service.dispose();
+  assert.equal(flags.disposed, true);
+});

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
+import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
 
 function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [] } = {}) {
   const records = { sections: [], restricts: [] };
@@ -16,6 +17,7 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
     const events = seed.map((event, seq) => ({ ...event, seq }));
     let seq = events.length;
     const listeners = new Map();
+    let followupTask = null;
     const session = {
       id,
       get seq() { return seq; },
@@ -40,6 +42,11 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
       emitEvent(name, ...args) {
         for (const handler of [...(listeners.get(name) ?? [])]) handler(...args);
       },
+      async invokeEvent(name, ...args) {
+        const list = [...(listeners.get(name) ?? [])];
+        if (list.length === 0) return undefined;
+        return await list[0](...args);
+      },
       listenerCount(name) { return listeners.get(name)?.size ?? 0; },
       append(type, data) {
         const event = { seq: seq++, type, data };
@@ -48,7 +55,10 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
       },
       followup(input) {
         agent.followups.push(input);
-        if (onFollowup) return onFollowup({ agent, input });
+        if (onFollowup) {
+          followupTask = Promise.resolve(onFollowup({ agent, input }));
+          return followupTask;
+        }
         agent.append('turn/start', { turn: 1 });
         agent.append('assistant/message', {
           turn: 1,
@@ -60,7 +70,9 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
         });
         agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       },
-      async whenIdle() {},
+      async whenIdle() {
+        if (followupTask) await followupTask;
+      },
       cancel(cause) { agent.cancels.push(cause); },
     };
     const handle = { agent, disposed: 0, async dispose() { handle.disposed += 1; } };
@@ -87,8 +99,9 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
   };
   const defaultModel = selection === null ? { currentSelection: () => null } : { currentSelection: () => selection };
   const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
-  const runtime = new DshAgentRuntime({ agents, defaultModel, logger });
-  return { runtime, agents, handles, records, logger };
+  const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
+  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, logger });
+  return { runtime, agents, handles, records, logger, approval };
 }
 
 function createStore(initialSessionId = null) {
@@ -143,7 +156,7 @@ test('runAction uses a direct-chat system prompt and separate session for privat
 test('runAction creates one restricted agent per chat, injects persona and extracts assistant text', async (t) => {
   const { colleague } = await withWorkspace(t);
   const harness = createHarness();
-  const { runtime, agents, handles, records } = harness;
+  const { runtime, agents, handles, records, approval } = harness;
   const store = createStore();
 
   const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '请回复：在吗？' });
@@ -160,7 +173,8 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(records.sections[0].interpolate, false);
   assert.match(records.sections[0].text, /小同/);
   assert.match(records.sections[0].text, /冷静、直接，先给结论。/);
-  assert.deepEqual(records.restricts, [{ allow: [] }]);
+  assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
+  assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(handles[0].agent.followups[0], {
     content: [{ type: 'text', text: '请回复：在吗？' }],
@@ -204,7 +218,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
   assert.equal(typeof agents.resumes[0].setup, 'function');
   assert.equal(records.sections.length, 1);
-  assert.deepEqual(records.restricts, [{ allow: [] }]);
+  assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(store.setCalls, []);
   await runtime.dispose();
@@ -390,5 +404,74 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   assert.equal(handles[0].agent.listenerCount('session/event'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/paused'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/resumed'), 0);
+  await runtime.dispose();
+});
+
+test('tool policy and approval requests are wired per agent and fail closed without a run context', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  let phase = 'first';
+  let observed = {};
+  const broker = {
+    requests: [],
+    async request(request) {
+      broker.requests.push(request);
+      return 'allowed-once';
+    },
+  };
+  const { runtime, handles, approval } = createHarness({
+    onFollowup: async ({ agent }) => {
+      if (phase === 'test') {
+        observed = {
+          read: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, async () => ({ kind: 'allow' })),
+          pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' })),
+          outside: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, async () => ({ kind: 'allow' })),
+          unknown: await agent.invokeEvent('tools/pre-execute', { name: 'cua_run_code', arguments: {} }, async () => ({ kind: 'allow' })),
+        };
+        agent.append('tool/call', { turn: 2, step: 1, callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'echo hi' }) });
+        observed.approval = await agent.invokeEvent('approval/request', {
+          agent, toolName: 'pwsh', callId: 'c1', reason: '运行命令',
+        }, async () => 'unavailable');
+      }
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const store = createStore();
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '先创建会话' });
+  const agent = handles[0].agent;
+  assert.deepEqual(approval.calls, [['session-1', 'ask']]);
+  assert.deepEqual(
+    await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, async () => ({ kind: 'allow' })),
+    { kind: 'deny', reason: '当前没有可用的审批上下文，已拒绝工具调用' },
+  );
+  assert.equal(await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => 'unavailable'), 'rejected');
+
+  phase = 'test';
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '执行',
+    approvalContext: {
+      approvalBroker: broker,
+      colleague,
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      replyInThread: false,
+      requesterName: 'Alice',
+    },
+  });
+  assert.deepEqual(observed.read, { kind: 'allow' });
+  assert.equal(observed.pwsh.kind, 'ask');
+  assert.match(observed.pwsh.reason, /运行命令/);
+  assert.equal(observed.outside.kind, 'ask');
+  assert.equal(observed.unknown.kind, 'deny');
+  assert.equal(observed.approval, 'allowed-once');
+  assert.equal(broker.requests.length, 1);
+  assert.equal(broker.requests[0].toolName, 'pwsh');
+  assert.match(broker.requests[0].argsSummary, /echo hi/);
+  assert.equal(broker.requests[0].chatId, 'oc_g1');
+  assert.equal(broker.requests[0].replyToMessageId, 'om_1');
+  assert.equal(broker.requests[0].requesterName, 'Alice');
   await runtime.dispose();
 });

@@ -1,0 +1,150 @@
+import { realpathSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// 首版只向飞书同事暴露这组工具；其余（MCP、CUA、子代理等）不开放。
+export const ALLOWED_TOOL_NAMES = Object.freeze([
+  'read',
+  'write',
+  'edit',
+  'apply_patch',
+  'glob',
+  'grep',
+  'pwsh',
+  'web_search',
+]);
+
+function isInside(root, target) {
+  const rel = path.relative(root, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function realResolve(target) {
+  let current = target;
+  const suffix = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length === 0 ? real : path.join(real, ...suffix.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return target;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function truncate(text, max) {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function safeJson(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function extractPatchPaths(input) {
+  if (typeof input !== 'string') return [];
+  const paths = [];
+  for (const line of input.split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/.exec(line);
+    if (match && match[1]) paths.push(match[1]);
+  }
+  return [...new Set(paths)];
+}
+
+export function summarizeToolCall(toolName, args) {
+  const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  if (toolName === 'pwsh' || toolName === 'bash') {
+    const command = typeof input.command === 'string' ? input.command : safeJson(input);
+    return `命令：${truncate(command, 300)}`;
+  }
+  if (toolName === 'read' || toolName === 'write' || toolName === 'edit') {
+    const file = typeof input.file_path === 'string' ? input.file_path : safeJson(input);
+    return `路径：${truncate(file, 240)}`;
+  }
+  if (toolName === 'glob' || toolName === 'grep') {
+    const target = typeof input.path === 'string' && input.path.trim() !== '' ? input.path : '工作区';
+    const pattern = typeof input.pattern === 'string' ? `；模式：${truncate(input.pattern, 120)}` : '';
+    return `路径：${truncate(target, 200)}${pattern}`;
+  }
+  if (toolName === 'apply_patch') {
+    const files = extractPatchPaths(input.input);
+    if (files.length === 0) return '补丁修改（未识别到文件路径）';
+    const shown = files.slice(0, 5).join('、');
+    return `修改文件：${truncate(shown, 240)}${files.length > 5 ? ` 等 ${files.length} 个` : ''}`;
+  }
+  if (toolName === 'web_search') {
+    const queries = Array.isArray(input.queries) ? input.queries.join('；') : '';
+    return `搜索：${truncate(queries || safeJson(input), 200)}`;
+  }
+  return truncate(safeJson(input), 200);
+}
+
+function classifyPath(targetPath, workspaceReal) {
+  const resolved = realResolve(path.resolve(workspaceReal, String(targetPath)));
+  if (isInside(workspaceReal, resolved)) return { kind: 'inside', path: resolved };
+  const dshHome = realResolve(path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh')));
+  if (isInside(dshHome, resolved)) {
+    return { kind: 'deny', reason: '该路径属于 DSH 配置或凭据目录，禁止访问' };
+  }
+  const colleaguesRoot = realResolve(path.join(os.homedir(), 'dsh-colleagues'));
+  if (isInside(colleaguesRoot, resolved)) {
+    return { kind: 'deny', reason: '该路径属于其他同事的工作区，禁止访问' };
+  }
+  return { kind: 'outside', path: resolved };
+}
+
+const OUTSIDE_APPROVAL = Object.freeze({
+  en: 'Access or modify a path outside the colleague workspace (approval required)',
+  zh: '访问或修改工作区外路径需要审批',
+});
+
+export function evaluateToolPolicy(exec, { workspace }) {
+  const name = typeof exec?.name === 'string' ? exec.name : '';
+  const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
+    ? exec.arguments
+    : {};
+  const workspaceReal = realResolve(path.resolve(String(workspace || '.')));
+  if (name === 'web_search') return { kind: 'allow' };
+  if (name === 'pwsh') {
+    return {
+      kind: 'ask',
+      reason: '运行命令需要白名单成员批准一次',
+      displayReason: { en: 'Run a command (approval required)', zh: '运行命令需要审批' },
+    };
+  }
+  if (name === 'read' || name === 'write' || name === 'edit') {
+    const file = typeof args.file_path === 'string' ? args.file_path.trim() : '';
+    if (file === '') return { kind: 'deny', reason: '缺少文件路径参数' };
+    const decision = classifyPath(file, workspaceReal);
+    if (decision.kind === 'inside') return { kind: 'allow' };
+    if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
+    return { kind: 'ask', reason: `访问工作区外路径需要审批：${truncate(file, 160)}`, displayReason: OUTSIDE_APPROVAL };
+  }
+  if (name === 'glob' || name === 'grep') {
+    const target = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '.';
+    const decision = classifyPath(target, workspaceReal);
+    if (decision.kind === 'inside') return { kind: 'allow' };
+    if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
+    return { kind: 'ask', reason: `搜索工作区外路径需要审批：${truncate(target, 160)}`, displayReason: OUTSIDE_APPROVAL };
+  }
+  if (name === 'apply_patch') {
+    const files = extractPatchPaths(args.input);
+    if (files.length === 0) return { kind: 'deny', reason: '无法识别补丁涉及的文件路径' };
+    let outside = null;
+    for (const file of files) {
+      const decision = classifyPath(file, workspaceReal);
+      if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
+      if (decision.kind === 'outside' && outside === null) outside = file;
+    }
+    if (outside === null) return { kind: 'allow' };
+    return { kind: 'ask', reason: `修改工作区外路径需要审批：${truncate(outside, 160)}`, displayReason: OUTSIDE_APPROVAL };
+  }
+  return { kind: 'deny', reason: `工具 ${name || '未知'} 未在授权范围内` };
+}

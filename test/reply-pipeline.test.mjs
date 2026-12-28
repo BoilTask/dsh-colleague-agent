@@ -195,6 +195,7 @@ function setup(t, overrides = {}) {
     storeFor: () => store,
     gate,
     actions,
+    approvalBroker: overrides.approvalBroker ?? null,
     logger,
     now: () => state.now,
     setTimeoutFn: scheduler.setTimeout,
@@ -861,4 +862,18 @@ test('action prompt includes same-chat recalled history and thread messages with
   assert.equal(prompt.includes('[om_other]'), false);
   assert.equal(prompt.includes('已删除的旧消息'), false);
   assert.equal((prompt.match(/\[om_now\]/g) ?? []).length, 1);
+});
+
+test('pipeline passes the approval context to the agent runtime when a broker is configured', async (t) => {
+  const broker = { async request() { return 'rejected'; } };
+  const { pipeline, scheduler, actions, state } = setup(t, { approvalBroker: broker });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const context = actions.calls[0].approvalContext;
+  assert.equal(context.approvalBroker, broker);
+  assert.equal(context.chatId, 'oc_g1');
+  assert.equal(context.replyToMessageId, 'om_1');
+  assert.equal(context.requesterName, 'Alice');
+  assert.equal(context.replyInThread, false);
 });

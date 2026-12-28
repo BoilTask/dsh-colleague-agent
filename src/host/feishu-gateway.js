@@ -138,6 +138,7 @@ export class FeishuGateway {
     onRecall = () => {},
     onBotAdded = () => {},
     onBotRemoved = () => {},
+    onCardAction = () => ({ toast: { type: 'info', content: '暂不支持该操作' } }),
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   } = {}) {
@@ -150,6 +151,7 @@ export class FeishuGateway {
     this.onRecall = onRecall;
     this.onBotAdded = onBotAdded;
     this.onBotRemoved = onBotRemoved;
+    this.onCardAction = onCardAction;
     this.connectTimeoutMs = connectTimeoutMs;
     this.requestTimeoutMs = requestTimeoutMs;
   }
@@ -305,6 +307,14 @@ export class FeishuGateway {
         'im.message.recalled_v1': (payload) => dispatch(() => this.onRecall(colleague.id, payload)),
         'im.chat.member.bot.added_v1': (payload) => dispatch(() => this.onBotAdded(colleague.id, payload)),
         'im.chat.member.bot.deleted_v1': (payload) => dispatch(() => this.onBotRemoved(colleague.id, payload)),
+        'card.action.trigger': async (payload) => {
+          try {
+            return await this.onCardAction(colleague.id, payload);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 处理卡片回调失败（${colleague.id}）：${sanitizeText(error)}`);
+            return { toast: { type: 'error', content: '处理失败，请稍后重试' } };
+          }
+        },
       });
       entry.dispatcher = dispatcher;
 

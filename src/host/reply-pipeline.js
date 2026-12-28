@@ -113,6 +113,7 @@ export class ReplyPipeline {
     storeFor,
     gate,
     actions,
+    approvalBroker = null,
     logger = console,
     now = Date.now,
     setTimeoutFn = setTimeout,
@@ -129,6 +130,7 @@ export class ReplyPipeline {
     this.storeFor = storeFor;
     this.gate = gate;
     this.actions = actions;
+    this.approvalBroker = approvalBroker;
     this.logger = logger;
     this.now = now;
     this.setTimeoutFn = setTimeoutFn;
@@ -470,6 +472,16 @@ export class ReplyPipeline {
           signal: controller.signal,
           chatType,
           ...(stream ? { onProgress: (event) => stream.onEvent(event) } : {}),
+          ...(this.approvalBroker ? {
+            approvalContext: {
+              approvalBroker: this.approvalBroker,
+              colleague,
+              chatId,
+              replyToMessageId: last.messageId,
+              replyInThread: Boolean(last.threadId),
+              requesterName: last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'),
+            },
+          } : {}),
         });
       } catch (error) {
         await stream?.close();

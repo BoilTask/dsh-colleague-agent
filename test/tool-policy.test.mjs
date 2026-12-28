@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  ALLOWED_TOOL_NAMES,
+  evaluateToolPolicy,
+  extractPatchPaths,
+  summarizeToolCall,
+} from '../src/host/tool-policy.js';
+
+async function withWorkspace(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-tool-policy-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const workspace = path.join(dir, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  return { dir, workspace };
+}
+
+test('only the curated tool set is exposed to colleagues', () => {
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search']);
+});
+
+test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const policy = (name, args) => evaluateToolPolicy({ name, arguments: args }, { workspace });
+  assert.deepEqual(policy('read', { file_path: 'notes.txt' }), { kind: 'allow' });
+  assert.deepEqual(policy('write', { file_path: path.join(workspace, 'sub', 'new.md') }), { kind: 'allow' });
+  assert.deepEqual(policy('edit', { file_path: 'sub/old.md' }), { kind: 'allow' });
+  assert.deepEqual(policy('glob', {}), { kind: 'allow' });
+  assert.deepEqual(policy('grep', { path: '.' }), { kind: 'allow' });
+  assert.deepEqual(policy('web_search', { queries: ['部署'] }), { kind: 'allow' });
+
+  const pwsh = policy('pwsh', { command: 'npm test' });
+  assert.equal(pwsh.kind, 'ask');
+  assert.match(pwsh.reason, /运行命令/);
+  assert.equal(pwsh.displayReason.zh, '运行命令需要审批');
+
+  const outside = policy('read', { file_path: path.join(dir, 'outside.txt') });
+  assert.equal(outside.kind, 'ask');
+  assert.match(outside.reason, /工作区外路径/);
+  assert.equal(policy('write', { file_path: '../outside.txt' }).kind, 'ask');
+  assert.equal(policy('glob', { path: '../' }).kind, 'ask');
+  assert.equal(policy('grep', { path: path.join(dir, 'outside') }).kind, 'ask');
+
+  const dshPath = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'config.json');
+  const dsh = policy('read', { file_path: dshPath });
+  assert.equal(dsh.kind, 'deny');
+  assert.match(dsh.reason, /DSH 配置或凭据目录/);
+  const otherColleague = path.join(os.homedir(), 'dsh-colleagues', 'colleague-other', 'notes.txt');
+  const other = policy('read', { file_path: otherColleague });
+  assert.equal(other.kind, 'deny');
+  assert.match(other.reason, /其他同事的工作区/);
+
+  assert.equal(policy('cua_run_code', {}).kind, 'deny');
+  assert.equal(policy('mcp__dbx__dbx_list_tables', {}).kind, 'deny');
+  assert.equal(policy('read', {}).kind, 'deny');
+});
+
+test('apply_patch checks every touched path', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const policy = (input) => evaluateToolPolicy({ name: 'apply_patch', arguments: { input } }, { workspace });
+  const inside = '*** Begin Patch\n*** Update File: notes.md\n@@\n-a\n+b\n*** Add File: sub/new.md\n+hello\n*** End Patch';
+  assert.equal(policy(inside).kind, 'allow');
+  const outside = `*** Begin Patch\n*** Update File: notes.md\n@@\n-a\n+b\n*** Update File: ${path.join(dir, 'outside.md')}\n@@\n-a\n+b\n*** End Patch`;
+  assert.equal(policy(outside).kind, 'ask');
+  const sensitive = `*** Begin Patch\n*** Update File: ${path.join(os.homedir(), '.dsh', 'config.json')}\n@@\n-a\n+b\n*** End Patch`;
+  assert.equal(policy(sensitive).kind, 'deny');
+  assert.equal(policy('not a patch').kind, 'deny');
+  assert.deepEqual(extractPatchPaths('*** Begin Patch\n*** Add File: a.txt\n*** Update File: b.txt\n*** Move to: c.txt\n*** End Patch'), ['a.txt', 'b.txt', 'c.txt']);
+});
+
+test('symlinks escaping the workspace are treated as outside paths', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const outsideDir = path.join(dir, 'outside-dir');
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(path.join(outsideDir, 'secret.txt'), 'secret');
+  try {
+    await symlink(outsideDir, path.join(workspace, 'link'), 'dir');
+  } catch {
+    t.skip('当前环境无法创建符号链接');
+    return;
+  }
+  const decision = evaluateToolPolicy({ name: 'read', arguments: { file_path: 'link/secret.txt' } }, { workspace });
+  assert.equal(decision.kind, 'ask');
+});
+
+test('summarizeToolCall produces short safe action summaries', () => {
+  assert.match(summarizeToolCall('pwsh', { command: 'npm   test' }), /^命令：npm test$/);
+  assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
+  assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
+  assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
+  assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
+  assert.ok(summarizeToolCall('pwsh', { command: 'x'.repeat(1000) }).length <= 320);
+});

@@ -10,6 +10,7 @@ import {
   buildThinkingCard,
   buildProgressCard,
   buildFinalCard,
+  buildApprovalCard,
   ProgressState,
 } from '../src/host/cards.js';
 
@@ -92,4 +93,47 @@ test('progress cards truncate very long streaming text and cap process rows', ()
   const withTools = buildProgressCard({ label: '小同', state });
   assert.match(withTools.body.elements[1].content, /另有 4 步已省略/);
   assert.equal((withTools.body.elements[1].content.match(/工具 `/g) ?? []).length, 6);
+});
+
+test('approval cards show the real action, approval code and callback buttons, and decided cards drop buttons', () => {
+  const pending = buildApprovalCard({
+    label: '小同',
+    requester: 'Alice',
+    toolName: 'pwsh',
+    summary: '命令：npm test',
+    reason: '运行命令',
+    code: 'AB12CD',
+    expiresAt: Date.UTC(2026, 0, 1, 12, 0, 0),
+    status: 'pending',
+    approvalId: 'approval-1',
+  });
+  assert.equal(pending.schema, '2.0');
+  assert.equal(pending.config.update_multi, true);
+  assert.equal(pending.header.template, 'orange');
+  const text = pending.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /小同/);
+  assert.match(text, /Alice/);
+  assert.match(text, /npm test/);
+  assert.match(text, /AB12CD/);
+  assert.match(text, /批准 AB12CD 或 拒绝 AB12CD/);
+  const buttons = pending.body.elements.filter((element) => element.tag === 'button');
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(buttons[0].behaviors[0].value, { action: 'approve_tool', approvalId: 'approval-1', decision: 'allow' });
+  assert.deepEqual(buttons[1].behaviors[0].value, { action: 'deny_tool', approvalId: 'approval-1', decision: 'deny' });
+  assert.equal(buttons[0].behaviors[0].type, 'callback');
+
+  const approved = buildApprovalCard({
+    label: '小同', requester: 'Alice', toolName: 'pwsh', summary: '命令：npm test',
+    code: 'AB12CD', expiresAt: 0, status: 'approved', decidedBy: 'ou_approver', approvalId: 'approval-1',
+  });
+  assert.equal(approved.header.template, 'green');
+  assert.equal(approved.body.elements.some((element) => element.tag === 'button'), false);
+  assert.match(approved.body.elements.map((element) => element.content ?? '').join('\n'), /已批准（仅本次有效）/);
+  assert.match(approved.body.elements.map((element) => element.content ?? '').join('\n'), /ou_approver/);
+  const rejected = buildApprovalCard({ label: '小同', status: 'rejected', decidedBy: 'ou_approver' });
+  assert.equal(rejected.header.template, 'red');
+  assert.equal(rejected.body.elements.some((element) => element.tag === 'button'), false);
+  const expired = buildApprovalCard({ label: '小同', status: 'expired' });
+  assert.equal(expired.header.template, 'grey');
+  assert.match(expired.body.elements.map((element) => element.content ?? '').join('\n'), /已过期，未执行/);
 });

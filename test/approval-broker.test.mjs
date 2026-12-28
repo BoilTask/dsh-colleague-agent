@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ApprovalBroker } from '../src/host/approval-broker.js';
+
+const colleague = {
+  id: 'colleague-1',
+  label: '小同',
+  approvals: { whitelist: ['ou_approver'] },
+};
+
+function createGateway() {
+  const gateway = {
+    cardReplies: [],
+    cardUpdates: [],
+    failReply: null,
+    failUpdate: null,
+    async replyCard(colleagueId, replyTo, card, options) {
+      if (gateway.failReply) throw gateway.failReply;
+      gateway.cardReplies.push({ colleagueId, replyTo, card, options });
+      return { providerMessageId: `om_appr_${gateway.cardReplies.length}` };
+    },
+    async updateCard(colleagueId, messageId, card) {
+      if (gateway.failUpdate) throw gateway.failUpdate;
+      gateway.cardUpdates.push({ colleagueId, messageId, card });
+      return { messageId };
+    },
+  };
+  return gateway;
+}
+
+function createTimers() {
+  const timers = [];
+  return {
+    timers,
+    setTimeoutFn: (fn, ms) => {
+      const timer = { fn, ms, cleared: false, unref() {} };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutFn: (timer) => {
+      timer.cleared = true;
+    },
+  };
+}
+
+function createBroker(overrides = {}) {
+  const gateway = overrides.gateway ?? createGateway();
+  const timers = overrides.timers ?? createTimers();
+  const logs = { info: [], warn: [] };
+  const logger = { info(text) { logs.info.push(text); }, warn(text) { logs.warn.push(text); } };
+  const broker = new ApprovalBroker({
+    gateway,
+    logger,
+    now: overrides.now ?? (() => 1_700_000_000_000),
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    timeoutMs: overrides.timeoutMs ?? 120000,
+  });
+  return { broker, gateway, timers, logs };
+}
+
+async function waitFor(predicate, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function requestArgs(overrides = {}) {
+  return {
+    colleague,
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_1',
+    replyInThread: false,
+    requesterName: 'Alice',
+    toolName: 'pwsh',
+    argsSummary: '命令：npm test',
+    reason: '运行命令',
+    signal: null,
+    ...overrides,
+  };
+}
+
+function approvalInfo(card) {
+  const text = card.body.elements.map((element) => element.content ?? '').join('\n');
+  const code = /\*\*审批码\*\*：\*\*([0-9A-F]+)\*\*/.exec(text)?.[1] ?? null;
+  const button = card.body.elements.find((element) => element.tag === 'button');
+  const approvalId = button?.behaviors?.[0]?.value?.approvalId ?? null;
+  return { code, approvalId };
+}
+
+function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'oc_g1', envelope = true }) {
+  const event = {
+    operator: { open_id: operator },
+    action: { value: { action: decision === 'allow' ? 'approve_tool' : 'deny_tool', approvalId, decision } },
+    context: { open_chat_id: chatId, open_message_id: 'om_appr_1' },
+  };
+  return envelope ? { schema: '2.0', event } : event;
+}
+
+test('request sends an approval card and only a whitelisted card click grants one-shot approval', async (t) => {
+  const { broker, gateway, timers } = createBroker();
+  t.after(() => broker.dispose());
+  const controller = new AbortController();
+  const promise = broker.request(requestArgs({ signal: controller.signal }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const card = gateway.cardReplies[0].card;
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.config.update_multi, true);
+  assert.equal(card.header.template, 'orange');
+  const text = card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /小同/);
+  assert.match(text, /Alice/);
+  assert.match(text, /npm test/);
+  const buttons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons[0].text.content, '批准一次');
+  assert.equal(buttons[0].behaviors[0].value.decision, 'allow');
+  assert.equal(buttons[1].behaviors[0].value.decision, 'deny');
+  const { code, approvalId } = approvalInfo(card);
+  assert.ok(code && approvalId);
+  assert.equal(timers.timers.length, 1);
+  assert.equal(timers.timers[0].ms, 120000);
+  assert.equal(broker.pendingCount('colleague-1'), 1);
+
+  const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));
+  assert.equal(denied.toast.type, 'error');
+  assert.match(denied.toast.content, /白名单/);
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(gateway.cardUpdates.length, 0);
+
+  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'allow', chatId: 'oc_other' }));
+  assert.equal(wrongChat.toast.type, 'info');
+  assert.equal(broker.pendingCount(), 1);
+
+  const approved = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'allow', envelope: false }));
+  assert.equal(approved.toast.type, 'success');
+  assert.equal(await promise, 'allowed-once');
+  assert.equal(broker.pendingCount(), 0);
+  assert.equal(timers.timers[0].cleared, true);
+  assert.equal(gateway.cardUpdates.length, 1);
+  assert.equal(gateway.cardUpdates[0].messageId, 'om_appr_1');
+  const updatedText = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(updatedText, /已批准（仅本次有效）/);
+  assert.match(updatedText, /ou_approver/);
+  assert.equal(gateway.cardUpdates[0].card.body.elements.some((element) => element.tag === 'button'), false);
+
+  const late = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'deny' }));
+  assert.equal(late.toast.type, 'info');
+});
+
+test('text fallback commands approve or reject only from whitelisted members in the same chat', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const first = broker.request(requestArgs());
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const { code } = approvalInfo(gateway.cardReplies[0].card);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_other' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_other', senderId: 'ou_approver' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: '批准 FFFFFF', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: '你好', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `@_user_1 批准 ${code.toLowerCase()}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await first, 'allowed-once');
+
+  const second = broker.request(requestArgs({ toolName: 'read', argsSummary: '路径：../secret.txt' }));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  const secondCode = approvalInfo(gateway.cardReplies[1].card).code;
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `拒绝 ${secondCode}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await second, 'rejected');
+});
+
+test('requests fail closed without a whitelist or when the card cannot be sent', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  assert.equal(await broker.request(requestArgs({ colleague: { ...colleague, approvals: { whitelist: [] } } })), 'rejected');
+  assert.equal(gateway.cardReplies.length, 0);
+  gateway.failReply = new Error('card send failed');
+  assert.equal(await broker.request(requestArgs()), 'unavailable');
+  assert.equal(broker.pendingCount(), 0);
+});
+
+test('approval times out after two minutes and aborts as cancelled', async (t) => {
+  const { broker, gateway, timers } = createBroker();
+  t.after(() => broker.dispose());
+  const timed = broker.request(requestArgs());
+  await waitFor(() => gateway.cardReplies.length === 1);
+  await timers.timers[0].fn();
+  assert.equal(await timed, 'rejected');
+  assert.equal(broker.pendingCount(), 0);
+  assert.match(gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n'), /已过期，未执行/);
+
+  const controller = new AbortController();
+  const aborted = broker.request(requestArgs({ signal: controller.signal }));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  controller.abort();
+  assert.equal(await aborted, 'cancelled');
+  assert.equal(broker.pendingCount(), 0);
+  assert.match(gateway.cardUpdates[1].card.body.elements.map((element) => element.content ?? '').join('\n'), /已取消/);
+  assert.equal(timers.timers[1].cleared, true);
+});
+
+test('cancelColleague and dispose cancel pending approvals and update their cards', async (t) => {
+  const { broker, gateway } = createBroker();
+  const first = broker.request(requestArgs());
+  const second = broker.request(requestArgs({ chatId: 'oc_g2', replyToMessageId: 'om_2' }));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  assert.equal(broker.pendingCount('colleague-1'), 2);
+  await broker.cancelColleague('colleague-1');
+  assert.equal(await first, 'cancelled');
+  assert.equal(await second, 'cancelled');
+  assert.equal(broker.pendingCount(), 0);
+  assert.equal(gateway.cardUpdates.length, 2);
+  assert.match(gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n'), /已取消/);
+
+  const third = broker.request(requestArgs({ chatId: 'oc_g3', replyToMessageId: 'om_3' }));
+  await waitFor(() => gateway.cardReplies.length === 3);
+  await broker.dispose();
+  assert.equal(await third, 'cancelled');
+  assert.equal(await broker.request(requestArgs()), 'unavailable');
+});
+
+test('a card update failure still resolves the approval outcome', async (t) => {
+  const { broker, gateway, logs } = createBroker();
+  t.after(() => broker.dispose());
+  gateway.failUpdate = new Error('update failed');
+  const promise = broker.request(requestArgs());
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const { code } = approvalInfo(gateway.cardReplies[0].card);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await promise, 'allowed-once');
+  assert.match(logs.warn.join('\n'), /更新审批卡片失败/);
+});
