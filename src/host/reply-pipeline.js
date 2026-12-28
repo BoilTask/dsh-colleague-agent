@@ -8,6 +8,7 @@ const DEFAULT_GUARD = Object.freeze({
 });
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
+const DIRECT_DEBOUNCE_MS = 1500;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -33,21 +34,24 @@ export function splitReplyText(text, maxChars = MAX_REPLY_CHARS) {
   return chunks;
 }
 
-export function buildActionUserPrompt({ chatId, batch, contextMessages = [], now = Date.now() }) {
+export function buildActionUserPrompt({ chatId, batch, contextMessages = [], now = Date.now(), chatType = 'group' }) {
+  const direct = chatType === 'p2p';
   const context = contextMessages.length > 0
     ? contextMessages.map(formatMessageForPrompt).join('\n')
     : '（没有更早的本地记录）';
   const pending = batch.map(formatMessageForPrompt).join('\n');
   return [
-    `飞书群：${chatId}；当前时间：${new Date(now).toISOString()}`,
+    `飞书${direct ? '私聊' : '群'}：${chatId}；当前时间：${new Date(now).toISOString()}`,
     '',
-    '最近的群聊上下文（按时间从旧到新）：',
+    direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
     context,
     '',
     '当前需要回复的新消息（按时间从旧到新）：',
     pending,
     '',
-    '请直接输出一条要发到这个群里的回复正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。',
+    direct
+      ? '请直接输出一条要回复给对方的正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。'
+      : '请直接输出一条要发到这个群里的回复正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。',
   ].join('\n');
 }
 
@@ -92,23 +96,27 @@ export class ReplyPipeline {
     return `${colleagueId}:${chatId}`;
   }
 
-  #activeColleague(colleagueId, chatId) {
+  #activeColleague(colleagueId, chatId, chatType = 'group') {
     const colleague = this.getColleague(colleagueId);
-    if (!colleague || !colleague.enabled || !colleague.groups?.allow?.includes(chatId)) return null;
+    if (!colleague || !colleague.enabled) return null;
+    if (chatType !== 'p2p' && !colleague.groups?.allow?.includes(chatId)) return null;
     return colleague;
   }
 
   accept(colleague, message, store) {
     if (this.#disposed) return;
     if (!colleague || !colleague.enabled) return;
-    if (!colleague.groups?.allow?.includes(message.chatId)) return;
-    if (message.chatType !== 'group' || message.senderType !== 'user') return;
+    if (message.senderType !== 'user') return;
+    const isDirect = message.chatType === 'p2p';
+    if (!isDirect && message.chatType !== 'group') return;
+    if (!isDirect && !colleague.groups?.allow?.includes(message.chatId)) return;
     const key = this.#chatKey(colleague.id, message.chatId);
     let pending = this.#pending.get(key);
     if (!pending) {
       pending = {
         colleagueId: colleague.id,
         chatId: message.chatId,
+        chatType: message.chatType,
         messages: [],
         timer: null,
       };
@@ -116,24 +124,25 @@ export class ReplyPipeline {
     }
     pending.messages.push(message);
     if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
-    const delay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
+    const configuredDelay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
+    const delay = isDirect ? Math.min(configuredDelay, DIRECT_DEBOUNCE_MS) : configuredDelay;
     pending.timer = this.setTimeoutFn(() => {
       if (this.#pending.get(key) !== pending) return;
       this.#pending.delete(key);
       if (this.#disposed) return;
-      this.#enqueue(key, pending.colleagueId, pending.chatId, pending.messages);
+      this.#enqueue(key, pending.colleagueId, pending.chatId, pending.chatType, pending.messages);
     }, delay);
     pending.timer?.unref?.();
   }
 
-  #enqueue(key, colleagueId, chatId, messages) {
+  #enqueue(key, colleagueId, chatId, chatType, messages) {
     if (this.#disposed || messages.length === 0) return;
     let queue = this.#queues.get(key);
     if (!queue) {
       queue = [];
       this.#queues.set(key, queue);
     }
-    queue.push({ key, colleagueId, chatId, messages });
+    queue.push({ key, colleagueId, chatId, chatType, messages });
     if (this.#running.has(key)) return;
     this.#running.add(key);
     const task = this.#drain(key)
@@ -189,10 +198,11 @@ export class ReplyPipeline {
     this.#sentTimes.set(key, times);
   }
 
-  async #processBatch({ key, colleagueId, chatId, messages }) {
-    let colleague = this.#activeColleague(colleagueId, chatId);
+  async #processBatch({ key, colleagueId, chatId, chatType = 'group', messages }) {
+    const isDirect = chatType === 'p2p';
+    let colleague = this.#activeColleague(colleagueId, chatId, chatType);
     if (!colleague) {
-      this.logger.info?.(`[colleague-agent] 批次已取消（同事停用或群未允许）：${colleagueId} / ${chatId}`);
+      this.logger.info?.(`[colleague-agent] 批次已取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
       return;
     }
     const limitedBefore = this.#limitReason(key, colleague, this.now());
@@ -210,30 +220,36 @@ export class ReplyPipeline {
         : [];
       const batchIds = new Set(messages.map((message) => message.messageId));
       const contextMessages = recent.filter((message) => !batchIds.has(message.messageId));
-      const decision = await this.gate.judge({
-        colleague,
-        chatId,
-        batch: messages,
-        contextMessages,
-        signal: controller.signal,
-        now: this.now(),
-      });
-      this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）：${decision.reply ? '回复' : '沉默'}（置信度 ${decision.confidence}）：${decision.reason}`);
-      if (!decision.reply) return;
+      if (isDirect) {
+        // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
+        this.logger.info?.(`[colleague-agent] 私聊直接进入回复（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）`);
+      } else {
+        const decision = await this.gate.judge({
+          colleague,
+          chatId,
+          batch: messages,
+          contextMessages,
+          signal: controller.signal,
+          now: this.now(),
+        });
+        this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）：${decision.reply ? '回复' : '沉默'}（置信度 ${decision.confidence}）：${decision.reason}`);
+        if (!decision.reply) return;
+      }
       if (controller.signal.aborted) throw Object.assign(new Error('会话已取消'), { name: 'AbortError' });
-      colleague = this.#activeColleague(colleagueId, chatId);
+      colleague = this.#activeColleague(colleagueId, chatId, chatType);
       if (!colleague) {
-        this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或群未允许）：${colleagueId} / ${chatId}`);
+        this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         return;
       }
 
-      const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, now: this.now() });
+      const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, now: this.now(), chatType });
       const action = await this.actions.runAction({
         colleague,
         chatId,
         store,
         prompt: actionPrompt,
         signal: controller.signal,
+        chatType,
       });
       if (controller.signal.aborted) throw Object.assign(new Error('会话已取消'), { name: 'AbortError' });
       const text = typeof action?.text === 'string' ? action.text.trim() : '';
@@ -241,9 +257,9 @@ export class ReplyPipeline {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
         return;
       }
-      colleague = this.#activeColleague(colleagueId, chatId);
+      colleague = this.#activeColleague(colleagueId, chatId, chatType);
       if (!colleague) {
-        this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或群未允许）：${colleagueId} / ${chatId}`);
+        this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         return;
       }
       const limitedBeforeSend = this.#limitReason(key, colleague, this.now());

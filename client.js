@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
     const ZH = {
       nav: 'AI 同事',
       title: 'AI 同事',
-      subtitle: '每位飞书应用对应一位独立同事。已接入群聊判断与文字回复、发言护栏和诊断回声；历史记忆检索与工具白名单审批仍在后续批次。',
+      subtitle: '每位飞书应用对应一位独立同事。已接入群聊与私聊的文字回复、发言护栏和诊断回声；群聊需先在下方允许该群，私聊可直接发消息给机器人。历史记忆检索与工具白名单审批仍在后续批次。',
       loading: '正在读取配置…',
       refresh: '刷新',
       add: '添加同事',
@@ -28,7 +28,7 @@ window.__ModuleLoader__.load({
       meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', defaultWorkspace: '默认工作区', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群里的消息还没有被处理。允许后，新消息才会写入该同事的本地记录。' },
-      recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者' },
+      recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
         newTitle: '添加同事',
@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
     const EN = {
       nav: 'AI colleagues',
       title: 'AI colleagues',
-      subtitle: 'Each Feishu app maps to one independent colleague. Group judgement, text replies and rate guards are connected, with diagnostic echo for testing; history memory and tool approvals come later.',
+      subtitle: 'Each Feishu app maps to one independent colleague. Group and private-chat text replies and rate guards are connected, with diagnostic echo for group testing; allow a group below first, while private messages work directly. History memory and tool approvals come later.',
       loading: 'Loading configuration…',
       refresh: 'Refresh',
       add: 'Add colleague',
@@ -128,7 +128,7 @@ window.__ModuleLoader__.load({
       meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', defaultWorkspace: 'Default workspace', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'Messages in these groups are not processed yet. Allow a group to start storing that colleague’s local records for new messages.' },
-      recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender' },
+      recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
       form: {
         newTitle: 'Add colleague',
@@ -650,6 +650,7 @@ window.__ModuleLoader__.load({
           const meta = h('div', { className: 'fcol-message-meta' },
             h('span', null, formatTime(message.createdAt)),
             h('span', null, message.senderName || message.senderId || t('recent.unknownSender')),
+            message.chatType === 'p2p' ? h('span', null, t('recent.direct')) : null,
             h('span', { className: 'fcol-mono' }, message.msgType));
           const text = h('div', { className: 'fcol-message-text' }, message.contentText ?? t('recent.nonText'));
           return h('div', { key: message.messageId, className: 'fcol-message-row' }, meta, text);

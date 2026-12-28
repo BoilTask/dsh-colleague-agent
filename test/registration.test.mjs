@@ -62,6 +62,7 @@ test('start requests a Feishu-only app with prefilled scopes and shows a QR only
   assert.equal(captured.source, 'dsh-colleague-agent');
   assert.equal(captured.appPreset.name, '{user} 的 AI 同事');
   assert.deepEqual(captured.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
+  assert.equal(REGISTRATION_SCOPES.includes('im:message.p2p_msg:readonly'), true);
   assert.deepEqual(captured.addons.events.items.tenant, [...REGISTRATION_EVENTS]);
   assert.deepEqual(captured.addons.callbacks.items, [...REGISTRATION_CALLBACKS]);
   assert.equal(captured.addons.preset, false);

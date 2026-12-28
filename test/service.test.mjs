@@ -65,7 +65,7 @@ async function waitFor(predicate, timeoutMs = 1500) {
   }
 }
 
-function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true }) {
+function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true, chatType = 'group' }) {
   return {
     event_id: eventId,
     app_id: 'cli_test123',
@@ -73,7 +73,7 @@ function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_us
     message: {
       message_id: messageId,
       chat_id: chatId,
-      chat_type: 'group',
+      chat_type: chatType,
       message_type: 'text',
       content: JSON.stringify({ text }),
       create_time: '1700000000000',
@@ -515,4 +515,80 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   current = await service.getState();
   assert.equal(current.colleagues[0].enabled, false);
   assert.equal(current.colleagues[0].persona, '保持人设');
+});
+
+test('service stores and routes private messages without the group allowlist, even when diagnostic echo is on', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-p2p-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const pipeline = {
+    accept(colleague, message, store) {
+      accepted.push({ colleagueId: colleague.id, message, hasStore: typeof store?.recordInboundMessage === 'function' });
+    },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    diagnosticEcho: true,
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_dm1', messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
+  }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].colleagueId, id);
+  assert.equal(accepted[0].message.chatType, 'p2p');
+  assert.equal(accepted[0].message.chatId, 'oc_dm_1');
+  assert.equal(accepted[0].message.contentText, '你好');
+  assert.equal(accepted[0].hasStore, true);
+  let current = await service.getState();
+  assert.deepEqual(current.colleagues[0].groups.allow, ['oc_group1']);
+  assert.deepEqual(current.colleagues[0].pendingGroups, []);
+  assert.equal(current.colleagues[0].recentMessages.length, 1);
+  assert.equal(current.colleagues[0].recentMessages[0].messageId, 'om_dm1');
+  assert.equal(current.colleagues[0].recentMessages[0].chatType, 'p2p');
+  assert.equal(gateway.replyCalls.length, 0);
+
+  // 诊断回声仍只服务群聊：群消息不会进入正式回复管道。
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_g1', messageId: 'om_g1', chatId: 'oc_group1' }));
+  assert.equal(accepted.length, 1);
+  await waitFor(() => gateway.replyCalls.length === 1);
+  assert.match(gateway.replyCalls[0].text, /诊断回声/);
+
+  // 重复私聊事件被去重；其他聊天类型（如话题群）被忽略。
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_dm1', messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
+  }));
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_x', messageId: 'om_x', chatId: 'oc_x', chatType: 'topic', text: 'x', mentions: false,
+  }));
+  assert.equal(accepted.length, 1);
+  current = await service.getState();
+  assert.equal(current.colleagues[0].recentMessages.length, 2);
 });

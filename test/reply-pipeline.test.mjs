@@ -196,9 +196,11 @@ test('buildActionUserPrompt renders context and pending batch separately', () =>
 test('accept filters non-group, bot, disallowed and disabled colleagues', async (t) => {
   const { pipeline, scheduler, state } = setup(t);
   pipeline.accept(state.colleague, message({ chatId: 'oc_not_allowed' }), null);
-  pipeline.accept(state.colleague, message({ chatType: 'p2p' }), null);
   pipeline.accept(state.colleague, message({ senderType: 'app' }), null);
+  pipeline.accept(state.colleague, message({ chatType: 'p2p', senderType: 'app' }), null);
+  pipeline.accept(state.colleague, message({ chatType: 'topic' }), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message(), null);
+  pipeline.accept({ ...state.colleague, enabled: false }, message({ chatType: 'p2p', chatId: 'oc_dm_1' }), null);
   assert.equal(scheduler.pending.length, 0);
 });
 
@@ -451,6 +453,109 @@ test('config changes during a batch prevent the reply from being sent', async (t
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   state.colleague = { ...state.colleague, groups: { allow: [] } };
+  releaseAction();
+  await waitFor(() => logger.infos.some((line) => line.includes('回复发送前取消')));
+  await settle();
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(store.entries().length, 0);
+});
+
+test('buildActionUserPrompt uses direct-chat wording for p2p', () => {
+  const prompt = buildActionUserPrompt({
+    chatId: 'oc_dm_1',
+    chatType: 'p2p',
+    contextMessages: [message({ messageId: 'om_old', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '之前的私聊' })],
+    batch: [message({ messageId: 'om_new', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '在吗' })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(prompt, /飞书私聊：oc_dm_1/);
+  assert.match(prompt, /最近的私聊上下文/);
+  assert.match(prompt, /之前的私聊/);
+  assert.match(prompt, /回复给对方的正文/);
+  assert.equal(prompt.includes('发到这个群里'), false);
+});
+
+test('private messages bypass the group allowlist and Gate, use a short debounce and reply directly', async (t) => {
+  const store = new FakeStore();
+  const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store });
+  const dm1 = message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '你好，帮我看个问题' });
+  const dm2 = message({ messageId: 'om_dm2', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '就是部署失败了' });
+  pipeline.accept(state.colleague, dm1, store);
+  assert.equal(scheduler.pending.length, 1);
+  assert.equal(scheduler.pending[0].delay, 1500);
+  pipeline.accept(state.colleague, dm2, store);
+  assert.equal(scheduler.timers[0].cleared, true);
+  assert.equal(scheduler.pending.length, 1);
+  assert.equal(scheduler.pending[0].delay, 1500);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gate.calls.length, 0);
+  assert.equal(actions.calls.length, 1);
+  assert.equal(actions.calls[0].chatType, 'p2p');
+  assert.match(actions.calls[0].prompt, /飞书私聊：oc_dm_1/);
+  assert.match(actions.calls[0].prompt, /部署失败了/);
+  assert.equal(actions.calls[0].signal instanceof AbortSignal, true);
+  assert.deepEqual(gateway.calls[0], {
+    colleagueId: 'colleague-1',
+    replyTo: 'om_dm2',
+    text: '可以，部署环境现在正常。',
+    options: { replyInThread: false },
+  });
+  const entries = store.entries();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].status, 'sent');
+  assert.equal(entries[0].chatId, 'oc_dm_1');
+  assert.equal(entries[0].replyToMessageId, 'om_dm2');
+  assert.deepEqual(store.updates.map(([, status]) => status), ['sending', 'sent']);
+});
+
+test('private debounce never exceeds 1.5s and respects a shorter configured window', async (t) => {
+  const fast = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 800 } };
+  const quick = setup(t, { colleague: fast });
+  quick.pipeline.accept(quick.state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), quick.store);
+  assert.equal(quick.scheduler.pending[0].delay, 800);
+  const slow = setup(t);
+  slow.pipeline.accept(slow.state.colleague, message({ messageId: 'om_dm2', chatId: 'oc_dm_2', chatType: 'p2p' }), slow.store);
+  assert.equal(slow.scheduler.pending[0].delay, 1500);
+});
+
+test('private chats keep the per-chat rate limits while group rules still apply to groups', async (t) => {
+  const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { now: 1_000_000 });
+  const dm = (id) => message({ messageId: id, chatId: 'oc_dm_1', chatType: 'p2p' });
+  pipeline.accept(state.colleague, dm('om_dm1'), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  state.now = 1_020_000;
+  pipeline.accept(state.colleague, dm('om_dm2'), null);
+  await scheduler.runPending();
+  await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
+  assert.equal(gateway.calls.length, 1);
+  assert.equal(gate.calls.length, 0);
+  state.now = 1_031_000;
+  pipeline.accept(state.colleague, dm('om_dm3'), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gate.calls.length, 0);
+
+  // 群聊仍需在白名单内；私聊不受群名单影响。
+  pipeline.accept(state.colleague, message({ messageId: 'om_g1', chatId: 'oc_not_allowed', chatType: 'group' }), null);
+  assert.equal(scheduler.pending.length, 0);
+  state.colleague = { ...state.colleague, enabled: false };
+  pipeline.accept(state.colleague, dm('om_dm4'), null);
+  assert.equal(scheduler.pending.length, 0);
+});
+
+test('pausing a colleague during a private-chat batch prevents the reply from being sent', async (t) => {
+  let releaseAction;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '不应发送' });
+  }));
+  const { pipeline, scheduler, store, gateway, logger, state } = setup(t, { actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.equal(actions.calls[0].chatType, 'p2p');
+  state.colleague = { ...state.colleague, enabled: false };
   releaseAction();
   await waitFor(() => logger.infos.some((line) => line.includes('回复发送前取消')));
   await settle();

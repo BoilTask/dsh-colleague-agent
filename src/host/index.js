@@ -57,6 +57,7 @@ function previewMessage(message) {
   return {
     messageId: message.messageId,
     chatId: message.chatId,
+    chatType: message.chatType,
     msgType: message.msgType,
     contentText: text === '' ? null : text.slice(0, PREVIEW_LENGTH),
     senderName: message.senderName,
@@ -516,10 +517,12 @@ export class FeishuColleagueService {
       }
       throw error;
     }
-    if (message.chatType !== 'group' || message.senderType !== 'user') return;
+    if (message.senderType !== 'user') return;
+    const isDirect = message.chatType === 'p2p';
+    if (!isDirect && message.chatType !== 'group') return;
     const store = this.#tryStore(colleagueId);
     if (!store) return;
-    if (!colleague.groups.allow.includes(message.chatId)) {
+    if (!isDirect && !colleague.groups.allow.includes(message.chatId)) {
       store.recordPendingGroup(message.chatId);
       this.logger.info?.(`[colleague-agent] 未允许的群消息，已登记待启用群：${colleagueId} / ${message.chatId}`);
       return;
@@ -529,8 +532,11 @@ export class FeishuColleagueService {
       this.logger.info?.(`[colleague-agent] 忽略重复消息：${colleagueId} / ${message.messageId}`);
       return;
     }
-    this.logger.info?.(`[colleague-agent] 收到群消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
-    if (colleague.diagnosticEcho) {
+    this.logger.info?.(`[colleague-agent] 收到${isDirect ? '私聊' : '群'}消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+    if (isDirect) {
+      // 私聊直接发给这位同事，不走群白名单与诊断回声（回声只用于群聊链路测试）。
+      this.pipeline?.accept(colleague, message, store);
+    } else if (colleague.diagnosticEcho) {
       if (message.msgType === 'text' && message.contentText && message.mentionedAccount) {
         this.#enqueueDiagnosticEcho(colleague, message, store);
       }

@@ -100,6 +100,26 @@ test('buildActionSystemPrompt includes label, persona and a neutral default', ()
   const fallback = buildActionSystemPrompt({ label: '阿简', persona: '  ' });
   assert.match(fallback, /阿简/);
   assert.match(fallback, /简洁、真诚、直接/);
+  const direct = buildActionSystemPrompt({ label: '小同', persona: '冷静' }, 'p2p');
+  assert.match(direct, /飞书私聊里的 AI 同事/);
+  assert.match(direct, /一对一/);
+  assert.match(direct, /私聊回复要求/);
+  assert.equal(direct.includes('群里'), false);
+});
+
+test('runAction uses a direct-chat system prompt and separate session for private chats', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, agents, records } = createHarness();
+  const store = createStore();
+  const group = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '群里好' });
+  const direct = await runtime.runAction({ colleague, chatId: 'oc_dm_1', store, prompt: '私聊好', chatType: 'p2p' });
+  assert.notEqual(group.sessionId, direct.sessionId);
+  assert.equal(agents.creates.length, 2);
+  assert.match(records.sections[0].text, /飞书群里的 AI 同事/);
+  assert.match(records.sections[1].text, /飞书私聊里的 AI 同事/);
+  assert.match(records.sections[1].text, /私聊回复要求/);
+  assert.deepEqual(store.setCalls.map(([key]) => key), ['colleague-1:oc_g1', 'colleague-1:oc_dm_1']);
+  await runtime.dispose();
 });
 
 test('runAction creates one restricted agent per chat, injects persona and extracts assistant text', async (t) => {
