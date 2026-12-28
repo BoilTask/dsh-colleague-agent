@@ -85,6 +85,26 @@ window.__ModuleLoader__.load({
         errorSave: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
         errorGeneric: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
         closeHint: '关闭会取消进行中的扫码创建。',
+        updateOpen: '补齐权限',
+        updateTitle: '为「{label}」补齐权限',
+        updateIntro: '扫描二维码并在飞书中确认本次新增的权限、事件订阅或卡片回调。不会重新创建应用，也不会改动同事的人设、群名单或工作区。',
+        updateNote: '扫码只能增量添加权限，不能删除已有权限；长连接订阅方式、回调地址等敏感配置仍需在飞书开放平台维护。若飞书要求发布新版本或管理员审批，请先完成，权限才会生效。',
+        updateTarget: '目标同事：{label}（App ID：{appId}）',
+        updateStart: '获取补齐二维码',
+        updateStarting: '正在向飞书申请补齐权限二维码…',
+        updateScan: '请用飞书扫描二维码，并在手机上确认本次权限变更。',
+        updatePolling: '已扫描，等待在飞书中确认权限变更…',
+        updateDomainSwitched: '授权页面已切换区域，请继续在飞书中确认…',
+        updateSaving: '已确认，正在保存配置并刷新连接…',
+        updateCancelled: '已取消补齐权限。',
+        updateSucceededTitle: '权限补齐已确认',
+        updateSucceeded: '飞书已确认本次权限变更；若平台要求发布新版本或管理员审批，请先完成。插件不会重建应用，也不会改动人设、群名单和工作区。',
+        updateNotice: '权限补齐已确认；请在飞书完成必要的发布或审批。',
+        updateErrorDenied: '飞书权限补齐授权被拒绝或取消。',
+        updateErrorNetwork: '无法连接飞书扫码服务，请检查网络或代理后重试。',
+        updateErrorSave: '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
+        updateErrorGeneric: '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
+        updateCloseHint: '关闭会取消进行中的补齐权限。',
       },
     };
 
@@ -165,6 +185,26 @@ window.__ModuleLoader__.load({
         errorSave: 'The bot was created, but saving local configuration failed. Check the app in the Feishu developer console and try again.',
         errorGeneric: 'Could not create the bot. Try again later or create it manually in the Feishu developer console.',
         closeHint: 'Closing cancels an in-progress scan creation.',
+        updateOpen: 'Add permissions',
+        updateTitle: 'Add permissions for “{label}”',
+        updateIntro: 'Scan the QR code and confirm the permissions, event subscriptions, or card callbacks to add. The app is not recreated, and the colleague’s persona, groups, and workspace stay unchanged.',
+        updateNote: 'Scanning only adds permissions; it cannot remove existing ones. Sensitive settings such as the long-connection subscription mode and callback address still belong in the Feishu developer console. If Feishu requires publishing a new version or admin approval, complete that first for the changes to take effect.',
+        updateTarget: 'Target colleague: {label} (App ID: {appId})',
+        updateStart: 'Show update QR code',
+        updateStarting: 'Requesting a permission-update QR code from Feishu…',
+        updateScan: 'Scan the QR code with Feishu and confirm the permission changes on your phone.',
+        updatePolling: 'Scanned; waiting for permission confirmation in Feishu…',
+        updateDomainSwitched: 'The authorization page switched region; continue in Feishu…',
+        updateSaving: 'Confirmed; saving and refreshing the connection…',
+        updateCancelled: 'Permission update cancelled.',
+        updateSucceededTitle: 'Permission update confirmed',
+        updateSucceeded: 'Feishu confirmed the permission changes. If publishing a new version or admin approval is required, finish that first. The app was not recreated, and the persona, groups, and workspace were not changed.',
+        updateNotice: 'Permission update confirmed; finish any required publishing or approval in Feishu.',
+        updateErrorDenied: 'The Feishu permission-update request was denied or cancelled.',
+        updateErrorNetwork: 'Could not reach the Feishu QR service. Check your network or proxy and try again.',
+        updateErrorSave: 'The scan was confirmed, but saving local configuration failed. Check the app in the Feishu developer console and try again.',
+        updateErrorGeneric: 'Could not update permissions. Try again later or adjust them manually in the Feishu developer console.',
+        updateCloseHint: 'Closing cancels an in-progress permission update.',
       },
     };
 
@@ -315,6 +355,7 @@ window.__ModuleLoader__.load({
       const [reloadKey, setReloadKey] = useState(0);
       const [qrOpen, setQrOpen] = useState(false);
       const [qrBrand, setQrBrand] = useState('feishu');
+      const [qrTarget, setQrTarget] = useState(null);
       const [registration, setRegistration] = useState(null);
       const [qrBusy, setQrBusy] = useState(false);
       const [qrError, setQrError] = useState('');
@@ -362,7 +403,7 @@ window.__ModuleLoader__.load({
             setQrError('');
             setRegistration(next);
             if (next?.state === 'succeeded') {
-              setNotice(tRef.current('qr.notice'));
+              setNotice(tRef.current(next.mode === 'update' ? 'qr.updateNotice' : 'qr.notice'));
               reload();
               return;
             }
@@ -436,9 +477,10 @@ window.__ModuleLoader__.load({
         }), 'notice.removed');
       };
 
-      const openQrPanel = () => {
+      const openQrPanel = (colleague = null) => {
         setQrOpen(true);
-        setQrBrand('feishu');
+        setQrTarget(colleague ? { id: colleague.id, label: colleague.label, appId: colleague.feishu.appId } : null);
+        setQrBrand(colleague?.feishu.brand ?? 'feishu');
         setRegistration(null);
         setQrError('');
         setActionError('');
@@ -452,6 +494,7 @@ window.__ModuleLoader__.load({
           void apiRequest('/registration/cancel', { method: 'POST', body: {} }).catch(() => {});
         }
         setQrOpen(false);
+        setQrTarget(null);
         setRegistration(null);
         setQrError('');
         setQrBusy(false);
@@ -461,7 +504,8 @@ window.__ModuleLoader__.load({
         setQrBusy(true);
         setQrError('');
         try {
-          const next = await apiRequest('/registration/start', { method: 'POST', body: { brand: qrBrand } });
+          const payload = qrTarget ? { colleagueId: qrTarget.id } : { brand: qrBrand };
+          const next = await apiRequest('/registration/start', { method: 'POST', body: payload });
           setRegistration(next);
         } catch (error) {
           setQrError(error instanceof Error ? error.message : t('qr.error'));
@@ -485,45 +529,57 @@ window.__ModuleLoader__.load({
 
       const editing = form?.kind === 'edit' ? form.colleague : null;
 
-      const registrationStatusText = (reg) => {
+      const registrationStatusText = (reg, isUpdate) => {
         if (!reg || reg.state === 'idle') return '';
-        if (reg.state === 'starting') return t('qr.starting');
-        if (reg.state === 'qr_ready') return t('qr.scan');
-        if (reg.state === 'polling') return t('qr.polling');
+        if (reg.state === 'starting') return t(isUpdate ? 'qr.updateStarting' : 'qr.starting');
+        if (reg.state === 'qr_ready') return t(isUpdate ? 'qr.updateScan' : 'qr.scan');
+        if (reg.state === 'polling') return t(isUpdate ? 'qr.updatePolling' : 'qr.polling');
         if (reg.state === 'slow_down') return t('qr.slow_down');
-        if (reg.state === 'domain_switched') return t('qr.domain_switched');
-        if (reg.state === 'saving') return t('qr.saving');
-        if (reg.state === 'cancelled') return t('qr.cancelled');
+        if (reg.state === 'domain_switched') return t(isUpdate ? 'qr.updateDomainSwitched' : 'qr.domain_switched');
+        if (reg.state === 'saving') return t(isUpdate ? 'qr.updateSaving' : 'qr.saving');
+        if (reg.state === 'cancelled') return t(isUpdate ? 'qr.updateCancelled' : 'qr.cancelled');
         return '';
       };
 
-      const registrationErrorText = (reg) => {
+      const registrationErrorText = (reg, isUpdate) => {
         const code = reg?.error?.code;
         if (code === 'expired') return t('qr.expired');
-        if (code === 'access_denied') return t('qr.errorDenied');
+        if (code === 'access_denied') return t(isUpdate ? 'qr.updateErrorDenied' : 'qr.errorDenied');
         if (code === 'qr_render_failed') return t('qr.errorRender');
-        if (code === 'network_failed') return t('qr.errorNetwork');
-        if (code === 'save_failed') return t('qr.errorSave');
-        if (code) return t('qr.errorGeneric');
+        if (code === 'network_failed') return t(isUpdate ? 'qr.updateErrorNetwork' : 'qr.errorNetwork');
+        if (code === 'save_failed') return t(isUpdate ? 'qr.updateErrorSave' : 'qr.errorSave');
+        if (code) return t(isUpdate ? 'qr.updateErrorGeneric' : 'qr.errorGeneric');
         return '';
       };
 
       const renderQrPanel = () => {
         const reg = registration;
+        const isUpdate = Boolean(qrTarget) || reg?.mode === 'update';
         const active = Boolean(reg && REGISTRATION_ACTIVE.includes(reg.state));
-        const showBrandChooser = !active && (!reg || reg.state !== 'succeeded');
-        const statusText = registrationStatusText(reg);
-        const errorText = qrError || registrationErrorText(reg);
+        const showBrandChooser = !isUpdate && !active && (!reg || reg.state !== 'succeeded');
+        const showUpdateControls = isUpdate && !active && (!reg || reg.state !== 'succeeded');
+        const statusText = registrationStatusText(reg, isUpdate);
+        const errorText = qrError || registrationErrorText(reg, isUpdate);
+        const targetLabel = qrTarget?.label ?? reg?.label ?? '';
+        const targetAppId = qrTarget?.appId ?? reg?.appId ?? '';
         const children = [
           h('div', { className: 'fcol-card-head', key: 'head' },
-            h('h3', { className: 'fcol-card-title' }, t('qr.title')),
+            h('h3', { className: 'fcol-card-title' }, isUpdate
+              ? interpolate(t('qr.updateTitle'), { label: targetLabel })
+              : t('qr.title')),
             h('div', { className: 'fcol-actions' },
               active ? h('button', {
                 type: 'button', className: 'fcol-btn', disabled: qrBusy, onClick: () => void cancelRegistration(),
               }, t('qr.cancel')) : null,
               h('button', { type: 'button', className: 'fcol-btn', onClick: closeQrPanel }, t('qr.close')))),
-          h('p', { className: 'fcol-subtitle', key: 'intro' }, t('qr.intro')),
+          h('p', { className: 'fcol-subtitle', key: 'intro' }, t(isUpdate ? 'qr.updateIntro' : 'qr.intro')),
         ];
+        if (isUpdate) {
+          children.push(h('div', { className: 'fcol-hint', key: 'target' }, interpolate(t('qr.updateTarget'), {
+            label: targetLabel,
+            appId: targetAppId,
+          })));
+        }
         if (showBrandChooser) {
           children.push(h('div', { className: 'fcol-qr-controls', key: 'controls' },
             h(Field, { id: 'fcol-qr-brand', label: t('qr.brandLabel') },
@@ -543,6 +599,15 @@ window.__ModuleLoader__.load({
               onClick: () => void startRegistration(),
             }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : 'qr.start'))));
         }
+        if (showUpdateControls) {
+          children.push(h('div', { className: 'fcol-qr-controls', key: 'controls' },
+            h('button', {
+              type: 'button',
+              className: 'fcol-btn fcol-btn-primary',
+              disabled: qrBusy,
+              onClick: () => void startRegistration(),
+            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : 'qr.updateStart'))));
+        }
         if (reg && reg.qrSvg) {
           children.push(h('div', { className: 'fcol-qr-stage', key: 'qr' },
             h('div', {
@@ -560,8 +625,8 @@ window.__ModuleLoader__.load({
         }
         if (reg && reg.state === 'succeeded') {
           children.push(h('div', { className: 'fcol-banner fcol-banner-success', role: 'status', key: 'success' },
-            h('strong', null, t('qr.succeededTitle')),
-            h('div', null, t('qr.succeeded')),
+            h('strong', null, t(isUpdate ? 'qr.updateSucceededTitle' : 'qr.succeededTitle')),
+            h('div', null, t(isUpdate ? 'qr.updateSucceeded' : 'qr.succeeded')),
             h('div', { className: 'fcol-mono fcol-break' }, interpolate(t('qr.createdAs'), {
               label: reg.label ?? '',
               appId: reg.appId ?? '',
@@ -573,9 +638,9 @@ window.__ModuleLoader__.load({
             children.push(h('div', { className: 'fcol-mono fcol-break', key: 'appid' }, `App ID: ${reg.appId}`));
           }
         }
-        children.push(h('div', { className: 'fcol-hint', key: 'note' }, t('qr.note')));
+        children.push(h('div', { className: 'fcol-hint', key: 'note' }, t(isUpdate ? 'qr.updateNote' : 'qr.note')));
         if (active) {
-          children.push(h('div', { className: 'fcol-hint', key: 'close-hint' }, t('qr.closeHint')));
+          children.push(h('div', { className: 'fcol-hint', key: 'close-hint' }, t(isUpdate ? 'qr.updateCloseHint' : 'qr.closeHint')));
         }
         return h('section', { className: 'fcol-card fcol-qr-card' }, children);
       };
@@ -605,7 +670,7 @@ window.__ModuleLoader__.load({
             h('p', { className: 'fcol-subtitle' }, t('subtitle'))),
           h('div', { className: 'fcol-actions' },
             h('button', { type: 'button', className: 'fcol-btn', onClick: reload }, t('refresh')),
-            h('button', { type: 'button', className: 'fcol-btn', onClick: openQrPanel }, t('qr.open')),
+            h('button', { type: 'button', className: 'fcol-btn', onClick: () => openQrPanel() }, t('qr.open')),
             h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: () => { setForm({ kind: 'new' }); setRemoveArmed(''); setActionError(''); setNotice(''); } }, t('add')))),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
@@ -638,6 +703,7 @@ window.__ModuleLoader__.load({
                 colleague.diagnosticEcho ? h('span', { className: 'fcol-badge fcol-tone-warn' }, t('diagBadge')) : null,
                 !colleague.secretConfigured ? h('span', { className: 'fcol-badge fcol-tone-error' }, t('secretMissing')) : null),
               h('div', { className: 'fcol-actions' },
+                h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void toggleColleague(colleague) }, t(colleague.enabled ? 'btn.disable' : 'btn.enable')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void testColleague(colleague) }, t(busyKey === `test:${colleague.id}` ? 'btn.testing' : 'btn.test')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => { setRemoveArmed(''); setForm({ kind: 'edit', colleague }); } }, t('btn.edit')),

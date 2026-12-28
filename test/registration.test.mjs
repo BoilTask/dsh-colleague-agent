@@ -26,9 +26,9 @@ function baseOptions(overrides = {}) {
   const options = {
     logger: silentLogger,
     renderQr: async (url) => `<svg data-url="${url}"></svg>`,
-    onCompleted: async ({ appId, appSecret, brand }) => {
-      calls.push({ appId, appSecret, brand });
-      return { colleagueId: 'colleague-new', label: '小同', brand };
+    onCompleted: async ({ mode, colleagueId, appId, appSecret, brand }) => {
+      calls.push({ mode, colleagueId, appId, appSecret, brand });
+      return { colleagueId: colleagueId ?? 'colleague-new', label: '小同', brand };
     },
     registerApp: (registerOptions) => new Promise((resolve, reject) => {
       resolveRegistration = resolve;
@@ -53,6 +53,7 @@ test('start requests a Feishu-only app with prefilled scopes and shows a QR only
   assert.equal(starting.attemptId, 'qr-1');
   assert.equal(starting.state, 'starting');
   assert.equal(starting.brand, 'feishu');
+  assert.equal(starting.mode, 'create');
   assert.equal(starting.qrSvg, null);
   const captured = env.options.captured;
   assert.equal(captured.createOnly, true);
@@ -103,7 +104,9 @@ test('Scan registration success saves through onCompleted without exposing the a
   assert.equal(final.qrSvg, null);
   assert.equal(final.error, null);
   assert.equal(JSON.stringify(final).includes('secret-created-value'), false);
-  assert.deepEqual(env.calls, [{ appId: 'cli_created123', appSecret: 'secret-created-value', brand: 'feishu' }]);
+  assert.deepEqual(env.calls, [{
+    mode: 'create', colleagueId: null, appId: 'cli_created123', appSecret: 'secret-created-value', brand: 'feishu',
+  }]);
   assert.equal(env.options.captured.signal.aborted, false);
 });
 
@@ -245,4 +248,123 @@ test('renderQrSvg produces a self-contained SVG for the official login URL', asy
   assert.match(svg, /^<svg /);
   assert.match(svg, /<path/);
   assert.equal(svg.includes('https://accounts.feishu.cn'), false);
+});
+
+test('update mode targets an existing appId with the same addons and no createOnly or appPreset', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  const starting = manager.start({
+    brand: 'lark',
+    target: { colleagueId: 'colleague-old', appId: 'cli_existing123', label: '小同' },
+  });
+  assert.equal(starting.mode, 'update');
+  assert.equal(starting.colleagueId, 'colleague-old');
+  assert.equal(starting.appId, 'cli_existing123');
+  assert.equal(starting.label, '小同');
+  assert.equal(starting.state, 'starting');
+  const captured = env.options.captured;
+  assert.equal(captured.appId, 'cli_existing123');
+  assert.equal('createOnly' in captured, false);
+  assert.equal('appPreset' in captured, false);
+  assert.equal(captured.domain, 'accounts.larksuite.com');
+  assert.equal(captured.larkDomain, 'accounts.larksuite.com');
+  assert.equal(captured.source, 'dsh-colleague-agent');
+  assert.equal(captured.addons.preset, false);
+  assert.deepEqual(captured.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
+  assert.deepEqual(captured.addons.events.items.tenant, [...REGISTRATION_EVENTS]);
+  assert.deepEqual(captured.addons.callbacks.items, [...REGISTRATION_CALLBACKS]);
+  assert.equal(captured.signal instanceof AbortSignal, true);
+  captured.onQRCodeReady({ url: 'https://accounts.larksuite.com/qr/update', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  assert.match(manager.status().qrSvg, /^<svg/);
+  assert.equal(manager.status().remainingSeconds, 300);
+});
+
+test('update mode completes through onCompleted, keeps secrets out of snapshots and rejects a different appId', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({
+    brand: 'feishu',
+    target: { colleagueId: 'colleague-old', appId: 'cli_existing123', label: '小同' },
+  });
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/update', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  env.resolve({
+    client_id: 'cli_existing123',
+    client_secret: 'secret-updated-value',
+    user_info: { tenant_brand: 'feishu' },
+  });
+  await waitFor(() => manager.status().state === 'succeeded');
+  const final = manager.status();
+  assert.equal(final.mode, 'update');
+  assert.equal(final.colleagueId, 'colleague-old');
+  assert.equal(final.label, '小同');
+  assert.equal(final.appId, 'cli_existing123');
+  assert.equal(final.error, null);
+  assert.equal(final.qrSvg, null);
+  assert.equal(JSON.stringify(final).includes('secret-updated-value'), false);
+  assert.deepEqual(env.calls, [{
+    mode: 'update',
+    colleagueId: 'colleague-old',
+    appId: 'cli_existing123',
+    appSecret: 'secret-updated-value',
+    brand: 'feishu',
+  }]);
+
+  manager.start({
+    brand: 'feishu',
+    target: { colleagueId: 'colleague-old', appId: 'cli_existing123', label: '小同' },
+  });
+  env.resolve({ client_id: 'cli_other999', client_secret: 'secret-other-value', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => manager.status().state === 'error');
+  assert.equal(manager.status().error.code, 'registration_failed');
+  assert.match(manager.status().error.message, /补齐权限失败/);
+  assert.equal(env.calls.length, 1);
+});
+
+test('update mode maps denial, network and save failures to permission-specific messages', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  const target = { colleagueId: 'colleague-old', appId: 'cli_existing123', label: '小同' };
+  manager.start({ brand: 'feishu', target });
+  env.reject(Object.assign(new Error('denied raw'), { code: 'access_denied' }));
+  await waitFor(() => manager.status().state === 'error');
+  assert.equal(manager.status().mode, 'update');
+  assert.equal(manager.status().error.code, 'access_denied');
+  assert.match(manager.status().error.message, /权限补齐授权被拒绝/);
+  assert.equal(JSON.stringify(manager.status()).includes('denied raw'), false);
+
+  manager.start({ brand: 'feishu', target });
+  env.reject(Object.assign(new Error('socket hang up'), { code: 'ERR_NETWORK' }));
+  await waitFor(() => manager.status().state === 'error');
+  assert.equal(manager.status().error.code, 'network_failed');
+  assert.match(manager.status().error.message, /无法连接飞书扫码服务/);
+
+  env.options.onCompleted = async () => { throw new Error('disk full secret-updated-value'); };
+  const saveManager = new RegistrationManager(env.options);
+  t.after(() => saveManager.dispose());
+  saveManager.start({ brand: 'feishu', target });
+  env.resolve({
+    client_id: 'cli_existing123',
+    client_secret: 'secret-updated-value',
+    user_info: { tenant_brand: 'feishu' },
+  });
+  await waitFor(() => saveManager.status().state === 'error');
+  assert.equal(saveManager.status().error.code, 'save_failed');
+  assert.match(saveManager.status().error.message, /保存本地配置失败/);
+  assert.equal(JSON.stringify(saveManager.status()).includes('secret-updated-value'), false);
+  assert.equal(JSON.stringify(saveManager.status()).includes('disk full'), false);
+});
+
+test('start validates update target fields before calling registerApp', (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  assert.throws(() => manager.start({ brand: 'feishu', target: 'x' }), /target/);
+  assert.throws(() => manager.start({ brand: 'feishu', target: { colleagueId: '', appId: 'cli_existing123' } }), /colleagueId/);
+  assert.throws(() => manager.start({ brand: 'feishu', target: { colleagueId: 'colleague-old', appId: 'bad' } }), /appId/);
+  assert.equal(env.options.captured, undefined);
 });

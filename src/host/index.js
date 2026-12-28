@@ -416,6 +416,22 @@ export class FeishuColleagueService {
 
   startRegistration(input = {}) {
     if (!isRecord(input)) throw new ConfigValidationError('registration', '应为对象');
+    if (input.colleagueId !== undefined && input.colleagueId !== null) {
+      if (typeof input.colleagueId !== 'string' || input.colleagueId.trim() === '') {
+        throw new ConfigValidationError('colleagueId', '格式不正确');
+      }
+      const colleagueId = input.colleagueId.trim();
+      const colleague = this.configStore.findColleague(colleagueId);
+      if (!colleague) throw new ApiError(404, `找不到同事：${colleagueId}`);
+      return this.registrationManager.start({
+        brand: colleague.feishu.brand,
+        target: {
+          colleagueId: colleague.id,
+          appId: colleague.feishu.appId,
+          label: colleague.label,
+        },
+      });
+    }
     const brand = input.brand === undefined ? 'feishu' : input.brand;
     return this.registrationManager.start({ brand });
   }
@@ -428,7 +444,10 @@ export class FeishuColleagueService {
     return this.registrationManager.cancel();
   }
 
-  async #handleRegistrationCompleted({ appId, appSecret, brand }) {
+  async #handleRegistrationCompleted({ mode = 'create', colleagueId: targetColleagueId = null, appId, appSecret, brand }) {
+    if (mode === 'update') {
+      return this.#completePermissionUpdate({ colleagueId: targetColleagueId, appId, appSecret });
+    }
     let label = 'AI 同事';
     try {
       const verified = await this.gateway.verifyCredentials({ appId, appSecret, brand });
@@ -448,6 +467,38 @@ export class FeishuColleagueService {
     if (!created) throw new Error('保存后未找到新建同事');
     this.logger.info?.(`[colleague-agent] 扫码创建机器人完成：${created.id} / ${appId} / ${created.label}`);
     return { colleagueId: created.id, label: created.label, brand: created.feishu.brand };
+  }
+
+  async #completePermissionUpdate({ colleagueId, appId, appSecret }) {
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague) throw new Error('目标同事不存在或已被移除');
+    if (colleague.feishu.appId !== appId) throw new Error('扫码返回的 App ID 与目标同事不一致');
+    const ref = colleague.feishu.appSecretRef;
+    let secretUpdated = false;
+    try {
+      const current = await this.credentials.resolve(ref);
+      if (current !== appSecret) {
+        await this.credentials.save(ref, appSecret);
+        secretUpdated = true;
+      }
+    } catch (error) {
+      throw new Error(`保存补齐权限后的凭据失败：${safeLogMessage(error)}`);
+    }
+    if (colleague.enabled) {
+      // 新增事件订阅/权限后重建长连接，确保后续事件使用新配置；未启用时只保存凭据。
+      await this.gateway.disconnect(colleague.id).catch((error) => {
+        this.logger.warn?.(`[colleague-agent] 补齐权限后断开旧连接失败（${colleague.id}）：${safeLogMessage(error)}`);
+      });
+      this.#scheduleConnection(colleague);
+    }
+    this.logger.info?.(`[colleague-agent] 扫码补齐权限完成：${colleague.id} / ${appId}${secretUpdated ? '（凭据已更新）' : ''}`);
+    return {
+      colleagueId: colleague.id,
+      label: colleague.label,
+      brand: colleague.feishu.brand,
+      updated: true,
+      secretUpdated,
+    };
   }
 
   async handleMessageEvent(colleagueId, payload) {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { FeishuColleagueService } from '../src/host/index.js';
+import { REGISTRATION_SCOPES } from '../src/host/registration.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -397,4 +398,121 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   await service.dispose();
   assert.equal(flags.pipelineDisposed, true);
   assert.equal(flags.runtimeDisposed, true);
+});
+
+test('permission top-up keeps the colleague unchanged, saves rotated secrets and reconnects only when enabled', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-topup-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const registrationCalls = [];
+  let resolveRegistration;
+  const registerApp = (options) => {
+    registrationCalls.push(options);
+    return new Promise((resolve) => { resolveRegistration = resolve; });
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    registerApp,
+    renderQr: async () => '<svg data-qr="update"></svg>',
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_manual123' },
+    appSecret: 'secret-original',
+    persona: '保持人设',
+    groups: { allow: ['oc_group1'] },
+  });
+  const colleague = state.colleagues[0];
+  const id = colleague.id;
+  const ref = colleague.feishu.appSecretRef;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const connectCalls = () => gateway.calls.filter(([name]) => name === 'connect').length;
+  const disconnectCalls = () => gateway.calls.filter(([name, target]) => name === 'disconnect' && target === id).length;
+
+  assert.throws(() => service.startRegistration({ colleagueId: 'colleague-missing' }), /找不到同事/);
+  assert.throws(() => service.startRegistration({ colleagueId: '' }), /colleagueId/);
+
+  const starting = service.startRegistration({ colleagueId: id });
+  assert.equal(starting.mode, 'update');
+  assert.equal(starting.colleagueId, id);
+  assert.equal(starting.appId, 'cli_manual123');
+  assert.equal(starting.label, '小同');
+  const options = registrationCalls[0];
+  assert.equal(options.appId, 'cli_manual123');
+  assert.equal('createOnly' in options, false);
+  assert.equal('appPreset' in options, false);
+  assert.equal(options.domain, 'accounts.feishu.cn');
+  assert.deepEqual(options.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
+  options.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/update', expireIn: 300 });
+  await waitFor(() => service.getRegistration().state === 'qr_ready');
+
+  // 凭据未变化：不重写凭据，但重建长连接让新权限/事件生效。
+  const connectsBefore = connectCalls();
+  resolveRegistration({ client_id: 'cli_manual123', client_secret: 'secret-original', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => service.getRegistration().state === 'succeeded');
+  const completed = service.getRegistration();
+  assert.equal(completed.mode, 'update');
+  assert.equal(completed.colleagueId, id);
+  assert.equal(completed.label, '小同');
+  assert.equal(completed.error, null);
+  assert.equal(secrets.get(ref), 'secret-original');
+  let current = await service.getState();
+  assert.equal(current.colleagues.length, 1);
+  assert.equal(current.colleagues[0].id, id);
+  assert.equal(current.colleagues[0].persona, '保持人设');
+  assert.deepEqual(current.colleagues[0].groups.allow, ['oc_group1']);
+  assert.equal(current.colleagues[0].label, '小同');
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  assert.ok(connectCalls() > connectsBefore);
+  assert.ok(disconnectCalls() >= 1);
+
+  // 凭据变化：更新凭据并重连。
+  service.startRegistration({ colleagueId: id });
+  registrationCalls[1].onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/update2', expireIn: 300 });
+  await waitFor(() => service.getRegistration().state === 'qr_ready');
+  resolveRegistration({ client_id: 'cli_manual123', client_secret: 'secret-rotated', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => service.getRegistration().state === 'succeeded');
+  assert.equal(secrets.get(ref), 'secret-rotated');
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  // App ID 不一致：拒绝保存，不覆盖凭据，不新增同事。
+  service.startRegistration({ colleagueId: id });
+  registrationCalls[2].onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/update3', expireIn: 300 });
+  await waitFor(() => service.getRegistration().state === 'qr_ready');
+  resolveRegistration({ client_id: 'cli_other999', client_secret: 'secret-evil', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => service.getRegistration().state === 'error');
+  assert.equal(secrets.get(ref), 'secret-rotated');
+  current = await service.getState();
+  assert.equal(current.colleagues.length, 1);
+
+  // 已暂停的同事：只保存凭据，不重连。
+  await service.toggleColleague({ id, enabled: false });
+  const connectsWhileDisabled = connectCalls();
+  service.startRegistration({ colleagueId: id });
+  registrationCalls[3].onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/update4', expireIn: 300 });
+  await waitFor(() => service.getRegistration().state === 'qr_ready');
+  resolveRegistration({ client_id: 'cli_manual123', client_secret: 'secret-disabled', user_info: { tenant_brand: 'feishu' } });
+  await waitFor(() => service.getRegistration().state === 'succeeded');
+  assert.equal(secrets.get(ref), 'secret-disabled');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(connectCalls(), connectsWhileDisabled);
+  assert.equal(gateway.getStatus(id).state, 'stopped');
+  current = await service.getState();
+  assert.equal(current.colleagues[0].enabled, false);
+  assert.equal(current.colleagues[0].persona, '保持人设');
 });

@@ -44,13 +44,21 @@ export const REGISTRATION_EVENTS = Object.freeze([
 
 export const REGISTRATION_CALLBACKS = Object.freeze(['card.action.trigger']);
 
-const ERROR_MESSAGES = Object.freeze({
+const CREATE_ERROR_MESSAGES = Object.freeze({
   expired: '二维码已过期，请重新获取。',
   access_denied: '飞书创建授权被拒绝或取消。',
   qr_render_failed: '二维码生成失败，请重试。',
   network_failed: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
   save_failed: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
   registration_failed: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+});
+const UPDATE_ERROR_MESSAGES = Object.freeze({
+  expired: '二维码已过期，请重新获取。',
+  access_denied: '飞书权限补齐授权被拒绝或取消。',
+  qr_render_failed: '二维码生成失败，请重试。',
+  network_failed: '无法连接飞书扫码服务，请检查网络或代理后重试。',
+  save_failed: '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
+  registration_failed: '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
 });
 
 function emptySnapshot() {
@@ -65,15 +73,17 @@ function emptySnapshot() {
     colleagueId: null,
     appId: null,
     label: null,
+    mode: null,
   };
 }
 
-function errorInfo(code) {
+function errorInfo(code, mode = 'create') {
   const normalized = code === 'expired_token'
     ? 'expired'
     : (NETWORK_ERROR_CODES.has(code) ? 'network_failed' : code);
-  const message = ERROR_MESSAGES[normalized] ?? ERROR_MESSAGES.registration_failed;
-  return { code: normalized in ERROR_MESSAGES ? normalized : 'registration_failed', message };
+  const messages = mode === 'update' ? UPDATE_ERROR_MESSAGES : CREATE_ERROR_MESSAGES;
+  const message = messages[normalized] ?? messages.registration_failed;
+  return { code: normalized in messages ? normalized : 'registration_failed', message };
 }
 
 function safeErrorDetail(error) {
@@ -152,16 +162,35 @@ export class RegistrationManager {
     this.clearTimeoutFn = clearTimeoutFn;
   }
 
-  start({ brand = 'feishu' } = {}) {
+  start({ brand = 'feishu', target = null } = {}) {
     if (this.#disposed) throw new Error('注册流程已停止');
     if (brand !== 'feishu' && brand !== 'lark') {
       throw new ConfigValidationError('brand', '只能是 feishu 或 lark');
     }
+    let updateTarget = null;
+    if (target !== null && target !== undefined) {
+      if (typeof target !== 'object' || Array.isArray(target)) {
+        throw new ConfigValidationError('target', '应为对象');
+      }
+      const colleagueId = typeof target.colleagueId === 'string' ? target.colleagueId.trim() : '';
+      if (colleagueId === '' || colleagueId.length > 64) {
+        throw new ConfigValidationError('colleagueId', '格式不正确');
+      }
+      const appId = typeof target.appId === 'string' ? target.appId.trim() : '';
+      if (!APP_ID_PATTERN.test(appId)) throw new ConfigValidationError('appId', '格式不正确');
+      const label = typeof target.label === 'string' ? target.label.trim().slice(0, 80) : '';
+      updateTarget = { colleagueId, appId, label };
+    }
+    const mode = updateTarget ? 'update' : 'create';
     if (this.#active) this.cancel();
     const attemptId = `qr-${++this.#sequence}`;
     const run = {
       attemptId,
       brand,
+      mode,
+      colleagueId: updateTarget?.colleagueId ?? null,
+      label: updateTarget?.label ?? '',
+      appId: updateTarget?.appId ?? null,
       controller: new AbortController(),
       expiryTimer: null,
       expiresAt: null,
@@ -174,17 +203,16 @@ export class RegistrationManager {
       attemptId,
       state: 'starting',
       brand,
+      mode,
+      colleagueId: run.colleagueId,
+      appId: run.appId,
+      label: run.label || null,
     };
     const options = {
       domain: ACCOUNTS_DOMAINS[brand],
       larkDomain: ACCOUNTS_DOMAINS.lark,
       source: 'dsh-colleague-agent',
-      createOnly: true,
       signal: run.controller.signal,
-      appPreset: {
-        name: '{user} 的 AI 同事',
-        desc: '由 DeepSeek Harness 创建，用来在群聊里协助团队的 AI 同事。',
-      },
       addons: {
         preset: false,
         scopes: { tenant: [...REGISTRATION_SCOPES] },
@@ -224,12 +252,12 @@ export class RegistrationManager {
             })
             .catch(() => {
               if (!this.#isCurrent(run) || run.settled) return;
-              this.#finish(run, 'error', { error: errorInfo('qr_render_failed') });
+              this.#finish(run, 'error', { error: errorInfo('qr_render_failed', run.mode) });
               run.controller.abort();
             });
         } catch {
           if (!this.#isCurrent(run) || run.settled) return;
-          this.#finish(run, 'error', { error: errorInfo('registration_failed') });
+          this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
           run.controller.abort();
         }
       },
@@ -244,6 +272,16 @@ export class RegistrationManager {
         };
       },
     };
+    if (mode === 'update') {
+      // 更新已有应用：不传 createOnly，飞书确认页只展示 addons 带来的增量 diff。
+      options.appId = run.appId;
+    } else {
+      options.createOnly = true;
+      options.appPreset = {
+        name: '{user} 的 AI 同事',
+        desc: '由 DeepSeek Harness 创建，用来在群聊里协助团队的 AI 同事。',
+      };
+    }
     let registration;
     try {
       registration = Promise.resolve(this.registerApp(options));
@@ -301,7 +339,7 @@ export class RegistrationManager {
     this.#clearExpiryTimer(run);
     run.expiryTimer = this.setTimeoutFn(() => {
       if (!this.#isCurrent(run) || run.settled) return;
-      this.#finish(run, 'expired', { error: errorInfo('expired') });
+      this.#finish(run, 'expired', { error: errorInfo('expired', run.mode) });
       run.controller.abort();
     }, Math.max(0, Math.round(seconds * 1000)));
     run.expiryTimer?.unref?.();
@@ -311,7 +349,7 @@ export class RegistrationManager {
     const run = this.#active;
     if (!run || run.settled || run.expiresAt === null) return;
     if (this.now() >= run.expiresAt) {
-      this.#finish(run, 'expired', { error: errorInfo('expired') });
+      this.#finish(run, 'expired', { error: errorInfo('expired', run.mode) });
       run.controller.abort();
     }
   }
@@ -336,8 +374,13 @@ export class RegistrationManager {
     const appId = typeof result?.client_id === 'string' ? result.client_id.trim() : '';
     const appSecret = typeof result?.client_secret === 'string' ? result.client_secret.trim() : '';
     if (!APP_ID_PATTERN.test(appId) || appSecret === '') {
-      this.logger.warn?.('[colleague-agent] 扫码创建返回的应用凭据不完整');
-      this.#finish(run, 'error', { error: errorInfo('registration_failed') });
+      this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码创建'}返回的应用凭据不完整`);
+      this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
+      return;
+    }
+    if (run.mode === 'update' && appId !== run.appId) {
+      this.logger.warn?.('[colleague-agent] 扫码补齐权限返回的 App ID 与目标同事不一致');
+      this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
       return;
     }
     this.#clearExpiryTimer(run);
@@ -354,25 +397,32 @@ export class RegistrationManager {
     const brand = tenantBrand === 'feishu' || tenantBrand === 'lark' ? tenantBrand : run.brand;
     let completed;
     try {
-      completed = await this.onCompleted({ appId, appSecret, brand });
+      completed = await this.onCompleted({
+        mode: run.mode,
+        colleagueId: run.colleagueId,
+        appId,
+        appSecret,
+        brand,
+      });
     } catch {
       if (!this.#isCurrent(run) || run.settled) return;
-      this.#finish(run, 'error', { error: errorInfo('save_failed') });
+      this.#finish(run, 'error', { error: errorInfo('save_failed', run.mode) });
       return;
     }
     if (!this.#isCurrent(run) || run.settled) return;
     const colleagueId = typeof completed?.colleagueId === 'string' ? completed.colleagueId : null;
     const label = typeof completed?.label === 'string' ? completed.label : null;
-    if (!colleagueId) {
-      this.#finish(run, 'error', { error: errorInfo('save_failed') });
+    if (!colleagueId || (run.mode === 'update' && colleagueId !== run.colleagueId)) {
+      this.#finish(run, 'error', { error: errorInfo('save_failed', run.mode) });
       return;
     }
     this.#finish(run, 'succeeded', {
       colleagueId,
-      label,
+      label: label ?? (run.mode === 'update' ? run.label : null),
       appId,
       brand: completed?.brand === 'lark' ? 'lark' : brand,
       error: null,
+      mode: run.mode,
     });
   }
 
@@ -384,8 +434,8 @@ export class RegistrationManager {
       return;
     }
     if (run.controller.signal.aborted) return;
-    const info = errorInfo(code);
-    this.logger.warn?.(`[colleague-agent] 扫码创建失败（${info.code}${code ? ` / ${code}` : ''}）：${safeErrorDetail(error)}`);
+    const info = errorInfo(code, run.mode);
+    this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码创建'}失败（${info.code}${code ? ` / ${code}` : ''}）：${safeErrorDetail(error)}`);
     const state = info.code === 'expired' ? 'expired' : 'error';
     this.#finish(run, state, { error: info });
   }
