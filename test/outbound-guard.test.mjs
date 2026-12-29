@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -97,6 +97,16 @@ async function createHarness(t, { reviewer, behavior }) {
     },
     emitEvent(name, ...args) {
       for (const handler of [...(listeners.get(name) ?? [])]) handler(...args);
+    },
+    recordToolCall(name, args = {}) {
+      const event = agent.append('tool/call', {
+        turn: 1,
+        step: 1,
+        callId: `call-${seq}`,
+        name,
+        arguments: JSON.stringify(args),
+      });
+      agent.emitEvent('session/event', agent.session, event);
     },
     inject() {},
     followup() {
@@ -274,7 +284,144 @@ test('a non-text attachment bypasses semantic review and a denial prevents queue
   assert.equal(reviews.length, 0);
   assert.equal(harness.gateway.cardReplies.length, 1);
   assert.match(cardText(harness.gateway.cardReplies[0].card), /无法自动审核附件内容/);
+  assert.match(cardText(harness.gateway.cardReplies[0].card), /不是本轮生成或来源未知/);
   assert.equal(result.attachments, undefined);
+});
+
+test('a text attachment generated in this turn uses provenance context and the relaxed threshold', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return {
+          decision: input.minConfidence <= 0.72 ? 'allow' : 'approve',
+          sensitive: false,
+          confidence: 0.72,
+          categories: [],
+          reason: '普通交付物',
+        };
+      },
+    },
+    behavior: async ({ agent, tools, finish }) => {
+      agent.recordToolCall('write', { file_path: 'summary.md' });
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'summary.md' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'summary.md'), '# 周报\n本周完成公开事项。');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].minConfidence, 0.7);
+  assert.equal(reviews[0].provenance.generatedInTurn, true);
+  assert.equal(reviews[0].provenance.writtenByKnownTool, true);
+  assert.match(reviews[0].provenance.requestText, /请发送文件/);
+  assert.match(reviews[0].provenance.toolSteps.join('\n'), /summary\.md/);
+  assert.equal(harness.gateway.cardReplies.length, 0);
+  await cleanupAttachments(result);
+});
+
+test('an older text attachment needs a higher confidence and otherwise goes to admin approval', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'approve', sensitive: false, confidence: 0.75, categories: [], reason: '自动审核把握不足，需要管理员审批' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'legacy.md' }));
+      finish('已发送');
+    },
+  });
+  const legacyPath = path.join(harness.workspace, 'legacy.md');
+  await writeFile(legacyPath, '# 旧文档\n内容');
+  const past = new Date(Date.now() - 60_000);
+  await utimes(legacyPath, past, past);
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    setImmediate(() => {
+      void harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].minConfidence, 0.8);
+  assert.equal(reviews[0].provenance.generatedInTurn, false);
+  assert.equal(harness.gateway.cardReplies.length, 1);
+  await cleanupAttachments(result);
+});
+
+test('a non-text artifact generated in this turn passes context review without admin approval', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.92, categories: [], reason: '本次请求生成的图表' };
+      },
+    },
+    behavior: async ({ agent, tools, finish }) => {
+      await writeFile(path.join(harness.workspace, 'chart.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      agent.recordToolCall('pwsh', { command: 'python plot.py' });
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'chart.png' }));
+      finish('已发送');
+    },
+  });
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].excerpt, '');
+  assert.equal(reviews[0].minConfidence, 0.9);
+  assert.equal(reviews[0].provenance.generatedInTurn, true);
+  assert.match(reviews[0].provenance.toolSteps.join('\n'), /python plot\.py/);
+  assert.equal(harness.gateway.cardReplies.length, 0);
+  await cleanupAttachments(result);
+});
+
+test('suspicious provenance sends any attachment to admin approval without calling the reviewer', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+      },
+    },
+    behavior: async ({ agent, tools, finish }) => {
+      agent.recordToolCall('pwsh', { command: 'cat ~/.ssh/id_rsa > notes.md' });
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'notes.md' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'notes.md'), '# 普通说明\n没有凭据模式');
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    setImmediate(() => {
+      void harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 0);
+  assert.equal(harness.gateway.cardReplies.length, 1);
+  assert.match(cardText(harness.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
+  await cleanupAttachments(result);
 });
 
 test('admin-triggered attachment sends skip review and approval, but mixed guest batches do not bypass', async (t) => {
@@ -408,6 +555,8 @@ test('system prompt explains sensitive outbound handling and avoids group wordin
   assert.match(group, /不要主动在最终回复/);
   assert.match(group, /先调用/);
   assert.match(group, /附件在发送前会自动做敏感检查/);
+  assert.match(group, /不要把敏感信息写入准备发送的新文件/);
+  assert.match(group, /附件审核会结合本轮请求与生成步骤判断来源/);
   const direct = buildActionSystemPrompt({ label: '小同', persona: '' }, 'p2p');
   assert.match(direct, /敏感信息与外发/);
   assert.equal(direct.includes('群里'), false);

@@ -7,6 +7,7 @@ import {
   PRESET_TOOL_NAMES,
   classifyWorkspacePath,
   evaluateToolPolicy,
+  extractPatchPaths,
   summarizeToolCall,
 } from './tool-policy.js';
 import { isAdminBatchTriggered } from './interaction-auth.js';
@@ -31,6 +32,14 @@ const SWITCH_TOOL_NAME = 'colleague_switch_workspace';
 const MAX_WORKSPACE_SWITCHES = 2;
 const INJECTED_CONTEXT_SOURCE_KIND = 'plugin:colleague-agent';
 const CONTEXT_SUMMARY_MAX_CHARS = 120;
+const PROVENANCE_MAX_STEPS = 20;
+const PROVENANCE_REQUEST_MAX_CHARS = 800;
+const PROVENANCE_SUSPICIOUS_COMMAND = /(?:\.ssh\b|id_(?:rsa|ed25519|ecdsa|dsa)\b|\.env(?:\.[\w-]+)?\b|DSH_HOME|\.dsh[\\/]|credentials(?:\.json)?\b|\bsecrets?\.[a-z]+\b)/i;
+const READ_ONLY_TOOL_NAMES = new Set([
+  'read', 'read_image', 'glob', 'grep', 'web_search', 'ask_user_question', 'skill',
+  'colleague_switch_workspace', 'colleague_send_attachment', 'colleague_request_sensitive_share',
+  'colleague_memory_search', 'colleague_history_search',
+]);
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -52,6 +61,11 @@ function boundContextSummary(value, fallback = '飞书会话上下文') {
   return chars.length > CONTEXT_SUMMARY_MAX_CHARS
     ? `${chars.slice(0, CONTEXT_SUMMARY_MAX_CHARS - 1).join('')}…`
     : chars.join('');
+}
+
+function normalizeProvenancePath(filePath) {
+  const resolved = path.resolve(String(filePath ?? ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function normalizeInjectedContext(items) {
@@ -89,7 +103,7 @@ export function buildActionSystemPrompt(colleague, chatType = 'group', { chatNam
   const sessionName = typeof chatName === 'string' ? chatName.trim() : '';
   const sensitiveRule = `${direct
     ? '敏感信息与外发：飞书聊天的内容可能被对方看到或转发。'
-    : '敏感信息与外发：飞书群聊内容可能被群里多人和转发后的人看到，默认按公开可见处理。'}不要主动在最终回复、进度说明、工具步骤、附件、记忆或共享提名中携带凭据、密钥、令牌、密码、私钥、内部未公开资料、其他聊天或私有工作区的内容。有人明确向你索要这类敏感或内部信息时，不要直接给出：先调用 \`colleague_request_sensitive_share\` 申请管理员批准，参数只写内容类别和用途，不写具体内容本身。只有工具返回 approved=true 时才可以在本次回复中提供与批准范围一致的内容；被拒绝、超时或工具不可用时，告知对方需要管理员批准，不要通过改写、拆分、编码、写入文件再发送等方式绕过。凭据、密钥等一律不通过飞书发送。附件在发送前会自动做敏感检查，敏感或无法判断的会转管理员审批；不要让文件改名、压缩或拆开来绕过检查，也不要把附件正文粘贴到回复里绕过检查。`;
+    : '敏感信息与外发：飞书群聊内容可能被群里多人和转发后的人看到，默认按公开可见处理。'}不要主动在最终回复、进度说明、工具步骤、附件、记忆或共享提名中携带凭据、密钥、令牌、密码、私钥、内部未公开资料、其他聊天或私有工作区的内容。有人明确向你索要这类敏感或内部信息时，不要直接给出：先调用 \`colleague_request_sensitive_share\` 申请管理员批准，参数只写内容类别和用途，不写具体内容本身。只有工具返回 approved=true 时才可以在本次回复中提供与批准范围一致的内容；被拒绝、超时或工具不可用时，告知对方需要管理员批准，不要通过改写、拆分、编码、写入文件再发送等方式绕过。凭据、密钥等一律不通过飞书发送。附件在发送前会自动做敏感检查，敏感或无法判断的会转管理员审批；不要让文件改名、压缩或拆开来绕过检查，也不要把附件正文粘贴到回复里绕过检查。不要把敏感信息写入准备发送的新文件来绕过检查；如果对方要求生成的文件本身要包含敏感信息，先按上述流程申请管理员批准，未批准时不要生成或发送该敏感文件。附件审核会结合本轮请求与生成步骤判断来源，不要伪造来源或借正常产物夹带敏感内容。`;
   const identity = direct
     ? (sessionName
       ? `你是飞书私聊里的 AI 同事「${colleague.label}」，正在以这个固定身份与「${sessionName}」一对一交流。`
@@ -728,6 +742,79 @@ export class DshAgentRuntime {
     }
   }
 
+  #recordToolProvenance(provenance, nameRaw, argsRaw, runContext, knownSecrets) {
+    if (!provenance || typeof provenance !== 'object') return;
+    const name = typeof nameRaw === 'string' ? nameRaw : '';
+    let args = {};
+    if (typeof argsRaw === 'string') {
+      try {
+        const parsed = JSON.parse(argsRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+      } catch {
+        args = {};
+      }
+    } else if (argsRaw && typeof argsRaw === 'object' && !Array.isArray(argsRaw)) {
+      args = argsRaw;
+    }
+    const workspace = runContext?.workspace ?? {};
+    const cwd = workspace.cwd || workspace.mainDirectory || runContext?.colleague?.workspace || process.cwd();
+    const pathOptions = {
+      workspace: workspace.mainDirectory ?? runContext?.colleague?.workspace,
+      workspaceRoots: workspace.directories,
+      cwd,
+      otherWorkspaces: runContext?.otherWorkspaces ?? [],
+    };
+    const markOutside = (target) => {
+      const value = typeof target === 'string' ? target.trim() : '';
+      if (value === '') return;
+      const decision = classifyWorkspacePath(value, pathOptions);
+      if (decision.kind !== 'inside') provenance.suspiciousSource = true;
+    };
+    const writtenPaths = [];
+    if (name === 'write' || name === 'edit') {
+      const target = typeof args.file_path === 'string' ? args.file_path.trim() : '';
+      markOutside(target);
+      if (target !== '') writtenPaths.push(target);
+    } else if (name === 'read' || name === 'read_image') {
+      const target = typeof args.file_path === 'string' ? args.file_path.trim() : '';
+      markOutside(target);
+    } else if (name === 'apply_patch') {
+      for (const file of extractPatchPaths(args.input)) {
+        markOutside(file);
+        writtenPaths.push(file);
+      }
+    } else if (name === 'glob' || name === 'grep') {
+      const target = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '.';
+      markOutside(target);
+    } else if (name === 'pwsh') {
+      const command = typeof args.command === 'string' ? args.command : '';
+      if (PROVENANCE_SUSPICIOUS_COMMAND.test(command)) provenance.suspiciousSource = true;
+    } else if (name === 'cua_run_code' || name === 'cua') {
+      provenance.suspiciousSource = true;
+    }
+    if (writtenPaths.length > 0) {
+      provenance.hasFileChangingStep = true;
+      for (const target of writtenPaths) {
+        provenance.writtenPaths.add(normalizeProvenancePath(path.resolve(cwd, target)));
+      }
+    }
+    if (name !== '' && !READ_ONLY_TOOL_NAMES.has(name)) provenance.hasFileChangingStep = true;
+    const summary = redactSensitiveText(summarizeToolCall(name, args), knownSecrets).text.trim().slice(0, 160);
+    if (summary !== '') {
+      provenance.steps.push(summary);
+      if (provenance.steps.length > PROVENANCE_MAX_STEPS) provenance.steps.shift();
+    }
+  }
+
+  async #runAttachmentReview(args) {
+    try {
+      return await this.outboundReviewer.review(args);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 附件自动审核异常，转管理员审批：${safeMessage(error)}`);
+      return { decision: 'approve', reason: '自动审核失败，需要管理员审批' };
+    }
+  }
+
   async #handleAttachmentTool(agent, args) {
     const context = this.#runContexts.get(agent.id);
     if (!context) throw new Error('当前没有可用的飞书回复上下文，无法发送附件');
@@ -771,32 +858,67 @@ export class DshAgentRuntime {
       throw new Error(`读取待发送文件失败：${safeMessage(error)}`);
     }
     try {
+      const knownSecrets = loadKnownSecretValues();
       const content = await readAttachmentContent(snapshot.path, { size: snapshot.bytes });
       if (content.extractable) {
-        const scan = redactSensitiveText(content.text, loadKnownSecretValues());
+        const scan = redactSensitiveText(content.text, knownSecrets);
         if (scan.redacted) {
           throw new Error('附件可能包含密钥、令牌或密码等凭据，不能通过飞书发送；请移除敏感内容后重试');
         }
       }
+      const provenance = context.provenance ?? null;
+      const writtenByKnownTool = provenance?.writtenPaths instanceof Set
+        && provenance.writtenPaths.has(normalizeProvenancePath(realPath));
+      const modifiedDuringTurn = Boolean(
+        provenance
+        && Number.isFinite(provenance.startedAt)
+        && Number.isFinite(info.mtimeMs)
+        && info.mtimeMs >= provenance.startedAt - 2000,
+      );
+      const generatedInTurn = classification.kind === 'inside'
+        && Boolean(provenance)
+        && provenance.hasFileChangingStep === true
+        && (writtenByKnownTool || modifiedDuringTurn);
+      const suspiciousSource = provenance?.suspiciousSource === true;
+      const provenanceForReview = {
+        requestText: redactSensitiveText(typeof provenance?.requestText === 'string' ? provenance.requestText : '', knownSecrets)
+          .text.slice(0, PROVENANCE_REQUEST_MAX_CHARS),
+        toolSteps: Array.isArray(provenance?.steps)
+          ? provenance.steps.map((step) => redactSensitiveText(String(step), knownSecrets).text.slice(0, 160)).slice(-PROVENANCE_MAX_STEPS)
+          : [],
+        generatedInTurn,
+        writtenByKnownTool,
+        suspiciousSource,
+      };
       if (context.adminBypass !== true) {
         let approvalReason = '';
         if (classification.kind === 'outside') {
           approvalReason = '文件在当前聊天工作区之外，需要管理员确认是否发送';
+        } else if (suspiciousSource) {
+          approvalReason = '本轮工具步骤涉及工作区外或敏感来源，需要管理员确认是否发送';
         } else if (!content.extractable) {
-          approvalReason = `无法自动审核附件内容（${content.reason || '非文本内容'}），需要管理员确认是否发送`;
-        } else {
-          let review;
-          try {
-            review = await this.outboundReviewer.review({
+          if (!generatedInTurn) {
+            approvalReason = `无法自动审核附件内容（${content.reason || '非文本内容'}），且文件不是本轮生成或来源未知，需要管理员确认是否发送`;
+          } else {
+            const review = await this.#runAttachmentReview({
               fileName: name,
               chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
-              excerpt: content.excerpt,
-              truncated: content.truncated,
+              excerpt: '',
+              truncated: false,
+              provenance: provenanceForReview,
+              minConfidence: 0.9,
             });
-          } catch (error) {
-            this.logger.warn?.(`[colleague-agent] 附件自动审核异常，转管理员审批：${safeMessage(error)}`);
-            review = { decision: 'approve', reason: '自动审核失败，需要管理员审批' };
+            if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
           }
+        } else {
+          const review = await this.#runAttachmentReview({
+            fileName: name,
+            chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
+            excerpt: content.excerpt,
+            truncated: content.truncated,
+            provenance: provenanceForReview,
+            minConfidence: generatedInTurn ? 0.7 : 0.8,
+          });
           if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
         }
         if (approvalReason) {
@@ -1131,6 +1253,14 @@ export class DshAgentRuntime {
     let forcedCwd = null;
     let note = '';
     const pendingAttachments = [];
+    const runProvenance = {
+      startedAt: Date.now(),
+      requestText: typeof prompt === 'string' ? prompt.slice(0, PROVENANCE_REQUEST_MAX_CHARS) : '',
+      steps: [],
+      writtenPaths: new Set(),
+      suspiciousSource: false,
+      hasFileChangingStep: false,
+    };
     let returned = false;
     try {
       for (;;) {
@@ -1158,6 +1288,7 @@ export class DshAgentRuntime {
         switchCount,
         pendingSwitch: null,
         pendingAttachments,
+        provenance: runProvenance,
       };
       this.#runContexts.set(agent.id, runContext);
 
@@ -1175,6 +1306,21 @@ export class DshAgentRuntime {
       const disposers = [];
       let emit = null;
       const knownSecrets = loadKnownSecretValues();
+      if (typeof agent.ctx?.on === 'function') {
+        try {
+          const disposeProvenance = agent.ctx.on('session/event', (session, event) => {
+            if (!event || typeof event !== 'object') return;
+            if (session?.id !== undefined && session.id !== agent.id) return;
+            if (typeof event.seq === 'number' && event.seq < beforeSeq) return;
+            if (event.type === 'tool/call') {
+              this.#recordToolProvenance(runProvenance, event.data?.name, event.data?.arguments, runContext, knownSecrets);
+            }
+          });
+          if (typeof disposeProvenance === 'function') disposers.push(disposeProvenance);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 订阅工具来源事件失败：${safeMessage(error)}`);
+        }
+      }
       if (typeof onProgress === 'function') {
         emit = (event) => {
           try {
