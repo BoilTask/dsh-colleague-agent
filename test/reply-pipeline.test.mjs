@@ -91,6 +91,7 @@ class FakeStore {
     this.outbox = new Map();
     this.nextId = 1;
     this.updates = [];
+    this.gateDecisions = [];
   }
   listRecentChatMessages(chatId, limit = 20) {
     return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
@@ -117,6 +118,9 @@ class FakeStore {
   }
   entries() {
     return [...this.outbox.values()].map((entry) => ({ ...entry }));
+  }
+  recordGateDecision(decision) {
+    this.gateDecisions.push(decision);
   }
 }
 
@@ -419,6 +423,16 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
   assert.equal(reactions.length, 0);
+  assert.deepEqual(store.gateDecisions, [{
+    chatId: 'oc_g1',
+    messageIds: ['om_bot_1'],
+    reply: true,
+    confidence: 0.9,
+    reason: '机器人明确在问发布状态',
+    closeBotThread: false,
+    botThreadClosed: false,
+    degraded: false,
+  }]);
 });
 
 test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot mentions while closed', async (t) => {
@@ -456,6 +470,7 @@ test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot
   await waitFor(() => gate.calls.length === 2);
   await settle();
   assert.equal(gate.calls[1].botThreadClosed, true);
+  assert.equal(store.gateDecisions[1].botThreadClosed, true);
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.calls.length, 1);
 

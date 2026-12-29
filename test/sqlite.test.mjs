@@ -243,6 +243,55 @@ test('a version 2 database migrates pending_groups to store the operator who add
   }
 });
 
+test('gate decisions are recorded with bot thread state and queryable per chat', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_000_700 });
+  store.recordGateDecision({
+    chatId: 'oc_g1',
+    messageIds: ['om_1'],
+    reply: false,
+    confidence: 0.2,
+    reason: '没在问它',
+    closeBotThread: false,
+    botThreadClosed: false,
+    degraded: true,
+  });
+  store.recordGateDecision({
+    chatId: 'oc_g1',
+    messageIds: ['om_2'],
+    reply: true,
+    confidence: 0.9,
+    reason: '新话题',
+    closeBotThread: true,
+    botThreadClosed: true,
+  });
+  store.recordGateDecision({
+    chatId: 'oc_g2',
+    messageIds: ['om_3'],
+    reply: false,
+    confidence: 0.8,
+    reason: '旧话题',
+    closeBotThread: true,
+    botThreadClosed: true,
+  });
+  const recent = store.listRecentGateDecisions('oc_g1', 5);
+  assert.equal(recent.length, 2);
+  assert.deepEqual(recent[0], {
+    id: 2,
+    chatId: 'oc_g1',
+    messageIds: ['om_2'],
+    reply: true,
+    confidence: 0.9,
+    reason: '新话题',
+    closeBotThread: true,
+    botThreadClosed: true,
+    degraded: false,
+    createdAt: 1_700_000_000_700,
+  });
+  assert.equal(recent[1].degraded, true);
+  assert.equal(store.listRecentGateDecisions('oc_g2')[0].reason, '旧话题');
+  assert.equal(store.listRecentGateDecisions(null, 10).length, 3);
+});
+
 test('searchMessagesInChat and listThreadMessages stay within one chat and skip deleted messages', async (t) => {
   const { store } = await withStore(t);
   store.recordInboundMessage(inbound({ eventId: 'e1', messageId: 'om_a1', chatId: 'oc_a', contentText: '部署窗口定在周四下午', createdAt: 1_000 }));

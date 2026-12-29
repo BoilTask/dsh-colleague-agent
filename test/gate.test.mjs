@@ -56,6 +56,7 @@ test('message formatting and gate prompt include mention markers and separate co
   assert.match(prompt, /\[机器人\] 另一个机器人/);
   assert.match(prompt, /closeBotThread/);
   assert.match(prompt, /兜圈子|推进核心需求/);
+  assert.match(prompt, /与真人 @ 类似/);
   const closedPrompt = buildGateUserPrompt({
     colleague,
     chatId: 'oc_g1',

@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS chat_workspaces (
   config_binding TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gate_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id TEXT NOT NULL,
+  message_ids TEXT NOT NULL,
+  reply INTEGER NOT NULL,
+  confidence REAL NOT NULL,
+  reason TEXT NOT NULL,
+  close_bot_thread INTEGER NOT NULL DEFAULT 0,
+  bot_thread_closed INTEGER NOT NULL DEFAULT 0,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
 `;
 
 function requireNonEmptyString(value, field) {
@@ -125,6 +138,17 @@ function mapOutbox(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function parseJsonArray(text) {
+  if (typeof text !== 'string' || text === '') return [];
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    // 历史损坏的 JSON 按空数组处理，不影响读取判断记录。
+    return [];
+  }
 }
 
 function exactFtsPhrase(query) {
@@ -294,6 +318,52 @@ export class ColleagueStore {
         .run(id, eventKind, optionalString(messageId), this.now());
       return true;
     });
+  }
+
+  recordGateDecision(decision) {
+    this.#assertOpen();
+    const chatId = requireNonEmptyString(decision?.chatId, 'gateDecision.chatId');
+    const messageIds = Array.isArray(decision?.messageIds)
+      ? decision.messageIds.filter((id) => typeof id === 'string' && id !== '')
+      : [];
+    const confidence = Number(decision?.confidence);
+    this.db.prepare(`
+      INSERT INTO gate_decisions(
+        chat_id, message_ids, reply, confidence, reason,
+        close_bot_thread, bot_thread_closed, degraded, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      chatId,
+      JSON.stringify(messageIds),
+      decision?.reply === true ? 1 : 0,
+      Number.isFinite(confidence) ? confidence : 0,
+      typeof decision?.reason === 'string' ? decision.reason : '',
+      decision?.closeBotThread === true ? 1 : 0,
+      decision?.botThreadClosed === true ? 1 : 0,
+      decision?.degraded === true ? 1 : 0,
+      this.now(),
+    );
+  }
+
+  listRecentGateDecisions(chatId = null, limit = 10) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 100);
+    const rows = chatId === null
+      ? this.db.prepare('SELECT * FROM gate_decisions ORDER BY id DESC LIMIT ?').all(bounded)
+      : this.db.prepare('SELECT * FROM gate_decisions WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
+        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+    return rows.map((row) => ({
+      id: row.id,
+      chatId: row.chat_id,
+      messageIds: parseJsonArray(row.message_ids),
+      reply: row.reply === 1,
+      confidence: row.confidence,
+      reason: row.reason,
+      closeBotThread: row.close_bot_thread === 1,
+      botThreadClosed: row.bot_thread_closed === 1,
+      degraded: row.degraded === 1,
+      createdAt: row.created_at,
+    }));
   }
 
   markMessageDeleted(messageId) {

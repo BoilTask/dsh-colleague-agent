@@ -1113,6 +1113,20 @@ export class ReplyPipeline {
           now: this.now(),
         });
         const shouldCloseBotThread = isBotBatch && decision.closeBotThread === true;
+        try {
+          store.recordGateDecision?.({
+            chatId,
+            messageIds: messages.map((message) => message.messageId),
+            reply: decision.reply,
+            confidence: decision.confidence,
+            reason: decision.reason,
+            closeBotThread: shouldCloseBotThread,
+            botThreadClosed,
+            degraded: decision.degraded === true,
+          });
+        } catch (error) {
+          this.logger.info?.(`[colleague-agent] 记录 Gate 判断失败（已忽略）：${safeMessage(error)}`);
+        }
         const stateNote = botThreadClosed ? '（已静默，重新分析新话题）' : '';
         this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）${stateNote}：${decision.reply ? '回复' : '沉默'}${shouldCloseBotThread ? '（收尾并静默机器人对话）' : ''}（置信度 ${decision.confidence}）：${decision.reason}`);
         if (!decision.reply) {
