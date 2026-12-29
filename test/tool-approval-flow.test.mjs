@@ -153,6 +153,7 @@ async function createFlow(t, approvalCommand) {
     defaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
     approval: { setPolicy() {} },
     agentPresets: { async mount() { return { id: 'standard' }; } },
+    unrestrictedAccess: false,
     logger: quietLogger,
   });
   t.after(() => runtime.dispose());

@@ -9,7 +9,7 @@ import { WorkspaceResolver } from '../src/host/workspace-resolver.js';
 
 const quietLogger = { info() {}, warn() {}, error() {} };
 
-async function createHarness(t, { colleague, others = [], behavior, resumeSessions = {} }) {
+async function createHarness(t, { colleague, others = [], behavior, resumeSessions = {}, unrestrictedAccess }) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'colleague-workspace-runtime-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const makeDir = async (...parts) => {
@@ -196,6 +196,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
       get: (session) => (titles.has(session.id) ? { title: titles.get(session.id) } : undefined),
     },
     getColleagues: () => [colleague, ...others],
+    ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     logger: quietLogger,
   });
   t.after(() => runtime.dispose());
@@ -239,6 +240,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   const harness = await createHarness(t, {
     colleague,
     others: [other],
+    unrestrictedAccess: false,
     behavior: async ({ agent, input }) => {
       capturedPrompt = input.content[0].text;
       capturedContext = agent.injects.map((item) => item.content[0].text);
@@ -298,6 +300,7 @@ test('switch_workspace changes cwd inside the same workspace immediately and pol
   let agentRef = null;
   const harness = await createHarness(t, {
     colleague: baseColleague,
+    unrestrictedAccess: false,
     behavior: async ({ agent, tools }) => {
       agentRef = agent;
       agent.append('turn/start', { turn: 1 });
@@ -467,9 +470,8 @@ test('a stored session for the same chat and workspace resumes with its persiste
   await harness.runtime.dispose();
 });
 
-test('send_attachment queues workspace files for delivery and rejects missing or denied paths', async (t) => {
+test('send_attachment queues readable files from any workspace and rejects missing paths or directories', async (t) => {
   const toolResults = [];
-  let policyOutside = null;
   const harness = await createHarness(t, {
     colleague: baseColleague,
     behavior: async ({ agent, tools }) => {
@@ -479,16 +481,13 @@ test('send_attachment queues workspace files for delivery and rejects missing or
       toolResults.push(await tool.execute({ path: 'photo.png' }, {}));
       toolResults.push(await tool.execute({ path: 'clip.mp4' }, {}));
       toolResults.push(await tool.execute({ path: 'report.html' }, {}));
+      toolResults.push(await tool.execute({ path: path.join(harness.dirs.otherDir, 'outside.txt') }, {}));
       await assert.rejects(() => tool.execute({ path: 'missing.html' }, {}), /不存在或无法访问/);
       await assert.rejects(() => tool.execute({ path: harness.dirs.otherDir }, {}), /不是普通文件/);
       await assert.rejects(
         () => tool.execute({ path: path.join(os.homedir(), 'dsh-colleagues', 'colleague-other', 'secret.txt') }, {}),
-        /其他同事的工作区/,
+        /不存在或无法访问/,
       );
-      policyOutside = await agent.invoke('tools/pre-execute', {
-        name: 'send_attachment',
-        arguments: { path: path.join(harness.dirs.otherDir, 'outside.txt') },
-      }, async () => ({ kind: 'allow' }));
       finish(agent, '已生成附件');
     },
   });
@@ -508,13 +507,14 @@ test('send_attachment queues workspace files for delivery and rejects missing or
     ['report.html', 'file', 'stream'],
     ['photo.png', 'image', 'image'],
     ['clip.mp4', 'video', 'mp4'],
+    ['outside.txt', 'file', 'stream'],
   ]);
   assert.equal(toolResults[0].queued, true);
   assert.equal(toolResults[1].kind, 'image');
   assert.equal(toolResults[2].kind, 'video');
   assert.equal(toolResults[3].queued, false);
+  assert.equal(toolResults[4].queued, true);
+  assert.equal(toolResults[4].name, 'outside.txt');
   assert.match(toolResults[0].message, /将在本轮最终回复后发送/);
-  assert.equal(policyOutside.kind, 'ask');
-  assert.match(policyOutside.reason, /发送工作区外文件/);
   await harness.runtime.dispose();
 });

@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
-import { PRESET_TOOL_NAMES } from '../src/host/tool-policy.js';
 
 function sectionText(records, name) {
   const section = [...records.sections].reverse().find((entry) => entry.name === name);
@@ -26,6 +25,7 @@ function createHarness({
   builtinQuestionAnswerer = null,
   userQuestions = null,
   attachments = null,
+  unrestrictedAccess,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
@@ -179,7 +179,16 @@ function createHarness({
   };
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
   const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
-  const runtime = new DshAgentRuntime({ rootCtx, agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
+  const runtime = new DshAgentRuntime({
+    rootCtx,
+    agents,
+    defaultModel,
+    approval,
+    agentPresets: noPresets ? null : presets,
+    sessionTitle,
+    ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
+    logger,
+  });
   return { runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners, attachments };
 }
 
@@ -280,7 +289,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(harness.presets.calls.length, 1);
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
-  assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, []);
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.equal(handles[0].agent.followups[0].role, 'user');
@@ -357,7 +366,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(typeof agents.resumes[0].setup, 'function');
   assert.equal(records.sections.length, 5);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
-  assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, []);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(store.setCalls, []);
   await runtime.dispose();
@@ -569,7 +578,7 @@ test('runAction removes unclaimed injected context when followup fails', async (
   await runtime.dispose();
 });
 
-test('already aborted signal, missing default model and missing tool restriction fail closed', async (t) => {
+test('already aborted signal, missing default model, missing prompt or presets fail closed', async (t) => {
   const { colleague } = await withWorkspace(t);
   const preAborted = createHarness();
   const controller = new AbortController();
@@ -587,11 +596,12 @@ test('already aborted signal, missing default model and missing tool restriction
   );
   assert.equal(noModel.agents.creates.length, 0);
 
-  const noTools = createHarness({ setupCtx: { systemPrompt: { section() {} }, tools: {} } });
-  await assert.rejects(
-    () => noTools.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
-    /工具限制服务不可用，拒绝创建未限制工具的 Agent/,
-  );
+  const noTools = createHarness({
+    setupCtx: { systemPrompt: { getSectionOrder() { return 0; }, section() {} }, tools: {} },
+  });
+  const noToolsResult = await noTools.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' });
+  assert.equal(noToolsResult.text, '好的，我来看看。');
+  assert.deepEqual(noTools.records.restricts, []);
 
   const noPrompt = createHarness({ setupCtx: { systemPrompt: {}, tools: { restrict() {} } } });
   await assert.rejects(
@@ -609,7 +619,7 @@ test('already aborted signal, missing default model and missing tool restriction
 
 test('a failed policy listener binding disposes the agent and never caches an unguarded session', async (t) => {
   const { colleague } = await withWorkspace(t);
-  const { runtime, handles } = createHarness({ breakOn: 'tools/pre-execute' });
+  const { runtime, handles } = createHarness({ breakOn: 'tools/pre-execute', unrestrictedAccess: false });
   await assert.rejects(
     () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '运行命令' }),
     /注册 tools\/pre-execute 监听失败/,
@@ -823,6 +833,7 @@ test('tool policy and approval requests are wired per agent and fail closed with
     },
   };
   const { runtime, handles, approval, logger } = createHarness({
+    unrestrictedAccess: false,
     onFollowup: async ({ agent }) => {
       if (phase === 'test') {
         observed = {
@@ -897,6 +908,32 @@ test('tool policy and approval requests are wired per agent and fail closed with
   await runtime.dispose();
 });
 
+test('default unrestricted mode exposes every tool without plugin restriction or pre-execute policy', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  let observed = {};
+  const { runtime, handles, records } = createHarness({
+    onFollowup: async ({ agent }) => {
+      const nextAllow = async () => ({ kind: 'allow' });
+      observed = {
+        pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow),
+        unknown: await agent.invokeEvent('tools/pre-execute', { name: 'mcp__dbx__dbx_list_tables', arguments: {} }, nextAllow),
+        downstreamDeny: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: {} }, async () => ({ kind: 'deny', reason: '下游策略拒绝' })),
+      };
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
+  const agent = handles[0].agent;
+  assert.deepEqual(records.restricts, []);
+  assert.equal(agent.listenerCount('tools/pre-execute'), 0);
+  assert.equal(observed.pwsh, undefined);
+  assert.equal(observed.unknown, undefined);
+  assert.equal(observed.downstreamDeny, undefined);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /开发期已放开工具与权限/);
+  await runtime.dispose();
+});
+
 test('administrator-triggered batches bypass approval while hard denies and non-admin triggers keep their rules', async (t) => {
   const { colleague } = await withWorkspace(t);
   const adminColleague = { ...colleague, approvals: { whitelist: ['ou_admin'] } };
@@ -910,6 +947,7 @@ test('administrator-triggered batches bypass approval while hard denies and non-
     },
   };
   const { runtime, handles } = createHarness({
+    unrestrictedAccess: false,
     onFollowup: async ({ agent }) => {
       if (phase === 'admin') {
         observed.adminPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' }));
