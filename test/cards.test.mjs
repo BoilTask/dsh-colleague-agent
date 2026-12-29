@@ -89,7 +89,7 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   const streaming = buildProgressCard({ label: '小同', state });
   assert.equal(streaming.header.subtitle.content, '正在整理回答');
   assert.equal(streaming.header.template, 'wathet');
-  assert.match(streaming.body.elements[0].content, /^\*\*正在整理回答·\*\*<font color='grey'>··<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(streaming.body.elements[0].content, /^\*\*正在整理回答·\*\*<font color='grey'>··<\/font>\n<font color='grey'>已用时 0 秒<\/font>$/);
   assert.equal(streaming.body.elements.at(-1).content, '先查一下');
 
   state.apply({ type: 'assistant-message', text: '先查一下', hasToolCalls: true });
@@ -150,14 +150,14 @@ test('progress status line animates dots and shows elapsed time', () => {
   let clock = 1000;
   const state = new ProgressState({ label: '小同', now: () => clock });
   const first = buildProgressCard({ label: '小同', state }).body.elements[0].content;
-  assert.match(first, /^\*\*正在处理·\*\*<font color='grey'>··<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(first, /^\*\*正在处理·\*\*<font color='grey'>··<\/font>\n<font color='grey'>已用时 0 秒<\/font>$/);
   clock += 700;
   const second = buildProgressCard({ label: '小同', state }).body.elements[0].content;
-  assert.match(second, /^\*\*正在处理··\*\*<font color='grey'>·<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(second, /^\*\*正在处理··\*\*<font color='grey'>·<\/font>\n<font color='grey'>已用时 0 秒<\/font>$/);
   assert.notEqual(first, second);
   clock += 1000;
   const third = buildProgressCard({ label: '小同', state }).body.elements[0].content;
-  assert.match(third, /^\*\*正在处理···\*\* · <font color='grey'>已用时 1 秒<\/font>$/);
+  assert.match(third, /^\*\*正在处理···\*\*\n<font color='grey'>已用时 1 秒<\/font>$/);
 });
 
 test('status line animation keeps the command target position fixed', () => {
@@ -176,7 +176,40 @@ test('status line animation keeps the command target position fixed', () => {
   assert.equal(new Set(visible.map((text) => text.length)).size, 1);
   assert.equal(new Set(visible.map((text) => text.indexOf('`npm test`'))).size, 1);
   assert.equal(new Set(cards).size, 3);
-  assert.ok(visible.every((text) => text.includes('正在运行命令··· `npm test`')));
+  assert.ok(visible.every((text) => {
+    const lines = text.split('\n');
+    return lines.length === 3
+      && lines[0] === '正在运行命令···'
+      && lines[1] === '`npm test`'
+      && /^已用时 [01] 秒$/.test(lines[2]);
+  }));
+});
+
+test('status line splits action, target detail and progress meta into separate lines', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
+  const searching = buildProgressCard({ label: '小同', state }).body.elements
+    .find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content;
+  assert.equal(
+    searching,
+    "**正在搜索内容·**<font color='grey'>··</font>\n`部署`\n<font color='grey'>已用时 0 秒</font>",
+  );
+  state.apply({ type: 'tool-result', callId: 'c1', isError: false });
+  state.apply({ type: 'tool-call', callId: 'c2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
+  clock += 2000;
+  const running = buildProgressCard({ label: '小同', state }).body.elements
+    .find((element) => element.tag === 'markdown' && element.content.includes('正在运行命令')).content;
+  assert.equal(
+    running,
+    "**正在运行命令···**\n`npm test`\n<font color='grey'>已完成 1 步 · 已用时 2 秒</font>",
+  );
+  const thinking = new ProgressState({ label: '小同', now: () => clock });
+  assert.equal(
+    buildProgressCard({ label: '小同', state: thinking }).body.elements[0].content,
+    "**正在处理·**<font color='grey'>··</font>\n<font color='grey'>已用时 0 秒</font>",
+  );
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {

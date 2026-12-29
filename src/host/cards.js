@@ -408,13 +408,16 @@ function buildStatusLine(state) {
     ? `**${base}···**`
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const running = state.status === 'tool' ? runningStep(state) : null;
-  const target = running?.target
-    ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
-    : '';
+  const lines = [pulse];
+  if (running?.target) {
+    lines.push(`\`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`);
+  }
   const done = state.steps.filter((step) => step.status === 'done').length;
-  const meta = [`已用时 ${formatElapsed(elapsed)}`];
+  const meta = [];
   if (done > 0) meta.push(`已完成 ${done} 步`);
-  return `${pulse}${target} · <font color='grey'>${meta.join(' · ')}</font>`;
+  meta.push(`已用时 ${formatElapsed(elapsed)}`);
+  lines.push(`<font color='grey'>${meta.join(' · ')}</font>`);
+  return lines.join('\n');
 }
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {

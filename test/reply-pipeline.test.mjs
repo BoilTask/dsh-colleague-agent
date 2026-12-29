@@ -963,7 +963,7 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.ok(gateway.updates.length >= 2);
   const streaming = gateway.updates[0];
   assert.equal(streaming.messageId, 'om_card_1');
-  assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\*<font color='grey'>·<\/font> · <font color='grey'>已用时 1 秒<\/font>$/);
+  assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\*<font color='grey'>·<\/font>\n<font color='grey'>已用时 1 秒<\/font>$/);
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
