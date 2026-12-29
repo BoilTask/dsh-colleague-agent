@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   EventNormalizationError,
+  isBotMentionTrigger,
+  isBotSenderType,
   normalizeBotMembershipEvent,
   normalizeChatUpdatedEvent,
   normalizeMessageEvent,
@@ -56,6 +58,28 @@ test('normalizeMessageEvent handles flattened Feishu WS payloads and marks menti
   });
   const selfMention = normalizeMessageEvent(flatMessage(), { botOpenId: 'ou_other' });
   assert.equal(selfMention.mentionedAccount, false);
+});
+
+test('bot senders are recognized and a bot mention can match the app id', () => {
+  const payload = flatMessage({
+    root: {
+      sender: { sender_id: { open_id: 'cli_other_bot' }, sender_type: 'app', sender_name: '另一个机器人' },
+    },
+    message: {
+      mentions: [{ key: '@_user_1', id: { open_id: 'cli_abc123' }, name: '小同' }],
+    },
+  });
+  const message = normalizeMessageEvent(payload, { botOpenId: 'ou_bot' });
+  assert.equal(message.senderType, 'app');
+  assert.equal(message.mentionedAccount, true);
+  assert.equal(isBotSenderType(message.senderType), true);
+  assert.equal(isBotSenderType('bot'), true);
+  assert.equal(isBotSenderType('user'), false);
+  assert.equal(isBotMentionTrigger(message), true);
+  assert.equal(isBotMentionTrigger({ ...message, contentText: '@_user_1   ' }), false);
+  assert.equal(isBotMentionTrigger({ ...message, mentionedAccount: false }), false);
+  assert.equal(isBotMentionTrigger({ ...message, msgType: 'post', contentText: null }), false);
+  assert.equal(isBotMentionTrigger({ ...message, senderType: 'user' }), false);
 });
 
 test('normalizeMessageEvent accepts an event envelope and handles non-text messages', () => {

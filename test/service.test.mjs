@@ -102,11 +102,22 @@ async function waitFor(predicate, timeoutMs = 1500) {
   }
 }
 
-function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_user_1 帮我看下部署', mentions = true, chatType = 'group', senderOpenId = 'ou_alice' }) {
+function messagePayload({
+  eventId,
+  messageId,
+  chatId = 'oc_group1',
+  text = '@_user_1 帮我看下部署',
+  mentions = true,
+  chatType = 'group',
+  senderOpenId = 'ou_alice',
+  senderType = 'user',
+  senderName = 'Alice',
+  mentionOpenId = 'ou_bot',
+}) {
   return {
     event_id: eventId,
     app_id: 'cli_test123',
-    sender: { sender_id: { open_id: senderOpenId }, sender_type: 'user', sender_name: 'Alice' },
+    sender: { sender_id: { open_id: senderOpenId }, sender_type: senderType, sender_name: senderName },
     message: {
       message_id: messageId,
       chat_id: chatId,
@@ -114,7 +125,7 @@ function messagePayload({ eventId, messageId, chatId = 'oc_group1', text = '@_us
       message_type: 'text',
       content: JSON.stringify({ text }),
       create_time: '1700000000000',
-      ...(mentions ? { mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: '小同' }] } : {}),
+      ...(mentions ? { mentions: [{ key: '@_user_1', id: { open_id: mentionOpenId }, name: '小同' }] } : {}),
     },
   };
 }
@@ -440,6 +451,139 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   await service.dispose();
   assert.equal(flags.pipelineDisposed, true);
   assert.equal(flags.runtimeDisposed, true);
+});
+
+test('service stores bot messages as context, triggers only bot mentions, and ignores own or private bot messages', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-bot-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const approvalCommands = [];
+  const pipeline = {
+    accept(colleague, message) { accepted.push(message); },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const approvalBroker = {
+    async handleTextCommand(colleague, message) {
+      approvalCommands.push(message.messageId);
+      return false;
+    },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+    approvalBroker,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_bot_ctx',
+    messageId: 'om_bot_ctx',
+    senderOpenId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    text: '刚跑完发布',
+    mentions: false,
+  }));
+  assert.equal(accepted.length, 0);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_bot_empty',
+    messageId: 'om_bot_empty',
+    senderOpenId: 'cli_other_bot',
+    senderType: 'bot',
+    senderName: '小蓝',
+    text: '@_user_1   ',
+    mentions: true,
+  }));
+  assert.equal(accepted.length, 0);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_bot_at',
+    messageId: 'om_bot_at',
+    senderOpenId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    text: '@_user_1 发布状态现在正常吗？',
+    mentions: true,
+  }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].messageId, 'om_bot_at');
+  assert.equal(accepted[0].senderType, 'app');
+  assert.equal(accepted[0].mentionedAccount, true);
+  assert.equal(approvalCommands.length, 0);
+
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_self',
+    messageId: 'om_self',
+    senderOpenId: 'ou_bot',
+    senderType: 'app',
+    senderName: '小同',
+    text: '@_user_1 自己发的',
+    mentions: true,
+  }));
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_self_app',
+    messageId: 'om_self_app',
+    senderOpenId: 'cli_test123',
+    senderType: 'app',
+    senderName: '小同',
+    text: '@_user_1 自己应用发的',
+    mentions: true,
+  }));
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_bot_p2p',
+    messageId: 'om_bot_p2p',
+    chatType: 'p2p',
+    chatId: 'oc_dm_bot',
+    senderOpenId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    text: '@_user_1 私聊',
+    mentions: true,
+  }));
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_bot_other',
+    messageId: 'om_bot_other',
+    chatId: 'oc_other',
+    senderOpenId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    text: '@_user_1 未允许群',
+    mentions: true,
+  }));
+  assert.equal(accepted.length, 1);
+
+  const after = await service.getState();
+  assert.deepEqual(after.colleagues[0].pendingGroups, []);
+  const storedIds = after.colleagues[0].recentMessages.map((item) => item.messageId);
+  assert.equal(storedIds.includes('om_bot_ctx'), true);
+  assert.equal(storedIds.includes('om_bot_at'), true);
+  assert.equal(storedIds.includes('om_bot_other'), false);
+  assert.equal(storedIds.includes('om_bot_p2p'), false);
+  assert.equal(storedIds.includes('om_self'), false);
+  assert.equal(storedIds.includes('om_self_app'), false);
 });
 
 test('permission top-up keeps the colleague unchanged, saves rotated secrets and reconnects only when enabled', async (t) => {

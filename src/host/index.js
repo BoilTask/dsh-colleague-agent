@@ -13,6 +13,8 @@ import { ConfigStore, ConfigStoreError } from './config-store.js';
 import { CredentialStore } from './credentials.js';
 import {
   EventNormalizationError,
+  isBotMentionTrigger,
+  isBotSenderType,
   normalizeBotMembershipEvent,
   normalizeChatUpdatedEvent,
   normalizeMessageEvent,
@@ -820,7 +822,8 @@ export class FeishuColleagueService {
     if (this.disposed) return;
     let colleague = this.configStore.findColleague(colleagueId);
     if (!colleague || !colleague.enabled) return;
-    const botOpenId = this.gateway.getStatus(colleagueId).botOpenId;
+    const status = this.gateway.getStatus(colleagueId);
+    const botOpenId = status.botOpenId;
     let message;
     try {
       message = normalizeMessageEvent(payload, { botOpenId });
@@ -831,12 +834,19 @@ export class FeishuColleagueService {
       }
       throw error;
     }
-    if (message.senderType !== 'user') return;
+    const isBot = isBotSenderType(message.senderType);
+    if (!isBot && message.senderType !== 'user') return;
     const isDirect = message.chatType === 'p2p';
     if (!isDirect && message.chatType !== 'group') return;
+    if (isBot) {
+      if (isDirect) return;
+      const ownIds = new Set([botOpenId, status.appId].filter((value) => typeof value === 'string' && value !== ''));
+      if (ownIds.has(message.senderId)) return;
+    }
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!isDirect && !colleague.groups.allow.includes(message.chatId)) {
+      if (isBot) return;
       const pending = store.getPendingGroup?.(message.chatId) ?? null;
       const addedBy = pending?.addedBy ?? null;
       const requireAddedBy = colleague.groups?.requireAddedByToEnable !== false;
@@ -874,7 +884,19 @@ export class FeishuColleagueService {
       this.logger.info?.(`[colleague-agent] 忽略重复消息：${colleagueId} / ${message.messageId}`);
       return;
     }
-    this.logger.info?.(`[colleague-agent] 收到${isDirect ? '私聊' : '群'}消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+    this.logger.info?.(`[colleague-agent] 收到${isDirect ? '私聊' : (isBot ? '群机器人' : '群')}消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+    if (isBot) {
+      if (!isBotMentionTrigger(enrichedMessage)) {
+        this.logger.info?.(`[colleague-agent] 机器人消息仅作为上下文：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+        return;
+      }
+      if (colleague.diagnosticEcho) {
+        this.logger.info?.(`[colleague-agent] 诊断回声开启，忽略机器人@：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+        return;
+      }
+      this.pipeline?.accept(colleague, enrichedMessage, store);
+      return;
+    }
     if (this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, message)) {
       this.logger.info?.(`[colleague-agent] 已处理审批指令：${colleagueId} / ${message.messageId}`);
       return;

@@ -308,6 +308,34 @@ test('buildActionUserPrompt renders context and pending batch separately', () =>
   assert.match(prompt, /直接输出一条要发到这个群里的回复正文/);
 });
 
+test('buildActionUserPrompt marks bot senders and adds closing instructions only for bot batches', () => {
+  const botMessage = message({
+    messageId: 'om_bot',
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: '@_user_1 帮我核对发布状态',
+    mentionedAccount: true,
+  });
+  const normal = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    batch: [botMessage],
+    now: 1_700_000_010_000,
+  });
+  assert.match(normal, /\[机器人\] 小蓝/);
+  assert.match(normal, /不要@其他机器人/);
+  assert.equal(normal.includes('收尾确认'), false);
+  const closing = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    batch: [botMessage],
+    now: 1_700_000_010_000,
+    closingBotThread: true,
+  });
+  assert.match(closing, /收尾确认/);
+  assert.match(closing, /不要继续展开/);
+  assert.equal(closing.includes('不要@其他机器人'), true);
+});
+
 function dshFallbackTitle(prompt) {
   const words = prompt.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).slice(0, 5);
   let title = '';
@@ -347,15 +375,186 @@ test('action prompt starts with a task line that DSH fallback title derives from
   ]), '任务： 新问题 飞书 群聊 消息');
 });
 
-test('accept filters non-group, bot, disallowed and disabled colleagues', async (t) => {
+test('accept filters non-group, bot non-mention, disallowed and disabled colleagues', async (t) => {
   const { pipeline, scheduler, state } = setup(t);
   pipeline.accept(state.colleague, message({ chatId: 'oc_not_allowed' }), null);
   pipeline.accept(state.colleague, message({ senderType: 'app' }), null);
-  pipeline.accept(state.colleague, message({ chatType: 'p2p', senderType: 'app' }), null);
+  pipeline.accept(state.colleague, message({ senderType: 'bot', mentionedAccount: true, contentText: '@_user_1   ' }), null);
+  pipeline.accept(state.colleague, message({ chatType: 'p2p', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
   pipeline.accept(state.colleague, message({ chatType: 'topic' }), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message(), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message({ chatType: 'p2p', chatId: 'oc_dm_1' }), null);
   assert.equal(scheduler.pending.length, 0);
+});
+
+test('bot mention goes through Gate with bot-aware prompts and no emoji reactions', async (t) => {
+  const botMessage = message({
+    messageId: 'om_bot_1',
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: '@_user_1 发布状态现在正常吗？',
+    mentionedAccount: true,
+  });
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '机器人明确在问发布状态', closeBotThread: false });
+  const actions = createActions({ text: '目前发布状态正常。' });
+  const gateway = createGateway();
+  const reactions = [];
+  gateway.addReaction = async (colleagueId, messageId, emojiType) => {
+    reactions.push({ colleagueId, messageId, emojiType });
+    return { reactionId: `reaction_${reactions.length}` };
+  };
+  gateway.removeReaction = async () => ({ removed: true });
+  const store = new FakeStore([message({ messageId: 'om_human_old', contentText: '刚才在聊发布' })]);
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  pipeline.accept(state.colleague, botMessage, store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gate.calls.length, 1);
+  assert.equal(gate.calls[0].batch[0].senderType, 'app');
+  assert.equal(actions.calls.length, 1);
+  assert.match(actions.calls[0].prompt, /\[机器人\] 小蓝/);
+  assert.match(actions.calls[0].prompt, /不要@其他机器人/);
+  assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
+  assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
+  assert.equal(gateway.calls[0].text, '目前发布状态正常。');
+  assert.equal(reactions.length, 0);
+});
+
+test('Gate closeBotThread sends one closing confirmation then silences bot mentions until a human speaks', async (t) => {
+  const gate = createGate((request) => {
+    if (request.batch.every((item) => item.senderType !== 'user')) {
+      return { reply: true, confidence: 0.9, reason: '收尾确认', closeBotThread: true };
+    }
+    return { reply: false, confidence: 0.9, reason: '真人只是补充上下文', closeBotThread: false };
+  });
+  const actions = createActions({ text: '收到，先这样，有需要再叫我。' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  const botMessage = (messageId, overrides = {}) => message({
+    messageId,
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: '@_user_1 还有一个问题',
+    mentionedAccount: true,
+    ...overrides,
+  });
+  pipeline.accept(state.colleague, botMessage('om_bot_1'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.match(actions.calls[0].prompt, /收尾确认/);
+  assert.match(actions.calls[0].prompt, /不要继续展开/);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gate.calls.length, 1);
+  assert.equal(actions.calls.length, 1);
+  assert.equal(gateway.calls.length, 1);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '继续聊发布' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 2);
+  assert.equal(actions.calls.length, 1);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gate.calls.length, 3);
+  assert.equal(actions.calls.length, 2);
+  assert.match(actions.calls[1].prompt, /收尾确认/);
+});
+
+test('Gate can close a looping bot thread without replying and degraded Gate results never silence', async (t) => {
+  let degraded = false;
+  const gate = createGate((request) => {
+    if (request.batch.every((item) => item.senderType !== 'user')) {
+      return degraded
+        ? { reply: false, confidence: 0, reason: 'gate_error', degraded: true, closeBotThread: false }
+        : { reply: false, confidence: 0.9, reason: '在兜圈子', closeBotThread: true };
+    }
+    return { reply: false, confidence: 0.9, reason: '真人消息', closeBotThread: false };
+  });
+  const actions = createActions();
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  const botMessage = (messageId) => message({
+    messageId,
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: '@_user_1 再确认一次',
+    mentionedAccount: true,
+  });
+  pipeline.accept(state.colleague, botMessage('om_bot_1'), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(actions.calls.length, 0);
+  assert.equal(gateway.calls.length, 0);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gate.calls.length, 1);
+
+  degraded = true;
+  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '有新需求' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 2);
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 3);
+  await settle();
+  assert.equal(actions.calls.length, 0);
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_4'), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 4);
+});
+
+test('bot silence is scoped to the topic thread and human messages reset it', async (t) => {
+  const gate = createGate((request) => {
+    if (request.batch.every((item) => item.senderType !== 'user')) {
+      return { reply: true, confidence: 0.9, reason: '收尾', closeBotThread: true };
+    }
+    return { reply: false, confidence: 0.9, reason: '真人消息', closeBotThread: false };
+  });
+  const actions = createActions({ text: '收到。' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  const botMessage = (messageId, overrides = {}) => message({
+    messageId,
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: '@_user_1 在话题里确认',
+    mentionedAccount: true,
+    rootId: 'om_root_1',
+    ...overrides,
+  });
+  pipeline.accept(state.colleague, botMessage('om_bot_t1'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_t2'), store);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gate.calls.length, 1);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_main', { rootId: null }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gate.calls.length, 2);
 });
 
 test('debounces bursts into one batch, resets the timer and excludes the batch from context', async (t) => {

@@ -9,6 +9,22 @@ function identifier(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+const BOT_SENDER_TYPES = new Set(['app', 'bot']);
+
+export function isBotSenderType(senderType) {
+  return BOT_SENDER_TYPES.has(senderType);
+}
+
+export function isBotMentionTrigger(message) {
+  if (!isBotSenderType(message?.senderType)) return false;
+  if (message.mentionedAccount !== true) return false;
+  if (message.msgType !== 'text') return false;
+  const text = typeof message.contentText === 'string'
+    ? message.contentText.replace(/@_user_\d+/g, ' ').trim()
+    : '';
+  return text !== '';
+}
+
 function unwrap(payload) {
   if (payload === null || typeof payload !== 'object') {
     throw new EventNormalizationError('飞书事件为空或不是对象');
@@ -83,6 +99,7 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
   const contentText = parseTextContent(messageType, rawContent);
   const mentions = parseMentions(message.mentions);
   const appId = identifier(header?.app_id) ?? identifier(body.app_id);
+  const mentionedIds = new Set([botOpenId, appId].filter((value) => typeof value === 'string' && value !== ''));
   return {
     kind: 'message',
     eventId,
@@ -101,7 +118,7 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
     contentText,
     rawContent,
     mentions,
-    mentionedAccount: Boolean(botOpenId && mentions.some((mention) => mention.id === botOpenId)),
+    mentionedAccount: mentions.some((mention) => mentionedIds.has(mention.id)),
     createdAt: Math.trunc(createdAt),
   };
 }

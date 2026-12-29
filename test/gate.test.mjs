@@ -27,26 +27,48 @@ test('message formatting and gate prompt include mention markers and separate co
   const long = formatMessageForPrompt(message({ contentText: '长'.repeat(2000) }));
   assert.equal(long.includes('长'.repeat(1500) + '…（内容已截断）'), true);
   assert.equal(long.includes('长'.repeat(1501)), false);
+  const botMessage = formatMessageForPrompt(message({
+    senderId: 'cli_other_bot',
+    senderName: '另一个机器人',
+    senderType: 'app',
+    mentionedAccount: true,
+  }));
+  assert.match(botMessage, /\[机器人\] 另一个机器人/);
+  assert.match(botMessage, /\[直接@了这位同事\]/);
   const prompt = buildGateUserPrompt({
     colleague,
     chatId: 'oc_g1',
     contextMessages: [message({ messageId: 'om_old', contentText: '旧消息' })],
-    batch: [message({ messageId: 'om_new' })],
+    batch: [message({
+      messageId: 'om_new',
+      senderId: 'cli_other_bot',
+      senderName: '另一个机器人',
+      senderType: 'bot',
+      contentText: '帮我确认一下发布状态',
+      mentionedAccount: true,
+    })],
     now: 1_700_000_010_000,
   });
   assert.match(prompt, /AI 同事「小同」/);
   assert.match(prompt, /旧消息/);
   assert.match(prompt, /om_new/);
   assert.match(prompt, /默认不回复|默认不回/);
+  assert.match(prompt, /\[机器人\] 另一个机器人/);
+  assert.match(prompt, /closeBotThread/);
+  assert.match(prompt, /兜圈子|推进核心需求/);
 });
 
 test('parseGateDecision accepts plain and fenced JSON, clamps confidence and rejects malformed output', () => {
   assert.deepEqual(parseGateDecision('{"reply":true,"confidence":0.9,"reason":"在问我"}'), {
-    reply: true, confidence: 0.9, reason: '在问我',
+    reply: true, confidence: 0.9, reason: '在问我', closeBotThread: false,
   });
   assert.deepEqual(parseGateDecision('```json\n{"reply":false,"confidence":3,"reason":"  别人在聊天  "}\n```'), {
-    reply: false, confidence: 1, reason: '别人在聊天',
+    reply: false, confidence: 1, reason: '别人在聊天', closeBotThread: false,
   });
+  assert.deepEqual(parseGateDecision('{"reply":true,"confidence":0.8,"reason":"收尾","closeBotThread":true}'), {
+    reply: true, confidence: 0.8, reason: '收尾', closeBotThread: true,
+  });
+  assert.equal(parseGateDecision('{"reply":false,"closeBotThread":"yes"}').closeBotThread, false);
   assert.equal(parseGateDecision('not json'), null);
   assert.equal(parseGateDecision('{"reply":"true"}'), null);
   assert.equal(parseGateDecision('{"confidence":0.8}'), null);
@@ -75,19 +97,33 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   llm.nextText = '{"reply":true,"confidence":0.3,"reason":"不太确定"}';
   const low = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
   assert.equal(low.reply, false);
+  assert.equal(low.closeBotThread, false);
   assert.match(low.reason, /置信度 0.3 偏低/);
+
+  llm.nextText = '{"reply":false,"confidence":0.3,"reason":"像在兜圈子","closeBotThread":true}';
+  const lowClose = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ senderType: 'app' })] });
+  assert.equal(lowClose.reply, false);
+  assert.equal(lowClose.closeBotThread, false);
+  assert.match(lowClose.reason, /不静默机器人对话/);
+
+  llm.nextText = '{"reply":true,"confidence":0.8,"reason":"该收尾了","closeBotThread":true}';
+  const closing = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ senderType: 'app' })] });
+  assert.equal(closing.reply, true);
+  assert.equal(closing.closeBotThread, true);
 
   llm.nextText = '{"reply":true}'; // default confidence 0.5 is enough
   assert.equal((await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] })).reply, true);
   llm.nextText = 'maybe';
   const invalid = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
   assert.equal(invalid.reply, false);
+  assert.equal(invalid.closeBotThread, false);
   assert.equal(invalid.reason, 'gate_invalid_output');
   assert.ok(warnings.length >= 1);
 
   llm.nextError = new Error('provider down');
   const failed = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
   assert.equal(failed.reply, false);
+  assert.equal(failed.closeBotThread, false);
   assert.equal(failed.reason, 'gate_error');
 });
 
