@@ -23,10 +23,11 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
     assert.equal(name, 'react');
     return fakeReact;
   });
-  assert.deepEqual(Array.from(plugin.inject), ['slots', 'locale']);
+  assert.deepEqual(Array.from(plugin.inject), ['slots', 'locale', 'uiWorkspace']);
 
   const registeredLocales = [];
   const registeredSlots = [];
+  const startSessionCalls = [];
   const ctx = {
     effect(fn) {
       const disposer = fn();
@@ -51,6 +52,11 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
         return () => {};
       },
     },
+    uiWorkspace: {
+      startSession(...args) {
+        startSessionCalls.push(args);
+      },
+    },
   };
   plugin.apply(ctx);
 
@@ -65,6 +71,13 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.match(registeredLocales[0].dicts.zh['qr.errorExists'], /补齐权限/);
   assert.equal(registeredLocales[0].dicts.zh['qr.updateOpen'], '补齐权限');
   assert.equal(registeredLocales[0].dicts.en['qr.updateOpen'], 'Add permissions');
+  assert.equal(registeredLocales[0].dicts.zh['aiConfig.button'], 'AI 配置');
+  assert.equal(registeredLocales[0].dicts.en['aiConfig.button'], 'AI setup');
+  assert.match(registeredLocales[0].dicts.zh['aiConfig.hint'], /直接保存配置/);
+  assert.match(registeredLocales[0].dicts.zh['aiConfig.prompt'], /colleague_config/);
+  assert.match(registeredLocales[0].dicts.zh['aiConfig.prompt'], /colleague_register_app/);
+  assert.match(registeredLocales[0].dicts.zh['aiConfig.prompt'], /不要让我在对话里发送 App Secret/);
+  assert.match(registeredLocales[0].dicts.en['aiConfig.prompt'], /Never ask me to send the App Secret/);
   assert.match(registeredLocales[0].dicts.zh['qr.updateNote'], /不能删除已有权限/);
   assert.match(registeredLocales[0].dicts.en['qr.updateNote'], /cannot remove existing/);
   assert.equal(registeredLocales[0].dicts.zh['form.methodology'], '工作方法（可选）');
@@ -83,6 +96,14 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredSlots[0].definition.label(), 'colleague-agent:nav');
   assert.equal(registeredSlots[0].definition.locale, 'colleague-agent');
   assert.equal(typeof registeredSlots[0].component, 'function');
+  const injected = registeredSlots[0].definition.inject();
+  assert.equal(typeof injected.startAiConfig, 'function');
+  injected.startAiConfig();
+  assert.equal(startSessionCalls.length, 1);
+  assert.equal(startSessionCalls[0][0], undefined);
+  assert.deepEqual(Object.keys(startSessionCalls[0][1]).sort(), ['prompt', 'whenDraftExists']);
+  assert.equal(startSessionCalls[0][1].prompt, 'colleague-agent:aiConfig.prompt');
+  assert.equal(startSessionCalls[0][1].whenDraftExists, 'append');
 });
 
 test('client polls the host revision and reloads its own module without a page refresh', async () => {
@@ -148,4 +169,74 @@ test('client polls the host revision and reloads its own module without a page r
   assert.deepEqual(reloads, [['dsh-colleague-agent', 'rev-2']]);
   for (const dispose of disposers) dispose();
   assert.equal(intervals[0].cleared, true);
+});
+
+test('settings header renders the AI setup button and closes settings before starting a prefilled session', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let loaded;
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load(definition) { loaded = definition; } } },
+    console,
+  }, { filename: 'client.js' });
+  const treeReact = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children };
+    },
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [value, () => {}],
+  };
+  const plugin = loaded.factory(() => treeReact);
+  let registered;
+  const startSessionCalls = [];
+  const ctx = {
+    effect(fn) {
+      const disposer = fn();
+      if (typeof disposer === 'function') disposer();
+    },
+    locale: {
+      register() { return () => {}; },
+      bind() { return (key) => `colleague-agent:${key}`; },
+    },
+    slots: {
+      inject(name, callback) {
+        callback();
+      },
+      register(definition, component) {
+        registered = { definition, component };
+        return () => {};
+      },
+    },
+    uiWorkspace: {
+      startSession(...args) {
+        startSessionCalls.push(args);
+      },
+    },
+  };
+  plugin.apply(ctx);
+  const injected = registered.definition.inject();
+  const order = [];
+  const tree = registered.component({
+    ...injected,
+    close: () => { order.push('close'); },
+  });
+
+  const buttons = [];
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'button') buttons.push(node);
+    for (const child of Array.isArray(node.children) ? node.children : []) visit(child);
+  };
+  visit(tree);
+  const aiButton = buttons.find((button) => button.children.includes('colleague-agent:aiConfig.button'));
+  assert.ok(aiButton, 'AI setup button should be rendered in the settings header');
+  assert.equal(aiButton.props.title, 'colleague-agent:aiConfig.hint');
+
+  aiButton.props.onClick();
+  assert.deepEqual(order, ['close']);
+  assert.equal(startSessionCalls.length, 1);
+  assert.equal(startSessionCalls[0][0], undefined);
+  assert.equal(startSessionCalls[0][1].prompt, 'colleague-agent:aiConfig.prompt');
+  assert.equal(startSessionCalls[0][1].whenDraftExists, 'append');
 });

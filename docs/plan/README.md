@@ -8,3 +8,4 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-技术方案.md](feishu-ai-colleague/design/feishu-ai-colleague-技术方案.md) | 已确认（第一批接入底座实施中） | 开始编码、拆任务、架构评审或排查设计偏差前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md](feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md) | 待执行（需专用飞书应用和测试群） | 开发自测、测试群验收与交付前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-记忆机制设计.md](feishu-ai-colleague/design/feishu-ai-colleague-记忆机制设计.md) | 已确认（分批实现中） | 实现、评审或排查记忆相关逻辑前读 |
+| [feishu-ai-colleague/design/feishu-ai-colleague-AI配置设计.md](feishu-ai-colleague/design/feishu-ai-colleague-AI配置设计.md) | 已确认并实现 | 修改 AI 配置按钮、配置工具或同事 Agent 工具隔离前读 |

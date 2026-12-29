@@ -15,6 +15,11 @@ window.__ModuleLoader__.load({
       loading: '正在读取配置…',
       refresh: '刷新',
       add: '添加同事',
+      aiConfig: {
+        button: 'AI 配置',
+        hint: '打开新会话，由 AI 引导并直接保存配置',
+        prompt: '请帮我配置「AI 同事」（dsh-colleague-agent）飞书机器人插件，并直接把配置保存好。先调用 colleague_config 的 state 动作，了解现有同事、可用工作区和待启用群；缺少的信息再问我，每次只问必要的几项。新接入飞书应用时用 colleague_register_app 发起扫码授权，把返回的二维码链接发给我，等我确认扫完后再查询结果；已有同事可直接更新配置，需要补权限时用 colleague_register_app 并传 colleagueId。不要让我在对话里发送 App Secret——凭据只通过扫码授权或在设置页填写。能保存的配置直接保存，最后用 colleague_config 的 test 动作验证连接，并告诉我改了哪些配置、接下来怎么测试。',
+      },
       emptyTitle: '还没有接入同事',
       emptyDesc: '点击“扫码添加应用”，用飞书选择已有应用或新建应用并补齐权限；也可以手动填写 App ID 与 App Secret。',
       loadErrorTitle: '配置读取提示',
@@ -243,6 +248,11 @@ window.__ModuleLoader__.load({
       loading: 'Loading configuration…',
       refresh: 'Refresh',
       add: 'Add colleague',
+      aiConfig: {
+        button: 'AI setup',
+        hint: 'Open a new session where AI guides you and saves the configuration directly',
+        prompt: 'Please help me configure the “AI colleagues” (dsh-colleague-agent) Feishu bot plugin and save the configuration directly. First call colleague_config with action=state to see the existing colleagues, available workspaces, and pending groups; then ask me only for the missing information, a few items at a time. To connect a new Feishu app, use colleague_register_app to start the QR authorization and send me the returned QR link; after I confirm I scanned it, check the result. For an existing colleague, update its configuration directly, or pass colleagueId to colleague_register_app to add permissions. Never ask me to send the App Secret in chat — credentials are stored only through QR authorization or the settings page. Save what you can directly, then use colleague_config with action=test to verify the connection and tell me what changed and how to test it.',
+      },
       emptyTitle: 'No colleagues connected yet',
       emptyDesc: 'Click “Add app with QR code” to choose an existing app or create a new one and add the required permissions, or enter the App ID and App Secret manually.',
       loadErrorTitle: 'Configuration notice',
@@ -1181,7 +1191,7 @@ window.__ModuleLoader__.load({
             editingId ? h('button', { type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: resetForm }, t('memory.cancel')) : null)));
     }
 
-    function FeishuColleagueSettings({ t }) {
+    function FeishuColleagueSettings({ t, close, startAiConfig }) {
       const [state, setState] = useState(null);
       const [loading, setLoading] = useState(true);
       const [actionError, setActionError] = useState('');
@@ -1561,6 +1571,15 @@ window.__ModuleLoader__.load({
             h('p', { className: 'fcol-subtitle' }, t('subtitle'))),
           h('div', { className: 'fcol-actions' },
             h('button', { type: 'button', className: 'fcol-btn', onClick: reload }, t('refresh')),
+            h('button', {
+              type: 'button',
+              className: 'fcol-btn',
+              title: t('aiConfig.hint'),
+              onClick: () => {
+                if (typeof close === 'function') close();
+                if (typeof startAiConfig === 'function') startAiConfig();
+              },
+            }, t('aiConfig.button')),
             h('button', { type: 'button', className: 'fcol-btn', onClick: () => openQrPanel() }, t('qr.open')),
             h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: openNewForm }, t('add')))),
         renderActivity(),
@@ -1712,17 +1731,23 @@ window.__ModuleLoader__.load({
     ].join('\n');
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh: FLAT_ZH, en: FLAT_EN }), 'dsh-colleague-agent: locale dictionaries');
         const t = ctx.locale.bind(NS);
+        const startAiConfig = () => {
+          ctx.uiWorkspace.startSession(undefined, {
+            prompt: t('aiConfig.prompt'),
+            whenDraftExists: 'append',
+          });
+        };
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'colleague-agent',
           order: 22,
           label: () => t('nav'),
           locale: NS,
-          inject: () => ({ t }),
+          inject: () => ({ t, startAiConfig }),
         }, FeishuColleagueSettings));
         // DSH Desktop 的 Electron 窗口没有可用的页面刷新入口，也不消费 Web 的 HMR 流；
         // 这里轮询宿主侧的客户端 bundle 版本，发现变化时用 DSH 的 entries.reload 原位替换自身。
