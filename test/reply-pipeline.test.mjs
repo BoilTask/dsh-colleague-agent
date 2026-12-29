@@ -330,7 +330,8 @@ test('buildActionUserPrompt marks bot senders and adds closing instructions only
   assert.match(normal, /群成员 @ 映射/);
   assert.match(normal, /- \[机器人\] 小蓝: ou_other_bot/);
   assert.match(normal, /<at id=ou_xxx><\/at>/);
-  assert.match(normal, /如果回复明确针对某个人/);
+  assert.match(normal, /回复中的 @ 提及/);
+  assert.match(normal, /正文中提到、回答某位成员/);
   assert.match(normal, /请按上方规则 @ 对方/);
   assert.equal(normal.includes('收尾确认'), false);
   const closing = buildActionUserPrompt({
@@ -341,7 +342,7 @@ test('buildActionUserPrompt marks bot senders and adds closing instructions only
   });
   assert.match(closing, /收尾确认/);
   assert.match(closing, /不要继续展开/);
-  assert.match(closing, /可在正文开头 @ 对方/);
+  assert.match(closing, /可按上方规则 @ 对方/);
   assert.equal(closing.includes('不要@其他机器人'), false);
 });
 
@@ -441,9 +442,11 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   }]);
 });
 
-test('action output mentions are normalized for cards and converted for text replies', async (t) => {
+test('action output mentions anywhere in the reply are normalized for cards and converted for text replies', async (t) => {
   const gate = createGate({ reply: true, confidence: 0.9, reason: '在问 Alice' });
-  const actions = createActions({ text: '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常。' });
+  const actions = createActions({
+    text: '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常；<at id=ou_bob></at> 请跟进一下回滚步骤。',
+  });
   const gateway = createGateway();
   const store = new FakeStore();
   const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
@@ -451,11 +454,16 @@ test('action output mentions are normalized for cards and converted for text rep
     messageId: 'om_mention_1',
     contentText: '@_user_1 部署能用吗？',
     mentionedAccount: true,
+    mentions: [{ id: 'ou_bob', key: '@_user_2', name: 'Bob' }],
   }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
-  assert.equal(gateway.calls[0].text, '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常。');
+  assert.equal(
+    gateway.calls[0].text,
+    '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常；<at user_id="ou_bob">Bob</at> 请跟进一下回滚步骤。',
+  );
   assert.match(actions.calls[0].prompt, /- Alice: ou_alice/);
+  assert.match(actions.calls[0].prompt, /- Bob: ou_bob/);
 
   const cardGateway = createCardGateway();
   const cardActions = createActions({ text: '<at user_id="ou_alice">Alice</at> 收到，我看一下。' });
