@@ -814,6 +814,96 @@ test('Gate and Action context include this colleague’s own sent replies and sk
   assert.equal(actions.calls[0].prompt.includes('另一个群的上下文不应混入'), false);
 });
 
+test('early Gate runs before the debounce window and shows a quick THINKING receipt for non-mentioned messages', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '接着对它说话' });
+  const store = new FakeStore();
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_fast',
+    contentText: '你觉得如果我把你拉进去有实际意义吗',
+  }), store);
+  await settle();
+  await waitFor(() => gate.calls.length === 1);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  assert.deepEqual(gateway.reactionsAdded, [
+    { colleagueId: 'colleague-1', messageId: 'om_fast', emojiType: 'THINKING' },
+  ]);
+  assert.equal(scheduler.pending.length, 1);
+  assert.equal(actions.calls.length, 0);
+
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  await waitFor(() => gateway.cardCalls.length === 1);
+  assert.equal(gate.calls.length, 1);
+  assert.deepEqual(gateway.reactionsAdded.map((entry) => entry.emojiType), ['THINKING', 'OnIt']);
+});
+
+test('early Gate silence is reused without a second model call or reaction', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: false, confidence: 0.9, reason: '普通群聊' });
+  const store = new FakeStore();
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_quiet', contentText: '大家看看这个报错' }), store);
+  await settle();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 0);
+  await scheduler.runPending();
+  await waitFor(() => store.gateDecisions.length === 1);
+  await settle();
+  assert.equal(gate.calls.length, 1);
+  assert.equal(actions.calls.length, 0);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(gateway.cardCalls.length, 0);
+});
+
+test('a new message during debounce invalidates the early Gate result and re-judges the full batch', async (t) => {
+  const pendingCalls = [];
+  const gate = createGate((request) => new Promise((resolve) => {
+    pendingCalls.push({ request, resolve });
+  }));
+  const gateway = createCardGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, actions, state } = setup(t, { gate, store, gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '你觉得这个方案怎么样' }), store);
+  await waitFor(() => gate.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '我是说拉它进群这件事' }), store);
+  pendingCalls[0].resolve({ reply: true, confidence: 0.9, reason: '只看到第一条' });
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 0);
+
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 2);
+  assert.deepEqual(gate.calls[1].batch.map((entry) => entry.messageId), ['om_first', 'om_second']);
+  pendingCalls[1].resolve({ reply: false, confidence: 0.9, reason: '两条一起看仍不明确' });
+  await waitFor(() => store.gateDecisions.length === 1);
+  await settle();
+  assert.equal(gate.calls.length, 2);
+  assert.equal(actions.calls.length, 0);
+  assert.equal(gateway.calls.length, 0);
+});
+
+test('a degraded early Gate result falls back to the normal Gate call', async (t) => {
+  let call = 0;
+  const gate = createGate(() => {
+    call += 1;
+    return call === 1
+      ? { reply: false, confidence: 0, reason: 'gate_error', degraded: true, closeBotThread: false }
+      : { reply: true, confidence: 0.9, reason: '明确在找它' };
+  });
+  const store = new FakeStore();
+  const { pipeline, scheduler, actions, gateway, state } = setup(t, { gate, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_retry', contentText: '小同帮我看下这个' }), store);
+  await settle();
+  await waitFor(() => gate.calls.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gate.calls.length, 2);
+  assert.equal(actions.calls.length, 1);
+  assert.equal(store.gateDecisions.length, 1);
+});
+
 test('silence and failed judgement never call the Agent or send a message', async (t) => {
   const gate = createGate({ reply: false, confidence: 0.85, reason: '别人在聊天' });
   const first = setup(t, { gate });

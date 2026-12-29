@@ -530,9 +530,13 @@ export class ReplyPipeline {
         threadKey,
         messages: [],
         timer: null,
+        early: null,
+        earlyAttempted: false,
+        earlyLaunchPending: false,
       };
       this.#pending.set(pendingKey, pending);
     }
+    this.#invalidateEarlyGate(pending);
     pending.messages.push(message);
     if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
     const configuredDelay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
@@ -548,9 +552,11 @@ export class ReplyPipeline {
         chatType: pending.chatType,
         threadKey: pending.threadKey,
         messages: pending.messages,
+        early: pending.early,
       });
     }, delay);
     pending.timer?.unref?.();
+    if (!isDirect && !isBot) this.#scheduleEarlyGate(pending, pendingKey, store);
   }
 
   #enqueue(item) {
@@ -662,6 +668,91 @@ export class ReplyPipeline {
       this.logger.info?.(`[colleague-agent] 读取同事此前的回复记录失败（已忽略）：${safeMessage(error)}`);
       return [];
     }
+  }
+
+  #recentContextMessages(store, chatId, excludeIds, sentReplies = null) {
+    const recent = typeof store.listRecentChatMessages === 'function'
+      ? store.listRecentChatMessages(chatId, 20)
+      : [];
+    const replies = Array.isArray(sentReplies) ? sentReplies : this.#sentOutboxReplies(store, chatId);
+    return mergeContextMessages(recent, replies, excludeIds, 20);
+  }
+
+  #invalidateEarlyGate(pending) {
+    if (!pending?.early) return;
+    pending.early.controller?.abort();
+    pending.early = null;
+  }
+
+  #scheduleEarlyGate(pending, pendingKey, store) {
+    if (pending.earlyAttempted || pending.earlyLaunchPending) return;
+    if (!store || typeof store.listRecentChatMessages !== 'function') return;
+    pending.earlyLaunchPending = true;
+    queueMicrotask(() => {
+      pending.earlyLaunchPending = false;
+      if (this.#disposed || this.#pending.get(pendingKey) !== pending) return;
+      if (pending.earlyAttempted || pending.early) return;
+      this.#launchEarlyGate(pending, pendingKey, store);
+    });
+  }
+
+  #launchEarlyGate(pending, pendingKey, store) {
+    const messages = [...pending.messages];
+    if (messages.length === 0) return;
+    if (messages.some((message) => isBotSenderType(message?.senderType))) return;
+    if (pending.threadKey) return;
+    if (messages.some((message) => message?.rootId || message?.threadId || message?.chatMode === 'topic')) return;
+    pending.earlyAttempted = true;
+    const controller = new AbortController();
+    const early = {
+      messageIds: messages.map((message) => message.messageId),
+      controller,
+      decision: null,
+      promise: null,
+    };
+    pending.early = early;
+    early.promise = (async () => {
+      try {
+        const colleague = this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType);
+        if (!colleague) return null;
+        const contextMessages = this.#recentContextMessages(
+          store,
+          pending.chatId,
+          new Set(early.messageIds),
+        );
+        const last = messages[messages.length - 1];
+        const decision = await this.gate.judge({
+          colleague,
+          chatId: pending.chatId,
+          batch: messages,
+          contextMessages,
+          chatName: typeof last?.chatName === 'string' ? last.chatName.trim() : '',
+          isTopic: false,
+          botThreadClosed: false,
+          signal: controller.signal,
+          now: this.now(),
+        });
+        if (controller.signal.aborted) return null;
+        early.decision = decision;
+        if (this.#pending.get(pendingKey) === pending && pending.early === early
+          && decision?.reply === true && decision.degraded !== true) {
+          const key = `${pending.colleagueId}:${pending.chatId}`;
+          if (!this.#limitReason(key, colleague, this.now())) {
+            for (const message of messages) {
+              if (message.senderType === 'user') {
+                void this.#reactions.received(pending.colleagueId, message.messageId);
+              }
+            }
+          }
+        }
+        return decision;
+      } catch (error) {
+        if (error?.name !== 'AbortError') {
+          this.logger.warn?.(`[colleague-agent] 提前判断回复失败（已忽略）：${safeMessage(error)}`);
+        }
+        return null;
+      }
+    })();
   }
 
   #threadContextMessages(store, chatId, batch, { threadKey, threadIds, rootIds }, limit = 30) {
@@ -1141,23 +1232,26 @@ export class ReplyPipeline {
     }
   }
 
-  async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages }) {
+  async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages, early = null }) {
     const isDirect = chatType === 'p2p';
     const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, messages.map((message) => message.messageId));
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
     if (!colleague) {
+      early?.controller?.abort();
       this.logger.info?.(`[colleague-agent] 批次已取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
       await clearBatchReactions();
       return;
     }
     const limitedBefore = this.#limitReason(key, colleague, this.now());
     if (limitedBefore) {
+      early?.controller?.abort();
       this.logger.info?.(`[colleague-agent] 回复被护栏抑制（${limitedBefore}）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
       await clearBatchReactions();
       return;
     }
     const store = this.storeFor(colleagueId);
     if (!store) {
+      early?.controller?.abort();
       await clearBatchReactions();
       return;
     }
@@ -1214,14 +1308,11 @@ export class ReplyPipeline {
     let progress = { mode: 'none' };
     let stream = null;
     try {
-      const recent = !isTopic && typeof store.listRecentChatMessages === 'function'
-        ? store.listRecentChatMessages(chatId, 20)
-        : [];
       const batchIds = new Set(messages.map((message) => message.messageId));
       const sentReplies = this.#sentOutboxReplies(store, chatId);
       const contextMessages = isTopic
         ? []
-        : mergeContextMessages(recent, sentReplies, batchIds, 20);
+        : this.#recentContextMessages(store, chatId, batchIds, sentReplies);
       let threadMessages = isTopic
         ? this.#threadContextMessages(store, chatId, messages, {
           threadKey: effectiveThreadKey,
@@ -1251,17 +1342,37 @@ export class ReplyPipeline {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
         this.logger.info?.(`[colleague-agent] 私聊直接进入回复（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）`);
       } else {
-        const decision = await this.gate.judge({
-          colleague,
-          chatId,
-          batch: messages,
-          contextMessages: isTopic ? threadMessages : contextMessages,
-          chatName: chatInfo.name,
-          isTopic,
-          botThreadClosed,
-          signal: controller.signal,
-          now: this.now(),
-        });
+        let decision = null;
+        const earlyMatches = !isTopic
+          && early
+          && !early.controller?.signal?.aborted
+          && Array.isArray(early.messageIds)
+          && early.messageIds.length === messages.length
+          && early.messageIds.every((id, index) => id === messages[index]?.messageId);
+        if (earlyMatches) {
+          let earlyDecision = early.decision;
+          if (!earlyDecision && early.promise) {
+            try {
+              earlyDecision = await early.promise;
+            } catch {
+              earlyDecision = null;
+            }
+          }
+          if (earlyDecision && earlyDecision.degraded !== true) decision = earlyDecision;
+        }
+        if (!decision) {
+          decision = await this.gate.judge({
+            colleague,
+            chatId,
+            batch: messages,
+            contextMessages: isTopic ? threadMessages : contextMessages,
+            chatName: chatInfo.name,
+            isTopic,
+            botThreadClosed,
+            signal: controller.signal,
+            now: this.now(),
+          });
+        }
         const shouldCloseBotThread = isBotBatch && decision.closeBotThread === true;
         try {
           store.recordGateDecision?.({
@@ -1580,6 +1691,7 @@ export class ReplyPipeline {
     for (const [key, pending] of [...this.#pending.entries()]) {
       if (!key.startsWith(prefix)) continue;
       if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
+      pending.early?.controller?.abort();
       this.#pending.delete(key);
     }
     for (const key of [...this.#queues.keys()]) {
@@ -1609,6 +1721,7 @@ export class ReplyPipeline {
     for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     for (const pending of this.#pending.values()) {
       if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
+      pending.early?.controller?.abort();
     }
     this.#pending.clear();
     this.#queues.clear();
