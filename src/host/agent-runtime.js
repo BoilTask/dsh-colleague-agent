@@ -68,6 +68,10 @@ function normalizeProvenancePath(filePath) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function provenancePathKey(filePath) {
+  return createHash('sha256').update(normalizeProvenancePath(filePath)).digest('hex');
+}
+
 function normalizeInjectedContext(items) {
   const normalized = [];
   for (const item of Array.isArray(items) ? items : []) {
@@ -744,6 +748,7 @@ export class DshAgentRuntime {
   }
 
   async #beginSessionProvenance(agent, prompt, runContext, knownSecrets) {
+    const store = runContext?.store ?? null;
     let ledger = this.#provenanceSessions.get(agent.id);
     if (!ledger) {
       ledger = {
@@ -753,9 +758,25 @@ export class DshAgentRuntime {
         steps: [],
         writtenPaths: new Set(),
         suspiciousSource: false,
+        suspiciousAt: null,
         turnHasFileChangingStep: false,
         turnWindows: [],
       };
+      ledger.sessionId = agent.id;
+      ledger.store = store;
+      if (store && typeof store.getSessionProvenance === 'function') {
+        try {
+          const saved = store.getSessionProvenance(agent.id);
+          if (saved) {
+            ledger.suspiciousSource = saved.suspiciousSource === true;
+            ledger.suspiciousAt = Number.isFinite(saved.suspiciousAt) ? saved.suspiciousAt : null;
+            ledger.writtenPaths = new Set(Array.isArray(saved.writtenPaths) ? saved.writtenPaths : []);
+            ledger.turnWindows = Array.isArray(saved.turnWindows) ? saved.turnWindows.slice(-8) : [];
+          }
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 读取会话来源失败，按来源未知继续：${safeMessage(error)}`);
+        }
+      }
       if (agent?.session && typeof agent.session.readEvents === 'function') {
         try {
           const end = Number.isInteger(agent.session.seq) ? agent.session.seq : 0;
@@ -772,6 +793,8 @@ export class DshAgentRuntime {
       }
       this.#provenanceSessions.set(agent.id, ledger);
     }
+    ledger.sessionId = agent.id;
+    ledger.store = store;
     if (typeof ledger.requestText === 'string' && ledger.requestText.trim() !== '') {
       ledger.previousRequests.push(ledger.requestText.trim().slice(0, 400));
       if (ledger.previousRequests.length > 3) ledger.previousRequests = ledger.previousRequests.slice(-3);
@@ -791,6 +814,21 @@ export class DshAgentRuntime {
       hasFileChangingStep: ledger.turnHasFileChangingStep === true,
     });
     if (ledger.turnWindows.length > 8) ledger.turnWindows = ledger.turnWindows.slice(-8);
+    this.#persistSessionProvenance(ledger);
+  }
+
+  #persistSessionProvenance(ledger) {
+    if (!ledger || typeof ledger.sessionId !== 'string' || typeof ledger.store?.saveSessionProvenance !== 'function') return;
+    try {
+      ledger.store.saveSessionProvenance(ledger.sessionId, {
+        suspiciousSource: ledger.suspiciousSource === true,
+        suspiciousAt: ledger.suspiciousAt ?? null,
+        writtenPaths: [...(ledger.writtenPaths ?? [])],
+        turnWindows: ledger.turnWindows ?? [],
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 保存会话来源失败（已忽略）：${safeMessage(error)}`);
+    }
   }
 
   #recordToolProvenance(provenance, nameRaw, argsRaw, runContext, knownSecrets) {
@@ -815,11 +853,17 @@ export class DshAgentRuntime {
       cwd,
       otherWorkspaces: runContext?.otherWorkspaces ?? [],
     };
+    let suspiciousChanged = false;
+    const markSuspicious = () => {
+      if (provenance.suspiciousSource !== true) suspiciousChanged = true;
+      provenance.suspiciousSource = true;
+      if (!Number.isFinite(provenance.suspiciousAt)) provenance.suspiciousAt = Date.now();
+    };
     const markOutside = (target) => {
       const value = typeof target === 'string' ? target.trim() : '';
       if (value === '') return;
       const decision = classifyWorkspacePath(value, pathOptions);
-      if (decision.kind !== 'inside') provenance.suspiciousSource = true;
+      if (decision.kind !== 'inside') markSuspicious();
     };
     const writtenPaths = [];
     if (name === 'write' || name === 'edit') {
@@ -839,15 +883,15 @@ export class DshAgentRuntime {
       markOutside(target);
     } else if (name === 'pwsh') {
       const command = typeof args.command === 'string' ? args.command : '';
-      if (PROVENANCE_SUSPICIOUS_COMMAND.test(command)) provenance.suspiciousSource = true;
+      if (PROVENANCE_SUSPICIOUS_COMMAND.test(command)) markSuspicious();
     } else if (name === 'cua_run_code' || name === 'cua') {
-      provenance.suspiciousSource = true;
+      markSuspicious();
     }
     if (writtenPaths.length > 0) {
       provenance.hasFileChangingStep = true;
       provenance.turnHasFileChangingStep = true;
       for (const target of writtenPaths) {
-        provenance.writtenPaths.add(normalizeProvenancePath(path.resolve(cwd, target)));
+        provenance.writtenPaths.add(provenancePathKey(path.resolve(cwd, target)));
       }
     }
     if (name !== '' && !READ_ONLY_TOOL_NAMES.has(name)) {
@@ -859,6 +903,7 @@ export class DshAgentRuntime {
       provenance.steps.push(summary);
       if (provenance.steps.length > PROVENANCE_MAX_STEPS) provenance.steps.shift();
     }
+    if (suspiciousChanged) this.#persistSessionProvenance(provenance);
   }
 
   async #runAttachmentReview(args) {
@@ -923,7 +968,7 @@ export class DshAgentRuntime {
       }
       const provenance = context.provenance ?? null;
       const writtenByKnownTool = provenance?.writtenPaths instanceof Set
-        && provenance.writtenPaths.has(normalizeProvenancePath(realPath));
+        && provenance.writtenPaths.has(provenancePathKey(realPath));
       const currentWindowGenerated = Boolean(
         provenance
         && Number.isFinite(provenance.startedAt)
@@ -1657,6 +1702,11 @@ export class DshAgentRuntime {
       if (sessionKey !== base && !sessionKey.startsWith(`${base}:`)) continue;
       this.#handles.delete(sessionKey);
       this.#provenanceSessions.delete(entry.agent.id);
+      try {
+        store?.deleteSessionProvenance?.(entry.agent.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清除会话来源失败（${entry.agent.id}）：${safeMessage(error)}`);
+      }
       reset += 1;
       try {
         await entry.handle.dispose();

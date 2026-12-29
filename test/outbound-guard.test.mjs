@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { ApprovalBroker } from '../src/host/approval-broker.js';
+import { openColleagueStore } from '../src/host/sqlite.js';
 import { ATTACHMENT_TOOL_NAME } from '../src/host/tool-policy.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from '../src/host/outbound-policy.js';
 
@@ -27,7 +28,7 @@ function finish(agent, text) {
   agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
 }
 
-async function createHarness(t, { reviewer, behavior }) {
+async function createHarness(t, { reviewer, behavior, store: providedStore = null }) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-guard-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = path.join(root, 'workspace');
@@ -133,7 +134,10 @@ async function createHarness(t, { reviewer, behavior }) {
         await request.setup(setupCtx);
         return { agent, async dispose() {} };
       },
-      async resume() { throw new Error('not used'); },
+      async resume(request) {
+        await request.setup(setupCtx);
+        return { agent, async dispose() {} };
+      },
     },
     defaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
     approval: { setPolicy() {} },
@@ -143,7 +147,7 @@ async function createHarness(t, { reviewer, behavior }) {
     logger: quietLogger,
   });
   t.after(() => runtime.dispose());
-  const store = {
+  const store = providedStore ?? {
     getAgentSession() { return null; },
     setAgentSession() {},
     deleteAgentSession() {},
@@ -499,6 +503,108 @@ test('a sensitive source read in an earlier turn keeps later attachments in admi
   assert.equal(reviewCalls, 0);
   assert.equal(harness.gateway.cardReplies.length, 1);
   assert.match(cardText(harness.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
+  await cleanupAttachments(result);
+});
+
+test('persisted provenance lets a new runtime keep using cross-turn artifact origin', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-provenance-store-'));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
+  t.after(() => store.close());
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const first = await createHarness(t, {
+    store,
+    behavior: async ({ agent, finish }) => {
+      await writeFile(path.join(first.workspace, 'chart.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      agent.recordToolCall('pwsh', { command: 'python plot.py' });
+      finish('已生成图表');
+    },
+  });
+  await first.runAction(guestTriggerer);
+  const persisted = store.getSessionProvenance('session-1');
+  assert.ok(persisted);
+  assert.equal(persisted.turnWindows.length, 1);
+  assert.equal(persisted.turnWindows[0].hasFileChangingStep, true);
+  await first.runtime.dispose();
+
+  const reviews = [];
+  const toolResults = [];
+  const second = await createHarness(t, {
+    store,
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.93, categories: [], reason: '此前生成的图表' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'chart.png' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(second.workspace, 'chart.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const artifactTime = new Date(persisted.turnWindows[0].startedAt + 100);
+  await utimes(path.join(second.workspace, 'chart.png'), artifactTime, artifactTime);
+  const result = await second.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].minConfidence, 0.9);
+  assert.equal(reviews[0].provenance.generatedByAgent, true);
+  assert.equal(second.gateway.cardReplies.length, 0);
+  await cleanupAttachments(result);
+});
+
+test('persisted suspicious source taint survives a runtime restart and forces admin approval', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-provenance-taint-'));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
+  t.after(() => store.close());
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const first = await createHarness(t, {
+    store,
+    behavior: async ({ agent, finish }) => {
+      agent.recordToolCall('read', { file_path: path.join(os.tmpdir(), 'outside-secret.txt') });
+      finish('已读取资料');
+    },
+  });
+  await first.runAction(guestTriggerer);
+  const persisted = store.getSessionProvenance('session-1');
+  assert.ok(persisted);
+  assert.equal(persisted.suspiciousSource, true);
+  assert.equal(Number.isFinite(persisted.suspiciousAt), true);
+  await first.runtime.dispose();
+
+  let reviewCalls = 0;
+  const toolResults = [];
+  const second = await createHarness(t, {
+    store,
+    reviewer: {
+      async review() {
+        reviewCalls += 1;
+        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'note.md' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(second.workspace, 'note.md'), '# 普通说明\n没有凭据模式');
+  second.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    setImmediate(() => {
+      void second.broker.handleTextCommand(second.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  const result = await second.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviewCalls, 0);
+  assert.equal(second.gateway.cardReplies.length, 1);
+  assert.match(cardText(second.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
   await cleanupAttachments(result);
 });
 

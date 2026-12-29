@@ -3,7 +3,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
+const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_PROVENANCE_MAX_PATHS = 200;
+const SESSION_PROVENANCE_MAX_WINDOWS = 8;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
 const MEMORY_SCOPES = new Set(['local', 'colleague', 'shared']);
@@ -76,6 +79,17 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   session_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS session_provenance (
+  session_id TEXT PRIMARY KEY,
+  suspicious_source INTEGER NOT NULL DEFAULT 0,
+  suspicious_at INTEGER,
+  written_paths TEXT NOT NULL DEFAULT '[]',
+  turn_windows TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS session_provenance_updated_idx ON session_provenance(updated_at);
 
 CREATE TABLE IF NOT EXISTS chat_workspaces (
   chat_key TEXT PRIMARY KEY,
@@ -310,6 +324,34 @@ function parseJsonArray(text) {
     // 历史损坏的 JSON 按空数组处理，不影响读取判断记录。
     return [];
   }
+}
+
+function normalizeProvenancePaths(value) {
+  const paths = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    if (typeof item !== 'string') continue;
+    const normalized = item.trim();
+    if (normalized === '' || normalized.length > 256 || paths.includes(normalized)) continue;
+    paths.push(normalized);
+    if (paths.length >= SESSION_PROVENANCE_MAX_PATHS) break;
+  }
+  return paths;
+}
+
+function normalizeProvenanceWindows(value) {
+  const windows = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    if (!item || typeof item !== 'object') continue;
+    const startedAt = Number(item.startedAt);
+    const endedAt = Number(item.endedAt);
+    if (!Number.isFinite(startedAt) || !Number.isFinite(endedAt) || endedAt < startedAt) continue;
+    windows.push({
+      startedAt: Math.trunc(startedAt),
+      endedAt: Math.trunc(endedAt),
+      hasFileChangingStep: item.hasFileChangingStep === true,
+    });
+  }
+  return windows.slice(-SESSION_PROVENANCE_MAX_WINDOWS);
 }
 
 function exactFtsPhrase(query) {
@@ -831,19 +873,32 @@ export class ColleagueStore {
     this.#assertOpen();
     const key = requireNonEmptyString(sessionKey, 'sessionKey');
     const id = requireNonEmptyString(sessionId, 'sessionId');
-    this.db.prepare(`
-      INSERT INTO agent_sessions(session_key, session_id, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(session_key) DO UPDATE SET
-        session_id = excluded.session_id,
-        updated_at = excluded.updated_at
-    `).run(key, id, this.now());
+    this.#transaction(() => {
+      const existing = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
+      this.db.prepare(`
+        INSERT INTO agent_sessions(session_key, session_id, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(session_key) DO UPDATE SET
+          session_id = excluded.session_id,
+          updated_at = excluded.updated_at
+      `).run(key, id, this.now());
+      if (typeof existing?.session_id === 'string' && existing.session_id !== '' && existing.session_id !== id) {
+        this.db.prepare('DELETE FROM session_provenance WHERE session_id = ?').run(existing.session_id);
+      }
+    });
   }
 
   deleteAgentSession(sessionKey) {
     this.#assertOpen();
     const key = requireNonEmptyString(sessionKey, 'sessionKey');
-    return this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
+    return this.#transaction(() => {
+      const existing = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
+      const deleted = this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
+      if (typeof existing?.session_id === 'string' && existing.session_id !== '') {
+        this.db.prepare('DELETE FROM session_provenance WHERE session_id = ?').run(existing.session_id);
+      }
+      return deleted;
+    });
   }
 
   deleteAgentSessionsForChat(colleagueId, chatId) {
@@ -851,9 +906,71 @@ export class ColleagueStore {
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
     const chat = requireNonEmptyString(chatId, 'chatId');
     const base = `${colleague}:${chat}`;
-    return this.db.prepare(`
-      DELETE FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
-    `).run(base, `${escapeLike(base)}:%`).changes;
+    return this.#transaction(() => {
+      const pattern = `${escapeLike(base)}:%`;
+      this.db.prepare(`
+        DELETE FROM session_provenance WHERE session_id IN (
+          SELECT session_id FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
+        )
+      `).run(base, pattern);
+      return this.db.prepare(`
+        DELETE FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
+      `).run(base, pattern).changes;
+    });
+  }
+
+  getSessionProvenance(sessionId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(sessionId, 'sessionId');
+    const row = this.db.prepare(`
+      SELECT suspicious_source, suspicious_at, written_paths, turn_windows, updated_at
+      FROM session_provenance WHERE session_id = ?
+    `).get(id);
+    if (!row) return null;
+    return {
+      suspiciousSource: row.suspicious_source === 1,
+      suspiciousAt: Number.isFinite(row.suspicious_at) ? row.suspicious_at : null,
+      writtenPaths: normalizeProvenancePaths(parseJsonArray(row.written_paths)),
+      turnWindows: normalizeProvenanceWindows(parseJsonArray(row.turn_windows)),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  saveSessionProvenance(sessionId, {
+    suspiciousSource = false,
+    suspiciousAt = null,
+    writtenPaths = [],
+    turnWindows = [],
+  } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(sessionId, 'sessionId');
+    const at = this.now();
+    const suspicious = suspiciousSource === true;
+    const suspiciousTime = suspicious
+      ? (Number.isFinite(suspiciousAt) ? Math.trunc(suspiciousAt) : at)
+      : null;
+    const paths = normalizeProvenancePaths(writtenPaths);
+    const windows = normalizeProvenanceWindows(turnWindows);
+    this.db.prepare(`
+      INSERT INTO session_provenance(
+        session_id, suspicious_source, suspicious_at, written_paths, turn_windows, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        suspicious_source = excluded.suspicious_source,
+        suspicious_at = excluded.suspicious_at,
+        written_paths = excluded.written_paths,
+        turn_windows = excluded.turn_windows,
+        updated_at = excluded.updated_at
+    `).run(id, suspicious ? 1 : 0, suspiciousTime, JSON.stringify(paths), JSON.stringify(windows), at);
+    this.db.prepare('DELETE FROM session_provenance WHERE updated_at < ?')
+      .run(at - SESSION_PROVENANCE_RETENTION_MS);
+  }
+
+  deleteSessionProvenance(sessionId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(sessionId, 'sessionId');
+    return this.db.prepare('DELETE FROM session_provenance WHERE session_id = ?').run(id).changes > 0;
   }
 
   getChatWorkspace(chatKey) {

@@ -656,7 +656,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
@@ -684,9 +684,102 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
+  } finally {
+    store.close();
+  }
+});
+
+test('a version 10 database migrates to session provenance storage', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v10-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE agent_sessions (session_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+  raw.exec('PRAGMA user_version = 10');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
+    assert.equal(store.getSessionProvenance('session-1'), null);
+    store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
+    assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
+  } finally {
+    store.close();
+  }
+});
+
+test('session provenance persists across reopen, bounds stored fields, and expires old sessions', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-provenance-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = 1_700_000_000_000;
+  let store = openColleagueStore({ dbPath, now: () => clock });
+  try {
+    assert.equal(store.getSessionProvenance('session-1'), null);
+    const startedAt = clock - 5000;
+    store.saveSessionProvenance('session-1', {
+      suspiciousSource: true,
+      suspiciousAt: clock - 4000,
+      writtenPaths: ['a'.repeat(64), 'a'.repeat(64), '', 42],
+      turnWindows: [
+        { startedAt, endedAt: startedAt + 1000, hasFileChangingStep: true },
+        { startedAt, endedAt: startedAt + 2000, hasFileChangingStep: false },
+        { startedAt: 'bad', endedAt: 1 },
+      ],
+    });
+    const saved = store.getSessionProvenance('session-1');
+    assert.equal(saved.suspiciousSource, true);
+    assert.equal(saved.suspiciousAt, clock - 4000);
+    assert.deepEqual(saved.writtenPaths, ['a'.repeat(64)]);
+    assert.deepEqual(saved.turnWindows, [
+      { startedAt, endedAt: startedAt + 1000, hasFileChangingStep: true },
+      { startedAt, endedAt: startedAt + 2000, hasFileChangingStep: false },
+    ]);
+    store.close();
+    store = openColleagueStore({ dbPath, now: () => clock });
+    assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
+
+    clock += 30 * 24 * 60 * 60 * 1000 + 1;
+    store.saveSessionProvenance('session-2', { suspiciousSource: false });
+    assert.equal(store.getSessionProvenance('session-1'), null);
+    assert.equal(store.getSessionProvenance('session-2').suspiciousSource, false);
+    assert.equal(store.getSessionProvenance('session-2').suspiciousAt, null);
+  } finally {
+    store.close();
+  }
+});
+
+test('session provenance is removed when sessions are deleted, replaced or reset', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-provenance-delete-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    store.setAgentSession('colleague-1:oc_g1', 'session-1');
+    store.saveSessionProvenance('session-1', { suspiciousSource: true });
+    store.deleteAgentSession('colleague-1:oc_g1');
+    assert.equal(store.getSessionProvenance('session-1'), null);
+
+    store.setAgentSession('colleague-1:oc_g1', 'session-2');
+    store.saveSessionProvenance('session-2', { suspiciousSource: true });
+    store.setAgentSession('colleague-1:oc_g1', 'session-3');
+    assert.equal(store.getSessionProvenance('session-2'), null);
+    store.saveSessionProvenance('session-3', { suspiciousSource: true });
+
+    store.setAgentSession('colleague-1:oc_g1:thread-a', 'session-4');
+    store.saveSessionProvenance('session-4', { suspiciousSource: true });
+    store.setAgentSession('colleague-1:oc_g10', 'session-5');
+    store.saveSessionProvenance('session-5', { suspiciousSource: true });
+    assert.equal(store.deleteAgentSessionsForChat('colleague-1', 'oc_g1'), 2);
+    assert.equal(store.getSessionProvenance('session-3'), null);
+    assert.equal(store.getSessionProvenance('session-4'), null);
+    assert.equal(store.getSessionProvenance('session-5').suspiciousSource, true);
+    assert.equal(store.deleteSessionProvenance('session-5'), true);
+    assert.equal(store.deleteSessionProvenance('session-5'), false);
   } finally {
     store.close();
   }
