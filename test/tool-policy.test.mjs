@@ -155,6 +155,13 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
+  assert.equal(
+    summarizeToolCall('subagent', { name: 'reviewer', description: '审查卡片改动' }),
+    '委派子任务：reviewer · 审查卡片改动',
+  );
+  assert.equal(summarizeToolCall('send_message', { agent: 'reviewer', message: '补充测试' }), '给子任务发消息：reviewer');
+  assert.equal(summarizeToolCall('wait_agent', {}), '等待子任务完成');
+  assert.equal(summarizeToolCall('team_task_update', { task_id: 'task-1', action: 'complete' }), '更新任务：task-1（complete）');
   assert.match(
     summarizeToolCall('cua_run_code', { description: '打开设置页', code: 'const app = await cua.getApp("设置");\nawait app.activate();' }),
     /^电脑操作：打开设置页；代码：const app = await cua\.getApp\("设置"\);…（\d+ 字）$/,

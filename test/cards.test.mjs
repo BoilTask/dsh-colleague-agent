@@ -624,3 +624,85 @@ test('buildContinuationCard marks continuation cards and keeps only the answer b
   assert.equal(sameLabel.body.elements[0].content.includes('<at id=all>'), false);
   assert.equal(buildContinuationCard({ label: '小同', text: '   ', index: 1, total: 2 }).body.elements[0].content, '…');
 });
+
+test('subagent progress shows compact subtask activity instead of only wait_agent', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'tool-call', callId: 'spawn-1', name: 'subagent', arguments: JSON.stringify({ name: 'reviewer', description: '审查改动' }) });
+  state.apply({ type: 'tool-result', callId: 'spawn-1', isError: false });
+  state.apply({ type: 'subtask-start', id: 'child-1', name: 'reviewer', label: '审查改动' });
+  state.apply({ type: 'subtask-start', id: 'child-2', name: 'tester', label: '补充测试' });
+  state.apply({ type: 'subtask-tool-call', id: 'child-1', callId: 'child-call-1', name: 'read', arguments: JSON.stringify({ file_path: 'src/host/reply-pipeline.js' }) });
+  state.apply({ type: 'subtask-tool-call', id: 'child-2', callId: 'child-call-2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
+  assert.equal(state.subtaskTotal, 2);
+  assert.equal(state.steps.at(-1).action, '委派子任务');
+  assert.equal(state.steps.at(-1).target, 'reviewer');
+
+  state.apply({ type: 'tool-call', callId: 'wait-1', name: 'wait_agent', arguments: '{}' });
+  const card = buildProgressCard({ label: '小同', state });
+  assert.equal(card.header.subtitle.content, '等待子任务');
+  const status = card.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('等待子任务完成'));
+  assert.match(status.content, /等待子任务完成/);
+  assert.match(status.content, /子任务 2 个进行中/);
+  const panel = processPanel(card);
+  assert.match(panel.header.title.content, /子任务 2 个进行中/);
+  const content = panel.elements[0].content;
+  assert.match(content, /\*\*子任务\*\*/);
+  assert.match(content, /`reviewer` 审查改动 · 正在读取 `reply-pipeline\.js` · \*\*进行中\*\*/);
+  assert.match(content, /`tester` 补充测试 · 正在运行命令 `npm test` · \*\*进行中\*\*/);
+  assert.match(content, /等待子任务/);
+  assert.equal(content.includes('wait_agent'), false);
+
+  state.apply({ type: 'subtask-tool-result', id: 'child-1', callId: 'child-call-1', isError: false });
+  state.apply({ type: 'subtask-end', id: 'child-1', status: 'completed' });
+  state.apply({ type: 'subtask-update', id: 'child-1', name: 'reviewer', label: '审查改动' });
+  assert.equal(state.subtasks.find((item) => item.id === 'child-1').status, 'done');
+  state.apply({ type: 'subtask-end', id: 'child-2', status: 'failed' });
+  state.apply({ type: 'tool-result', callId: 'wait-1', isError: false });
+  state.apply({ type: 'assistant-start', turn: 2, step: 1 });
+  state.apply({ type: 'text-delta', delta: '结论' });
+  state.apply({ type: 'assistant-message', text: '结论', hasToolCalls: false });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const final = buildFinalCard({ label: '小同', colleagueLabel: '小同', state, text: '结论' });
+  const finalPanel = processPanel(final);
+  assert.match(finalPanel.header.title.content, /子任务 2 个已结束/);
+  assert.match(finalPanel.elements[0].content, /`reviewer` 审查改动 · <font color='grey'>完成<\/font>/);
+  assert.match(finalPanel.elements[0].content, /`tester` 补充测试 · <font color='red'>未完成<\/font>/);
+  assert.equal(final.body.elements.at(-1).content, '结论');
+});
+
+test('subtask panel stays bounded when many subagents run and finished', () => {
+  const state = new ProgressState({ label: '小同' });
+  for (let index = 0; index < 24; index += 1) {
+    const id = `child-${index}`;
+    state.apply({ type: 'subtask-start', id, name: `worker-${index}`, label: `子任务 ${index} ${'长描述'.repeat(12)}` });
+    state.apply({ type: 'subtask-tool-call', id, callId: `${id}-call`, name: 'read', arguments: JSON.stringify({ file_path: `src/${'nested/'.repeat(10)}file_${index}.js` }) });
+    state.apply({ type: 'subtask-tool-result', id, callId: `${id}-call`, isError: false });
+    state.apply({ type: 'subtask-end', id, status: index % 5 === 0 ? 'failed' : 'completed' });
+  }
+  assert.equal(state.subtaskTotal, 24);
+  assert.ok(state.subtasks.length <= 12);
+  const card = buildProgressCard({ label: '小同', state });
+  const panel = processPanel(card);
+  const content = panel.elements[0].content;
+  assert.match(panel.header.title.content, /子任务 24 个已结束/);
+  assert.match(content, /另有 20 个子任务已省略/);
+  assert.equal((content.match(/^- /gm) ?? []).length, 4);
+  assert.ok(JSON.stringify(card).length < 12000, `进度卡片过大：${JSON.stringify(card).length}`);
+});
+
+test('subagent and team task tools use readable action names and targets', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'tool-call', callId: 'a', name: 'subagent_fork', arguments: JSON.stringify({ name: 'reviewer', description: '复核补丁' }) });
+  state.apply({ type: 'tool-call', callId: 'b', name: 'send_message', arguments: JSON.stringify({ agent: 'reviewer', message: '补充一点' }) });
+  state.apply({ type: 'tool-call', callId: 'c', name: 'wait_agent', arguments: '{}' });
+  state.apply({ type: 'tool-call', callId: 'd', name: 'team_task_create', arguments: JSON.stringify({ subject: '整理测试结果', description: '...' }) });
+  state.apply({ type: 'tool-call', callId: 'e', name: 'team_task_update', arguments: JSON.stringify({ task_id: 'task-12', action: 'complete', expected_revision: 2 }) });
+  const content = processPanel(buildProgressCard({ label: '小同', state })).elements[0].content;
+  assert.match(content, /委派子任务 `reviewer`/);
+  assert.match(content, /给子任务发消息 `reviewer`/);
+  assert.match(content, /等待子任务 · \*\*进行中\*\*/);
+  assert.match(content, /新建子任务 `整理测试结果`/);
+  assert.match(content, /更新子任务 `task-12` （完成）/);
+  assert.equal(content.includes('expected_revision'), false);
+});

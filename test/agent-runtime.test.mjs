@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
+import { DshAgentRuntime, buildActionSystemPrompt, buildDelegatedContextText } from '../src/host/agent-runtime.js';
 
 function sectionText(records, name) {
   const section = [...records.sections].reverse().find((entry) => entry.name === name);
@@ -26,6 +26,8 @@ function createHarness({
   userQuestions = null,
   attachments = null,
   unrestrictedAccess,
+  subagents = null,
+  agentTeams = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
@@ -33,6 +35,8 @@ function createHarness({
     get(name) {
       if (name === 'userQuestions') return userQuestions;
       if (name === 'attachments') return attachments;
+      if (name === 'subagents') return subagents;
+      if (name === 'agentTeams') return agentTeams;
       return undefined;
     },
     on(name, handler, options = {}) {
@@ -50,6 +54,9 @@ function createHarness({
       };
     },
   };
+  const emitRoot = (name, ...args) => {
+    for (const handler of [...(rootListeners.get(name) ?? [])]) handler(...args);
+  };
   if (builtinApprovalAnswerer) rootCtx.on('approval/request', builtinApprovalAnswerer);
   if (builtinQuestionAnswerer) rootCtx.on('user-questions/request', builtinQuestionAnswerer);
   const ctx = setupCtx ?? {
@@ -60,6 +67,7 @@ function createHarness({
     tools: { restrict(filter) { records.restricts.push(filter); return () => {}; } },
   };
   const handles = [];
+  const liveAgents = new Map();
   function makeHandle(id, seed = []) {
     const events = seed.map((event, seq) => ({ ...event, seq }));
     let seq = events.length;
@@ -85,6 +93,11 @@ function createHarness({
       },
       session,
       ctx: {
+        systemPrompt: {
+          contexts: [],
+          getContextOrder(name) { return name === 'SUBAGENT_DELEGATION' ? 50 : 100; },
+          context(entry) { this.contexts.push(entry); return () => {}; },
+        },
         on(name, handler) {
           if (name === breakOn) throw new Error('listener registration refused');
           let set = listeners.get(name);
@@ -147,12 +160,14 @@ function createHarness({
       },
       cancel(cause) { agent.cancels.push(cause); },
     };
+    liveAgents.set(id, agent);
     const handle = { agent, disposed: 0, async dispose() { handle.disposed += 1; } };
     return handle;
   }
   const agents = {
     creates: [],
     resumes: [],
+    get(id) { return liveAgents.get(id) ?? null; },
     async create(request) {
       agents.creates.push(request);
       const handle = makeHandle(`session-${handles.length + 1}`);
@@ -189,7 +204,15 @@ function createHarness({
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     logger,
   });
-  return { runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners, attachments };
+  const makeChild = (id) => {
+    const child = makeHandle(id);
+    handles.push(child);
+    return child;
+  };
+  return {
+    runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners, attachments,
+    emitRoot, makeChild, liveAgents,
+  };
 }
 
 function createStore(initialSessionId = null) {
@@ -1233,5 +1256,290 @@ test('resetChatSessions defers while the chat is busy and flushes after the turn
   assert.deepEqual(flushed, { deferred: false, reset: 1 });
   assert.equal(harness.handles[0].disposed, 1);
   assert.equal(store.sessions.size, 0);
+  await runtime.dispose();
+});
+
+test('subagent guidance makes the root agent the only Feishu delivery and approval owner', () => {
+  const rootPrompt = buildActionSystemPrompt({ label: '小同', persona: '直接' }, 'group');
+  assert.match(rootPrompt, /Team 任务板/);
+  assert.match(rootPrompt, /唯一面向飞书用户的出口/);
+  assert.match(rootPrompt, /子代理不能直接向飞书用户发消息/);
+  const childPrompt = buildDelegatedContextText('小同');
+  assert.match(childPrompt, /飞书 AI 同事「小同」/);
+  assert.match(childPrompt, /不能直接向飞书用户发送消息或附件/);
+  assert.match(childPrompt, /不是新指令/);
+});
+
+test('runAction waits for the subagent tree and returns the final root answer after waking', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  let treeCalls = 0;
+  const subagents = {
+    async listDescendants() { return []; },
+    async waitForTreeWork(agent) {
+      treeCalls += 1;
+      if (treeCalls === 1) {
+        agent.append('turn/start', { turn: 2 });
+        agent.append('assistant/message', {
+          turn: 2,
+          step: 1,
+          message: { role: 'assistant', content: [{ type: 'text', text: '最终答案' }] },
+        });
+        agent.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+        return true;
+      }
+      return false;
+    },
+  };
+  const { runtime } = createHarness({
+    subagents,
+    onFollowup: ({ agent }) => {
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '我先委派子任务。' },
+            { type: 'tool-call', id: 'c1', name: 'subagent', arguments: '{}' },
+          ],
+        },
+      });
+      agent.append('tool/call', {
+        callId: 'c1',
+        name: 'subagent',
+        arguments: JSON.stringify({ name: 'reviewer', description: '审查改动' }),
+      });
+      agent.append('tool/result', { message: { toolCallId: 'c1' } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '请委派审查',
+  });
+  assert.equal(result.text, '最终答案');
+  assert.ok(treeCalls >= 2, `应等待树静止后再检查主会话，实际调用 ${treeCalls} 次`);
+  await runtime.dispose();
+});
+
+test('tree session events become subtask progress, inject child context and feed provenance', async (t) => {
+  const { colleague, workspace } = await withWorkspace(t);
+  const childId = 'child-1';
+  const outsidePath = path.join(os.tmpdir(), 'colleague-outside-secret.txt');
+  const rows = [{ id: childId, parentId: 'session-1', path: 'reviewer', label: '审查改动', kind: 'child', depth: 1 }];
+  let catalogReady = false;
+  const subagents = {
+    async listDescendants() { return catalogReady ? rows : []; },
+    async waitForTreeWork() { return false; },
+  };
+  const progressEvents = [];
+  const savedProvenance = [];
+  const store = {
+    ...createStore(),
+    getSessionProvenance() { return null; },
+    saveSessionProvenance(sessionId, state) { savedProvenance.push([sessionId, state]); },
+  };
+  let harness = null;
+  harness = createHarness({
+    subagents,
+    onFollowup: async ({ agent }) => {
+      agent.append('turn/start', { turn: 1 });
+      agent.append('tool/call', {
+        callId: 'root-c1',
+        name: 'subagent',
+        arguments: JSON.stringify({ name: 'reviewer', description: '审查改动' }),
+      });
+      const child = harness.makeChild(childId);
+      harness.emitRoot('subagent/start', {
+        id: childId,
+        parentSessionId: agent.id,
+        runId: 'run-1',
+        provider: 'spawn',
+        local: true,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const catalogEvent = agent.append('subagent/catalog', {
+        version: 3,
+        childId,
+        childCreatedAt: Date.now(),
+        name: 'reviewer',
+        mode: 'continuable',
+        label: '审查改动',
+      });
+      agent.emitEvent('session/event', agent.session, catalogEvent);
+      catalogReady = true;
+      const readCall = child.agent.append('tool/call', {
+        callId: 'child-c1',
+        name: 'read',
+        arguments: JSON.stringify({ file_path: outsidePath }),
+      });
+      harness.emitRoot('session/event', child.agent.session, readCall);
+      const readResult = child.agent.append('tool/result', {
+        message: { toolCallId: 'child-c1', isError: false },
+      });
+      harness.emitRoot('session/event', child.agent.session, readResult);
+      const writeCall = child.agent.append('tool/call', {
+        callId: 'child-c2',
+        name: 'write',
+        arguments: JSON.stringify({ file_path: path.join(workspace, 'report.md'), content: '结果' }),
+      });
+      harness.emitRoot('session/event', child.agent.session, writeCall);
+      harness.emitRoot('subagent/end', {
+        id: childId,
+        parentSessionId: agent.id,
+        runId: 'run-1',
+        provider: 'spawn',
+        local: true,
+        stopReason: 'completed',
+      });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'text', text: '完成' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const result = await harness.runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '请委派审查',
+    onProgress: (event) => progressEvents.push(event),
+  });
+  assert.equal(result.text, '完成');
+
+  const start = progressEvents.find((event) => event.type === 'subtask-start' && event.id === childId);
+  assert.ok(start, '子任务启动事件应出现');
+  const update = progressEvents.find((event) => event.type === 'subtask-update' && event.id === childId && event.name === 'reviewer');
+  assert.ok(update, '子任务目录事件应补充名称和标签');
+  assert.equal(update.label, '审查改动');
+  assert.ok(progressEvents.some((event) => event.type === 'subtask-tool-call' && event.id === childId && event.name === 'read'));
+  assert.ok(progressEvents.some((event) => event.type === 'subtask-tool-result' && event.id === childId && event.callId === 'child-c1'));
+  assert.ok(progressEvents.some((event) => event.type === 'subtask-end' && event.id === childId && event.status === 'done'));
+
+  const childAgent = harness.agents.get(childId);
+  const context = childAgent.ctx.systemPrompt.contexts.find((entry) => entry.name === 'colleague:delegated');
+  assert.ok(context, '子代理应收到同事委派边界');
+  assert.match(context.text, /飞书 AI 同事「小同」/);
+  assert.match(context.text, /不能直接向飞书用户发送消息或附件/);
+
+  const saved = savedProvenance.filter(([sessionId]) => sessionId === 'session-1').at(-1)?.[1];
+  assert.ok(saved, '子代理来源应写入会话来源账本');
+  assert.equal(saved.suspiciousSource, true);
+  assert.ok(Array.isArray(saved.writtenPaths) && saved.writtenPaths.length >= 1);
+  await harness.runtime.dispose();
+});
+
+test('runAction enables Team mode for colleague root sessions once and degrades when unavailable', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const calls = [];
+  let enabled = false;
+  const agentTeams = {
+    isEnabled() { return enabled; },
+    async setEnabled(agent, value, signal) {
+      calls.push([agent.id, value, Boolean(signal)]);
+      enabled = true;
+    },
+  };
+  const { runtime, handles } = createHarness({ agentTeams });
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '团队任务' });
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '继续' });
+  assert.deepEqual(calls, [['session-1', true, false]]);
+  assert.equal(handles[0].agent.followups.length, 2);
+  await runtime.dispose();
+
+  const controlledCalls = [];
+  const controlled = createHarness({
+    unrestrictedAccess: false,
+    agentTeams: {
+      isEnabled() { return false; },
+      async setEnabled(agent, value) { controlledCalls.push([agent.id, value]); },
+    },
+  });
+  await controlled.runtime.runAction({ colleague, chatId: 'oc_g2', store: createStore(), prompt: '受控模式' });
+  assert.deepEqual(controlledCalls, []);
+  await controlled.runtime.dispose();
+
+  const unavailable = createHarness({ agentTeams: { isEnabled() { return false; } } });
+  await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '没有 Team' });
+  await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '再次' });
+  assert.equal(unavailable.logger.warnings.filter((line) => line.includes('Team 任务服务不可用')).length, 1);
+  await unavailable.runtime.dispose();
+});
+
+test('aborting interrupts live descendant agents in addition to cancelling the root', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const interrupts = [];
+  const started = Promise.withResolvers();
+  const subagents = {
+    interrupts,
+    async listDescendants() {
+      return [
+        { id: 'child-1', parentId: 'session-1', path: 'reviewer', label: '审查', kind: 'child', depth: 1 },
+        { id: 'grandchild-1', parentId: 'child-1', path: 'reviewer/checker', label: '复核', kind: 'child', depth: 2 },
+      ];
+    },
+    interrupt(id, authority) {
+      interrupts.push([id, authority.kind, authority.agent.id]);
+    },
+    async waitForTreeWork() { return false; },
+  };
+  const { runtime } = createHarness({
+    subagents,
+    onFollowup: async ({ agent }) => {
+      started.resolve(agent);
+      await new Promise((resolve) => {
+        agent.cancel = (cause) => {
+          agent.cancels.push(cause);
+          resolve();
+        };
+      });
+    },
+  });
+  const controller = new AbortController();
+  const action = runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '运行子任务',
+    signal: controller.signal,
+  });
+  const rootAgent = await started.promise;
+  controller.abort();
+  await assert.rejects(action, (error) => error?.name === 'AbortError');
+  assert.deepEqual(interrupts, [
+    ['grandchild-1', 'ancestor', rootAgent.id],
+    ['child-1', 'ancestor', rootAgent.id],
+  ]);
+  assert.ok(rootAgent.cancels.length >= 1);
+  await runtime.dispose();
+});
+
+test('resetting chat sessions drains descendants before releasing the root handle', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const order = [];
+  const subagents = {
+    async listDescendants() { return []; },
+    async waitForTreeWork() { return false; },
+    async drainDescendants(parents) { order.push(['drain', parents.map((agent) => agent.id)]); },
+  };
+  const { runtime, handles } = createHarness({ subagents });
+  const store = createStore();
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '先创建会话' });
+  const handle = handles[0];
+  const originalDispose = handle.dispose;
+  handle.dispose = async () => {
+    order.push(['dispose', handle.agent.id]);
+    await originalDispose();
+  };
+  await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+  assert.deepEqual(order, [
+    ['drain', ['session-1']],
+    ['dispose', 'session-1'],
+  ]);
   await runtime.dispose();
 });

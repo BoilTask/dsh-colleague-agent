@@ -51,6 +51,17 @@ const TOOL_ACTIONS = Object.freeze({
   ask_user_question: '向你提问',
   cua_run_code: '操作电脑',
   cua: '操作电脑',
+  subagent: '委派子任务',
+  subagent_fork: '委派子任务',
+  send_message: '给子任务发消息',
+  wait_agent: '等待子任务',
+  list_agents: '查看子任务',
+  interrupt_agent: '中断子任务',
+  list_subagent_models: '查看子任务模型',
+  team_task_create: '新建子任务',
+  team_task_list: '查看任务板',
+  team_task_get: '查看子任务',
+  team_task_update: '更新子任务',
 });
 const TOOL_TARGET_FIELDS = Object.freeze({
   read: ['file_path', 'path'],
@@ -69,6 +80,13 @@ const TOOL_TARGET_FIELDS = Object.freeze({
   colleague_memory_forget: ['id'],
   cua_run_code: ['description'],
   cua: ['description'],
+  subagent: ['name', 'description'],
+  subagent_fork: ['name', 'description'],
+  send_message: ['agent'],
+  interrupt_agent: ['agent'],
+  team_task_create: ['subject'],
+  team_task_get: ['task_id'],
+  team_task_update: ['task_id', 'subject'],
 });
 const PATH_TARGET_FIELDS = new Set(['file_path', 'path', 'subdir']);
 const TOOL_TARGET_MAX_CHARS = 28;
@@ -76,6 +94,21 @@ const PROCESS_PANEL_VISIBLE_STEPS = 20;
 const PROCESS_PANEL_VISIBLE_PROGRESS_NOTES = 6;
 const PROGRESS_NOTE_STORED_MAX_CHARS = 2000;
 const PROGRESS_NOTE_EXCERPT_MAX_CHARS = 300;
+// 卡片 JSON 与可读性都有限：保留完整任务总数，只展示少量子任务的最新状态。
+const SUBTASK_VISIBLE_IN_PANEL = 4;
+const SUBTASK_LIST_LIMIT = 12;
+const SUBTASK_STEP_HISTORY = 6;
+const WAIT_SUBTASK_TOOL_NAMES = new Set(['wait_agent']);
+const TEAM_TASK_ACTION_LABELS = Object.freeze({
+  claim: '认领',
+  release: '释放',
+  edit: '编辑',
+  set_dependencies: '设置依赖',
+  complete: '完成',
+  reopen: '重开',
+  reassign: '改派',
+  delete: '删除',
+});
 
 function normalizeText(value) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
@@ -216,6 +249,13 @@ function parseToolTarget(name, rawArguments) {
     }
   }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
+  if (name === 'team_task_update') {
+    const taskId = typeof args.task_id === 'string' ? sanitizeToolTarget(args.task_id) : '';
+    if (taskId === '') return null;
+    const action = typeof args.action === 'string' ? (TEAM_TASK_ACTION_LABELS[args.action] ?? sanitizeToolTarget(args.action)) : '';
+    return { target: taskId, extra: action === '' ? '' : `（${action}）` };
+  }
+  if (name === 'wait_agent' || name === 'list_agents') return null;
   if (name === 'apply_patch') {
     const patch = typeof args.input === 'string' ? args.input : (typeof args.patch === 'string' ? args.patch : '');
     const files = [...patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)]
@@ -269,6 +309,8 @@ export class ProgressState {
     this.currentStep = null;
     this.waiting = 0;
     this.suppressText = false;
+    this.subtasks = [];
+    this.subtaskTotal = 0;
     this.now = typeof now === 'function' ? now : Date.now;
     this.startedAt = this.now();
     this.finishedAt = null;
@@ -301,6 +343,18 @@ export class ProgressState {
       if (step === null || note.step === null || note.step === step) return index;
     }
     return -1;
+  }
+
+  #subtaskOf(id) {
+    if (typeof id !== 'string' || id === '') return null;
+    return this.subtasks.find((item) => item.id === id) ?? null;
+  }
+
+  #trimSubtasks() {
+    while (this.subtasks.length > SUBTASK_LIST_LIMIT) {
+      const endedIndex = this.subtasks.findIndex((item) => item.status !== 'running');
+      this.subtasks.splice(endedIndex >= 0 ? endedIndex : 0, 1);
+    }
   }
 
   #keepDraftProgressNote(text, step) {
@@ -436,6 +490,90 @@ export class ProgressState {
         this.finishedAt = this.now();
         if (this.waiting === 0 && this.status !== 'tool') this.status = 'finalizing';
         break;
+      case 'subtask-start': {
+        if (typeof event.id !== 'string' || event.id === '') break;
+        let subtask = this.#subtaskOf(event.id);
+        if (!subtask) {
+          subtask = {
+            id: event.id,
+            name: '',
+            label: '',
+            status: 'running',
+            startedAt: this.now(),
+            finishedAt: null,
+            touchedAt: this.now(),
+            steps: [],
+            stepCount: 0,
+            currentStep: null,
+          };
+          this.subtasks.push(subtask);
+          this.subtaskTotal += 1;
+          this.#trimSubtasks();
+        }
+        const name = normalizeText(event.name).slice(0, 60);
+        const label = normalizeText(event.label).slice(0, 120);
+        if (name !== '') subtask.name = name;
+        if (label !== '') subtask.label = label;
+        subtask.status = 'running';
+        subtask.finishedAt = null;
+        subtask.touchedAt = this.now();
+        break;
+      }
+      case 'subtask-update': {
+        const subtask = this.#subtaskOf(event.id);
+        if (!subtask) break;
+        const name = normalizeText(event.name).slice(0, 60);
+        const label = normalizeText(event.label).slice(0, 120);
+        if (name !== '') subtask.name = name;
+        if (label !== '') subtask.label = label;
+        break;
+      }
+      case 'subtask-tool-call': {
+        const subtask = this.#subtaskOf(event.id);
+        if (!subtask) break;
+        const name = sanitizeToolName(event.name);
+        const target = parseToolTarget(name, event.arguments);
+        const step = {
+          callId: typeof event.callId === 'string' ? event.callId : '',
+          name,
+          action: TOOL_ACTIONS[name] ?? `工具 \`${name}\``,
+          known: Boolean(TOOL_ACTIONS[name]),
+          target: target?.target ?? '',
+          targetExtra: target?.extra ?? '',
+          status: 'running',
+        };
+        subtask.steps.push(step);
+        if (subtask.steps.length > SUBTASK_STEP_HISTORY) subtask.steps.shift();
+        subtask.stepCount += 1;
+        subtask.currentStep = step;
+        subtask.status = 'running';
+        subtask.finishedAt = null;
+        subtask.touchedAt = this.now();
+        break;
+      }
+      case 'subtask-tool-result': {
+        const subtask = this.#subtaskOf(event.id);
+        if (!subtask) break;
+        const callId = typeof event.callId === 'string' ? event.callId : '';
+        let step = callId ? subtask.steps.find((item) => item.callId === callId && item.status === 'running') : null;
+        if (!step) step = [...subtask.steps].reverse().find((item) => item.status === 'running') ?? null;
+        if (step) step.status = event.isError ? 'failed' : 'done';
+        if (subtask.currentStep && subtask.currentStep.status !== 'running') subtask.currentStep = null;
+        subtask.touchedAt = this.now();
+        break;
+      }
+      case 'subtask-end': {
+        const subtask = this.#subtaskOf(event.id);
+        if (!subtask) break;
+        subtask.status = event.status === 'failed' ? 'failed' : (event.status === 'aborted' ? 'aborted' : 'done');
+        subtask.finishedAt = this.now();
+        subtask.touchedAt = this.now();
+        for (const step of subtask.steps) {
+          if (step.status === 'running') step.status = subtask.status === 'done' ? 'done' : subtask.status;
+        }
+        subtask.currentStep = null;
+        break;
+      }
       default:
         break;
     }
@@ -446,7 +584,23 @@ function runningStep(state) {
   return [...state.steps].reverse().find((step) => step.status === 'running') ?? null;
 }
 
+function activeSubtaskCount(state) {
+  return (Array.isArray(state?.subtasks) ? state.subtasks : []).filter((item) => item.status === 'running').length;
+}
+
+function isWaitingForSubtasks(state) {
+  if (activeSubtaskCount(state) === 0) return false;
+  if (state.status === 'waiting-approval') return false;
+  if (state.status === 'finalizing') return true;
+  if (state.status === 'tool') {
+    const step = runningStep(state);
+    return Boolean(step && WAIT_SUBTASK_TOOL_NAMES.has(step.name));
+  }
+  return false;
+}
+
 function currentStatusText(state) {
+  if (isWaitingForSubtasks(state)) return '等待子任务完成…';
   if (state.status === 'tool') {
     const step = runningStep(state);
     if (step?.known) return `正在${step.action}…`;
@@ -456,6 +610,7 @@ function currentStatusText(state) {
 }
 
 function currentStatusShort(state) {
+  if (isWaitingForSubtasks(state)) return '等待子任务';
   if (state.status === 'tool') {
     const step = runningStep(state);
     if (step?.known) return `正在${step.action}`;
@@ -467,7 +622,35 @@ function currentStatusShort(state) {
 function statusMarkup(status) {
   if (status === 'failed') return "<font color='red'>失败</font>";
   if (status === 'done') return "<font color='grey'>完成</font>";
+  if (status === 'aborted') return "<font color='grey'>已中断</font>";
   return '**进行中**';
+}
+
+function visibleSubtasks(state) {
+  const subtasks = Array.isArray(state?.subtasks) ? state.subtasks : [];
+  const running = subtasks.filter((item) => item.status === 'running');
+  const ended = subtasks
+    .filter((item) => item.status !== 'running')
+    .sort((left, right) => (right.touchedAt ?? 0) - (left.touchedAt ?? 0));
+  return [...running, ...ended].slice(0, SUBTASK_VISIBLE_IN_PANEL);
+}
+
+function subtaskLine(subtask) {
+  const name = safeInline(subtask.name || subtask.id.slice(0, 12), 24);
+  const label = safeInline(subtask.label, 24);
+  const head = label === '' ? `\`${name}\`` : `\`${name}\` ${label}`;
+  if (subtask.status === 'running') {
+    const step = subtask.currentStep;
+    if (step && step.status === 'running') {
+      if (!step.known) return `- ${head} · 正在调用工具 · **进行中**`;
+      const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
+      return `- ${head} · 正在${step.action}${target} · **进行中**`;
+    }
+    return `- ${head} · 正在处理 · **进行中**`;
+  }
+  if (subtask.status === 'failed') return `- ${head} · <font color='red'>未完成</font>`;
+  if (subtask.status === 'aborted') return `- ${head} · <font color='grey'>已中断</font>`;
+  return `- ${head} · <font color='grey'>完成</font>`;
 }
 
 function buildProgressNoteLines(progressNotes) {
@@ -516,8 +699,10 @@ function buildProgressNotesPanel(state) {
 
 function buildProcessPanel(state, { final = false } = {}) {
   const progressNotes = Array.isArray(state.progressNotes) ? state.progressNotes : [];
+  const subtasks = Array.isArray(state.subtasks) ? state.subtasks : [];
+  const subtaskTotal = Number.isSafeInteger(state.subtaskTotal) ? state.subtaskTotal : subtasks.length;
   const includesProgressNotes = final && progressNotes.length > 0;
-  if (state.steps.length === 0 && state.notes.length === 0 && !includesProgressNotes) return null;
+  if (state.steps.length === 0 && subtasks.length === 0 && state.notes.length === 0 && !includesProgressNotes) return null;
   const done = state.steps.filter((step) => step.status === 'done').length;
   const failed = state.steps.filter((step) => step.status === 'failed').length;
   const running = state.steps.filter((step) => step.status === 'running').length;
@@ -525,6 +710,14 @@ function buildProcessPanel(state, { final = false } = {}) {
   if (done > 0) summary.push(`${done} 步已完成`);
   if (running > 0) summary.push(`${running} 步进行中`);
   if (failed > 0) summary.push(`${failed} 步未成功`);
+  if (subtaskTotal > 0) {
+    const active = activeSubtaskCount(state);
+    const ended = Math.max(0, subtaskTotal - active);
+    const parts = [];
+    if (active > 0) parts.push(`${active} 个进行中`);
+    if (ended > 0) parts.push(`${ended} 个已结束`);
+    if (parts.length > 0) summary.push(`子任务 ${parts.join('、')}`);
+  }
   if (includesProgressNotes) summary.push(`思考 ${progressNotes.length} 条`);
   if (final) {
     const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
@@ -535,8 +728,16 @@ function buildProcessPanel(state, { final = false } = {}) {
     ? '**执行过程**'
     : `**执行过程** · <font color='grey'>${summaryText}</font>`;
   const lines = [];
+  if (subtasks.length > 0) {
+    lines.push('**子任务**');
+    const shownSubtasks = visibleSubtasks(state);
+    const omittedSubtasks = Math.max(0, subtaskTotal - shownSubtasks.length);
+    if (omittedSubtasks > 0) lines.push(`<font color='grey'>另有 ${omittedSubtasks} 个子任务已省略</font>`);
+    for (const subtask of shownSubtasks) lines.push(subtaskLine(subtask));
+    if (state.steps.length > 0 || includesProgressNotes) lines.push('');
+  }
   const hasBothSections = includesProgressNotes && state.steps.length > 0;
-  if (hasBothSections) lines.push('**工具步骤**');
+  if (hasBothSections || (subtasks.length > 0 && state.steps.length > 0)) lines.push('**工具步骤**');
   const shown = state.steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = state.steps.length - shown.length;
   if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
@@ -573,8 +774,10 @@ function buildStatusLine(state) {
     ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
     : '';
   const done = state.steps.filter((step) => step.status === 'done').length;
+  const activeSubtasks = activeSubtaskCount(state);
   const meta = [];
   if (done > 0) meta.push(`已完成 ${done} 步`);
+  if (activeSubtasks > 0) meta.push(`子任务 ${activeSubtasks} 个进行中`);
   meta.push(`已用时 ${formatElapsed(elapsed)}`);
   return `${pulse}${target}\n<font color='grey'>${meta.join(' · ')}</font>`;
 }
@@ -651,9 +854,13 @@ export function buildProgressCard({ label, state, colleagueLabel = '', spinnerIm
     elements.push({ tag: 'markdown', content: neutralizeMentions(truncateForCard(current, 3500)) });
   }
   const shortStatus = currentStatusShort(state);
-  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
-    ? `${colleague} · ${shortStatus}`
+  const activeSubtasks = activeSubtaskCount(state);
+  const withSubtasks = activeSubtasks > 0 && !isWaitingForSubtasks(state)
+    ? `${shortStatus} · 子任务 ${activeSubtasks}`
     : shortStatus;
+  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
+    ? `${colleague} · ${withSubtasks}`
+    : withSubtasks;
   return buildCardWithElements({
     label: title,
     subtitle,
@@ -707,9 +914,13 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '', sp
     });
   }
   const shortStatus = currentStatusShort(state);
-  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
-    ? `${colleague} · ${shortStatus}`
+  const activeSubtasks = activeSubtaskCount(state);
+  const withSubtasks = activeSubtasks > 0 && !isWaitingForSubtasks(state)
+    ? `${shortStatus} · 子任务 ${activeSubtasks}`
     : shortStatus;
+  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
+    ? `${colleague} · ${withSubtasks}`
+    : withSubtasks;
   return buildCardKitCard({
     label: title,
     subtitle,

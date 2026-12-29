@@ -133,6 +133,24 @@ export function summarizeToolCall(toolName, args) {
   if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
   if (toolName === 'colleague_memory_save') return `记录记忆：${truncate(input.content ?? '', 160)}`;
   if (toolName === 'colleague_memory_forget') return `删除记忆：${truncate(input.id ?? '', 80)}`;
+  if (toolName === 'subagent' || toolName === 'subagent_fork') {
+    const name = typeof input.name === 'string' && input.name.trim() !== '' ? `${input.name.trim()} · ` : '';
+    const detail = name + truncate(input.description ?? input.prompt ?? safeJson(input), 200);
+    return `委派子任务：${truncate(detail, 240)}`;
+  }
+  if (toolName === 'send_message') return `给子任务发消息：${truncate(input.agent ?? '', 80)}`;
+  if (toolName === 'wait_agent') return '等待子任务完成';
+  if (toolName === 'list_agents') return '查看子任务列表';
+  if (toolName === 'interrupt_agent') return `中断子任务：${truncate(input.agent ?? '', 80)}`;
+  if (toolName === 'list_subagent_models') return '查看可用子任务模型';
+  if (toolName === 'team_task_create') return `新建任务：${truncate(input.subject ?? '', 160)}`;
+  if (toolName === 'team_task_list') return '查看任务板';
+  if (toolName === 'team_task_get') return `查看任务：${truncate(input.task_id ?? '', 80)}`;
+  if (toolName === 'team_task_update') {
+    const taskId = truncate(input.task_id ?? '', 80);
+    const action = typeof input.action === 'string' && input.action !== '' ? `（${truncate(input.action, 40)}）` : '';
+    return `更新任务：${taskId}${action}`;
+  }
   return truncate(safeJson(input), 200);
 }
 
