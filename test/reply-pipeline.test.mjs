@@ -315,7 +315,7 @@ test('buildActionUserPrompt renders context and pending batch separately', () =>
 test('buildActionUserPrompt marks bot senders and adds closing instructions only for bot batches', () => {
   const botMessage = message({
     messageId: 'om_bot',
-    senderId: 'cli_other_bot',
+    senderId: 'ou_other_bot',
     senderType: 'app',
     senderName: '小蓝',
     contentText: '@_user_1 帮我核对发布状态',
@@ -327,7 +327,11 @@ test('buildActionUserPrompt marks bot senders and adds closing instructions only
     now: 1_700_000_010_000,
   });
   assert.match(normal, /\[机器人\] 小蓝/);
-  assert.match(normal, /不要@其他机器人/);
+  assert.match(normal, /群成员 @ 映射/);
+  assert.match(normal, /- \[机器人\] 小蓝: ou_other_bot/);
+  assert.match(normal, /<at id=ou_xxx><\/at>/);
+  assert.match(normal, /如果回复明确针对某个人/);
+  assert.match(normal, /请按上方规则 @ 对方/);
   assert.equal(normal.includes('收尾确认'), false);
   const closing = buildActionUserPrompt({
     chatId: 'oc_g1',
@@ -337,7 +341,8 @@ test('buildActionUserPrompt marks bot senders and adds closing instructions only
   });
   assert.match(closing, /收尾确认/);
   assert.match(closing, /不要继续展开/);
-  assert.equal(closing.includes('不要@其他机器人'), true);
+  assert.match(closing, /可在正文开头 @ 对方/);
+  assert.equal(closing.includes('不要@其他机器人'), false);
 });
 
 function dshFallbackTitle(prompt) {
@@ -394,7 +399,7 @@ test('accept filters non-group, bot non-mention, disallowed and disabled colleag
 test('bot mention goes through Gate with bot-aware prompts and no emoji reactions', async (t) => {
   const botMessage = message({
     messageId: 'om_bot_1',
-    senderId: 'cli_other_bot',
+    senderId: 'ou_other_bot',
     senderType: 'app',
     senderName: '小蓝',
     contentText: '@_user_1 发布状态现在正常吗？',
@@ -418,7 +423,8 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.equal(gate.calls[0].batch[0].senderType, 'app');
   assert.equal(actions.calls.length, 1);
   assert.match(actions.calls[0].prompt, /\[机器人\] 小蓝/);
-  assert.match(actions.calls[0].prompt, /不要@其他机器人/);
+  assert.match(actions.calls[0].prompt, /- \[机器人\] 小蓝: ou_other_bot/);
+  assert.match(actions.calls[0].prompt, /请按上方规则 @ 对方/);
   assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
@@ -433,6 +439,51 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
     botThreadClosed: false,
     degraded: false,
   }]);
+});
+
+test('action output mentions are normalized for cards and converted for text replies', async (t) => {
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '在问 Alice' });
+  const actions = createActions({ text: '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常。' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_mention_1',
+    contentText: '@_user_1 部署能用吗？',
+    mentionedAccount: true,
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gateway.calls[0].text, '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常。');
+  assert.match(actions.calls[0].prompt, /- Alice: ou_alice/);
+
+  const cardGateway = createCardGateway();
+  const cardActions = createActions({ text: '<at user_id="ou_alice">Alice</at> 收到，我看一下。' });
+  const cardStore = new FakeStore();
+  const second = setup(t, { gate, actions: cardActions, gateway: cardGateway, store: cardStore });
+  second.pipeline.accept(second.state.colleague, message({
+    messageId: 'om_mention_2',
+    contentText: '@_user_1 帮我看下部署',
+    mentionedAccount: true,
+  }), cardStore);
+  await second.scheduler.runPending();
+  await waitFor(() => cardGateway.updates.length > 0);
+  const finalCard = JSON.stringify(cardGateway.updates.at(-1).card);
+  assert.match(finalCard, /<at id=ou_alice><\/at> 收到，我看一下。/);
+  assert.equal(finalCard.includes('user_id='), false);
+
+  const unknownGateway = createGateway();
+  const unknownActions = createActions({ text: '<at id=ou_stranger></at> 收到' });
+  const third = setup(t, { gate, actions: unknownActions, gateway: unknownGateway, store: new FakeStore() });
+  third.pipeline.accept(third.state.colleague, message({
+    messageId: 'om_mention_3',
+    contentText: '你好',
+    mentionedAccount: false,
+  }), null);
+  await third.scheduler.runPending();
+  await waitFor(() => unknownGateway.calls.length === 1);
+  assert.equal(unknownGateway.calls[0].text.includes('<at'), false);
+  assert.match(unknownGateway.calls[0].text, /＜at id=ou_stranger>＜\/at> 收到/);
 });
 
 test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot mentions while closed', async (t) => {
@@ -503,7 +554,7 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
   const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
   const botMessage = (messageId, contentText) => message({
     messageId,
-    senderId: 'cli_other_bot',
+    senderId: 'ou_other_bot',
     senderType: 'app',
     senderName: '小蓝',
     contentText: `@_user_1 ${contentText}`,
@@ -521,7 +572,7 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
   assert.equal(gate.calls[1].botThreadClosed, true);
   assert.equal(actions.calls.length, 2);
   assert.equal(actions.calls[1].prompt.includes('收尾确认'), false);
-  assert.match(actions.calls[1].prompt, /不要@其他机器人/);
+  assert.match(actions.calls[1].prompt, /请按上方规则 @ 对方/);
   assert.equal(gateway.calls[1].text, '针对这个新话题，我的建议是……');
 
   state.now += 31_000;

@@ -66,6 +66,17 @@ function neutralizeMentions(text) {
   return text.replace(/<at\b/gi, '＜at').replace(/<\/at>/gi, '＜/at>');
 }
 
+function preserveValidatedMentions(text) {
+  const placeholders = [];
+  const protectedText = String(text ?? '').replace(/<at id=ou_[A-Za-z0-9_]+><\/at>/g, (match) => {
+    const token = `\u0000MENTION${placeholders.length}\u0000`;
+    placeholders.push(match);
+    return token;
+  });
+  return neutralizeMentions(protectedText)
+    .replace(/\u0000MENTION(\d+)\u0000/g, (_, index) => placeholders[Number(index)] ?? '');
+}
+
 function buildCardWithElements({ label, elements, template = 'blue', subtitle = '' }) {
   const normalized = normalizeText(label);
   const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : 'AI 同事';
@@ -92,8 +103,9 @@ function colleagueSubtitle(title, colleagueLabel) {
   return colleague !== '' && colleague !== normalizeText(title) ? colleague : '';
 }
 
-export function buildCard({ label, content, template = 'blue', subtitle = '' }) {
-  const body = neutralizeMentions(String(content ?? '').trim());
+export function buildCard({ label, content, template = 'blue', subtitle = '', allowMentions = false }) {
+  const raw = String(content ?? '').trim();
+  const body = allowMentions ? preserveValidatedMentions(raw) : neutralizeMentions(raw);
   return buildCardWithElements({
     label,
     subtitle,
@@ -107,7 +119,13 @@ export function buildThinkingCard({ label }) {
 }
 
 export function buildAnswerCard({ label, text, colleagueLabel = '' }) {
-  return buildCard({ label, content: text, template: 'blue', subtitle: colleagueSubtitle(label, colleagueLabel) });
+  return buildCard({
+    label,
+    content: text,
+    template: 'blue',
+    subtitle: colleagueSubtitle(label, colleagueLabel),
+    allowMentions: true,
+  });
 }
 
 export function buildFailureCard({ label, colleagueLabel = '', state = null }) {
@@ -524,7 +542,7 @@ export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
   const elements = [];
   const panel = state ? buildProcessPanel(state, { final: true }) : null;
   if (panel) elements.push(panel);
-  const body = neutralizeMentions(String(text ?? '').trim());
+  const body = preserveValidatedMentions(String(text ?? '').trim());
   elements.push({ tag: 'markdown', content: body === '' ? '…' : body });
   const denial = buildDenialNotice(state);
   if (denial) elements.push(denial);

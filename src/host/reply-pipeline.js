@@ -229,6 +229,80 @@ function messageThreadKey(message) {
   return '';
 }
 
+function isMentionableId(id) {
+  return typeof id === 'string' && /^ou_[A-Za-z0-9_]+$/.test(id);
+}
+
+function collectMentionNames(messages) {
+  const names = new Map();
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== 'object') continue;
+    const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : '';
+    if (isMentionableId(senderId) && !names.has(senderId)) {
+      const senderName = typeof message.senderName === 'string' && message.senderName.trim() !== ''
+        ? message.senderName.trim()
+        : senderId;
+      names.set(senderId, senderName);
+    }
+    if (!Array.isArray(message.mentions)) continue;
+    for (const mention of message.mentions) {
+      const id = typeof mention?.id === 'string' ? mention.id.trim() : '';
+      if (!isMentionableId(id) || names.has(id)) continue;
+      const name = typeof mention?.name === 'string' && mention.name.trim() !== '' ? mention.name.trim() : id;
+      names.set(id, name);
+    }
+  }
+  return names;
+}
+
+function buildMentionDirectory(messages) {
+  const entries = new Map();
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== 'object') continue;
+    const senderId = typeof message.senderId === 'string' ? message.senderId.trim() : '';
+    if (isMentionableId(senderId) && !entries.has(senderId)) {
+      const rawName = typeof message.senderName === 'string' && message.senderName.trim() !== ''
+        ? message.senderName.trim()
+        : senderId;
+      entries.set(senderId, isBotSenderType(message.senderType) ? `[机器人] ${rawName}` : rawName);
+    }
+    if (!Array.isArray(message.mentions)) continue;
+    for (const mention of message.mentions) {
+      const id = typeof mention?.id === 'string' ? mention.id.trim() : '';
+      if (!isMentionableId(id) || entries.has(id)) continue;
+      const name = typeof mention?.name === 'string' && mention.name.trim() !== '' ? mention.name.trim() : id;
+      entries.set(id, name);
+    }
+  }
+  return entries;
+}
+
+function normalizeMentionTags(text, allowedIds = null) {
+  if (typeof text !== 'string') return '';
+  return text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, (tag) => {
+    const idMatch = /\b(?:user_id|id)\s*=\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_]+))/i.exec(tag);
+    const id = idMatch ? (idMatch[1] || idMatch[2] || idMatch[3]) : '';
+    const allowed = allowedIds instanceof Set && allowedIds.has(id);
+    if (!allowed || !isMentionableId(id)) {
+      return tag.replace(/<at\b/gi, '＜at').replace(/<\/at>/gi, '＜/at>');
+    }
+    return `<at id=${id}></at>`;
+  });
+}
+
+function formatMentionsForText(text, names = new Map()) {
+  if (typeof text !== 'string') return '';
+  return text.replace(
+    /<at\s+id=(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_]+))\s*>(?:([\s\S]*?)<\/at>)?/gi,
+    (_, doubleQuoted, singleQuoted, bare, inner = '') => {
+      const id = doubleQuoted || singleQuoted || bare;
+      const trimmed = typeof inner === 'string' ? inner.trim() : '';
+      const name = trimmed !== '' ? trimmed : (names.get(id) || id);
+      return `<at user_id="${id}">${name}</at>`;
+    },
+  );
+}
+
 export function buildActionUserPrompt({
   chatId,
   batch,
@@ -243,6 +317,9 @@ export function buildActionUserPrompt({
 }) {
   const direct = chatType === 'p2p';
   const hasBotMessage = Array.isArray(batch) && batch.some((message) => isBotSenderType(message?.senderType));
+  const mentionDirectory = direct
+    ? new Map()
+    : buildMentionDirectory([...batch, ...contextMessages, ...threadMessages, ...recalledMessages]);
   const context = contextMessages.length > 0
     ? contextMessages.map(formatMessageForPrompt).join('\n')
     : '（没有更早的本地记录）';
@@ -275,6 +352,13 @@ export function buildActionUserPrompt({
       '',
     );
   }
+  if (mentionDirectory.size > 0) {
+    parts.push(
+      '群成员 @ 映射（需要 @ 某人时使用对应 open_id）：',
+      [...mentionDirectory.entries()].slice(0, 12).map(([id, label]) => `- ${label}: ${id}`).join('\n'),
+      '',
+    );
+  }
   parts.push(
     '当前需要回复的新消息（按时间从旧到新）：',
     pending,
@@ -283,13 +367,18 @@ export function buildActionUserPrompt({
       ? '请直接输出一条要回复给对方的正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。'
       : '请直接输出一条要发到这个群里的回复正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。',
   );
+  if (!direct) {
+    parts.push(
+      '回复对象：如果回复明确针对某个人（例如触发消息的发送者，或你在回答某位成员的问题），请在正文开头 @ 对方；飞书卡片 Markdown 使用 <at id=ou_xxx></at> 的写法，open_id 必须来自上面的映射，不要编造。面向全群、没有特定对象时不要强行 @；不要 @ 无关成员或所有人，也不要重复 @ 同一人。',
+    );
+  }
   if (closingBotThread) {
     parts.push(
-      '注意：这是与其他机器人对话的收尾确认。请只输出一句简短的确认或收束，不要继续展开、不要追问、不要@其他机器人，也不要声称调用了工具。',
+      '注意：这是与其他机器人对话的收尾确认。如果回复明确针对对方，可在正文开头 @ 对方；请只输出一句简短的确认或收束，不要继续展开、不要追问、不要邀请继续对话，也不要声称调用了工具。',
     );
   } else if (hasBotMessage) {
     parts.push(
-      '注意：当前新消息中有来自其他机器人的消息（已标注「[机器人]」）。只回应其中确实需要你处理的内容，不要@其他机器人，不要主动延续机器人之间的对话。',
+      '注意：当前新消息中有来自其他机器人的消息（已标注「[机器人]」）。如果回复明确针对它，请按上方规则 @ 对方；只回应其中确实需要你处理的内容，不要主动延续无意义的机器人对话。',
     );
   }
   return parts.join('\n');
@@ -1097,6 +1186,7 @@ export class ReplyPipeline {
         ...threadMessages.map((message) => message.messageId),
       ]);
       const recalledMessages = this.#recallMessages(store, chatId, messages, contextIds);
+      const mentionNames = collectMentionNames([...messages, ...contextMessages, ...threadMessages, ...recalledMessages]);
       if (isDirect) {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
         this.logger.info?.(`[colleague-agent] 私聊直接进入回复（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）`);
@@ -1245,7 +1335,10 @@ export class ReplyPipeline {
         }
         throw abortError();
       }
-      const text = typeof action?.text === 'string' ? action.text.trim() : '';
+      const text = normalizeMentionTags(
+        typeof action?.text === 'string' ? action.text.trim() : '',
+        new Set(mentionNames.keys()),
+      );
       if (text === '') {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
         await stream?.close();
@@ -1302,8 +1395,9 @@ export class ReplyPipeline {
           state: stream?.state ?? null,
           sessionId: typeof action?.sessionId === 'string' ? action.sessionId : '',
           replyInThread,
+          mentionNames,
         })
-        : await this.#sendReply(colleague, last, text, store, { replyInThread });
+        : await this.#sendReply(colleague, last, text, store, { replyInThread, mentionNames });
       if (sent) {
         this.#recordSent(key, this.now());
         if (closeBotThread) {
@@ -1323,7 +1417,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = Boolean(message.threadId || message.rootId) }) {
+  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() }) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
     const initialTitle = state?.sessionTitle || '';
@@ -1355,13 +1449,13 @@ export class ReplyPipeline {
         sessionId,
       });
       if (chunks.length > 1) {
-        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1, { replyInThread });
+        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1, { replyInThread, mentionNames });
         if (rest) sentAny = true;
       }
     } else {
       // 卡片更新失败：回退为文本回复，确保答案能送达。
       this.logger.warn?.(`[colleague-agent] 卡片更新失败，改用文本回复：${colleague.id} / ${message.messageId}`);
-      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread });
+      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread, mentionNames });
     }
     if (sentAny) {
       this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
@@ -1369,20 +1463,20 @@ export class ReplyPipeline {
     return sentAny;
   }
 
-  async #sendReply(colleague, message, text, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+  async #sendReply(colleague, message, text, store, { replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() } = {}) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
-    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread });
+    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread, mentionNames });
     if (sentAny) {
       this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
     }
     return sentAny;
   }
 
-  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() } = {}) {
     let sentAny = false;
     for (let index = startIndex; index < chunks.length; index += 1) {
-      const chunk = chunks[index];
+      const chunk = formatMentionsForText(chunks[index], mentionNames);
       let intent;
       try {
         intent = store.createOutboxIntent({

@@ -64,6 +64,8 @@ test('answer cards keep markdown but neutralize mention tags from model output',
   assert.equal(card.body.elements[0].content.includes('<at'), false);
   assert.equal(card.body.elements[0].content.includes('**结论**'), true);
   assert.equal(card.body.elements[0].content.includes('＜at id=all>'), true);
+  const validated = buildAnswerCard({ label: '小同', text: '<at id=ou_alice></at> 收到' });
+  assert.equal(validated.body.elements[0].content, '<at id=ou_alice></at> 收到');
   assert.equal(buildAnswerCard({ label: '   ', text: 'x' }).header.title.content, 'AI 同事');
   assert.equal(buildAnswerCard({ label: '小同', text: '   ' }).body.elements[0].content, '…');
   const titled = buildAnswerCard({ label: '排查部署', text: 'x', colleagueLabel: '小同' });
