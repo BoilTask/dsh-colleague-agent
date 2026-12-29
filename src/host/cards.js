@@ -1,5 +1,6 @@
 import { formatPerson } from './interaction-auth.js';
 import { redactSensitiveText } from './outbound-policy.js';
+import { describeToolCall, stripActionEllipsis } from './tool-title.js';
 
 export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
@@ -31,68 +32,6 @@ const STATUS_SHORT_LABELS = Object.freeze({
   'waiting-approval': '等待审批',
   finalizing: '正在整理回答',
 });
-const TOOL_ACTIONS = Object.freeze({
-  read: '读取',
-  write: '写入',
-  edit: '修改',
-  apply_patch: '修改',
-  glob: '查找文件',
-  grep: '搜索内容',
-  pwsh: '运行命令',
-  bash: '运行命令',
-  web_search: '联网搜索',
-  skill: '加载技能',
-  colleague_switch_workspace: '切换工作区',
-  colleague_send_attachment: '发送附件',
-  colleague_request_sensitive_share: '申请敏感信息分享',
-  colleague_memory_search: '检索记忆',
-  colleague_history_search: '检索历史消息',
-  colleague_memory_save: '记录记忆',
-  colleague_memory_forget: '删除记忆',
-  ask_user_question: '向你提问',
-  cua_run_code: '操作电脑',
-  cua: '操作电脑',
-  subagent: '委派子任务',
-  subagent_fork: '委派子任务',
-  send_message: '给子任务发消息',
-  wait_agent: '等待子任务',
-  list_agents: '查看子任务',
-  interrupt_agent: '中断子任务',
-  list_subagent_models: '查看子任务模型',
-  team_task_create: '新建子任务',
-  team_task_list: '查看任务板',
-  team_task_get: '查看子任务',
-  team_task_update: '更新子任务',
-});
-const TOOL_TARGET_FIELDS = Object.freeze({
-  read: ['file_path', 'path'],
-  write: ['file_path', 'path'],
-  edit: ['file_path', 'path'],
-  glob: ['pattern', 'path'],
-  grep: ['pattern', 'query'],
-  // 命令参数通常很长且会被截断，优先展示模型生成的简述说明。
-  pwsh: ['description', 'command'],
-  bash: ['description', 'command'],
-  web_search: ['query'],
-  skill: ['name'],
-  colleague_switch_workspace: ['workspace', 'subdir'],
-  colleague_send_attachment: ['path'],
-  colleague_memory_search: ['query'],
-  colleague_history_search: ['query'],
-  colleague_memory_save: ['content'],
-  colleague_memory_forget: ['id'],
-  cua_run_code: ['description'],
-  cua: ['description'],
-  subagent: ['name', 'description'],
-  subagent_fork: ['name', 'description'],
-  send_message: ['agent'],
-  interrupt_agent: ['agent'],
-  team_task_create: ['subject'],
-  team_task_get: ['task_id'],
-  team_task_update: ['task_id', 'subject'],
-});
-const PATH_TARGET_FIELDS = new Set(['file_path', 'path', 'subdir']);
-const TOOL_TARGET_MAX_CHARS = 28;
 const PROCESS_PANEL_VISIBLE_STEPS = 20;
 const PROCESS_PANEL_VISIBLE_PROGRESS_NOTES = 6;
 const PROGRESS_NOTE_STORED_MAX_CHARS = 2000;
@@ -102,16 +41,6 @@ const SUBTASK_VISIBLE_IN_PANEL = 4;
 const SUBTASK_LIST_LIMIT = 12;
 const SUBTASK_STEP_HISTORY = 6;
 const WAIT_SUBTASK_TOOL_NAMES = new Set(['wait_agent']);
-const TEAM_TASK_ACTION_LABELS = Object.freeze({
-  claim: '认领',
-  release: '释放',
-  edit: '编辑',
-  set_dependencies: '设置依赖',
-  complete: '完成',
-  reopen: '重开',
-  reassign: '改派',
-  delete: '删除',
-});
 
 function normalizeText(value) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
@@ -217,64 +146,6 @@ export function buildInterruptedByUserCard({ label, colleagueLabel = '', state =
 function sanitizeToolName(name) {
   const value = String(name ?? '').replace(/[`\n\r]/g, ' ').trim().slice(0, 60);
   return value === '' ? '工具' : value;
-}
-
-function redactToolTarget(text) {
-  return text
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [已隐藏]')
-    .replace(/\b(?:t|sk|pk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9._-]{8,}\b/gi, '[已隐藏]')
-    .replace(/(--?(?:token|secret|password|passwd|api[_-]?key))(?:\s+|=)(\S+)/gi, '$1 [已隐藏]')
-    .replace(/\b(token|secret|password|passwd|api[_-]?key)\b\s*[=:]\s*("[^"]*"|'[^']*'|\S+)/gi, '$1=[已隐藏]');
-}
-
-function sanitizeToolTarget(value, { path = false } = {}) {
-  let text = String(value ?? '').split(/\r?\n/).map((line) => line.trim()).find((line) => line !== '') ?? '';
-  if (text === '') return '';
-  text = redactToolTarget(text).replace(/`/g, '｀').replace(/\s+/g, ' ').trim();
-  if (path) {
-    const parts = text.split(/[\\/]+/).filter((part) => part !== '');
-    if (parts.length > 0) text = parts.at(-1);
-  }
-  const chars = Array.from(text);
-  if (chars.length > TOOL_TARGET_MAX_CHARS) text = `${chars.slice(0, TOOL_TARGET_MAX_CHARS).join('')}…`;
-  return text;
-}
-
-function parseToolTarget(name, rawArguments) {
-  let args = rawArguments;
-  if (typeof args === 'string') {
-    const trimmed = args.trim();
-    if (trimmed === '') return null;
-    try {
-      args = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
-  if (name === 'team_task_update') {
-    const taskId = typeof args.task_id === 'string' ? sanitizeToolTarget(args.task_id) : '';
-    if (taskId === '') return null;
-    const action = typeof args.action === 'string' ? (TEAM_TASK_ACTION_LABELS[args.action] ?? sanitizeToolTarget(args.action)) : '';
-    return { target: taskId, extra: action === '' ? '' : `（${action}）` };
-  }
-  if (name === 'wait_agent' || name === 'list_agents') return null;
-  if (name === 'apply_patch') {
-    const patch = typeof args.input === 'string' ? args.input : (typeof args.patch === 'string' ? args.patch : '');
-    const files = [...patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)]
-      .map((match) => sanitizeToolTarget(match[1], { path: true }))
-      .filter((file) => file !== '');
-    if (files.length > 0) {
-      return { target: files[0], extra: files.length > 1 ? `等 ${files.length} 个文件` : '' };
-    }
-  }
-  for (const field of TOOL_TARGET_FIELDS[name] ?? []) {
-    const value = args[field];
-    if (typeof value !== 'string' || value.trim() === '') continue;
-    const target = sanitizeToolTarget(value, { path: PATH_TARGET_FIELDS.has(field) });
-    if (target !== '') return { target, extra: '' };
-  }
-  return null;
 }
 
 function truncateForCard(text, maxChars) {
@@ -428,15 +299,16 @@ export class ProgressState {
       case 'tool-call': {
         const callId = typeof event.callId === 'string' ? event.callId : '';
         const name = sanitizeToolName(event.name);
-        const target = parseToolTarget(name, event.arguments);
+        const described = describeToolCall(name, event.arguments);
         this.suppressText = true;
         this.steps.push({
           callId,
           name,
-          action: TOOL_ACTIONS[name] ?? `工具 \`${name}\``,
-          known: Boolean(TOOL_ACTIONS[name]),
-          target: target?.target ?? '',
-          targetExtra: target?.extra ?? '',
+          action: described.action,
+          known: described.known,
+          target: described.target,
+          targetExtra: described.targetExtra,
+          targetAsCode: described.targetAsCode,
           status: 'running',
         });
         if (this.waiting === 0) this.status = 'tool';
@@ -536,14 +408,15 @@ export class ProgressState {
         const subtask = this.#subtaskOf(event.id);
         if (!subtask) break;
         const name = sanitizeToolName(event.name);
-        const target = parseToolTarget(name, event.arguments);
+        const described = describeToolCall(name, event.arguments);
         const step = {
           callId: typeof event.callId === 'string' ? event.callId : '',
           name,
-          action: TOOL_ACTIONS[name] ?? `工具 \`${name}\``,
-          known: Boolean(TOOL_ACTIONS[name]),
-          target: target?.target ?? '',
-          targetExtra: target?.extra ?? '',
+          action: described.action,
+          known: described.known,
+          target: described.target,
+          targetExtra: described.targetExtra,
+          targetAsCode: described.targetAsCode,
           status: 'running',
         };
         subtask.steps.push(step);
@@ -608,7 +481,7 @@ function currentStatusText(state) {
   if (isWaitingForSubtasks(state)) return '等待子任务完成…';
   if (state.status === 'tool') {
     const step = runningStep(state);
-    if (step?.known) return `正在${step.action}…`;
+    if (step?.known) return `正在${stripActionEllipsis(step.action)}…`;
     if (step) return STATUS_LABELS.tool;
   }
   return STATUS_LABELS[state.status] ?? STATUS_LABELS.thinking;
@@ -618,10 +491,16 @@ function currentStatusShort(state) {
   if (isWaitingForSubtasks(state)) return '等待子任务';
   if (state.status === 'tool') {
     const step = runningStep(state);
-    if (step?.known) return `正在${step.action}`;
+    if (step?.known) return `正在${stripActionEllipsis(step.action)}`;
     return STATUS_SHORT_LABELS.tool;
   }
   return STATUS_SHORT_LABELS[state.status] ?? STATUS_SHORT_LABELS.thinking;
+}
+
+function formatStepTarget(step) {
+  if (!step?.target) return '';
+  const target = step.targetAsCode ? `\`${step.target}\`` : step.target;
+  return ` ${target}${step.targetExtra ? ` ${step.targetExtra}` : ''}`;
 }
 
 function statusMarkup(status) {
@@ -648,8 +527,7 @@ function subtaskLine(subtask) {
     const step = subtask.currentStep;
     if (step && step.status === 'running') {
       if (!step.known) return `- ${head} · 正在调用工具 · **进行中**`;
-      const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
-      return `- ${head} · 正在${step.action}${target} · **进行中**`;
+      return `- ${head} · 正在${stripActionEllipsis(step.action)}${formatStepTarget(step)} · **进行中**`;
     }
     return `- ${head} · 正在处理 · **进行中**`;
   }
@@ -747,8 +625,7 @@ function buildProcessPanel(state, { final = false } = {}) {
   const omitted = state.steps.length - shown.length;
   if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
   for (const step of shown) {
-    const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
-    lines.push(`- ${step.action}${target} · ${statusMarkup(step.status)}`);
+    lines.push(`- ${step.action}${formatStepTarget(step)} · ${statusMarkup(step.status)}`);
   }
   if (includesProgressNotes) {
     if (hasBothSections) lines.push('');
@@ -775,9 +652,7 @@ function buildStatusLine(state) {
     ? `**${base}···**`
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const running = state.status === 'tool' ? runningStep(state) : null;
-  const target = running?.target
-    ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
-    : '';
+  const target = formatStepTarget(running);
   const done = state.steps.filter((step) => step.status === 'done').length;
   const activeSubtasks = activeSubtaskCount(state);
   const meta = [];

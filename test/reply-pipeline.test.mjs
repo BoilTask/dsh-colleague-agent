@@ -2701,7 +2701,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   const contents = gateway.updates.map((update) => cardText(update.card));
   assert.ok(contents.some((content) => content.includes('等待你的审批')));
-  assert.ok(contents.some((content) => /搜索内容 `部署`.*进行中/.test(content)));
+  assert.ok(contents.some((content) => /搜索文件内容 `部署`.*进行中/.test(content)));
   assert.ok(contents.some((content) => content.includes('我先查一下')));
   const runningThinking = gateway.updates
     .map((update) => update.card.body.elements.find((element) => element.element_id === 'thinking_panel'))
@@ -2715,7 +2715,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.equal(panel.expanded, false);
   assert.match(panel.header.title.content, /执行过程/);
   assert.match(panel.header.title.content, /思考 1 条/);
-  assert.match(panel.elements[0].content, /搜索内容 `部署`/);
+  assert.match(panel.elements[0].content, /搜索文件内容 `部署`/);
   assert.match(panel.elements[0].content, /完成/);
   assert.match(panel.elements[0].content, /我先查一下/);
   assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');

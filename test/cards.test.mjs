@@ -139,12 +139,12 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.equal(panel.expanded, false);
   assert.match(panel.header.title.content, /执行过程/);
   assert.match(panel.header.title.content, /1 步进行中/);
-  assert.match(panel.elements[0].content, /搜索内容 `部署` · \*\*进行中\*\*/);
+  assert.match(panel.elements[0].content, /搜索文件内容 `部署` · \*\*进行中\*\*/);
   assert.ok(
     toolCard.body.elements.findIndex((element) => element.element_id === 'process_panel')
       < toolCard.body.elements.findIndex((element) => element.element_id === 'thinking_panel'),
   );
-  assert.match(toolCard.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content, /正在搜索内容·/);
+  assert.match(toolCard.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('正在搜索文件内容')).content, /正在搜索文件内容·/);
   state.apply({ type: 'paused', id: 'pause-1' });
   assert.equal(state.status, 'waiting-approval');
   const waiting = buildProgressCard({ label: '小同', state });
@@ -180,7 +180,7 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.match(finalPanel.header.title.content, /1 步已完成/);
   assert.match(finalPanel.header.title.content, /1 步未成功/);
   assert.match(finalPanel.header.title.content, /用时 12 秒/);
-  assert.match(finalPanel.elements[0].content, /搜索内容 `部署` · <font color='grey'>完成<\/font>/);
+  assert.match(finalPanel.elements[0].content, /搜索文件内容 `部署` · <font color='grey'>完成<\/font>/);
   assert.match(finalPanel.elements[0].content, /运行命令 `npm test` · <font color='red'>失败<\/font>/);
   assert.equal(final.body.elements.at(-1).content, '最终结论');
   assert.equal(final.body.elements[0].tag, 'collapsible_panel');
@@ -248,10 +248,10 @@ test('status area puts action, target detail and animation on one line and progr
   state.apply({ type: 'assistant-start', turn: 1, step: 1 });
   state.apply({ type: 'tool-call', callId: 'c1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
   const searching = buildProgressCard({ label: '小同', state }).body.elements
-    .find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content;
+    .find((element) => element.tag === 'markdown' && element.content.includes('正在搜索文件内容')).content;
   assert.equal(
     searching,
-    "**正在搜索内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
+    "**正在搜索文件内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
   );
   state.apply({ type: 'tool-result', callId: 'c1', isError: false });
   state.apply({ type: 'tool-call', callId: 'c2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
@@ -282,7 +282,7 @@ test('CardKit cards omit the answer element until visible answer text exists', (
   assert.deepEqual(withoutText.body.elements.map((element) => element.element_id), ['process_panel', 'status']);
   assert.equal(
     withoutText.body.elements[1].content,
-    "**正在搜索内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
+    "**正在搜索文件内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
   );
   state.apply({ type: 'assistant-start', turn: 1, step: 2 });
   state.apply({ type: 'text-delta', delta: '正在排查' });
@@ -466,9 +466,9 @@ test('tool steps use human action names with short, sanitized targets', () => {
   assert.match(text, /运行命令 `/);
   assert.equal(text.includes('abcdef123456789'), false);
   assert.equal(text.includes('sk-1234567890'), false);
-  assert.match(text, /修改 `a\.js` 等 2 个文件/);
+  assert.match(text, /编辑 `a\.js` 等 2 个文件/);
   assert.match(text, /unknown_tool/);
-  assert.match(text, /- 搜索内容 · \*\*进行中\*\*/);
+  assert.match(text, /- 搜索文件内容 `not json` · \*\*进行中\*\*/);
   assert.equal(state.steps.find((step) => step.callId === 'a').known, true);
   assert.equal(state.steps.find((step) => step.callId === 'd').known, false);
 });
@@ -516,16 +516,47 @@ test('command tool steps prefer the generated description and fall back to the r
   const status = running.body.elements
     .find((element) => element.tag === 'markdown' && element.content.includes('正在运行命令')).content;
   assert.match(status, /正在运行命令/);
-  assert.match(status, /`第一行说明`/);
+  assert.match(status, /第一行说明/);
+  assert.equal(status.includes('`第一行说明`'), false);
   assert.equal(status.includes('echo hi'), false);
   clock += 2000;
   state.apply({ type: 'tool-result', callId: 'd', isError: false });
   state.apply({ type: 'turn-end', reason: 'completed' });
   const finalPanel = processPanel(buildFinalCard({ label: '小同', state, text: '完成' }));
   const finalText = finalPanel.elements[0].content;
-  assert.match(finalText, /运行命令 `检查当前目录文件` · <font color='grey'>完成<\/font>/);
+  assert.match(finalText, /运行命令 检查当前目录文件 · <font color='grey'>完成<\/font>/);
   assert.match(finalText, /运行命令 `npm test` · \*\*进行中\*\*/);
-  assert.match(finalText, /运行命令 `列出当前目录` · \*\*进行中\*\*/);
+  assert.match(finalText, /运行命令 列出当前目录 · \*\*进行中\*\*/);
+});
+
+test('tool steps mirror DSH titles and argument summaries for other built-in tools', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'tool-call', callId: 'a', name: 'read_image', arguments: JSON.stringify({ file_path: 'assets/icon.svg' }) });
+  state.apply({ type: 'tool-call', callId: 'b', name: 'edit', arguments: JSON.stringify({ file_path: 'src/host/cards.js', old_string: 'a', new_string: 'b' }) });
+  state.apply({ type: 'tool-call', callId: 'c', name: 'glob', arguments: JSON.stringify({ pattern: '**/*.js' }) });
+  state.apply({ type: 'tool-call', callId: 'd', name: 'web_search', arguments: JSON.stringify({ queries: ['部署 文档', 'release notes'] }) });
+  state.apply({ type: 'tool-call', callId: 'e', name: 'web_fetch', arguments: JSON.stringify({ url: 'https://example.com/docs' }) });
+  state.apply({ type: 'tool-call', callId: 'f', name: 'ask_user_question', arguments: JSON.stringify({ questions: [{ id: 'q1', question: '要发布到哪个环境？' }] }) });
+  state.apply({ type: 'tool-call', callId: 'g', name: 'mcp__demo__lookup', arguments: JSON.stringify({ description: '查询演示数据', id: 42 }) });
+  state.apply({
+    type: 'tool-call',
+    callId: 'h',
+    name: 'pwsh',
+    arguments: JSON.stringify({ description: 'Check which files recent feature commits touched', command: 'git show --stat' }),
+  });
+  state.apply({ type: 'tool-call', callId: 'i', name: 'pwsh', arguments: JSON.stringify({ description: '甲'.repeat(100), command: 'echo hi' }) });
+  const lines = processPanel(buildProgressCard({ label: '小同', state })).elements[0].content.split('\n');
+  assert.equal(lines[0], '- 读取图片 `icon.svg` · **进行中**');
+  assert.equal(lines[1], '- 编辑 `cards.js` · **进行中**');
+  assert.equal(lines[2], '- 查找文件 `**/*.js` · **进行中**');
+  assert.equal(lines[3], '- 网页搜索 `部署 文档, release notes` · **进行中**');
+  assert.equal(lines[4], '- 网页获取 `https://example.com/docs` · **进行中**');
+  assert.equal(lines[5], '- 提问 要发布到哪个环境？ · **进行中**');
+  assert.equal(lines[6], '- 工具调用 mcp__demo__lookup · 查询演示数据 · **进行中**');
+  assert.equal(lines[7], '- 运行命令 Check which files recent feature commits touched · **进行中**');
+  assert.equal(lines[8], `- 运行命令 ${'甲'.repeat(80)}… · **进行中**`);
+  assert.equal(state.steps.at(-1).targetAsCode, false);
+  assert.equal(state.steps.at(-1).known, true);
 });
 
 test('failure and cancellation cards use distinct styles and keep collapsed process details', () => {
@@ -649,7 +680,7 @@ test('CUA tool steps show a readable action and policy denials are explicit in t
   state.apply({ type: 'assistant-message', text: '没能完成。', hasToolCalls: false });
   state.apply({ type: 'turn-end', reason: 'completed' });
   const panel = processPanel(buildProgressCard({ label: '小同', state }));
-  assert.match(panel.elements[0].content, /操作电脑 `打开设置页`/);
+  assert.match(panel.elements[0].content, /操作电脑 打开设置页/);
   assert.match(panel.elements[0].content, /失败/);
   const final = buildFinalCard({ label: '小同', state, text: '没能完成。' });
   const notice = final.body.elements.at(-1);
@@ -690,8 +721,8 @@ test('subagent progress shows compact subtask activity instead of only wait_agen
   state.apply({ type: 'subtask-tool-call', id: 'child-1', callId: 'child-call-1', name: 'read', arguments: JSON.stringify({ file_path: 'src/host/reply-pipeline.js' }) });
   state.apply({ type: 'subtask-tool-call', id: 'child-2', callId: 'child-call-2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
   assert.equal(state.subtaskTotal, 2);
-  assert.equal(state.steps.at(-1).action, '委派子任务');
-  assert.equal(state.steps.at(-1).target, 'reviewer');
+  assert.equal(state.steps.at(-1).action, '创建子智能体');
+  assert.equal(state.steps.at(-1).target, '审查改动');
 
   state.apply({ type: 'tool-call', callId: 'wait-1', name: 'wait_agent', arguments: '{}' });
   const card = buildProgressCard({ label: '小同', state });
@@ -705,7 +736,7 @@ test('subagent progress shows compact subtask activity instead of only wait_agen
   assert.match(content, /\*\*子任务\*\*/);
   assert.match(content, /`reviewer` 审查改动 · 正在读取 `reply-pipeline\.js` · \*\*进行中\*\*/);
   assert.match(content, /`tester` 补充测试 · 正在运行命令 `npm test` · \*\*进行中\*\*/);
-  assert.match(content, /等待子任务/);
+  assert.match(content, /等待消息…/);
   assert.equal(content.includes('wait_agent'), false);
 
   state.apply({ type: 'subtask-tool-result', id: 'child-1', callId: 'child-call-1', isError: false });
@@ -783,10 +814,10 @@ test('subagent and team task tools use readable action names and targets', () =>
   state.apply({ type: 'tool-call', callId: 'd', name: 'team_task_create', arguments: JSON.stringify({ subject: '整理测试结果', description: '...' }) });
   state.apply({ type: 'tool-call', callId: 'e', name: 'team_task_update', arguments: JSON.stringify({ task_id: 'task-12', action: 'complete', expected_revision: 2 }) });
   const content = processPanel(buildProgressCard({ label: '小同', state })).elements[0].content;
-  assert.match(content, /委派子任务 `reviewer`/);
-  assert.match(content, /给子任务发消息 `reviewer`/);
-  assert.match(content, /等待子任务 · \*\*进行中\*\*/);
-  assert.match(content, /新建子任务 `整理测试结果`/);
-  assert.match(content, /更新子任务 `task-12` （完成）/);
+  assert.match(content, /派生子智能体 复核补丁/);
+  assert.match(content, /发送消息 `reviewer`/);
+  assert.match(content, /等待消息… · \*\*进行中\*\*/);
+  assert.match(content, /创建团队任务 整理测试结果/);
+  assert.match(content, /更新团队任务 `task-12` （完成）/);
   assert.equal(content.includes('expected_revision'), false);
 });
