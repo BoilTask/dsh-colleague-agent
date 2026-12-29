@@ -89,10 +89,14 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
   const handles = [];
   const creates = [];
   const resumes = [];
+  const sections = new Map();
   const setupCtx = {
     systemPrompt: {
       getSectionOrder: () => 0,
-      section: () => () => {},
+      section(section) {
+        sections.set(section.name, section);
+        return () => sections.delete(section.name);
+      },
     },
     tools: { restrict: () => () => {} },
   };
@@ -205,6 +209,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     workingDirectory,
     dirs,
     titles,
+    sections,
   };
 }
 
@@ -228,6 +233,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   const other = { id: 'colleague-2', workspace: 'C:/legacy-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
   let capturedPrompt = '';
   let capturedContext = [];
+  let capturedWorkspace = '';
   let policyDenyOther = null;
   let policyAllowOwn = null;
   const harness = await createHarness(t, {
@@ -236,6 +242,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
     behavior: async ({ agent, input }) => {
       capturedPrompt = input.content[0].text;
       capturedContext = agent.injects.map((item) => item.content[0].text);
+      capturedWorkspace = harness.sections.get('colleague:workspace')?.text() ?? '';
       policyDenyOther = await agent.invoke('tools/pre-execute', {
         name: 'read',
         arguments: { file_path: path.join(harness.dirs.onlyOtherDir, 'secret.txt') },
@@ -260,11 +267,12 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
   assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
   assert.equal(capturedPrompt, '默认群请求');
-  const workspaceContext = capturedContext.at(-1) ?? '';
+  const workspaceContext = capturedWorkspace;
   assert.match(workspaceContext, /当前工作区：「SS」（id: ws-ss）/);
   assert.match(workspaceContext, /允许的工作区：/);
   assert.match(workspaceContext, /「Other」id: ws-other/);
   assert.match(workspaceContext, /switch_workspace/);
+  assert.equal(capturedContext.some((text) => text.includes('当前工作区')), false);
 
   assert.equal(policyDenyOther.kind, 'deny');
   assert.equal(policyAllowOwn.kind, 'allow');
@@ -328,12 +336,12 @@ test('switch_workspace changes cwd inside the same workspace immediately and pol
 test('switch_workspace to another allowed workspace starts a new attached session and reruns the request', async (t) => {
   const progress = [];
   const prompts = [];
-  const injectedBySession = new Map();
+  const workspaceBySession = new Map();
   const harness = await createHarness(t, {
     colleague: baseColleague,
     behavior: async ({ agent, input, tools, cancelled }) => {
       prompts.push(input.content[0].text);
-      injectedBySession.set(agent.id, agent.injects.map((item) => item.content[0].text));
+      workspaceBySession.set(agent.id, harness.sections.get('colleague:workspace')?.text() ?? '');
       if (agent.id === 'session-1') {
         agent.append('turn/start', { turn: 1 });
         const tool = tools.get('switch_workspace');
@@ -375,7 +383,7 @@ test('switch_workspace to another allowed workspace starts a new attached sessio
   assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(prompts.length, 2);
   assert.deepEqual(prompts, ['请处理另一个项目', '请处理另一个项目']);
-  const rerunContext = injectedBySession.get('session-2')?.at(-1) ?? '';
+  const rerunContext = workspaceBySession.get('session-2') ?? '';
   assert.match(rerunContext, /已根据你的判断切换到工作区「Other」/);
   assert.match(rerunContext, new RegExp(harness.dirs.otherSubdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const switchEvent = progress.find((event) => event.type === 'workspace-switch');
@@ -436,7 +444,7 @@ test('a stored session for the same chat and workspace resumes with its persiste
     resumeSessions: ({ dirs }) => ({ 'session-old': { cwd: dirs.ssSubdir, workspaceId: 'ws-ss' } }),
     behavior: ({ agent, input }) => {
       resumeInput = input;
-      resumeContext = agent.injects.at(-1)?.content[0].text ?? '';
+      resumeContext = harness.sections.get('colleague:workspace')?.text() ?? '';
       finish(agent, `恢复-${agent.id}`);
     },
   });

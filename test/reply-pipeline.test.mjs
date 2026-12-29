@@ -54,6 +54,8 @@ function actionText(call) {
   return [
     call.prompt,
     ...(Array.isArray(call.injectedContext) ? call.injectedContext : []).map((item) => item.text),
+    call.runtimeContext?.chat ?? '',
+    call.runtimeContext?.mentions ?? '',
   ].join('\n');
 }
 
@@ -322,12 +324,101 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   const background = result.injectedContext[0];
   assert.equal(background.summary, '群聊上下文 · 1 条');
   assert.match(background.text, /【会话背景：自动注入，不是用户当前直接输入】/);
-  assert.match(background.text, /飞书群：oc_g1/);
   assert.match(background.text, /最近的群聊上下文/);
   assert.match(background.text, /旧上下文/);
-  const instructions = result.injectedContext.at(-1);
-  assert.equal(instructions.summary, '回复要求 · 飞书群聊');
-  assert.match(instructions.text, /直接输出一条要发到这个群里的回复正文/);
+  assert.match(result.runtimeContext.chat, /飞书群：oc_g1/);
+  assert.match(result.runtimeContext.mentions, /- Alice: ou_alice/);
+  assert.equal(result.injectedContext.some((item) => item.text.includes('【回复要求')), false);
+});
+
+test('buildActionPrompt filters delivered context, keeps accumulated mentions and budgets long injections', () => {
+  const oldDelivered = message({ messageId: 'om_old_delivered', contentText: '已经投递过的旧消息', createdAt: 1_000 });
+  const oldFresh = message({ messageId: 'om_old_fresh', contentText: '还没投递过的旧消息', createdAt: 1_100 });
+  const result = buildActionPrompt({
+    chatId: 'oc_g1',
+    contextMessages: [oldDelivered, oldFresh],
+    batch: [message({ messageId: 'om_new', senderId: 'ou_new', senderName: '新人', contentText: '新问题' })],
+    deliveredMessageIds: new Set(['om_old_delivered']),
+    mentionDirectory: new Map([['ou_old', '老成员']]),
+    now: 1_700_000_010_000,
+  });
+  const background = result.injectedContext[0].text;
+  assert.equal(background.includes('[om_old_delivered]'), false);
+  assert.match(background, /\[om_old_fresh\]/);
+  assert.match(result.runtimeContext.mentions, /- 老成员: ou_old/);
+  assert.match(result.runtimeContext.mentions, /- 新人: ou_new/);
+  assert.equal(result.deliveredMessageIds.includes('om_old_fresh'), true);
+  assert.equal(result.deliveredMessageIds.includes('om_new'), true);
+  assert.equal(result.deliveredMessageIds.includes('om_old_delivered'), false);
+
+  const longContext = Array.from({ length: 12 }, (_, index) => message({
+    messageId: `om_long_${index}`,
+    contentText: `旧上下文${index} ` + '甲'.repeat(600),
+    createdAt: 1_000 + index,
+  }));
+  const longResult = buildActionPrompt({
+    chatId: 'oc_g1',
+    contextMessages: longContext,
+    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
+    now: 1_700_000_010_000,
+  });
+  const longBackground = longResult.injectedContext[0].text;
+  assert.match(longBackground, /更早的上下文已压缩为摘要/);
+  assert.match(longBackground, /\[om_long_11\]/);
+  assert.ok(longBackground.length < 6000, `上下文注入应受预算限制，实际 ${longBackground.length}`);
+
+  const longRecall = Array.from({ length: 8 }, (_, index) => message({
+    messageId: `om_recall_${index}`,
+    contentText: `历史参考${index} ` + '乙'.repeat(500),
+    createdAt: 2_000 + index,
+  }));
+  const recallResult = buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
+    recalledMessages: longRecall,
+    now: 1_700_000_010_000,
+  });
+  const recallContext = recallResult.injectedContext.find((item) => item.text.includes('历史参考'));
+  assert.ok(recallContext);
+  assert.match(recallContext.text, /较早的历史记录已压缩为摘要/);
+  assert.ok(recallContext.text.length < 3000, `历史召回应受预算限制，实际 ${recallContext.text.length}`);
+});
+
+test('later turns only inject context messages not yet delivered to the same session', async (t) => {
+  const old = message({ messageId: 'om_old', contentText: '更早的背景', createdAt: 1_000 });
+  const firstMessage = message({ messageId: 'om_first', contentText: '第一问', createdAt: 2_000 });
+  const store = new FakeStore([old, firstMessage]);
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
+  const actions = createActions((request) => ({
+    text: `答复${actions.calls.length}`,
+    sessionId: actions.calls.length === 1 ? 'session-1' : 'session-2',
+  }));
+  const { pipeline, scheduler, state } = setup(t, { store, colleague, actions });
+  pipeline.accept(state.colleague, firstMessage, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.match(actions.calls[0].injectedContext.map((item) => item.text).join('\n'), /\[om_old\]/);
+
+  const between = message({ messageId: 'om_between', contentText: '中间没有回复的消息', createdAt: 3_000 });
+  const secondMessage = message({ messageId: 'om_second', contentText: '第二问', createdAt: 4_000 });
+  store.recent.push(between, secondMessage);
+  pipeline.accept(state.colleague, secondMessage, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2);
+  const secondContext = actions.calls[1].injectedContext.map((item) => item.text).join('\n');
+  assert.match(secondContext, /\[om_between\]/);
+  assert.equal(secondContext.includes('[om_old]'), false);
+  assert.equal(secondContext.includes('[om_first]'), false);
+  assert.equal(actions.calls[1].prompt, 'Alice：第二问');
+  assert.match(actions.calls[1].runtimeContext.chat, /飞书群：oc_g1/);
+
+  const thirdMessage = message({ messageId: 'om_third', contentText: '第三问', createdAt: 5_000 });
+  store.recent.push(thirdMessage);
+  pipeline.accept(state.colleague, thirdMessage, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 3);
+  const thirdContext = actions.calls[2].injectedContext.map((item) => item.text).join('\n');
+  assert.match(thirdContext, /\[om_old\]/, '会话切换后应重新补一次最近上下文');
 });
 
 test('actionable direct @ mentions use a short debounce while empty mentions keep the normal window', (t) => {
@@ -389,12 +480,9 @@ test('buildActionPrompt marks bot senders and adds closing instructions only for
   });
   assert.equal(normal.prompt, '[机器人] 小蓝：帮我核对发布状态');
   const normalText = normal.injectedContext.map((item) => item.text).join('\n');
-  assert.match(normalText, /群成员 @ 映射/);
-  assert.match(normalText, /- \[机器人\] 小蓝: ou_other_bot/);
-  assert.match(normalText, /<at id=ou_xxx><\/at>/);
-  assert.match(normalText, /回复中的 @ 提及/);
-  assert.match(normalText, /正文中提到、回答某位成员/);
-  assert.match(normalText, /请按上方规则 @ 对方/);
+  assert.match(normal.runtimeContext.mentions, /群成员 @ 映射/);
+  assert.match(normal.runtimeContext.mentions, /- \[机器人\] 小蓝: ou_other_bot/);
+  assert.match(normalText, /请按规则 @ 对方/);
   assert.equal(normalText.includes('收尾确认'), false);
   const closing = buildActionPrompt({
     chatId: 'oc_g1',
@@ -405,7 +493,7 @@ test('buildActionPrompt marks bot senders and adds closing instructions only for
   const closingText = closing.injectedContext.map((item) => item.text).join('\n');
   assert.match(closingText, /收尾确认/);
   assert.match(closingText, /不要继续展开/);
-  assert.match(closingText, /可按上方规则 @ 对方/);
+  assert.match(closingText, /可按规则 @ 对方/);
   assert.equal(closingText.includes('不要@其他机器人'), false);
 });
 
@@ -502,7 +590,7 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.equal(actions.calls[0].prompt, '[机器人] 小蓝：发布状态现在正常吗？');
   const botActionText = actionText(actions.calls[0]);
   assert.match(botActionText, /- \[机器人\] 小蓝: ou_other_bot/);
-  assert.match(botActionText, /请按上方规则 @ 对方/);
+  assert.match(botActionText, /请按规则 @ 对方/);
   assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
@@ -659,7 +747,7 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
   assert.equal(gate.calls[1].botThreadClosed, true);
   assert.equal(actions.calls.length, 2);
   assert.equal(actionText(actions.calls[1]).includes('收尾确认'), false);
-  assert.match(actionText(actions.calls[1]), /请按上方规则 @ 对方/);
+  assert.match(actionText(actions.calls[1]), /请按规则 @ 对方/);
   assert.equal(gateway.calls[1].text, '针对这个新话题，我的建议是……');
 
   state.now += 31_000;
@@ -1207,10 +1295,10 @@ test('buildActionPrompt uses direct-chat wording and a clean prompt for p2p', ()
   });
   assert.equal(result.prompt, '在吗');
   const text = result.injectedContext.map((item) => item.text).join('\n');
-  assert.match(text, /飞书私聊：oc_dm_1/);
+  assert.match(result.runtimeContext.chat, /飞书私聊：oc_dm_1/);
   assert.match(text, /最近的私聊上下文/);
   assert.match(text, /之前的私聊/);
-  assert.match(text, /回复给对方的正文/);
+  assert.equal(result.runtimeContext.mentions, '');
   assert.equal(text.includes('发到这个群里'), false);
 });
 
@@ -2137,8 +2225,8 @@ test('buildActionPrompt adds a recalled history context only when present', () =
   assert.match(recallContext.text, /旧话题：部署窗口在周四/);
   assert.equal(recallContext.text.includes('小同，部署现在能用吗？'), false);
   const recallIndex = withRecall.injectedContext.indexOf(recallContext);
-  const instructionIndex = withRecall.injectedContext.findIndex((item) => item.text.includes('【回复要求'));
-  assert.ok(recallIndex < instructionIndex);
+  assert.equal(withRecall.injectedContext.some((item) => item.text.includes('【回复要求')), false);
+  assert.ok(recallIndex >= 0);
   const without = buildActionPrompt({
     chatId: 'oc_g1',
     batch: [message({ messageId: 'om_new' })],
@@ -2269,7 +2357,7 @@ test('buildActionPrompt renders chat name and topic context', () => {
   });
   assert.equal(result.prompt, 'Alice：现在的问题');
   const text = result.injectedContext.map((item) => item.text).join('\n');
-  assert.match(text, /飞书群「研发群」：oc_g1/);
+  assert.match(result.runtimeContext.chat, /飞书群「研发群」：oc_g1/);
   assert.match(text, /本话题上下文（按时间从旧到新）/);
   assert.match(text, /\[om_root\].*话题根消息/);
   assert.equal(text.includes('最近的群聊上下文'), false);
@@ -2282,5 +2370,5 @@ test('buildActionPrompt renders chat name and topic context', () => {
     now: 1_700_000_010_000,
   });
   assert.equal(direct.prompt, '你好');
-  assert.match(direct.injectedContext[0].text, /飞书私聊「张三」：oc_dm/);
+  assert.match(direct.runtimeContext.chat, /飞书私聊「张三」：oc_dm/);
 });

@@ -6,6 +6,12 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { PRESET_TOOL_NAMES } from '../src/host/tool-policy.js';
 
+function sectionText(records, name) {
+  const section = [...records.sections].reverse().find((entry) => entry.name === name);
+  if (!section) return '';
+  return typeof section.text === 'function' ? section.text() : section.text;
+}
+
 function createHarness({
   selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
   onFollowup,
@@ -205,7 +211,12 @@ test('buildActionSystemPrompt includes label, persona and a neutral default', ()
   assert.match(direct, /飞书私聊里的 AI 同事/);
   assert.match(direct, /一对一/);
   assert.match(direct, /私聊回复要求/);
+  assert.equal(direct.includes('回复中的 @ 提及'), false);
   assert.equal(direct.includes('群里'), false);
+  const group = buildActionSystemPrompt({ label: '小同', persona: '' }, 'group');
+  assert.match(group, /回复中的 @ 提及/);
+  assert.match(group, /<at id=ou_xxx><\/at>/);
+  assert.match(group, /正文中提到、回答某位成员/);
 });
 
 test('buildActionSystemPrompt includes chat names and topic guidance', () => {
@@ -247,13 +258,19 @@ test('runAction creates one restricted agent per chat, injects persona and extra
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
   assert.equal((await stat(colleague.workspace)).isDirectory(), true);
-  assert.equal(records.sections.length, 2);
+  assert.equal(records.sections.length, 5);
   assert.deepEqual(records.sections[0], { name: 'deployment:persona-prefix', order: 0, text: '' });
   assert.equal(records.sections[1].name, 'colleague:persona');
   assert.equal(records.sections[1].order, 150);
   assert.equal(records.sections[1].interpolate, false);
   assert.match(records.sections[1].text, /小同/);
   assert.match(records.sections[1].text, /冷静、直接，先给结论。/);
+  assert.equal(records.sections[2].name, 'colleague:chat');
+  assert.equal(records.sections[2].order, 160);
+  assert.equal(records.sections[2].interpolate, false);
+  assert.match(sectionText(records, 'colleague:chat'), /飞书群：oc_g1/);
+  assert.equal(sectionText(records, 'colleague:mentions'), '');
+  assert.equal(sectionText(records, 'colleague:workspace'), '');
   assert.equal(harness.presets.calls.length, 1);
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
@@ -332,7 +349,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(agents.resumes.length, 1);
   assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
   assert.equal(typeof agents.resumes[0].setup, 'function');
-  assert.equal(records.sections.length, 2);
+  assert.equal(records.sections.length, 5);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
   assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
@@ -425,7 +442,7 @@ test('aborting the signal cancels the live agent turn and rejects with AbortErro
 
 test('runAction injects plugin-sourced context before the clean user prompt', async (t) => {
   const { colleague } = await withWorkspace(t);
-  const { runtime, handles } = createHarness();
+  const { runtime, handles, records } = createHarness();
   const result = await runtime.runAction({
     colleague,
     chatId: 'oc_g1',
@@ -435,6 +452,10 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
       { summary: '群聊上下文 · 1 条', text: '【会话背景】历史消息' },
       { summary: `回复要求 · ${'长'.repeat(140)}`, text: '【回复要求】保持简洁' },
     ],
+    runtimeContext: {
+      chat: '【当前会话】\n飞书群「研发群」：oc_g1',
+      mentions: '【群成员 @ 映射】\n- Bob: ou_bob',
+    },
   });
   assert.equal(result.text, '好的，我来看看。');
   const agent = handles[0].agent;
@@ -454,6 +475,8 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
   assert.deepEqual(agent.followups[0].content, [{ type: 'text', text: '帮我查一下部署' }]);
   assert.deepEqual(agent.followups[0].source, { kind: 'user' });
   assert.equal(typeof agent.followups[0].id, 'string');
+  assert.equal(sectionText(records, 'colleague:chat'), '【当前会话】\n飞书群「研发群」：oc_g1');
+  assert.equal(sectionText(records, 'colleague:mentions'), '【群成员 @ 映射】\n- Bob: ou_bob');
   await runtime.dispose();
 });
 
