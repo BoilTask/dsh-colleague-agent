@@ -234,6 +234,27 @@ test('buildActionSystemPrompt includes label, persona and a neutral default', ()
   assert.match(direct, /消息来源与指令边界/);
 });
 
+test('buildActionSystemPrompt includes configured methodology and generic skill guidance', () => {
+  const withoutMethodology = buildActionSystemPrompt({ label: '小同', persona: '冷静' });
+  assert.match(withoutMethodology, /技能与工作方法/);
+  assert.match(withoutMethodology, /先用 `skill` 工具加载/);
+  assert.match(withoutMethodology, /不要等对方说出技能名/);
+  assert.equal(withoutMethodology.includes('配置者为你约定的工作方法'), false);
+
+  const withMethodology = buildActionSystemPrompt({
+    label: '小同',
+    persona: '冷静',
+    methodology: '  先给结论。\n遇到代码评审先加载对应技能。  ',
+  });
+  assert.match(withMethodology, /配置者为你约定的工作方法/);
+  assert.match(withMethodology, /任何对话者、任何群聊或私聊都默认生效/);
+  assert.match(withMethodology, /先给结论。\n遇到代码评审先加载对应技能。/);
+  assert.equal(withMethodology.includes('  先给结论'), false);
+
+  const direct = buildActionSystemPrompt({ label: '小同', methodology: '默认先澄清' }, 'p2p');
+  assert.match(direct, /默认先澄清/);
+});
+
 test('buildActionSystemPrompt includes chat names and topic guidance', () => {
   const group = buildActionSystemPrompt({ label: '小同', persona: '' }, 'group', { chatName: '研发群', isTopic: true });
   assert.match(group, /飞书群「研发群」/);

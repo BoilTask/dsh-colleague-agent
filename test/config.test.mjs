@@ -43,7 +43,19 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand', originalRetentionDays: 30 });
   assert.equal(colleague.diagnosticEcho, true);
   assert.equal(colleague.persona, '');
+  assert.equal(colleague.methodology, '');
   assert.equal(colleague.groups.requireAddedByToEnable, true);
+});
+
+test('normalizeColleague accepts and trims methodology, rejects invalid values and keeps it across patches', () => {
+  const colleague = normalizeColleague(baseColleague({
+    methodology: '  先给结论。\n遇到评审先加载技能。  ',
+  }));
+  assert.equal(colleague.methodology, '先给结论。\n遇到评审先加载技能。');
+  assert.throws(() => normalizeColleague(baseColleague({ methodology: 123 })), /methodology/);
+  assert.throws(() => normalizeColleague(baseColleague({ methodology: 'x'.repeat(12001) })), /methodology/);
+  const merged = mergeColleaguePatch(colleague, { persona: '新的人设' });
+  assert.equal(normalizeColleague(merged).methodology, colleague.methodology);
 });
 
 test('normalizeColleague keeps requireAddedByToEnable off and rejects non-boolean values', () => {

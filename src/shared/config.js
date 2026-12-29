@@ -233,6 +233,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
       appSecretRef: makeAppSecretRef(id),
     },
     persona: optionalString(input.persona, 'persona', { max: 6000 }),
+    methodology: optionalString(input.methodology, 'methodology', { max: 12000 }),
     workspace,
     workspaceId,
     switchableWorkspaceIds,

@@ -67,6 +67,9 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredLocales[0].dicts.en['qr.updateOpen'], 'Add permissions');
   assert.match(registeredLocales[0].dicts.zh['qr.updateNote'], /不能删除已有权限/);
   assert.match(registeredLocales[0].dicts.en['qr.updateNote'], /cannot remove existing/);
+  assert.equal(registeredLocales[0].dicts.zh['form.methodology'], '工作方法（可选）');
+  assert.match(registeredLocales[0].dicts.zh['form.methodologyHint'], /任何对话者/);
+  assert.match(registeredLocales[0].dicts.en['form.methodologyHint'], /every conversation/);
   assert.equal(registeredLocales[0].dicts.zh['recent.direct'], '私聊');
   assert.equal(registeredLocales[0].dicts.en['recent.direct'], 'Private chat');
   assert.deepEqual(

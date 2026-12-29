@@ -133,6 +133,9 @@ window.__ModuleLoader__.load({
         secretPlaceholderEdit: '不修改请留空',
         persona: '人设（可选）',
         personaPlaceholder: '描述它的角色和说话方式，正式 AI 回复时使用。',
+        methodology: '工作方法（可选）',
+        methodologyHint: '随每轮对话始终提供给 Agent，对任何对话者、任何群聊、私聊和工作区都生效。写清默认做法，以及对方说什么时先加载哪个技能，不依赖对方点名。',
+        methodologyPlaceholder: '例如：\n- 先给结论，再给依据；不确定先问。\n- 对方让你评审代码时，先加载对应的评审技能再按它执行。',
         defaultWorkspace: '默认工作区',
         defaultWorkspaceHint: '从 DSH 已有工作区中选择；飞书会话会归到该项目并自动加载 AGENTS.md。',
         workspaceNone: '未绑定（旧版路径模式）',
@@ -355,6 +358,9 @@ window.__ModuleLoader__.load({
         secretPlaceholderEdit: 'Leave blank to keep it',
         persona: 'Persona (optional)',
         personaPlaceholder: 'Describe its role and tone; used for AI replies.',
+        methodology: 'Working method (optional)',
+        methodologyHint: 'Included in every conversation for any requester, group, private chat, or workspace. Describe default ways of working and when to load which skill, without waiting for the requester to name it.',
+        methodologyPlaceholder: 'Example:\n- Give the conclusion first, then the reasons; ask when unsure.\n- When asked to review code, load the matching review skill before proceeding.',
         defaultWorkspace: 'Default workspace',
         defaultWorkspaceHint: 'Choose an existing DSH workspace; Feishu sessions are attached to that project and load its AGENTS.md automatically.',
         workspaceNone: 'Not bound (legacy path mode)',
@@ -525,6 +531,7 @@ window.__ModuleLoader__.load({
       const [appId, setAppId] = useState(editing?.feishu?.appId ?? '');
       const [appSecret, setAppSecret] = useState('');
       const [persona, setPersona] = useState(editing?.persona ?? '');
+      const [methodology, setMethodology] = useState(editing?.methodology ?? '');
       const [workspaceId, setWorkspaceId] = useState(editing?.workspaceId ?? '');
       const [switchableIds, setSwitchableIds] = useState(editing?.switchableWorkspaceIds ?? []);
       const [groupOverrides, setGroupOverrides] = useState(editing?.groups?.workspaceOverrides ?? {});
@@ -586,6 +593,7 @@ window.__ModuleLoader__.load({
           label: cleanLabel,
           feishu: { brand, appId: cleanAppId },
           persona: persona.trim(),
+          methodology: methodology.trim(),
           workspace: workspace.trim(),
           workspaceId: cleanWorkspaceId,
           switchableWorkspaceIds: cleanSwitchableIds,
@@ -625,6 +633,8 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-secret', className: 'fcol-input', type: 'password', value: appSecret, onChange: (e) => setAppSecret(e.target.value), placeholder: t(editing ? 'form.secretPlaceholderEdit' : 'form.secretPlaceholderNew'), autoComplete: 'new-password' })),
           h(Field, { id: 'fcol-persona', label: t('form.persona') },
             h('textarea', { id: 'fcol-persona', className: 'fcol-input fcol-textarea', value: persona, onChange: (e) => setPersona(e.target.value), placeholder: t('form.personaPlaceholder'), rows: 3, maxLength: 6000 })),
+          h(Field, { id: 'fcol-methodology', label: t('form.methodology'), hint: t('form.methodologyHint') },
+            h('textarea', { id: 'fcol-methodology', className: 'fcol-input fcol-textarea', value: methodology, onChange: (e) => setMethodology(e.target.value), placeholder: t('form.methodologyPlaceholder'), rows: 5, maxLength: 12000 })),
           ...(Array.isArray(workspaces) && workspaces.length > 0 ? [
             h(Field, { key: 'default-workspace', id: 'fcol-workspace-id', label: t('form.defaultWorkspace'), hint: t('form.defaultWorkspaceHint') },
               h('select', {

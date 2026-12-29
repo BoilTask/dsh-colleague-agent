@@ -112,6 +112,7 @@
 | D17 | 入站特殊消息 | 群内 @ 同事发送一张图片、一个 HTML/PDF 文件、一个 MP4 视频（带封面）或一条包含文字+图片的富文本；同事能读到消息描述，图片与视频封面直接显示给支持图片输入的模型，文件/视频/语音在工作区 `.colleague-agent/inbound/<message_id>/` 有可读路径并在回答中正确引用；单个附件下载失败时给出失败说明但不影响整轮回复；不把二进制写入 SQLite |
 | D18 | 出站特殊内容 | 让同事生成并发送图片、MP4 视频、HTML 文件（或 PDF/压缩包）；同事调用 `send_attachment`，先完成文字/卡片回复，再按原触发消息或原话题依次出现 image、media、file 消息；图片/视频/文件在飞书可正常预览或下载，HTML 可作为文件下载打开；单轮超过 5 个附件或超过大小限制时工具返回明确错误，不会虚报已发送；附件发送失败时补发失败说明并在 outbox 记录 failed/unknown |
 | D19 | 开发期全权限模式（默认 `unrestrictedAccess=true`） | 新会话不再调用 `tools.restrict`，不安装插件级 `tools/pre-execute` 策略；同事可调用标准预设、根作用域 MCP/插件与 Agent 作用域的全部工具（如 `web_fetch`、终端、后台任务、子代理/团队、定时任务、goal、plan/todo、`present`、`document_*`）；`pwsh`、CUA、工作区外路径与任意可读路径的 `send_attachment` 不再触发插件级审批卡片，直接执行/登记；DSH 自身仍要求的授权/确认与 CUA 应用授权仍以飞书卡片/提问出现；系统提示说明只有 `send_attachment` 与最终回复送达飞书，`present`/`render_ui`/`sidebar` 只作用于 DSH 界面；传 `unrestrictedAccess: false` 可恢复 D2/D11/D14 的受控行为 |
+| D20 | 同事配置“工作方法”后，不同对话者在群聊/私聊提出命中技能的请求但不点名技能 | 会话系统提示词包含该工作方法；Agent 按意图主动调用 `skill` 加载技能并遵循其内容；未配置时提示词不含工作方法段；修改工作方法后旧会话释放、下一轮使用新内容 |
 
 ## E. 多同事、后台与交付
 

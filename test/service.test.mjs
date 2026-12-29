@@ -544,9 +544,13 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   assert.deepEqual(stopped, [id]);
   assert.deepEqual(released, [id]);
 
-  await service.toggleColleague({ id, enabled: false });
+  await service.saveColleague({ id, methodology: '遇到评审先加载对应技能' });
   assert.deepEqual(stopped, [id, id]);
   assert.deepEqual(released, [id, id]);
+
+  await service.toggleColleague({ id, enabled: false });
+  assert.deepEqual(stopped, [id, id, id]);
+  assert.deepEqual(released, [id, id, id]);
   await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_3', messageId: 'om_3' }));
   assert.equal(accepted.length, 1);
 

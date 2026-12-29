@@ -860,6 +860,7 @@ export class FeishuColleagueService {
     );
     const identityChanged = Boolean(existing) && (
       existing.persona !== normalized.persona
+      || existing.methodology !== normalized.methodology
       || existing.workspace !== normalized.workspace
       || workspaceBindingChanged
     );

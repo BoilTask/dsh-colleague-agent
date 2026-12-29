@@ -82,6 +82,7 @@ colleagues:
       appId: cli_xxx
       appSecretRef: DSH_COLLEAGUE_XIAOTONG_APP_SECRET   # 由同事 id 自动生成，后台无需填写
     persona: 团队项目协作同事；先判断是否在找你，再决定是否发言；简洁、有依据、不确定就明说
+    methodology: 默认先给结论再给依据；遇到代码评审、需求分析等请求时，先加载对应技能再按技能执行
     workspace: C:/dsh-colleagues/xiaotong   # 旧版路径模式/兼容回退
     workspaceId: 9f6b...                      # DSH 工作区 ID（绑定后按项目与 AGENTS.md 工作）
     switchableWorkspaceIds: [7a2c...]         # 允许 Agent 通过 switch_workspace 切换的其他工作区
@@ -95,6 +96,7 @@ colleagues:
       appId: cli_yyy
       appSecretRef: DSH_COLLEAGUE_XIAOLAN_APP_SECRET
     persona: 测试与发布支持同事；先确认是否被请求，结论可核对，不擅自发布
+    methodology: 默认按清单核对；拿不准是否该发布时先停下来问，不擅自发布
     workspace: C:/dsh-colleagues/xiaolan
     groups: { allow: [oc_zzz] }
     approvals: { whitelist: [ou_yyy] }
