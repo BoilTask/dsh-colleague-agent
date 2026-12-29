@@ -5,9 +5,11 @@ import {
   FAILURE_TEXT,
   CANCELLED_TEXT,
   INTERRUPTED_TEXT,
+  INTERRUPTED_BY_USER_TEXT,
   buildAnswerCard,
   buildCancelledCard,
   buildInterruptedCard,
+  buildInterruptedByUserCard,
   buildFailureCard,
   buildThinkingCard,
   buildProgressCard,
@@ -66,6 +68,12 @@ test('reply cards are shared schema 2.0 cards with markdown content', () => {
   assert.equal(interrupted.body.elements[0].content, INTERRUPTED_TEXT);
   assert.match(INTERRUPTED_TEXT, /重载或服务重启/);
   assert.notEqual(INTERRUPTED_TEXT, CANCELLED_TEXT);
+  const interruptedByUser = buildInterruptedByUserCard({ label: '小同' });
+  assert.equal(interruptedByUser.header.template, 'orange');
+  assert.equal(interruptedByUser.body.elements[0].content, INTERRUPTED_BY_USER_TEXT);
+  assert.match(INTERRUPTED_BY_USER_TEXT, /按你的要求中断这次回复/);
+  assert.notEqual(INTERRUPTED_BY_USER_TEXT, CANCELLED_TEXT);
+  assert.notEqual(INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT);
 });
 
 test('answer cards keep markdown but neutralize mention tags from model output', () => {

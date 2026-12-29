@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
-import { INTERRUPTED_TEXT } from '../src/host/cards.js';
+import { INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT } from '../src/host/cards.js';
 import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
 
 function cardText(card) {
@@ -178,6 +178,17 @@ function createActions(handler = { text: '可以，部署环境现在正常。' 
   return actions;
 }
 
+function createInterruptDetector(handler = { interrupt: true, confidence: 1, reason: '明确要求中断' }) {
+  const detector = {
+    calls: [],
+    async judge(request) {
+      detector.calls.push(request);
+      return typeof handler === 'function' ? handler(request) : handler;
+    },
+  };
+  return detector;
+}
+
 function createGateway(handler) {
   const gateway = {
     calls: [],
@@ -305,6 +316,7 @@ function setup(t, overrides = {}) {
     gateway,
     storeFor: () => store,
     gate,
+    ...(overrides.interruptDetector ? { interruptDetector: overrides.interruptDetector } : {}),
     actions,
     ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
     ...(overrides.resolveWorkspace ? { resolveWorkspace: overrides.resolveWorkspace } : {}),
@@ -2899,4 +2911,295 @@ test('attachments with empty agent text still send a short fallback reply and re
   const attachmentEntry = store.entries().find((entry) => entry.dedupeKey.startsWith('attachment:'));
   assert.equal(attachmentEntry.status, 'failed');
   assert.match(attachmentEntry.lastError, /上传文件失败/);
+});
+
+test('explicit user interrupt aborts the in-flight reply and continues with the new message', async (t) => {
+  const gateway = createCardGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '新方案结果' };
+  });
+  const detector = createInterruptDetector((request) => ({
+    interrupt: request.message.messageId === 'om_interrupt',
+    confidence: 1,
+    reason: '明确要求中断',
+  }));
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state, logger } = setup(t, {
+    gateway,
+    actions,
+    interruptDetector: detector,
+    colleague,
+  });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '按旧方案写周报', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await started;
+  assert.equal(firstSignal.aborted, false);
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_interrupt',
+    contentText: '@_user_1 中断之前的消息，按新方案写日报',
+    mentionedAccount: true,
+  }), store);
+  await waitFor(() => firstSignal.aborted);
+  assert.equal(detector.calls.length, 1);
+  assert.equal(detector.calls[0].activeReply.triggerMessageId, 'om_first');
+  assert.equal(detector.calls[0].message.messageId, 'om_interrupt');
+  assert.equal(detector.calls[0].signal.aborted, false);
+  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes(INTERRUPTED_BY_USER_TEXT)));
+  const interruptedUpdate = gateway.updates.find((item) => cardText(item.card).includes(INTERRUPTED_BY_USER_TEXT));
+  assert.equal(cardText(interruptedUpdate.card).includes('已取消这次回复'), false);
+  assert.equal(cardText(interruptedUpdate.card).includes('插件正在重载或服务重启'), false);
+  assert.equal(
+    store.entries().find((entry) => entry.dedupeKey.endsWith(':om_first:card')).text,
+    INTERRUPTED_BY_USER_TEXT,
+  );
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2);
+  await waitFor(() => gateway.updates.at(-1) && cardText(gateway.updates.at(-1).card).includes('新方案结果'));
+  assert.match(actions.calls[1].prompt, /按新方案写日报/);
+  assert.match(actions.calls[1].injectedContext.map((entry) => entry.text).join('\n'), /上一轮回复已经中止/);
+  assert.equal(gateway.calls.length, 0);
+  assert.match(logger.infos.join('\n'), /收到明确中断指令，中止当前回复/);
+});
+
+test('messages queued before an interrupt keep FIFO and only the interrupt batch gets the continuation hint', async (t) => {
+  const gateway = createCardGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: actions.calls.length === 2 ? '排队结果' : '新批次结果' };
+  });
+  const detector = createInterruptDetector((request) => ({
+    interrupt: request.message.messageId === 'om_interrupt',
+    confidence: request.message.messageId === 'om_interrupt' ? 1 : 0.1,
+    reason: '测试判定',
+  }));
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 50, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state } = setup(t, {
+    gateway,
+    actions,
+    interruptDetector: detector,
+    colleague,
+  });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧方案请求', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await started;
+  pipeline.accept(state.colleague, message({ messageId: 'om_queued', contentText: '排队消息', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => detector.calls.length === 1);
+  await settle();
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(actions.calls.length, 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_follow', contentText: '顺便做 B', mentionedAccount: true }), store);
+  await waitFor(() => firstSignal.aborted);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 3 && gateway.updates.some((item) => cardText(item.card).includes('新批次结果')));
+  const labels = actions.calls.map((call) => {
+    if (call.prompt.includes('排队消息')) return 'queued';
+    if (call.prompt.includes('中断之前的消息')) return 'interrupt';
+    return 'first';
+  });
+  assert.deepEqual(labels, ['first', 'queued', 'interrupt']);
+  assert.match(actions.calls[2].prompt, /顺便做 B/);
+  assert.match(actions.calls[2].injectedContext.map((entry) => entry.text).join('\n'), /上一轮回复已经中止/);
+  assert.equal(actions.calls[1].injectedContext.map((entry) => entry.text).join('\n').includes('上一轮回复已经中止'), false);
+  assert.equal(actions.calls[0].injectedContext.map((entry) => entry.text).join('\n').includes('上一轮回复已经中止'), false);
+  await waitFor(() => detector.calls.length === 3);
+});
+
+test('interrupt detector failures fail closed and messages keep normal queueing', async (t) => {
+  const gateway = createGateway();
+  let firstSignal = null;
+  let releaseFirst = null;
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '第一条' });
+      });
+    }
+    return { text: '第二条' };
+  });
+  const detector = createInterruptDetector(async () => { throw new Error('classifier down'); });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, logger, state } = setup(t, {
+    gateway,
+    actions,
+    interruptDetector: detector,
+    colleague,
+  });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => firstSignal !== null);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '中断之前的消息，改做第二个', mentionedAccount: true }), null);
+  await waitFor(() => logger.warnings.some((text) => text.includes('判断中断意图失败')));
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(actions.calls.length, 1);
+  await scheduler.runPending();
+  assert.equal(actions.calls.length, 1);
+  releaseFirst();
+  await waitFor(() => actions.calls.length === 2);
+  assert.equal(gateway.calls.length, 2);
+  assert.equal(gateway.calls[0].text, '第一条');
+  assert.equal(gateway.calls[1].text, '第二条');
+});
+
+test('a late interrupt verdict does not abort a reply that started after the original run ended', async (t) => {
+  let resolveJudge;
+  const judgePromise = new Promise((resolve) => { resolveJudge = resolve; });
+  const detector = createInterruptDetector(() => judgePromise);
+  const gateway = createGateway();
+  let releaseFirst = null;
+  let releaseSecond = null;
+  let secondSignal = null;
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '旧回复完成' });
+      });
+    }
+    secondSignal = request.signal;
+    return new Promise((resolve) => {
+      releaseSecond = () => resolve({ text: '第二条完成' });
+    });
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, interruptDetector: detector, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧问题', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => releaseFirst !== null);
+  pipeline.accept(state.colleague, message({ messageId: 'om_late', contentText: '中断之前的消息', mentionedAccount: true }), null);
+  await waitFor(() => detector.calls.length === 1);
+  releaseFirst();
+  await waitFor(() => gateway.calls.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2 && secondSignal !== null);
+  resolveJudge({ interrupt: true, confidence: 1, reason: '迟到的判定' });
+  await settle();
+  assert.equal(secondSignal.aborted, false);
+  assert.equal(actions.calls.length, 2);
+  assert.equal(actions.calls[1].injectedContext.map((entry) => entry.text).join('\n').includes('上一轮回复已经中止'), false);
+  releaseSecond();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gateway.calls[1].text, '第二条完成');
+});
+
+test('service reload during an interrupted run reports service interruption instead of user interrupt', async (t) => {
+  let firstSignal = null;
+  let rejectAbort = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          rejectAbort = () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          };
+        }, { once: true });
+      });
+    }
+    return { text: '不应到达' };
+  });
+  const detector = createInterruptDetector({ interrupt: true, confidence: 1, reason: '明确要求中断' });
+  const gateway = createCardGateway();
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state } = setup(t, {
+    gateway,
+    actions,
+    interruptDetector: detector,
+    colleague,
+    shutdownGraceMs: 0,
+  });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧任务', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await started;
+  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
+  await waitFor(() => firstSignal.aborted && typeof rejectAbort === 'function');
+  const disposing = pipeline.dispose();
+  rejectAbort();
+  await disposing;
+  const finalCard = gateway.updates.at(-1).card;
+  assert.equal(finalCard.header.template, 'orange');
+  assert.match(JSON.stringify(finalCard), /插件正在重载或服务重启，这次回复被中断/);
+  assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes(INTERRUPTED_BY_USER_TEXT)), false);
+  assert.equal(store.entries().find((entry) => entry.dedupeKey.endsWith(':om_first:card')).text, INTERRUPTED_TEXT);
+});
+
+test('private chat messages can interrupt the active reply without an @ mention', async (t) => {
+  const gateway = createGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '私聊新回复' };
+  });
+  const detector = createInterruptDetector({ interrupt: true, confidence: 1, reason: '私聊明确要求中断' });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, interruptDetector: detector, colleague });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_p2p_first',
+    chatId: 'oc_p2p_1',
+    chatType: 'p2p',
+    contentText: '先按这个来',
+    mentionedAccount: false,
+  }), null);
+  await scheduler.runPending();
+  await started;
+  assert.equal(detector.calls.length, 0);
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_p2p_interrupt',
+    chatId: 'oc_p2p_1',
+    chatType: 'p2p',
+    contentText: '别按刚才的来，换成另一个',
+    mentionedAccount: false,
+  }), null);
+  await waitFor(() => firstSignal.aborted);
+  assert.equal(detector.calls.length, 1);
+  assert.equal(detector.calls[0].message.chatType, 'p2p');
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(gateway.calls[0].text, '私聊新回复');
+  assert.equal(actions.calls.length, 2);
 });

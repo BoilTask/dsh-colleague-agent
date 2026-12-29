@@ -26,6 +26,7 @@ import { ApprovalBroker } from './approval-broker.js';
 import { QuestionBroker } from './question-broker.js';
 import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
+import { InterruptDetector } from './interrupt-intent.js';
 import { DirectLlm } from './llm-client.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
@@ -1198,10 +1199,9 @@ export function apply(ctx) {
   const questionBroker = new QuestionBroker({ gateway: service.gateway, logger });
   service.setQuestionBroker(questionBroker);
   agentRuntime.setQuestionBroker(questionBroker);
-  const gate = new Gate({
-    llm: new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger }),
-    logger,
-  });
+  const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
+  const gate = new Gate({ llm, logger });
+  const interruptDetector = new InterruptDetector({ llm, logger });
   const pipeline = new ReplyPipeline({
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,
@@ -1218,6 +1218,7 @@ export function apply(ctx) {
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,
+    interruptDetector,
     actions: agentRuntime,
     approvalBroker,
     logger,
