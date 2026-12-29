@@ -57,6 +57,19 @@ test('message formatting and gate prompt include mention markers and separate co
   assert.match(prompt, /closeBotThread/);
   assert.match(prompt, /兜圈子|推进核心需求/);
   assert.match(prompt, /与真人 @ 类似/);
+  assert.match(prompt, /没有直接 @ 这位同事的消息要更保守/);
+  assert.match(prompt, /发给大家看/);
+  assert.match(prompt, /无法明确识别出是在找它时 reply=false/);
+  assert.equal(prompt.includes('注意：本批消息都没有直接 @ 这位同事'), false);
+  const unmentionedPrompt = buildGateUserPrompt({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({ contentText: '这个报错看着像是环境问题，大家有空看看' })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(unmentionedPrompt, /本批消息都没有直接 @ 这位同事/);
+  assert.match(unmentionedPrompt, /默认保持沉默/);
+  assert.match(unmentionedPrompt, /无法确认是在找它时 reply=false/);
   const closedPrompt = buildGateUserPrompt({
     colleague,
     chatId: 'oc_g1',
@@ -141,8 +154,17 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   assert.equal(closing.reply, true);
   assert.equal(closing.closeBotThread, true);
 
-  llm.nextText = '{"reply":true}'; // default confidence 0.5 is enough
-  assert.equal((await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] })).reply, true);
+  llm.nextText = '{"reply":true}'; // 直接 @ 时默认置信度 0.5 足够
+  assert.equal((await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ mentionedAccount: true })] })).reply, true);
+  const unmentionedDefault = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
+  assert.equal(unmentionedDefault.reply, false);
+  assert.match(unmentionedDefault.reason, /未直接 @ 需至少 0\.7/);
+  llm.nextText = '{"reply":true,"confidence":0.6,"reason":"可能是在问我"}';
+  const unsureUnmentioned = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
+  assert.equal(unsureUnmentioned.reply, false);
+  assert.match(unsureUnmentioned.reason, /未直接 @ 需至少 0\.7/);
+  const mentionedAtSix = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ mentionedAccount: true })] });
+  assert.equal(mentionedAtSix.reply, true);
   llm.nextText = 'maybe';
   const invalid = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });
   assert.equal(invalid.reply, false);
