@@ -827,6 +827,114 @@ export class ReplyPipeline {
     }
   }
 
+  #minIntervalWaitMs(key, colleague, now, store = null) {
+    const guard = colleague.replyGuard ?? DEFAULT_GUARD;
+    const minInterval = Number.isFinite(guard.minIntervalMs) ? guard.minIntervalMs : DEFAULT_GUARD.minIntervalMs;
+    const times = this.#sentTimesFor(key, colleague, now, store);
+    const last = times.at(-1);
+    return last === undefined ? 0 : Math.max(0, minInterval - (now - last));
+  }
+
+  #recordGuardEvent(store, colleague, chatId, messages, reason, action, retryAt = null) {
+    if (!store || typeof store.recordReplyGuardEvent !== 'function') return;
+    try {
+      store.recordReplyGuardEvent({
+        colleagueId: colleague.id,
+        chatId,
+        messageIds: messages.map((message) => message.messageId),
+        reason,
+        action,
+        retryAt,
+      });
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 记录回复护栏事件失败（已忽略）：${safeMessage(error)}`);
+    }
+  }
+
+  #waitForGuard(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError());
+        return;
+      }
+      let timer = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          this.clearTimeoutFn(timer);
+          timer = null;
+        }
+        signal?.removeEventListener?.('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(abortError());
+      };
+      timer = this.setTimeoutFn(() => {
+        cleanup();
+        resolve();
+      }, Math.max(0, ms));
+      timer?.unref?.();
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+  }
+
+  async #waitForMinInterval({ key, colleagueId, chatId, chatType, messages, colleague, store, signal }) {
+    let current = colleague;
+    for (;;) {
+      const limited = this.#limitReason(key, current, this.now(), store);
+      if (limited !== 'min_interval') return { colleague: current, limited };
+      const waitMs = this.#minIntervalWaitMs(key, current, this.now(), store);
+      const retryAt = this.now() + waitMs;
+      this.#recordGuardEvent(store, current, chatId, messages, 'min_interval', 'deferred', retryAt);
+      this.logger.info?.(`[colleague-agent] 回复因最小间隔延后（min_interval，等待 ${waitMs}ms，预计 ${new Date(retryAt).toISOString()} 处理）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+      await this.#waitForGuard(waitMs, signal);
+      if (signal?.aborted) throw abortError();
+      current = this.#activeColleague(colleagueId, chatId, chatType);
+      if (!current) return { colleague: null, limited: 'inactive' };
+    }
+  }
+
+  async #notifyHourlyLimit(colleague, { chatId, chatType, messages, store }) {
+    const human = [...messages].reverse().find((message) => message?.senderType === 'user');
+    if (!human) return;
+    const guard = colleague.replyGuard ?? DEFAULT_GUARD;
+    const maxPerHour = Number.isInteger(guard.maxAutoPerHour) ? guard.maxAutoPerHour : DEFAULT_GUARD.maxAutoPerHour;
+    const hourBucket = Math.floor(this.now() / HOUR_MS);
+    const dedupeKey = `guard-notice:${colleague.id}:${chatId}:${hourBucket}`;
+    const label = chatType === 'p2p' ? '本对话' : '本群';
+    const text = `${label}本小时的回复次数已达上限（${maxPerHour} 条），这条消息先不处理；请稍后再发，或让管理员在 DSH 设置里调高「每小时最多回复条数」。`;
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey,
+        chatId,
+        replyToMessageId: human.messageId,
+        text,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录每小时上限提示失败：${safeMessage(error)}`);
+      return;
+    }
+    if (!intent.created) return;
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+      const result = await this.gateway.replyText(colleague.id, human.messageId, text, {
+        replyInThread: messageThreadKey(human) !== '',
+      });
+      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      this.logger.info?.(`[colleague-agent] 已发送每小时上限提示：${colleague.id} / ${chatId}`);
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const status = outcome === 'failed' ? 'failed' : 'unknown';
+      try {
+        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
+      } catch (statusError) {
+        this.logger.warn?.(`[colleague-agent] 更新每小时上限提示状态失败：${safeMessage(statusError)}`);
+      }
+      this.logger.warn?.(`[colleague-agent] 发送每小时上限提示失败（${status}）：${colleague.id} / ${chatId} / ${safeMessage(error)}`);
+    }
+  }
+
   #supportsCards() {
     return typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function';
   }
@@ -1449,9 +1557,11 @@ export class ReplyPipeline {
       return;
     }
     const limitedBefore = this.#limitReason(key, colleague, this.now(), store);
-    if (limitedBefore) {
+    if (limitedBefore === 'hourly_limit') {
       early?.controller?.abort();
-      this.logger.info?.(`[colleague-agent] 回复被护栏抑制（${limitedBefore}）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+      this.#recordGuardEvent(store, colleague, chatId, messages, 'hourly_limit', 'suppressed');
+      this.logger.info?.(`[colleague-agent] 回复被护栏抑制（hourly_limit）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+      await this.#notifyHourlyLimit(colleague, { chatId, chatType, messages, store });
       await clearBatchReactions();
       return;
     }
@@ -1627,9 +1737,25 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         return;
       }
-      const limitedBeforeStart = this.#limitReason(key, colleague, this.now(), store);
-      if (limitedBeforeStart) {
-        this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（${limitedBeforeStart}）：${colleagueId} / ${chatId}`);
+      const startGuard = await this.#waitForMinInterval({
+        key,
+        colleagueId,
+        chatId,
+        chatType,
+        messages,
+        colleague,
+        store,
+        signal: controller.signal,
+      });
+      if (!startGuard.colleague) {
+        this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
+        return;
+      }
+      colleague = startGuard.colleague;
+      if (startGuard.limited === 'hourly_limit') {
+        this.#recordGuardEvent(store, colleague, chatId, messages, 'hourly_limit', 'suppressed');
+        this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（hourly_limit）：${colleagueId} / ${chatId}`);
+        await this.#notifyHourlyLimit(colleague, { chatId, chatType, messages, store });
         return;
       }
       const processingIds = new Set(
@@ -1770,21 +1896,37 @@ export class ReplyPipeline {
         return;
       }
       colleague = latest;
-      const limitedBeforeSend = this.#limitReason(key, colleague, this.now(), store);
-      if (limitedBeforeSend) {
-        this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（${limitedBeforeSend}）：${colleagueId} / ${chatId}`);
+      const sendGuard = await this.#waitForMinInterval({
+        key,
+        colleagueId,
+        chatId,
+        chatType,
+        messages,
+        colleague,
+        store,
+        signal: controller.signal,
+      });
+      if (!sendGuard.colleague || sendGuard.limited === 'hourly_limit') {
+        if (sendGuard.colleague) {
+          this.#recordGuardEvent(store, sendGuard.colleague, chatId, messages, 'hourly_limit', 'suppressed');
+          this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（hourly_limit）：${colleagueId} / ${chatId}`);
+          await this.#notifyHourlyLimit(sendGuard.colleague, { chatId, chatType, messages, store });
+        } else {
+          this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
+        }
         await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
-            colleague,
+            colleague: sendGuard.colleague ?? colleague,
             store,
-            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
+            card: this.#outcomeCard('cancelled', sendGuard.colleague ?? colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
           });
         }
         return;
       }
+      colleague = sendGuard.colleague;
       await stream?.close();
       const sent = progress.mode === 'card'
         ? await this.#finishCardReply({

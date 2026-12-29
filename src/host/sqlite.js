@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -96,6 +96,20 @@ CREATE TABLE IF NOT EXISTS reply_sends (
 );
 
 CREATE INDEX IF NOT EXISTS reply_sends_chat_time_idx ON reply_sends(colleague_id, chat_id, sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS reply_guard_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  colleague_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_ids TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  action TEXT NOT NULL,
+  retry_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS reply_guard_events_chat_time_idx
+  ON reply_guard_events(colleague_id, chat_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS pending_approvals (
   id TEXT PRIMARY KEY,
@@ -753,6 +767,44 @@ export class ColleagueStore {
       WHERE colleague_id = ? AND chat_id = ? AND sent_at >= ?
       ORDER BY sent_at ASC, id ASC
     `).all(colleague, chat, Math.trunc(from)).map((row) => row.sent_at);
+  }
+
+  recordReplyGuardEvent(event) {
+    this.#assertOpen();
+    const colleagueId = requireNonEmptyString(event?.colleagueId, 'guardEvent.colleagueId');
+    const chatId = requireNonEmptyString(event?.chatId, 'guardEvent.chatId');
+    const reason = requireNonEmptyString(event?.reason, 'guardEvent.reason');
+    const action = requireNonEmptyString(event?.action, 'guardEvent.action');
+    const messageIds = Array.isArray(event?.messageIds)
+      ? event.messageIds.filter((id) => typeof id === 'string' && id !== '')
+      : [];
+    const rawRetryAt = event?.retryAt;
+    const retryAt = typeof rawRetryAt === 'number' && Number.isFinite(rawRetryAt) ? Math.trunc(rawRetryAt) : null;
+    const result = this.db.prepare(`
+      INSERT INTO reply_guard_events(
+        colleague_id, chat_id, message_ids, reason, action, retry_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(colleagueId, chatId, JSON.stringify(messageIds), reason, action, retryAt, this.now());
+    return Number(result.lastInsertRowid);
+  }
+
+  listRecentGuardEvents(chatId = null, limit = 20) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
+    const rows = chatId === null
+      ? this.db.prepare('SELECT * FROM reply_guard_events ORDER BY id DESC LIMIT ?').all(bounded)
+      : this.db.prepare('SELECT * FROM reply_guard_events WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
+        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+    return rows.map((row) => ({
+      id: row.id,
+      colleagueId: row.colleague_id,
+      chatId: row.chat_id,
+      messageIds: parseJsonArray(row.message_ids),
+      reason: row.reason,
+      action: row.action,
+      retryAt: row.retry_at ?? null,
+      createdAt: row.created_at,
+    }));
   }
 
   savePendingApproval(entry) {

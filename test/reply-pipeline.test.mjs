@@ -103,6 +103,7 @@ class FakeStore {
     this.updates = [];
     this.gateDecisions = [];
     this.replySends = [];
+    this.guardEvents = [];
   }
   listRecentChatMessages(chatId, limit = 20) {
     return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
@@ -138,6 +139,9 @@ class FakeStore {
   }
   recordReplySent(colleagueId, chatId, sentAt) {
     this.replySends.push({ colleagueId, chatId, sentAt });
+  }
+  recordReplyGuardEvent(event) {
+    this.guardEvents.push({ ...event, messageIds: [...event.messageIds] });
   }
   listReplySentTimes(colleagueId, chatId, since = 0) {
     return this.replySends
@@ -1103,59 +1107,81 @@ test('silence and failed judgement never call the Agent or send a message', asyn
   assert.equal(second.gateway.calls.length, 0);
 });
 
-test('rate guard enforces the minimum interval and hourly cap per chat', async (t) => {
+test('rate guard defers replies inside the minimum interval and caps replies per hour', async (t) => {
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 2 } };
-  const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { now: 1_000_000, colleague });
+  const { pipeline, scheduler, gate, gateway, logger, store, state } = setup(t, { now: 1_000_000, colleague });
   const run = async (overrides) => {
-    pipeline.accept(state.colleague, message(overrides), null);
+    pipeline.accept(state.colleague, message(overrides), store);
     await scheduler.runPending();
     await settle();
   };
   await run({ messageId: 'om_1' });
   await waitFor(() => gateway.calls.length === 1);
+  assert.equal(store.guardEvents.length, 0);
 
   state.now = 1_020_000;
   await run({ messageId: 'om_2' });
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
-  assert.equal(gate.calls.length, 1);
+  assert.equal(gate.calls.length, 2);
   assert.equal(gateway.calls.length, 1);
+  assert.equal(store.guardEvents.length, 1);
+  assert.equal(store.guardEvents[0].reason, 'min_interval');
+  assert.equal(store.guardEvents[0].action, 'deferred');
+  assert.equal(store.guardEvents[0].retryAt, 1_030_000);
+  assert.deepEqual(store.guardEvents[0].messageIds, ['om_2']);
 
-  state.now = 1_040_000;
-  await run({ messageId: 'om_3' });
+  // 到点后同一批继续执行，不再被丢弃。
+  state.now = 1_030_000;
+  await scheduler.runPending();
+  await settle();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 2);
+  assert.equal(gateway.calls[1].replyTo, 'om_2');
 
   state.now = 1_045_000;
-  await run({ messageId: 'om_4' });
+  await run({ messageId: 'om_3' });
   await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
   assert.equal(gate.calls.length, 2);
-  assert.equal(gateway.calls.length, 2);
+  // 2 条真实回复 + 1 条每小时上限提示。
+  assert.equal(gateway.calls.length, 3);
+  assert.match(gateway.calls[2].text, /回复次数已达上限/);
+  assert.equal(store.guardEvents.at(-1).reason, 'hourly_limit');
+  assert.equal(store.guardEvents.at(-1).action, 'suppressed');
+
+  state.now = 1_050_000;
+  await run({ messageId: 'om_4' });
+  await waitFor(() => store.guardEvents.filter((event) => event.reason === 'hourly_limit').length === 2);
+  // 同一聊天同一小时只提示一次。
+  assert.equal(gateway.calls.length, 3);
 
   // 另一个群有自己的配额，不受 oc_g1 影响。
   await run({ messageId: 'om_5', chatId: 'oc_g2' });
-  await waitFor(() => gateway.calls.length === 3);
+  await waitFor(() => gateway.calls.length === 4);
   assert.equal(gate.calls.length, 3);
-  assert.equal(gateway.calls[2].replyTo, 'om_5');
+  assert.equal(gateway.calls[3].replyTo, 'om_5');
 });
 
 test('hourly cap blocks after the configured number of replies even when intervals are short', async (t) => {
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 1 } };
-  const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  const { pipeline, scheduler, gate, gateway, logger, store, state } = setup(t, { colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   state.now += 60_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), store);
   await scheduler.runPending();
   await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
   assert.equal(gate.calls.length, 1);
-  assert.equal(gateway.calls.length, 1);
+  assert.equal(gateway.calls.length, 2);
+  assert.match(gateway.calls[1].text, /回复次数已达上限/);
   assert.match(logger.infos.find((line) => line.includes('hourly_limit')), /om_2/);
+  assert.equal(store.guardEvents.at(-1).reason, 'hourly_limit');
+  assert.equal(store.guardEvents.at(-1).action, 'suppressed');
 });
 
 test('persisted reply counts keep rate limits after the pipeline is reloaded', async (t) => {
   const store = new FakeStore();
-  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000, maxAutoPerHour: 2 } };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000, maxAutoPerHour: 5 } };
   const first = setup(t, { store, colleague, now: 1_000_000 });
   first.pipeline.accept(first.state.colleague, message({ messageId: 'om_1' }), store);
   await first.scheduler.runPending();
@@ -1165,15 +1191,92 @@ test('persisted reply counts keep rate limits after the pipeline is reloaded', a
   const second = setup(t, { store, colleague, now: 1_010_000 });
   second.pipeline.accept(second.state.colleague, message({ messageId: 'om_2' }), store);
   await second.scheduler.runPending();
+  await settle();
   await waitFor(() => second.logger.infos.some((line) => line.includes('min_interval')));
-  assert.equal(second.gate.calls.length, 0);
+  assert.equal(second.gate.calls.length, 1);
   assert.equal(second.gateway.calls.length, 0);
+  assert.equal(store.guardEvents.at(-1).action, 'deferred');
+  assert.equal(store.guardEvents.at(-1).retryAt, 1_030_000);
 
-  second.state.now = 1_031_000;
+  second.state.now = 1_030_000;
+  await second.scheduler.runPending();
+  await settle();
+  await waitFor(() => second.gateway.calls.length === 1);
+  assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000, 1_030_000]);
+
+  second.state.now = 1_040_000;
   second.pipeline.accept(second.state.colleague, message({ messageId: 'om_3' }), store);
   await second.scheduler.runPending();
-  await waitFor(() => second.gateway.calls.length === 1);
-  assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000, 1_031_000]);
+  await settle();
+  await waitFor(() => second.logger.infos.filter((line) => line.includes('min_interval')).length === 2);
+  assert.equal(second.gateway.calls.length, 1);
+  second.state.now = 1_060_000;
+  await second.scheduler.runPending();
+  await settle();
+  await waitFor(() => second.gateway.calls.length === 2);
+  assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000, 1_030_000, 1_060_000]);
+});
+
+test('a follow-up @ arriving during generation is deferred and answered after the previous reply', async (t) => {
+  let releaseAction;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseAction = () => resolve({ text: '第一轮回复' });
+      });
+    }
+    return { text: '第二轮回复' };
+  });
+  const { pipeline, scheduler, gateway, logger, store, state } = setup(t, { actions, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_a', mentionedAccount: true, contentText: '@_user_1 第一问' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+
+  state.now = 1_005_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_b', mentionedAccount: true, contentText: '@_user_1 第二问' }), store);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(actions.calls.length, 1);
+
+  state.now = 1_010_000;
+  releaseAction();
+  await waitFor(() => gateway.calls.length === 1);
+  await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
+  assert.equal(gateway.calls[0].replyTo, 'om_a');
+  assert.equal(actions.calls.length, 1);
+  assert.equal(store.guardEvents.at(-1).reason, 'min_interval');
+  assert.equal(store.guardEvents.at(-1).action, 'deferred');
+  assert.deepEqual(store.guardEvents.at(-1).messageIds, ['om_b']);
+
+  state.now = 1_040_000;
+  await scheduler.runPending();
+  await settle();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gateway.calls[1].replyTo, 'om_b');
+  assert.equal(actions.calls.length, 2);
+});
+
+test('pausing a colleague during the minimum-interval wait cancels the deferred batch', async (t) => {
+  const { pipeline, scheduler, gateway, logger, store, state } = setup(t, { now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+
+  state.now = 1_010_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await settle();
+  await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
+  assert.equal(store.guardEvents.at(-1).action, 'deferred');
+
+  state.colleague = { ...state.colleague, enabled: false };
+  await pipeline.stopColleague('colleague-1');
+  assert.equal(gateway.calls.length, 1);
+  assert.equal(scheduler.pending.length, 0);
+  state.now = 1_040_000;
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gateway.calls.length, 1);
 });
 
 test('empty Agent output is skipped and long replies are split into deduped outbox chunks', async (t) => {
@@ -1390,13 +1493,25 @@ test('private chats keep the per-chat rate limits while group rules still apply 
   state.now = 1_020_000;
   pipeline.accept(state.colleague, dm('om_dm2'), null);
   await scheduler.runPending();
+  await settle();
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
   assert.equal(gateway.calls.length, 1);
+  assert.equal(gate.calls.length, 0);
+  state.now = 1_030_000;
+  await scheduler.runPending();
+  await settle();
+  await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 0);
   state.now = 1_031_000;
   pipeline.accept(state.colleague, dm('om_dm3'), null);
   await scheduler.runPending();
-  await waitFor(() => gateway.calls.length === 2);
+  await settle();
+  await waitFor(() => logger.infos.filter((line) => line.includes('min_interval')).length === 2);
+  assert.equal(gateway.calls.length, 2);
+  state.now = 1_061_000;
+  await scheduler.runPending();
+  await settle();
+  await waitFor(() => gateway.calls.length === 3);
   assert.equal(gate.calls.length, 0);
 
   // 群聊仍需在白名单内；私聊不受群名单影响。

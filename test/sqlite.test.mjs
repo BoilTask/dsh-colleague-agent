@@ -418,3 +418,74 @@ test('reply send counters and pending approvals persist across reopen', async (t
     reopened.close();
   }
 });
+
+test('reply guard events persist deferrals and suppressions per chat', async (t) => {
+  const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_000 });
+  const firstId = store.recordReplyGuardEvent({
+    colleagueId: 'colleague-1',
+    chatId: 'oc_g1',
+    messageIds: ['om_1', 'om_2'],
+    reason: 'min_interval',
+    action: 'deferred',
+    retryAt: 1_700_000_030_000,
+  });
+  store.recordReplyGuardEvent({
+    colleagueId: 'colleague-1',
+    chatId: 'oc_g2',
+    messageIds: ['om_3'],
+    reason: 'hourly_limit',
+    action: 'suppressed',
+  });
+  assert.equal(firstId, 1);
+  assert.deepEqual(store.listRecentGuardEvents('oc_g1', 10), [{
+    id: 1,
+    colleagueId: 'colleague-1',
+    chatId: 'oc_g1',
+    messageIds: ['om_1', 'om_2'],
+    reason: 'min_interval',
+    action: 'deferred',
+    retryAt: 1_700_000_030_000,
+    createdAt: 1_700_000_000_000,
+  }]);
+  assert.equal(store.listRecentGuardEvents('oc_g2')[0].retryAt, null);
+  assert.equal(store.listRecentGuardEvents(null, 10).length, 2);
+  assert.throws(() => store.recordReplyGuardEvent({
+    colleagueId: 'colleague-1',
+    chatId: 'oc_g1',
+    messageIds: [],
+    reason: 'min_interval',
+    action: '',
+  }), /guardEvent.action/);
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.listRecentGuardEvents(null, 10).length, 2);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('a version 6 database migrates in place and gains reply_guard_events', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v6-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)');
+  raw.exec('PRAGMA user_version = 6');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    store.recordReplyGuardEvent({
+      colleagueId: 'colleague-1',
+      chatId: 'oc_g1',
+      messageIds: ['om_1'],
+      reason: 'min_interval',
+      action: 'deferred',
+      retryAt: 1_700_000_030_000,
+    });
+    assert.equal(store.listRecentGuardEvents('oc_g1')[0].action, 'deferred');
+  } finally {
+    store.close();
+  }
+});
