@@ -1088,6 +1088,11 @@ export class FeishuColleagueService {
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: recall.eventId, kind: 'recall', messageId: recall.messageId })) return;
     const found = store.markMessageDeleted(recall.messageId);
+    try {
+      await this.pipeline?.handleMessageRecalled?.(colleagueId, recall.messageId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理撤回消息的待处理批次失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
+    }
     this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已标记删除' : '不在缓存中'}`);
   }
 

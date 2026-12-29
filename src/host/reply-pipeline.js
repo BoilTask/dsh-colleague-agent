@@ -790,6 +790,37 @@ export class ReplyPipeline {
     this.#notifyActivity();
   }
 
+  handleMessageRecalled(colleagueId, messageId) {
+    if (this.#disposed) return Promise.resolve();
+    if (typeof messageId !== 'string' || messageId.trim() === '') return Promise.resolve();
+    const prefix = `${colleagueId}:`;
+    for (const [pendingKey, pending] of [...this.#pending.entries()]) {
+      if (!pendingKey.startsWith(prefix)) continue;
+      const index = pending.messages.findIndex((item) => item.messageId === messageId);
+      if (index === -1) continue;
+      pending.messages.splice(index, 1);
+      this.#invalidateEarlyGate(pending);
+      if (pending.messages.length === 0) {
+        if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
+        this.#pending.delete(pendingKey);
+      }
+    }
+    for (const [key, queue] of [...this.#queues.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      for (let index = queue.length - 1; index >= 0; index -= 1) {
+        const item = queue[index];
+        if (!Array.isArray(item.messages)) continue;
+        item.messages = item.messages.filter((queued) => queued.messageId !== messageId);
+        if (Array.isArray(item.early?.messageIds)) {
+          item.early.messageIds = item.early.messageIds.filter((id) => id !== messageId);
+        }
+        if (item.messages.length === 0) queue.splice(index, 1);
+      }
+    }
+    this.#notifyActivity();
+    return this.#reactions.clear(colleagueId, messageId);
+  }
+
   #considerInterrupt({ key, colleague, message, store }) {
     const detector = this.interruptDetector;
     if (!detector || this.#disposed) return;
@@ -1085,6 +1116,10 @@ export class ReplyPipeline {
     pending.early = null;
   }
 
+  #isChatBusy(key) {
+    return this.#running.has(key) || (this.#queues.get(key)?.length ?? 0) > 0;
+  }
+
   #scheduleEarlyGate(pending, pendingKey, store) {
     if (pending.earlyAttempted || pending.earlyLaunchPending) return;
     if (!store || typeof store.listRecentChatMessages !== 'function') return;
@@ -1138,7 +1173,8 @@ export class ReplyPipeline {
         if (this.#pending.get(pendingKey) === pending && pending.early === early
           && decision?.reply === true && decision.degraded !== true) {
           const key = `${pending.colleagueId}:${pending.chatId}`;
-          if (!this.#limitReason(key, colleague, this.now(), store)) {
+          // 同聊已有回复在生成或排队时，提前预判的“思考中”可能挂很久而最终又沉默；等轮到它处理时再由处理表情反馈。
+          if (!this.#limitReason(key, colleague, this.now(), store) && !this.#isChatBusy(key)) {
             for (const message of messages) {
               if (message.senderType === 'user') {
                 void this.#reactions.received(pending.colleagueId, message.messageId);
@@ -1671,7 +1707,8 @@ export class ReplyPipeline {
 
   async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages, early = null }) {
     const isDirect = chatType === 'p2p';
-    const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, messages.map((message) => message.messageId));
+    const batchMessageIds = messages.map((message) => message.messageId);
+    const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, batchMessageIds);
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
     if (!colleague) {
       early?.controller?.abort();
@@ -1684,6 +1721,16 @@ export class ReplyPipeline {
       early?.controller?.abort();
       await clearBatchReactions();
       return;
+    }
+    if (typeof store.getMessage === 'function') {
+      const liveMessages = messages.filter((message) => store.getMessage(message.messageId)?.deleted !== true);
+      if (liveMessages.length === 0) {
+        early?.controller?.abort();
+        this.logger.info?.(`[colleague-agent] 批次消息均已撤回，跳过处理：${colleagueId} / ${chatId} / ${batchMessageIds.join(',')}`);
+        await clearBatchReactions();
+        return;
+      }
+      if (liveMessages.length !== messages.length) messages = liveMessages;
     }
     const last = messages[messages.length - 1];
     const controller = new AbortController();

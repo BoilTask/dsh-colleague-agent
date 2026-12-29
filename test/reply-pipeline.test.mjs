@@ -109,6 +109,13 @@ class FakeStore {
     this.gateDecisions = [];
     this.replySends = [];
     this.guardEvents = [];
+    this.deletedIds = new Set();
+  }
+  markMessageDeleted(messageId) {
+    this.deletedIds.add(messageId);
+  }
+  getMessage(messageId) {
+    return this.deletedIds.has(messageId) ? { messageId, deleted: true } : null;
   }
   listRecentChatMessages(chatId, limit = 20) {
     return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
@@ -1819,6 +1826,83 @@ test('a non-mentioned group message gets no reaction while Gate decides, then on
   assert.deepEqual(gateway.reactionsRemoved, [
     { colleagueId: 'colleague-1', messageId: 'om_plain', reactionId: 'reaction_1' },
   ]);
+});
+
+test('early Gate skips the thinking receipt for a non-mentioned message while the chat is busy', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirstAction = null;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirstAction = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '第二条答复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const store = new FakeStore();
+  const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '接着问一个' }), store);
+  await waitFor(() => gate.calls.length === 2);
+  await settle();
+  assert.deepEqual(
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second'),
+    [],
+  );
+  releaseFirstAction();
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2);
+  assert.deepEqual(
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    ['OnIt'],
+  );
+});
+
+test('a recalled pending message is dropped before Gate and its reaction is cleared', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '在问我' });
+  const store = new FakeStore();
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_recalled', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  store.markMessageDeleted('om_recalled');
+  await pipeline.handleMessageRecalled('colleague-1', 'om_recalled');
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gate.calls.length, 1);
+  assert.equal(actions.calls.length, 0);
+  assert.equal(gateway.cardCalls.length, 0);
+});
+
+test('a recalled queued message is skipped at dequeue time even without the recall hook', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirstAction = null;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirstAction = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '不应发送' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const store = new FakeStore();
+  const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '第二个问题' }), store);
+  await scheduler.runPending();
+  store.markMessageDeleted('om_second');
+  releaseFirstAction();
+  await waitFor(() => gateway.cardCalls.length === 1);
+  await settle();
+  assert.equal(gate.calls.length, 1);
+  assert.equal(actions.calls.length, 1);
 });
 
 test('Gate silence removes the Status_PrivateMessage receipt from a mentioned message', async (t) => {
