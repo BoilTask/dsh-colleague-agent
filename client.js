@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
       memory: {
         open: '记忆与共享资料',
         title: '记忆与共享资料',
-        hint: '摘要与记忆默认只在本群生效；共享候选需在后台确认后，才会在同一同事的其他群生效。',
+        hint: '摘要按聊天保存；同事级记忆在所有群聊和私聊中都能被回忆，但不会主动提起或透露来源与隐私；仅本聊天的记忆只在来源聊天可见。',
         close: '收起',
         loading: '正在读取记忆…',
         refresh: '刷新记忆',
@@ -57,14 +57,16 @@ window.__ModuleLoader__.load({
         rebuilding: '重建中…',
         removeSummary: '删除摘要',
         confirmRemoveSummary: '确认删除这条摘要？',
-        candidates: '待确认共享（{count}）',
-        chatMemories: '本群记忆（{count}）',
-        globalMemories: '全局共享记忆（{count}）',
+        candidates: '可公开共享候选（{count}）',
+        localMemories: '仅本聊天记忆（{count}）',
+        colleagueMemories: '同事级记忆（{count}）',
+        sharedMemories: '公开共享记忆（{count}）',
         memoriesEmpty: '还没有记忆条目。',
         kindLabel: { fact: '事实', preference: '偏好', decision: '决定', todo: '待办', other: '其他' },
-        scopeChat: '本群',
-        scopeGlobal: '全局共享',
-        shareCandidate: '待确认共享',
+        scopeLocal: '仅本聊天',
+        scopeColleague: '同事记忆',
+        scopeShared: '公开共享',
+        shareCandidate: '候选公开共享',
         shareNone: '不共享',
         memoryMeta: '{id} · {kind} · {scope} · {share} · {status} · 来自 {chat} · 更新 {time}',
         statusActive: '有效',
@@ -76,9 +78,10 @@ window.__ModuleLoader__.load({
         cancel: '取消',
         remove: '删除',
         confirmRemove: '确认删除',
-        promote: '提升为共享',
-        demote: '取消共享',
-        confirmDemote: '确认取消共享？',
+        promote: '设为公开共享',
+        demote: '取消公开共享',
+        confirmDemote: '确认取消公开共享？',
+        makeColleague: '设为同事级',
         reject: '驳回候选',
         approve: '确认共享',
         verify: '校验来源',
@@ -89,12 +92,12 @@ window.__ModuleLoader__.load({
         newMemory: '管理员新建记忆',
         newContent: '内容',
         newContentPlaceholder: '要长期保留的事实、偏好、决定或待办…',
-        newChatId: '所属群 chatId（全局记忆可留空）',
+        newChatId: '来源群或私聊 chatId（仅本聊天记忆必填）',
         newScope: '范围',
         newKind: '类型',
         newSave: '保存记忆',
         clearTitle: '按群清空',
-        clearHint: '清空该群的本群记忆与会话摘要，并重置对应聊天会话；全局共享记忆保留。',
+        clearHint: '清空来源为该聊天的摘要、仅本聊天与同事级记忆，并重置对应聊天会话；公开共享记忆保留。',
         clearChatId: '群 chatId（oc_…）',
         clearButton: '清空本群记忆',
         confirmClear: '确认清空这个群的本群记忆与摘要？',
@@ -268,7 +271,7 @@ window.__ModuleLoader__.load({
       memory: {
         open: 'Memory & shared knowledge',
         title: 'Memory & shared knowledge',
-        hint: 'Summaries and memories apply to this group by default. A share candidate becomes visible to this colleague’s other groups only after an admin confirms it here.',
+        hint: 'Summaries stay per chat. Colleague memories can be recalled in every group and private chat without being brought up unprompted or revealing their source or private details; local-only memories stay in their source chat.',
         close: 'Collapse',
         loading: 'Loading memory…',
         refresh: 'Refresh memory',
@@ -282,14 +285,16 @@ window.__ModuleLoader__.load({
         rebuilding: 'Rebuilding…',
         removeSummary: 'Delete summary',
         confirmRemoveSummary: 'Delete this summary?',
-        candidates: 'Pending share confirmation ({count})',
-        chatMemories: 'Group memories ({count})',
-        globalMemories: 'Globally shared memories ({count})',
+        candidates: 'Public-share candidates ({count})',
+        localMemories: 'Local-only memories ({count})',
+        colleagueMemories: 'Colleague memories ({count})',
+        sharedMemories: 'Public-share memories ({count})',
         memoriesEmpty: 'No memories yet.',
         kindLabel: { fact: 'fact', preference: 'preference', decision: 'decision', todo: 'todo', other: 'other' },
-        scopeChat: 'this group',
-        scopeGlobal: 'globally shared',
-        shareCandidate: 'pending share',
+        scopeLocal: 'this chat only',
+        scopeColleague: 'colleague memory',
+        scopeShared: 'public-share',
+        shareCandidate: 'public-share candidate',
         shareNone: 'not shared',
         memoryMeta: '{id} · {kind} · {scope} · {share} · {status} · from {chat} · updated {time}',
         statusActive: 'active',
@@ -301,9 +306,10 @@ window.__ModuleLoader__.load({
         cancel: 'Cancel',
         remove: 'Delete',
         confirmRemove: 'Confirm delete',
-        promote: 'Promote to shared',
-        demote: 'Stop sharing',
-        confirmDemote: 'Stop sharing this memory?',
+        promote: 'Make public-share',
+        demote: 'Stop public sharing',
+        confirmDemote: 'Stop public sharing this memory?',
+        makeColleague: 'Make colleague memory',
         reject: 'Reject candidate',
         approve: 'Confirm sharing',
         verify: 'Verify sources',
@@ -314,12 +320,12 @@ window.__ModuleLoader__.load({
         newMemory: 'New memory (admin)',
         newContent: 'Content',
         newContentPlaceholder: 'A fact, preference, decision or todo worth keeping long-term…',
-        newChatId: 'Group chatId (optional for global memories)',
+        newChatId: 'Source group or private chat chatId (required for local-only memories)',
         newScope: 'Scope',
         newKind: 'Kind',
         newSave: 'Save memory',
         clearTitle: 'Clear by group',
-        clearHint: 'Clear this group’s chat memories and summaries and reset its chat session; globally shared memories stay.',
+        clearHint: 'Clear summaries plus local-only and colleague memories sourced from this chat, and reset its chat session; public-share memories stay.',
         clearChatId: 'Group chatId (oc_…)',
         clearButton: 'Clear group memory',
         confirmClear: 'Clear this group’s chat memories and summaries?',
@@ -734,7 +740,8 @@ window.__ModuleLoader__.load({
       const [editingId, setEditingId] = useState('');
       const [editContent, setEditContent] = useState('');
       const [editKind, setEditKind] = useState('fact');
-      const [newScope, setNewScope] = useState('chat');
+      const [editScope, setEditScope] = useState('colleague');
+      const [newScope, setNewScope] = useState('colleague');
       const [newChatId, setNewChatId] = useState(colleague.groups?.allow?.[0] ?? '');
       const [newKind, setNewKind] = useState('fact');
       const [newContent, setNewContent] = useState('');
@@ -762,8 +769,9 @@ window.__ModuleLoader__.load({
       const summaries = Array.isArray(mine.summaries) ? mine.summaries : [];
       const memories = Array.isArray(mine.memories) ? mine.memories : [];
       const candidates = memories.filter((memory) => memory.shareStatus === 'candidate');
-      const chatMemories = memories.filter((memory) => memory.scope === 'chat' && memory.shareStatus !== 'candidate');
-      const globalMemories = memories.filter((memory) => memory.scope === 'global');
+      const localMemories = memories.filter((memory) => memory.scope === 'local' && memory.shareStatus !== 'candidate');
+      const colleagueMemories = memories.filter((memory) => memory.scope === 'colleague' && memory.shareStatus !== 'candidate');
+      const sharedMemories = memories.filter((memory) => memory.scope === 'shared');
 
       const run = async (key, operation, successMessage) => {
         setBusy(key);
@@ -813,7 +821,7 @@ window.__ModuleLoader__.load({
       const saveEdit = async (memory) => {
         const ok = await run(`edit:${memory.id}`, () => apiRequest('/memory/save', {
           method: 'POST',
-          body: { id: colleague.id, memoryId: memory.id, content: editContent, kind: editKind },
+          body: { id: colleague.id, memoryId: memory.id, content: editContent, kind: editKind, scope: editScope },
         }), t('memory.saved'));
         if (ok) setEditingId('');
       };
@@ -914,12 +922,15 @@ window.__ModuleLoader__.load({
         const editing = editingId === memory.id;
         const key = `memory:${memory.id}`;
         const sources = Array.isArray(memory.sourceMessageIds) ? memory.sourceMessageIds : [];
+        const scopeKey = memory.scope === 'local'
+          ? 'memory.scopeLocal'
+          : (memory.scope === 'shared' ? 'memory.scopeShared' : 'memory.scopeColleague');
         return h('div', { key: memory.id, className: 'fcol-message-row' },
           h('div', { className: 'fcol-message-meta' },
             h('span', { className: 'fcol-break' }, interpolate(t('memory.memoryMeta'), {
               id: memory.id,
               kind: t(`memory.kindLabel.${memory.kind}`),
-              scope: t(memory.scope === 'global' ? 'memory.scopeGlobal' : 'memory.scopeChat'),
+              scope: t(scopeKey),
               share: t(memory.shareStatus === 'candidate' ? 'memory.shareCandidate' : 'memory.shareNone'),
               status: t(memory.status === 'stale' ? 'memory.statusStale' : 'memory.statusActive'),
               chat: memory.chatId || '—',
@@ -930,6 +941,10 @@ window.__ModuleLoader__.load({
               : t('memory.noSources'))),
           editing
             ? h('div', { className: 'fcol-field', style: { marginTop: '6px' } },
+              h('select', { className: 'fcol-input', value: editScope, onChange: (e) => setEditScope(e.target.value) },
+                h('option', { value: 'local' }, t('memory.scopeLocal')),
+                h('option', { value: 'colleague' }, t('memory.scopeColleague')),
+                h('option', { value: 'shared' }, t('memory.scopeShared'))),
               h('select', { className: 'fcol-input', value: editKind, onChange: (e) => setEditKind(e.target.value) },
                 ...['fact', 'preference', 'decision', 'todo', 'other'].map((kind) => h('option', { key: kind, value: kind }, t(`memory.kindLabel.${kind}`)))),
               h('textarea', { className: 'fcol-input fcol-textarea', rows: 3, value: editContent, onChange: (e) => setEditContent(e.target.value) }))
@@ -944,7 +959,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'fcol-btn',
                 disabled: busy !== '',
-                onClick: () => { setEditingId(memory.id); setEditContent(memory.content); setEditKind(memory.kind); },
+                onClick: () => { setEditingId(memory.id); setEditContent(memory.content); setEditKind(memory.kind); setEditScope(memory.scope); },
               }, t('memory.edit')),
               ...(sources.length > 0 ? [
                 h('button', {
@@ -958,7 +973,7 @@ window.__ModuleLoader__.load({
               ...(memory.shareStatus === 'candidate' ? [
                 h('button', { key: 'approve', type: 'button', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '', onClick: () => memoryAction('promote', '/memory/promote', memory, 'memory.sharingUpdated') }, t('memory.approve')),
                 h('button', { key: 'reject', type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: () => memoryAction('reject', '/memory/reject', memory, 'memory.sharingUpdated') }, t('memory.reject')),
-              ] : memory.scope === 'global' ? [
+              ] : memory.scope === 'shared' ? [
                 h('button', {
                   key: 'demote',
                   type: 'button',
@@ -973,6 +988,17 @@ window.__ModuleLoader__.load({
                     }
                   },
                 }, t(armed === key ? 'memory.confirmDemote' : 'memory.demote')),
+              ] : memory.scope === 'local' ? [
+                h('button', {
+                  key: 'colleague',
+                  type: 'button',
+                  className: 'fcol-btn',
+                  disabled: busy !== '',
+                  onClick: () => void run(`colleague:${memory.id}`, () => apiRequest('/memory/save', {
+                    method: 'POST',
+                    body: { id: colleague.id, memoryId: memory.id, content: memory.content, kind: memory.kind, scope: 'colleague' },
+                  }), t('memory.saved')),
+                }, t('memory.makeColleague')),
               ] : [
                 h('button', { key: 'promote', type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: () => memoryAction('promote', '/memory/promote', memory, 'memory.sharingUpdated') }, t('memory.promote')),
               ]),
@@ -1015,23 +1041,29 @@ window.__ModuleLoader__.load({
           candidates.length > 0 ? h('div', { key: 'candidates', className: 'fcol-section' },
             h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.candidates'), { count: candidates.length })),
             h('div', { className: 'fcol-message-list' }, candidates.map(renderMemoryCard))) : null,
-          h('div', { key: 'chat', className: 'fcol-section' },
-            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.chatMemories'), { count: chatMemories.length })),
-            chatMemories.length === 0
+          h('div', { key: 'local', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.localMemories'), { count: localMemories.length })),
+            localMemories.length === 0
               ? h('p', { className: 'fcol-hint' }, t('memory.memoriesEmpty'))
-              : h('div', { className: 'fcol-message-list' }, chatMemories.map(renderMemoryCard))),
-          h('div', { key: 'global', className: 'fcol-section' },
-            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.globalMemories'), { count: globalMemories.length })),
-            globalMemories.length === 0
+              : h('div', { className: 'fcol-message-list' }, localMemories.map(renderMemoryCard))),
+          h('div', { key: 'colleague', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.colleagueMemories'), { count: colleagueMemories.length })),
+            colleagueMemories.length === 0
               ? h('p', { className: 'fcol-hint' }, t('memory.memoriesEmpty'))
-              : h('div', { className: 'fcol-message-list' }, globalMemories.map(renderMemoryCard))),
+              : h('div', { className: 'fcol-message-list' }, colleagueMemories.map(renderMemoryCard))),
+          h('div', { key: 'shared', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.sharedMemories'), { count: sharedMemories.length })),
+            sharedMemories.length === 0
+              ? h('p', { className: 'fcol-hint' }, t('memory.memoriesEmpty'))
+              : h('div', { className: 'fcol-message-list' }, sharedMemories.map(renderMemoryCard))),
           h('details', { key: 'new', className: 'fcol-section fcol-details' },
             h('summary', { className: 'fcol-section-title' }, t('memory.newMemory')),
             h('form', { className: 'fcol-field', onSubmit: createMemory },
               h('label', { className: 'fcol-field-label' }, t('memory.newScope')),
               h('select', { className: 'fcol-input', value: newScope, onChange: (e) => setNewScope(e.target.value) },
-                h('option', { value: 'chat' }, t('memory.scopeChat')),
-                h('option', { value: 'global' }, t('memory.scopeGlobal'))),
+                h('option', { value: 'local' }, t('memory.scopeLocal')),
+                h('option', { value: 'colleague' }, t('memory.scopeColleague')),
+                h('option', { value: 'shared' }, t('memory.scopeShared'))),
               h('label', { className: 'fcol-field-label' }, t('memory.newChatId')),
               h('input', { className: 'fcol-input fcol-mono', value: newChatId, onChange: (e) => setNewChatId(e.target.value), placeholder: 'oc_…' }),
               h('label', { className: 'fcol-field-label' }, t('memory.newKind')),

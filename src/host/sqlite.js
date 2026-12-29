@@ -3,10 +3,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
-const MEMORY_SCOPES = new Set(['chat', 'global']);
+const MEMORY_SCOPES = new Set(['local', 'colleague', 'shared']);
 const MEMORY_SHARE_STATUSES = new Set(['none', 'candidate', 'shared']);
 const MEMORY_STATUSES = new Set(['active', 'stale']);
 const SUMMARY_STATUSES = new Set(['active', 'stale', 'pending_rebuild']);
@@ -150,7 +150,7 @@ CREATE TABLE IF NOT EXISTS chat_summaries (
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL,
-  scope TEXT NOT NULL DEFAULT 'chat',
+  scope TEXT NOT NULL DEFAULT 'colleague',
   share_status TEXT NOT NULL DEFAULT 'none',
   kind TEXT NOT NULL DEFAULT 'fact',
   content TEXT NOT NULL,
@@ -347,6 +347,10 @@ function migrate(db, dbPath) {
       if (!columns.includes('added_by')) {
         db.exec('ALTER TABLE pending_groups ADD COLUMN added_by TEXT');
       }
+    }
+    if (version < 10) {
+      db.exec("UPDATE memories SET scope = 'shared' WHERE scope = 'global' OR share_status = 'shared'");
+      db.exec("UPDATE memories SET scope = 'colleague' WHERE scope = 'chat'");
     }
     const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     if (!messageColumns.includes('purged_at')) {
@@ -1250,12 +1254,15 @@ export class ColleagueStore {
     const content = normalizeMemoryContent(entry?.content);
     const kind = normalizeMemoryKind(entry?.kind);
     const status = normalizeMemoryStatus(entry?.status);
-    let scope = entry?.scope === undefined ? 'chat' : entry.scope;
+    let scope = entry?.scope === undefined ? 'colleague' : entry.scope;
     if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
     let shareStatus = entry?.shareStatus === undefined ? 'none' : entry.shareStatus;
     if (!MEMORY_SHARE_STATUSES.has(shareStatus)) throw new TypeError(`未知的共享状态：${shareStatus}`);
-    if (scope === 'global') shareStatus = 'shared';
-    if (shareStatus === 'shared') scope = 'global';
+    if (scope === 'shared') shareStatus = 'shared';
+    if (shareStatus === 'shared') scope = 'shared';
+    if (shareStatus === 'candidate' && scope !== 'colleague') {
+      throw new TypeError('只有同事级记忆可以提名公开共享');
+    }
     const createdBy = entry?.createdBy === 'admin' ? 'admin' : 'agent';
     const sourceMessageIds = normalizeSourceMessageIds(entry?.sourceMessageIds);
     const rawId = optionalString(entry?.id);
@@ -1302,9 +1309,16 @@ export class ColleagueStore {
     if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
     let shareStatus = 'shareStatus' in input ? input.shareStatus : existing.share_status;
     if (!MEMORY_SHARE_STATUSES.has(shareStatus)) throw new TypeError(`未知的共享状态：${shareStatus}`);
-    if ('scope' in input && input.scope === 'global' && !('shareStatus' in input)) shareStatus = 'shared';
-    if (scope === 'global') shareStatus = 'shared';
-    if (shareStatus === 'shared') scope = 'global';
+    if ('scope' in input && !('shareStatus' in input)) {
+      if (scope === 'shared') shareStatus = 'shared';
+      else if (existing.share_status === 'shared') shareStatus = 'none';
+      else if (scope !== 'colleague' && shareStatus === 'candidate') shareStatus = 'none';
+    }
+    if (scope === 'shared') shareStatus = 'shared';
+    if (shareStatus === 'shared') scope = 'shared';
+    if (shareStatus === 'candidate' && scope !== 'colleague') {
+      throw new TypeError('只有同事级记忆可以提名公开共享');
+    }
     const sourceMessageIds = 'sourceMessageIds' in input
       ? normalizeSourceMessageIds(input.sourceMessageIds)
       : parseJsonArray(existing.source_message_ids);
@@ -1365,7 +1379,7 @@ export class ColleagueStore {
     `).all(...params, bounded).map(mapMemory);
   }
 
-  searchMemories({ chatId, terms, limit = 10, includeGlobal = true } = {}) {
+  searchMemories({ chatId, terms, limit = 10, includeCrossChat = true } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     const normalized = [];
@@ -1376,16 +1390,16 @@ export class ColleagueStore {
     }
     if (normalized.length === 0) return [];
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
-    const rows = includeGlobal
+    const rows = includeCrossChat
       ? this.db.prepare(`
         SELECT * FROM memories
         WHERE status = 'active' AND (
-          (chat_id = ? AND scope = 'chat') OR (scope = 'global' AND share_status = 'shared')
+          scope IN ('colleague', 'shared') OR (scope = 'local' AND chat_id = ?)
         )
       `).all(id)
       : this.db.prepare(`
         SELECT * FROM memories
-        WHERE status = 'active' AND chat_id = ? AND scope = 'chat'
+        WHERE status = 'active' AND chat_id = ?
       `).all(id);
     return rows
       .map(mapMemory)
@@ -1427,7 +1441,7 @@ export class ColleagueStore {
     const existing = this.db.prepare('SELECT 1 AS hit FROM memories WHERE id = ?').get(memoryId);
     if (!existing) return null;
     this.db.prepare(`
-      UPDATE memories SET scope = 'global', share_status = 'shared', updated_at = ?
+      UPDATE memories SET scope = 'shared', share_status = 'shared', updated_at = ?
       WHERE id = ?
     `).run(this.now(), memoryId);
     return this.getMemory(memoryId);
@@ -1451,7 +1465,7 @@ export class ColleagueStore {
     const existing = this.db.prepare('SELECT 1 AS hit FROM memories WHERE id = ?').get(memoryId);
     if (!existing) return null;
     this.db.prepare(`
-      UPDATE memories SET scope = 'chat', share_status = 'none', updated_at = ?
+      UPDATE memories SET scope = 'colleague', share_status = 'none', updated_at = ?
       WHERE id = ?
     `).run(this.now(), memoryId);
     return this.getMemory(memoryId);
@@ -1461,9 +1475,48 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     return this.#transaction(() => {
-      const memories = this.db.prepare("DELETE FROM memories WHERE chat_id = ? AND scope = 'chat'").run(id).changes;
+      const memories = this.db.prepare("DELETE FROM memories WHERE chat_id = ? AND scope IN ('local', 'colleague')").run(id).changes;
       const summaries = this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
       return { memories, summaries };
     });
+  }
+
+  getChatType(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const row = this.db.prepare(`
+      SELECT chat_type FROM messages WHERE chat_id = ?
+      ORDER BY created_at DESC, received_at DESC LIMIT 1
+    `).get(id);
+    return typeof row?.chat_type === 'string' ? row.chat_type : '';
+  }
+
+  searchChatSummaries({ terms = [], limit = 10, chatId = null } = {}) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
+    const rows = chatId === null
+      ? this.db.prepare("SELECT * FROM chat_summaries WHERE status = 'active' ORDER BY updated_at DESC LIMIT 300").all()
+      : this.db.prepare("SELECT * FROM chat_summaries WHERE status = 'active' AND chat_id = ? ORDER BY updated_at DESC LIMIT 300")
+        .all(requireNonEmptyString(chatId, 'chatId'));
+    const normalized = [];
+    for (const value of Array.isArray(terms) ? terms : []) {
+      if (typeof value !== 'string') continue;
+      const term = value.trim().toLowerCase();
+      if (term !== '' && !normalized.includes(term)) normalized.push(term);
+    }
+    const mapped = rows.map((row) => ({
+      ...mapChatSummary(row),
+      chatType: this.getChatType(row.chat_id),
+    }));
+    if (normalized.length === 0) return mapped.slice(0, bounded);
+    return mapped
+      .map((summary) => ({ summary, score: memoryScore(summary.summary, normalized) }))
+      .filter((entry) => entry.score > 0)
+      .sort((left, right) => (
+        right.score - left.score
+        || (right.summary.updatedAt ?? 0) - (left.summary.updatedAt ?? 0)
+      ))
+      .slice(0, bounded)
+      .map((entry) => entry.summary);
   }
 }

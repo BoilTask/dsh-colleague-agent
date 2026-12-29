@@ -48,7 +48,7 @@ async function setup(t, { sharedKnowledge = [] } = {}) {
   return { store, context, tools };
 }
 
-test('colleague_memory_save writes chat-scoped memories, supports update, candidate nomination and forget', async (t) => {
+test('colleague_memory_save writes colleague memories by default, supports local locks, updates, candidate nomination and forget', async (t) => {
   const { store, context, tools } = await setup(t);
   store.recordInboundMessage(inbound());
   context.sourceMessageIds = ['om_1'];
@@ -59,14 +59,21 @@ test('colleague_memory_save writes chat-scoped memories, supports update, candid
   assert.match(created.id, /^mem_/);
   let memory = store.getMemory(created.id);
   assert.equal(memory.chatId, 'oc_a');
-  assert.equal(memory.scope, 'chat');
+  assert.equal(memory.scope, 'colleague');
   assert.equal(memory.kind, 'decision');
   assert.deepEqual(memory.sourceMessageIds, ['om_1']);
+
+  const localOnly = await remember.execute({ content: '仅本群备注：发布时间由小王最终确认，别外传。', visibility: 'local' });
+  assert.equal(store.getMemory(localOnly.id).scope, 'local');
+  await assert.rejects(
+    () => remember.execute({ content: '不能公开的本群内容', visibility: 'local', share_candidate: true }),
+    /只在本群的记忆不能提名公开共享/,
+  );
 
   const nominated = await remember.execute({ content: '团队周会固定在周一上午。', share_candidate: true });
   assert.equal(nominated.shareStatus, 'candidate');
   const candidateMemory = store.getMemory(nominated.id);
-  assert.equal(candidateMemory.scope, 'chat');
+  assert.equal(candidateMemory.scope, 'colleague');
 
   const updated = await remember.execute({ id: created.id, content: '发布窗口改到周五上午，负责人仍是小王。', kind: 'decision' });
   assert.equal(updated.created, false);
@@ -95,21 +102,25 @@ test('colleague_memory_save rejects sources and updates outside the current chat
     () => remember.execute({ content: '错误来源', source_message_ids: ['om_other'] }),
     /来源消息不属于当前聊天/,
   );
-  const global = store.createMemory({ chatId: 'oc_a', content: '全局共享内容', scope: 'global' });
+  const global = store.createMemory({ chatId: 'oc_a', content: '公开共享内容', scope: 'shared' });
   await assert.rejects(
-    () => remember.execute({ id: global.id, content: '尝试改写全局' }),
-    /只能更新本群记忆/,
+    () => remember.execute({ id: global.id, content: '尝试改写公开共享' }),
+    /只能更新当前聊天产生的同事级或仅本聊天记忆/,
   );
   const other = store.createMemory({ chatId: 'oc_b', content: '别的群记忆' });
   await assert.rejects(
     () => tools.get('colleague_memory_forget').execute({ id: other.id }),
-    /只能删除本群记忆/,
+    /只能删除当前聊天产生的仅本聊天或同事级记忆/,
   );
-  assert.equal(store.getMemory(global.id).content, '全局共享内容');
+  await assert.rejects(
+    () => remember.execute({ id: other.id, content: '跨群改写' }),
+    /只能更新当前聊天产生的同事级或仅本聊天记忆/,
+  );
+  assert.equal(store.getMemory(global.id).content, '公开共享内容');
   assert.ok(store.getMemory(other.id));
 });
 
-test('colleague_memory_search returns chat memories, promoted globals, summaries and shared knowledge only when relevant', async (t) => {
+test('colleague_memory_search returns colleague memories across chats, excludes local-only memories elsewhere, and finds cross-chat summaries when relevant', async (t) => {
   const { store, context, tools } = await setup(t, {
     sharedKnowledge: [
       { id: 'kb_1', title: '发布流程', content: '发布前需要完成回归测试并通知测试群。' },
@@ -118,21 +129,29 @@ test('colleague_memory_search returns chat memories, promoted globals, summaries
   });
   store.recordInboundMessage(inbound({ messageId: 'om_1', eventId: 'e1', chatId: 'oc_a' }));
   store.recordInboundMessage(inbound({ messageId: 'om_b', eventId: 'e2', chatId: 'oc_b' }));
+  store.recordInboundMessage(inbound({ messageId: 'om_dm', eventId: 'e3', chatId: 'oc_dm', chatType: 'p2p' }));
   const local = store.createMemory({ chatId: 'oc_a', content: '发布窗口定在周四下午，负责人是小王。', kind: 'decision', sourceMessageIds: ['om_1'] });
-  const global = store.createMemory({ chatId: 'oc_a', content: '发布前要在群里同步部署清单。', shareStatus: 'candidate' });
-  store.promoteMemory(global.id);
+  const shared = store.createMemory({ chatId: 'oc_a', content: '发布前要在群里同步部署清单。', shareStatus: 'candidate' });
+  store.promoteMemory(shared.id);
+  const localOnly = store.createMemory({ chatId: 'oc_a', content: '仅本群备注：发布窗口由小王最终确认，别外传。', scope: 'local' });
+  const privateChat = store.createMemory({ chatId: 'oc_dm', content: '私聊里约定发布窗口前先给我确认。', kind: 'preference' });
   store.createMemory({ chatId: 'oc_a', content: '小王喜欢喝无糖可乐。', kind: 'preference' });
   store.saveChatSummary({ chatId: 'oc_a', summary: '本群讨论过发布窗口和部署清单，发布负责人是小王。' });
+  store.saveChatSummary({ chatId: 'oc_b', summary: '其他群也讨论过发布窗口的排期。' });
 
   const search = tools.get('colleague_memory_search');
   const result = await search.execute({ query: '发布窗口' });
   assert.ok(result.count >= 3);
   assert.match(result.message, new RegExp(`\\[${local.id}\\]`));
-  assert.match(result.message, /本群/);
-  assert.match(result.message, new RegExp(`\\[${global.id}\\]`));
-  assert.match(result.message, /全局共享/);
+  assert.match(result.message, /同事记忆/);
+  assert.match(result.message, new RegExp(`\\[${shared.id}\\]`));
+  assert.match(result.message, /公开共享/);
+  assert.match(result.message, new RegExp(`\\[${localOnly.id}\\]`));
+  assert.match(result.message, /仅本聊天/);
+  assert.match(result.message, /来源：当前聊天/);
   assert.match(result.message, /当前会话摘要|相关会话摘要/);
   assert.match(result.message, /发布窗口定在周四下午/);
+  assert.match(result.message, /其他群也讨论过发布窗口的排期/);
   assert.match(result.message, /发布流程/);
   assert.equal(result.message.includes('报销'), false);
   assert.equal(result.message.includes('无糖可乐'), false);
@@ -140,8 +159,14 @@ test('colleague_memory_search returns chat memories, promoted globals, summaries
   context.chatId = 'oc_b';
   const fromOtherChat = await search.execute({ query: '发布窗口' });
   assert.equal(fromOtherChat.message.includes('小王喜欢喝无糖可乐'), false);
-  assert.match(fromOtherChat.message, new RegExp(`\\[${global.id}\\]`));
-  assert.equal(fromOtherChat.message.includes(local.id), false);
+  assert.match(fromOtherChat.message, new RegExp(`\\[${shared.id}\\]`));
+  assert.match(fromOtherChat.message, new RegExp(`\\[${local.id}\\]`));
+  assert.match(fromOtherChat.message, /来源：其他群聊/);
+  assert.match(fromOtherChat.message, new RegExp(`\\[${privateChat.id}\\][^\\n]*来源：私聊`));
+  assert.match(fromOtherChat.message, /私聊里约定发布窗口前先给我确认/);
+  assert.equal(fromOtherChat.message.includes(localOnly.id), false);
+  assert.equal(fromOtherChat.message.includes('仅本群备注'), false);
+  assert.match(fromOtherChat.message, /本群讨论过发布窗口和部署清单/);
   const lonely = await search.execute({ query: '完全不存在的话题' });
   assert.equal(lonely.count, 0);
   assert.match(lonely.message, /没有找到/);

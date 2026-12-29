@@ -383,19 +383,29 @@ export class FeishuColleagueService {
     if (memoryId !== '') {
       const existing = store.getMemory(memoryId);
       if (!existing) throw new ApiError(404, `找不到记忆：${memoryId}`);
-      const updated = store.updateMemory(memoryId, {
+      const patch = {
         content: input.content,
         kind,
         status: input.status === 'stale' ? 'stale' : 'active',
-      });
+      };
+      if (input.scope !== undefined) {
+        if (!['local', 'colleague', 'shared'].includes(input.scope)) {
+          throw new ConfigValidationError('scope', '只能是 local、colleague 或 shared');
+        }
+        patch.scope = input.scope;
+      }
+      const updated = store.updateMemory(memoryId, patch);
       this.logger.info?.(`[colleague-agent] 后台更新记忆：${colleague.id} / ${memoryId}`);
       return { memory: updated };
     }
-    const scope = input.scope === 'global' ? 'global' : 'chat';
+    const scope = input.scope === undefined ? 'colleague' : input.scope;
+    if (!['local', 'colleague', 'shared'].includes(scope)) {
+      throw new ConfigValidationError('scope', '只能是 local、colleague 或 shared');
+    }
     const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
-    if (scope === 'chat' && chatId === '') throw new ConfigValidationError('chatId', '本群记忆需要填写 chatId');
+    if (scope === 'local' && chatId === '') throw new ConfigValidationError('chatId', '仅本聊天记忆需要填写 chatId');
     const created = store.createMemory({
-      chatId: scope === 'global' ? (chatId || 'global') : chatId,
+      chatId: chatId || 'global',
       scope,
       kind,
       content: input.content,

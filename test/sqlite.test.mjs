@@ -490,18 +490,25 @@ test('a version 6 database migrates in place and gains reply_guard_events', asyn
   }
 });
 
-test('memories stay scoped to one chat until a shared candidate is promoted', async (t) => {
+test('colleague memories are shared across chats while local memories stay in their source chat', async (t) => {
   const { store } = await withStore(t, { now: () => 1_700_000_100_000 });
-  const local = store.createMemory({
+  const colleagueMemory = store.createMemory({
     chatId: 'oc_a',
     content: '项目发布窗口是周四下午',
     kind: 'decision',
     sourceMessageIds: ['om_a1', 'om_a1', ''],
   });
-  assert.match(local.id, /^mem_/);
-  assert.equal(local.scope, 'chat');
-  assert.equal(local.shareStatus, 'none');
-  assert.deepEqual(local.sourceMessageIds, ['om_a1']);
+  assert.match(colleagueMemory.id, /^mem_/);
+  assert.equal(colleagueMemory.scope, 'colleague');
+  assert.equal(colleagueMemory.shareStatus, 'none');
+  assert.deepEqual(colleagueMemory.sourceMessageIds, ['om_a1']);
+  const localOnly = store.createMemory({ id: 'mem_local', chatId: 'oc_a', content: '只在本群的发布窗口备注', scope: 'local' });
+  assert.equal(localOnly.scope, 'local');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['发布窗口'] }).map((entry) => entry.id), [colleagueMemory.id]);
+  assert.deepEqual(
+    store.searchMemories({ chatId: 'oc_a', terms: ['发布窗口'] }).map((entry) => entry.id).sort(),
+    [colleagueMemory.id, 'mem_local'].sort(),
+  );
   const candidate = store.createMemory({
     id: 'mem_candidate',
     chatId: 'oc_a',
@@ -509,25 +516,51 @@ test('memories stay scoped to one chat until a shared candidate is promoted', as
     shareStatus: 'candidate',
   });
   assert.equal(candidate.shareStatus, 'candidate');
+  assert.equal(candidate.scope, 'colleague');
   assert.deepEqual(store.searchMemories({ chatId: 'oc_a', terms: ['团队周会'] }).map((entry) => entry.id), ['mem_candidate']);
-  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['团队周会'] }), []);
-  assert.equal(store.promoteMemory('mem_candidate').scope, 'global');
   assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['团队周会'] }).map((entry) => entry.id), ['mem_candidate']);
-  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['发布窗口'] }), []);
+  assert.equal(store.promoteMemory('mem_candidate').scope, 'shared');
+  assert.equal(store.getMemory('mem_candidate').shareStatus, 'shared');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['团队周会'] }).map((entry) => entry.id), ['mem_candidate']);
+  assert.throws(
+    () => store.createMemory({ chatId: 'oc_a', content: '不能公开', scope: 'local', shareStatus: 'candidate' }),
+    /只有同事级记忆可以提名公开共享/,
+  );
   assert.equal(store.markMemoriesStaleBySource('om_a1'), 1);
-  assert.equal(store.getMemory(local.id).status, 'stale');
-  assert.deepEqual(store.searchMemories({ chatId: 'oc_a', terms: ['发布窗口'] }), []);
+  assert.equal(store.getMemory(colleagueMemory.id).status, 'stale');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['发布窗口'] }), []);
   store.createMemory({ id: 'mem_c2', chatId: 'oc_a', content: '可共享的偏好', shareStatus: 'candidate' });
-  assert.equal(store.rejectMemoryCandidate('mem_c2').shareStatus, 'none');
+  const rejected = store.rejectMemoryCandidate('mem_c2');
+  assert.equal(rejected.shareStatus, 'none');
+  assert.equal(rejected.scope, 'colleague');
   assert.equal(store.rejectMemoryCandidate('mem_c2'), null);
-  const updated = store.updateMemory(local.id, { content: '项目发布窗口改到周五上午', status: 'active' });
+  const updated = store.updateMemory(colleagueMemory.id, { content: '项目发布窗口改到周五上午', status: 'active' });
   assert.equal(updated.content, '项目发布窗口改到周五上午');
   assert.equal(updated.status, 'active');
   assert.equal(updated.kind, 'decision');
-  assert.equal(store.demoteMemory('mem_candidate').scope, 'chat');
-  assert.equal(store.listMemories({ chatId: 'oc_a', scope: 'chat' }).length, 3);
-  assert.equal(store.deleteMemory(local.id), true);
-  assert.equal(store.getMemory(local.id), null);
+  assert.equal(store.demoteMemory('mem_candidate').scope, 'colleague');
+  assert.equal(store.listMemories({ chatId: 'oc_a', scope: 'local' }).length, 1);
+  assert.equal(store.listMemories({ chatId: 'oc_a', scope: 'colleague' }).length, 3);
+  assert.equal(store.updateMemory('mem_local', { scope: 'colleague' }).scope, 'colleague');
+  assert.equal(store.updateMemory('mem_local', { scope: 'shared' }).scope, 'shared');
+  assert.equal(store.updateMemory('mem_local', { scope: 'local' }).scope, 'local');
+  assert.equal(store.updateMemory('mem_local', { scope: 'local' }).shareStatus, 'none');
+  store.saveChatSummary({ chatId: 'oc_a', summary: '本群讨论过发布窗口与周会' });
+  store.saveChatSummary({ chatId: 'oc_b', summary: '另一个群讨论过发布窗口排期' });
+  const summaries = store.searchChatSummaries({ terms: ['发布窗口'] });
+  assert.equal(summaries.length, 2);
+  assert.equal(summaries.every((summary) => summary.status === 'active'), true);
+  store.promoteMemory('mem_candidate');
+  const cleared = store.clearChatMemory('oc_a');
+  assert.deepEqual(cleared, { memories: 3, summaries: 1 });
+  assert.equal(store.getMemory('mem_local'), null);
+  assert.equal(store.getMemory(colleagueMemory.id), null);
+  assert.equal(store.getMemory('mem_c2'), null);
+  assert.equal(store.getMemory('mem_candidate').scope, 'shared');
+  assert.equal(store.getChatSummary('oc_a'), null);
+  assert.equal(store.getChatSummary('oc_b').summary, '另一个群讨论过发布窗口排期');
+  assert.equal(store.deleteMemory('mem_candidate'), true);
+  assert.equal(store.getMemory('mem_candidate'), null);
 });
 
 test('chat summaries are versioned per chat and conversation stream and can be invalidated', async (t) => {
@@ -623,13 +656,37 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 9);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 10);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
     store.saveChatSummary({ chatId: 'oc_migrated', summary: '迁移后可以写入摘要' });
     assert.equal(store.listMemories({ chatId: 'oc_migrated' }).length, 1);
     assert.equal(store.getChatSummary('oc_migrated').summary, '迁移后可以写入摘要');
+  } finally {
+    store.close();
+  }
+});
+
+test('a version 9 database migrates old memory scopes to colleague and shared', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v9-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const first = openColleagueStore({ dbPath });
+  first.createMemory({ id: 'mem_chat', chatId: 'oc_a', content: '旧本群记忆' });
+  first.createMemory({ id: 'mem_global', chatId: 'oc_a', content: '旧全局记忆', scope: 'shared' });
+  first.close();
+  const raw = new DatabaseSync(dbPath);
+  raw.exec("UPDATE memories SET scope = 'chat', share_status = 'none' WHERE id = 'mem_chat'");
+  raw.exec("UPDATE memories SET scope = 'global', share_status = 'shared' WHERE id = 'mem_global'");
+  raw.exec('PRAGMA user_version = 9');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(store.getMemory('mem_chat').scope, 'colleague');
+    assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
     store.close();
   }

@@ -395,8 +395,8 @@ test('buildActionPrompt injects conversation summary, relevant memories and shar
     batch: [message({ messageId: 'om_now', contentText: '发布窗口还是周四吗？' })],
     memorySummary: '本群此前讨论过发布窗口与负责人。',
     memoryEntries: [
-      { id: 'mem_1', kind: 'decision', scope: 'chat', content: '发布窗口定在周四下午。', sourceMessageIds: ['om_old'] },
-      { id: 'mem_2', kind: 'preference', scope: 'global', content: '发布前先同步部署清单。', sourceMessageIds: [] },
+      { id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '发布窗口定在周四下午。', sourceMessageIds: ['om_old'] },
+      { id: 'mem_2', kind: 'preference', scope: 'shared', chatId: 'oc_other', chatType: 'p2p', content: '发布前先同步部署清单。', sourceMessageIds: [] },
     ],
     sharedKnowledge: [{ id: 'kb_1', title: '发布流程', content: '发布前要完成回归测试。' }],
     now: 1_700_000_010_000,
@@ -406,7 +406,8 @@ test('buildActionPrompt injects conversation summary, relevant memories and shar
   assert.match(text, /本群此前讨论过发布窗口与负责人/);
   assert.match(text, /【长期记忆：自动注入，仅作参考】/);
   assert.match(text, /\[mem_1\].*决定.*来源：om_old.*发布窗口定在周四下午/);
-  assert.match(text, /\[mem_2\].*偏好.*全局共享/);
+  assert.match(text, /\[mem_2\].*偏好.*公开共享.*来自私聊/);
+  assert.match(text, /不要主动提起/);
   assert.match(text, /【团队公共资料：自动注入，仅作参考】/);
   assert.match(text, /发布流程：发布前要完成回归测试/);
   assert.equal(result.prompt, 'Alice：发布窗口还是周四吗？');
@@ -416,8 +417,8 @@ test('pipeline injects the active summary, recalled memories and shared knowledg
   const store = new FakeStore([]);
   store.searchMemories = (args) => {
     assert.equal(args.chatId, 'oc_g1');
-    assert.equal(args.includeGlobal, true);
-    return [{ id: 'mem_1', kind: 'decision', scope: 'chat', content: '发布窗口定在周四下午', sourceMessageIds: ['om_old'], updatedAt: 1 }];
+    assert.equal(args.includeCrossChat, true);
+    return [{ id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '发布窗口定在周四下午', sourceMessageIds: ['om_old'], updatedAt: 1 }];
   };
   store.getChatSummary = () => ({ status: 'active', summary: '本群讨论过发布窗口。', version: 2, updatedAt: 1 });
   const { pipeline, scheduler, actions, gate, state } = setup(t, {
@@ -434,6 +435,31 @@ test('pipeline injects the active summary, recalled memories and shared knowledg
   assert.match(text, /发布前要完成回归测试/);
   assert.equal(JSON.stringify(gate.calls[0]).includes('本群讨论过发布窗口'), false);
   assert.equal(JSON.stringify(gate.calls[0]).includes('发布前要完成回归测试'), false);
+});
+
+test('pipeline keeps current-chat memories and injects at most two cross-chat memories with origin labels', async (t) => {
+  const store = new FakeStore([]);
+  const found = [
+    { id: 'mem_current', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '当前群发布窗口周四', sourceMessageIds: [], updatedAt: 5 },
+    { id: 'mem_cross_group', kind: 'decision', scope: 'colleague', chatId: 'oc_g2', chatType: 'group', content: '别的群发布窗口周四', sourceMessageIds: [], updatedAt: 4 },
+    { id: 'mem_cross_private', kind: 'preference', scope: 'colleague', chatId: 'oc_dm', chatType: 'p2p', content: '私聊发布窗口偏好', sourceMessageIds: [], updatedAt: 3 },
+    { id: 'mem_cross_extra', kind: 'decision', scope: 'shared', chatId: 'oc_g3', chatType: 'group', content: '第三个群发布窗口', sourceMessageIds: [], updatedAt: 2 },
+  ];
+  store.searchMemories = (args) => {
+    assert.equal(args.includeCrossChat, true);
+    return found;
+  };
+  store.getChatSummary = () => ({ status: 'active', summary: '当前群摘要', version: 1, updatedAt: 1 });
+  const { pipeline, scheduler, actions, state } = setup(t, { store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，发布窗口定了吗？' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const text = actionText(actions.calls[0]);
+  assert.match(text, /\[mem_current\]/);
+  assert.match(text, /\[mem_cross_group\].*来自其他群聊/);
+  assert.match(text, /\[mem_cross_private\].*来自私聊/);
+  assert.equal(text.includes('mem_cross_extra'), false);
+  assert.match(text, /不要主动提起/);
 });
 
 test('buildActionPrompt filters delivered context, keeps accumulated mentions and budgets long injections', () => {

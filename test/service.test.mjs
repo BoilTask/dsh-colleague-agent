@@ -1683,22 +1683,26 @@ test('admin memory management confirms candidates, promotes and clears chat memo
   const store = service.getColleagueStore(id);
   const createdResult = await service.saveMemory({ id, chatId: 'oc_g1', content: '管理员记录的本群记忆', kind: 'decision' });
   const adminMemory = createdResult.memory;
-  assert.equal(adminMemory.scope, 'chat');
+  assert.equal(adminMemory.scope, 'colleague');
   assert.equal(adminMemory.createdBy, 'admin');
   await service.saveMemory({ id, memoryId: adminMemory.id, content: '管理员更新后的内容', kind: 'fact' });
   assert.equal(store.getMemory(adminMemory.id).content, '管理员更新后的内容');
   assert.equal(store.getMemory(adminMemory.id).kind, 'fact');
+  await service.saveMemory({ id, memoryId: adminMemory.id, content: '只在本聊天的内容', kind: 'fact', scope: 'local' });
+  assert.equal(store.getMemory(adminMemory.id).scope, 'local');
+  await service.saveMemory({ id, memoryId: adminMemory.id, content: '管理员更新后的内容', kind: 'fact', scope: 'colleague' });
+  assert.equal(store.getMemory(adminMemory.id).scope, 'colleague');
 
   const candidate = store.createMemory({ id: 'mem_candidate', chatId: 'oc_g1', content: 'Agent 提名的共享候选', shareStatus: 'candidate' });
-  assert.equal((await service.promoteMemory({ id, memoryId: candidate.id })).memory.scope, 'global');
+  assert.equal((await service.promoteMemory({ id, memoryId: candidate.id })).memory.scope, 'shared');
   assert.equal(store.searchMemories({ chatId: 'oc_g2', terms: ['共享候选'] }).some((entry) => entry.id === candidate.id), true);
-  assert.equal((await service.demoteMemory({ id, memoryId: candidate.id })).memory.scope, 'chat');
+  assert.equal((await service.demoteMemory({ id, memoryId: candidate.id })).memory.scope, 'colleague');
   const candidate2 = store.createMemory({ id: 'mem_candidate_2', chatId: 'oc_g1', content: '将被驳回的候选', shareStatus: 'candidate' });
   assert.equal((await service.rejectMemoryCandidate({ id, memoryId: candidate2.id })).memory.shareStatus, 'none');
-  assert.equal((await service.promoteMemory({ id, memoryId: candidate2.id })).memory.scope, 'global');
+  assert.equal((await service.promoteMemory({ id, memoryId: candidate2.id })).memory.scope, 'shared');
 
   store.saveChatSummary({ chatId: 'oc_g1', summary: '本群摘要', coveredUntilMessageId: 'om_1', coveredUntilCreatedAt: 1_000, coveredCount: 1 });
-  store.createMemory({ id: 'mem_keep_global', chatId: 'oc_g1', content: '保持在全局的记忆', scope: 'global' });
+  store.createMemory({ id: 'mem_keep_global', chatId: 'oc_g1', content: '保持在公开共享的记忆', scope: 'shared' });
   const overview = await service.getMemoryOverview();
   const mine = overview.colleagues.find((entry) => entry.id === id);
   assert.ok(mine.summaries.some((entry) => entry.chatId === 'oc_g1'));
