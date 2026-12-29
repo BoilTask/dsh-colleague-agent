@@ -1357,6 +1357,72 @@ test('reaction failures are logged and do not block replies', async (t) => {
   assert.equal(gateway.reactionsRemoved.length, 0);
 });
 
+test('THINKING stays until OnIt is added so no reaction gap appears before the progress card', async (t) => {
+  const events = [];
+  let releaseOnIt = null;
+  const gateway = createCardGateway({
+    onAddReaction({ emojiType }) {
+      events.push(`add:${emojiType}`);
+      if (emojiType === 'OnIt') {
+        return new Promise((resolve) => {
+          releaseOnIt = () => resolve({ reactionId: 'reaction_onit' });
+        });
+      }
+      return { reactionId: 'reaction_thinking' };
+    },
+    onRemoveReaction({ reactionId }) {
+      events.push(`remove:${reactionId}`);
+      return { removed: true };
+    },
+  });
+  let releaseAction = null;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '好的' });
+  }));
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_gap', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsAdded.length === 2 && releaseOnIt !== null);
+  assert.deepEqual(events, ['add:THINKING', 'add:OnIt']);
+  assert.equal(gateway.reactionsRemoved.length, 0);
+  assert.equal(gateway.cardCalls.length, 0);
+  releaseOnIt();
+  await waitFor(() => actions.calls.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.deepEqual(events, ['add:THINKING', 'add:OnIt', 'remove:reaction_thinking']);
+  releaseAction();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.deepEqual(events, ['add:THINKING', 'add:OnIt', 'remove:reaction_thinking', 'remove:reaction_onit']);
+});
+
+test('when OnIt cannot be added the THINKING receipt stays until cleanup', async (t) => {
+  const gateway = createCardGateway({
+    onAddReaction({ emojiType }) {
+      if (emojiType === 'OnIt') throw new Error('reaction rejected');
+      return { reactionId: 'reaction_thinking' };
+    },
+  });
+  let releaseAction = null;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '好的' });
+  }));
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_fallback', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.deepEqual(gateway.reactionsRemoved, []);
+  assert.match(logger.infos.join('\n'), /添加消息表情失败/);
+  releaseAction();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.deepEqual(gateway.reactionsRemoved, [
+    { colleagueId: 'colleague-1', messageId: 'om_fallback', reactionId: 'reaction_thinking' },
+  ]);
+});
+
 test('long answers keep the first chunk in the card and send the rest as text replies', async (t) => {
   const line = '甲'.repeat(2000);
   const longText = [line, line, line].join('\n');

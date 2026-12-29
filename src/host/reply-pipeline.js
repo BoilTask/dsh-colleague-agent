@@ -76,12 +76,14 @@ class ReactionTracker {
   }
 
   async #remove(colleagueId, messageId, reactionId) {
-    if (typeof reactionId !== 'string' || reactionId === '') return;
-    if (typeof this.#gateway.removeReaction !== 'function') return;
+    if (typeof reactionId !== 'string' || reactionId === '') return true;
+    if (typeof this.#gateway.removeReaction !== 'function') return true;
     try {
       await this.#gateway.removeReaction(colleagueId, messageId, reactionId);
+      return true;
     } catch (error) {
       this.#logger.info?.(`[colleague-agent] 移除消息表情失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+      return false;
     }
   }
 
@@ -95,18 +97,18 @@ class ReactionTracker {
     }
     if (target === 'processing') {
       if (state.phase === 'processing' || state.phase === 'done') return;
-      if (state.phase === 'received') {
-        await this.#remove(colleagueId, messageId, state.receivedId);
-        state.receivedId = null;
-      }
       state.phase = 'processing';
       state.processingId = await this.#add(colleagueId, messageId, PROCESSING_REACTION_EMOJI);
+      // 先确保 OnIt 已贴上再移除 THINKING，避免两次接口调用之间出现没有任何表情、卡片也未发出的空窗。
+      if (state.processingId !== null && state.receivedId !== null) {
+        if (await this.#remove(colleagueId, messageId, state.receivedId)) {
+          state.receivedId = null;
+        }
+      }
       return;
     }
-    await this.#remove(colleagueId, messageId, state.receivedId);
-    state.receivedId = null;
-    await this.#remove(colleagueId, messageId, state.processingId);
-    state.processingId = null;
+    if (await this.#remove(colleagueId, messageId, state.receivedId)) state.receivedId = null;
+    if (await this.#remove(colleagueId, messageId, state.processingId)) state.processingId = null;
     state.phase = 'done';
   }
 
