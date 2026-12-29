@@ -670,9 +670,10 @@ export class ReplyPipeline {
         state,
       });
       const answer = card.body.elements.find((element) => element.element_id === CARDKIT_ELEMENT_IDS.answer);
-      const answerText = typeof answer?.content === 'string' ? answer.content : '\u200b';
+      const answerText = typeof answer?.content === 'string' ? answer.content : null;
       const signature = JSON.stringify({
         header: card.header,
+        hasAnswer: answerText !== null,
         elements: card.body.elements.filter((element) => element.element_id !== CARDKIT_ELEMENT_IDS.answer),
       });
       return { card, answerText, signature };
@@ -707,7 +708,7 @@ export class ReplyPipeline {
         pendingAnswer = null;
       } else if (pendingFull !== null) {
         pendingFull = next;
-      } else if (next.answerText !== lastAnswerText) {
+      } else if (next.answerText !== null && next.answerText !== lastAnswerText) {
         pendingAnswer = next.answerText;
       }
       pump();

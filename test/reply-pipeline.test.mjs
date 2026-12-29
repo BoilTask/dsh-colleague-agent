@@ -1119,7 +1119,7 @@ test('CardKit flow creates a streaming card, updates the final card, closes stre
   assert.equal(initial.schema, '2.0');
   assert.equal(initial.config.update_multi, true);
   assert.equal(initial.config.streaming_mode, true);
-  assert.deepEqual(initial.body.elements.map((element) => element.element_id), ['status', 'answer']);
+  assert.deepEqual(initial.body.elements.map((element) => element.element_id), ['status']);
   assert.equal(gateway.entityReplies.length, 1);
   assert.equal(gateway.entityReplies[0].cardId, 'card_1');
   assert.equal(gateway.entityReplies[0].replyTo, 'om_ck1');

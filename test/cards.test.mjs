@@ -10,6 +10,8 @@ import {
   buildThinkingCard,
   buildProgressCard,
   buildFinalCard,
+  buildCardKitThinkingCard,
+  buildCardKitProgressCard,
   buildApprovalCard,
   ProgressState,
 } from '../src/host/cards.js';
@@ -178,14 +180,13 @@ test('status line animation keeps the command target position fixed', () => {
   assert.equal(new Set(cards).size, 3);
   assert.ok(visible.every((text) => {
     const lines = text.split('\n');
-    return lines.length === 3
-      && lines[0] === '正在运行命令···'
-      && lines[1] === '`npm test`'
-      && /^已用时 [01] 秒$/.test(lines[2]);
+    return lines.length === 2
+      && lines[0] === '正在运行命令··· `npm test`'
+      && /^已用时 [01] 秒$/.test(lines[1]);
   }));
 });
 
-test('status line splits action, target detail and progress meta into separate lines', () => {
+test('status area puts action, target detail and animation on one line and progress meta on the second', () => {
   let clock = 1000;
   const state = new ProgressState({ label: '小同', now: () => clock });
   state.apply({ type: 'assistant-start', turn: 1, step: 1 });
@@ -194,7 +195,7 @@ test('status line splits action, target detail and progress meta into separate l
     .find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content;
   assert.equal(
     searching,
-    "**正在搜索内容·**<font color='grey'>··</font>\n`部署`\n<font color='grey'>已用时 0 秒</font>",
+    "**正在搜索内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
   );
   state.apply({ type: 'tool-result', callId: 'c1', isError: false });
   state.apply({ type: 'tool-call', callId: 'c2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
@@ -203,13 +204,35 @@ test('status line splits action, target detail and progress meta into separate l
     .find((element) => element.tag === 'markdown' && element.content.includes('正在运行命令')).content;
   assert.equal(
     running,
-    "**正在运行命令···**\n`npm test`\n<font color='grey'>已完成 1 步 · 已用时 2 秒</font>",
+    "**正在运行命令···** `npm test`\n<font color='grey'>已完成 1 步 · 已用时 2 秒</font>",
   );
   const thinking = new ProgressState({ label: '小同', now: () => clock });
   assert.equal(
     buildProgressCard({ label: '小同', state: thinking }).body.elements[0].content,
     "**正在处理·**<font color='grey'>··</font>\n<font color='grey'>已用时 0 秒</font>",
   );
+});
+
+test('CardKit cards omit the answer element until visible answer text exists', () => {
+  const thinking = buildCardKitThinkingCard({ label: '小同' });
+  assert.equal(thinking.config.streaming_mode, true);
+  assert.deepEqual(thinking.body.elements.map((element) => element.element_id), ['status']);
+
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
+  const withoutText = buildCardKitProgressCard({ label: '小同', state });
+  assert.deepEqual(withoutText.body.elements.map((element) => element.element_id), ['process_panel', 'status']);
+  assert.equal(
+    withoutText.body.elements[1].content,
+    "**正在搜索内容·**<font color='grey'>··</font> `部署`\n<font color='grey'>已用时 0 秒</font>",
+  );
+  state.apply({ type: 'assistant-start', turn: 1, step: 2 });
+  state.apply({ type: 'text-delta', delta: '正在排查' });
+  const withText = buildCardKitProgressCard({ label: '小同', state });
+  assert.deepEqual(withText.body.elements.map((element) => element.element_id), ['process_panel', 'status', 'answer']);
+  assert.equal(withText.body.elements.at(-1).content, '正在排查');
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {

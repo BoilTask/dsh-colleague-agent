@@ -13,7 +13,6 @@ export const CARDKIT_STREAMING_CONFIG = Object.freeze({
   print_step: Object.freeze({ default: 1, android: 1, ios: 1, pc: 1 }),
   print_strategy: 'fast',
 });
-const CARDKIT_EMPTY_ANSWER = '\u200b';
 export const STATUS_LABELS = Object.freeze({
   thinking: '正在处理…',
   answering: '正在整理回答…',
@@ -408,16 +407,14 @@ function buildStatusLine(state) {
     ? `**${base}···**`
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const running = state.status === 'tool' ? runningStep(state) : null;
-  const lines = [pulse];
-  if (running?.target) {
-    lines.push(`\`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`);
-  }
+  const target = running?.target
+    ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
+    : '';
   const done = state.steps.filter((step) => step.status === 'done').length;
   const meta = [];
   if (done > 0) meta.push(`已完成 ${done} 步`);
   meta.push(`已用时 ${formatElapsed(elapsed)}`);
-  lines.push(`<font color='grey'>${meta.join(' · ')}</font>`);
-  return lines.join('\n');
+  return `${pulse}${target}\n<font color='grey'>${meta.join(' · ')}</font>`;
 }
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
@@ -468,7 +465,6 @@ export function buildCardKitThinkingCard({ label }) {
     template: 'wathet',
     elements: [
       { tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: `**${THINKING_TEXT}**` },
-      { tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.answer, content: CARDKIT_EMPTY_ANSWER },
     ],
   });
 }
@@ -481,11 +477,13 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) 
   if (panel) elements.push(panel);
   elements.push({ tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: buildStatusLine(state) });
   const current = state.currentText.trim();
-  elements.push({
-    tag: 'markdown',
-    element_id: CARDKIT_ELEMENT_IDS.answer,
-    content: current !== '' ? neutralizeMentions(truncateForCard(current, 3500)) : CARDKIT_EMPTY_ANSWER,
-  });
+  if (current !== '') {
+    elements.push({
+      tag: 'markdown',
+      element_id: CARDKIT_ELEMENT_IDS.answer,
+      content: neutralizeMentions(truncateForCard(current, 3500)),
+    });
+  }
   const shortStatus = currentStatusShort(state);
   const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
     ? `${colleague} · ${shortStatus}`
