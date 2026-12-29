@@ -13,6 +13,7 @@ export const PRESET_TOOL_NAMES = Object.freeze([
   'pwsh',
   'web_search',
   'ask_user_question',
+  'skill',
 ]);
 
 // CUA 由 DSH 直接注册在 Agent 作用域，tools.restrict 遮不住也列不进 allow；
@@ -89,6 +90,10 @@ export function summarizeToolCall(toolName, args) {
     const queries = Array.isArray(input.queries) ? input.queries.join('；') : '';
     return `搜索：${truncate(queries || safeJson(input), 200)}`;
   }
+  if (toolName === 'skill') {
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    return `加载技能：${truncate(name || safeJson(input), 120)}`;
+  }
   if (CUA_TOOL_NAMES.includes(toolName)) {
     const description = typeof input.description === 'string' ? input.description.trim() : '';
     const code = typeof input.code === 'string' ? input.code.trim() : '';
@@ -149,6 +154,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     .map((item) => realResolve(path.resolve(item)));
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
+  if (name === 'skill') return { kind: 'allow' };
   if (CUA_TOOL_NAMES.includes(name)) {
     return {
       kind: 'ask',

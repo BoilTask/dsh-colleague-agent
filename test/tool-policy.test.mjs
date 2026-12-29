@@ -21,7 +21,7 @@ async function withWorkspace(t) {
 }
 
 test('only the curated tool set is exposed to colleagues', () => {
-  assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question']);
+  assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question', 'skill']);
   assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
   assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES]);
 });
@@ -36,6 +36,7 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('grep', { path: '.' }), { kind: 'allow' });
   assert.deepEqual(policy('web_search', { queries: ['部署'] }), { kind: 'allow' });
   assert.deepEqual(policy('ask_user_question', { questions: [{ id: 'q1', question: '继续吗？' }] }), { kind: 'allow' });
+  assert.deepEqual(policy('skill', { name: 'coding-standards' }), { kind: 'allow' });
 
   const pwsh = policy('pwsh', { command: 'npm test' });
   assert.equal(pwsh.kind, 'ask');
@@ -136,6 +137,7 @@ test('relative paths resolve against the session cwd and all workspace environme
 test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('pwsh', { command: 'npm   test' }), /^命令：npm test$/);
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
+  assert.equal(summarizeToolCall('skill', { name: 'coding-standards' }), '加载技能：coding-standards');
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
