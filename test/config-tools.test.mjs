@@ -290,6 +290,17 @@ test('update rejects invalid targets, missing fields, and unsafe group edits', a
   await assert.rejects(() => run({ id: 'colleague-1', replyGuard: { unknown: 1 } }), /replyGuard 不支持字段/);
   await assert.rejects(() => run({ id: 'colleague-1', context: 'x' }), /context 应为对象/);
 
+  service.setState(baseState({ colleagues: [baseColleague({ workspaceId: '', switchableWorkspaceIds: [] })] }));
+  await assert.rejects(
+    () => run({ id: 'colleague-1', switchableWorkspaceIds: ['ws-1'] }),
+    /请先为同事设置默认 DSH 工作区/,
+  );
+  await assert.rejects(
+    () => run({ id: 'colleague-1', groups: { workspaceOverrides: { oc_g1: 'ws-1' } } }),
+    /请先为同事设置默认 DSH 工作区/,
+  );
+  service.setState(baseState());
+
   service.saveColleague = async () => {
     throw new Error('label: 不能为空');
   };

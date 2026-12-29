@@ -613,7 +613,29 @@ export class DshAgentRuntime {
   }
 
   isManagedAgent(agent) {
-    return this.#isManagedAgent(agent);
+    if (this.#isManagedAgent(agent)) return true;
+    const id = agent?.id;
+    if ((typeof id === 'string' || typeof id === 'number') && this.#sessionRuns.has(id)) return true;
+    const subagents = this.#subagentService();
+    if (subagents && typeof subagents.rootOf === 'function') {
+      try {
+        const root = subagents.rootOf(agent);
+        if (root && this.#isManagedAgent(root)) return true;
+      } catch {
+        // rootOf 不可用时退回 parentSession 链判断。
+      }
+    }
+    let parentId = typeof agent?.session?.header?.parentSession === 'string' ? agent.session.header.parentSession : '';
+    const seen = new Set();
+    while (parentId !== '' && !seen.has(parentId)) {
+      seen.add(parentId);
+      if (this.#sessionRuns.has(parentId)) return true;
+      const parent = this.#agentsService()?.get?.(parentId);
+      if (!parent) break;
+      if (this.#isManagedAgent(parent)) return true;
+      parentId = typeof parent.session?.header?.parentSession === 'string' ? parent.session.header.parentSession : '';
+    }
+    return false;
   }
 
   async #resolveApproval(agent, req, context) {

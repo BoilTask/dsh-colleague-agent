@@ -335,6 +335,12 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
   assert.deepEqual(records.restricts, [{ deny: [...CONFIG_TOOL_NAMES] }]);
+  assert.equal(runtime.isManagedAgent(handles[0].agent), true);
+  assert.equal(runtime.isManagedAgent({
+    id: 'child-1',
+    session: { header: { parentSession: handles[0].agent.id } },
+  }), true);
+  assert.equal(runtime.isManagedAgent({ id: 'other-user-session', session: { header: {} } }), false);
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.equal(handles[0].agent.followups[0].role, 'user');

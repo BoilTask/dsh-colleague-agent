@@ -359,6 +359,16 @@ function buildUpdatePayload(args, state) {
     }
   }
 
+  const effectiveWorkspaceId = payload.workspaceId ?? existing.workspaceId ?? '';
+  if (effectiveWorkspaceId === '') {
+    const wantsSwitchable = Array.isArray(payload.switchableWorkspaceIds) && payload.switchableWorkspaceIds.length > 0;
+    const wantsOverrides = isRecord(payload.groups?.workspaceOverrides)
+      && Object.keys(payload.groups.workspaceOverrides).length > 0;
+    if (wantsSwitchable || wantsOverrides) {
+      throw new Error('请先为同事设置默认 DSH 工作区（workspaceId），再配置可切换工作区或群工作区覆盖');
+    }
+  }
+
   if (!changed) throw new Error('update 没有可保存的字段');
   return { id, payload };
 }
