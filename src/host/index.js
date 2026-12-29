@@ -1090,6 +1090,7 @@ export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
   const workspaceResolver = new WorkspaceResolver({ registry: ctx.workspaceRegistry, logger });
   const agentRuntime = new DshAgentRuntime({
+    rootCtx: ctx,
     agents: ctx.agents,
     defaultModel: ctx.agentDefaultModel,
     approval: ctx.approval,

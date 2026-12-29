@@ -963,17 +963,23 @@ test('progress card heartbeat refreshes elapsed status while the agent is busy',
 test('tool steps and waiting states are shown during a multi-step agent run', async (t) => {
   const gateway = createCardGateway();
   let ctx;
-  const actions = createActions(({ onProgress }) => {
+  const actions = createActions(async ({ onProgress }) => {
     onProgress({ type: 'assistant-start', turn: 1, step: 1 });
     onProgress({ type: 'text-delta', delta: '我先查一下。' });
     onProgress({ type: 'assistant-message', text: '我先查一下。', hasToolCalls: true });
+    await settle();
     onProgress({ type: 'tool-call', callId: 'c1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
+    await settle();
     onProgress({ type: 'paused', id: 'p1' });
+    await settle();
     onProgress({ type: 'resumed', id: 'p1' });
+    await settle();
     onProgress({ type: 'tool-result', callId: 'c1', isError: false });
+    await settle();
     onProgress({ type: 'assistant-start', turn: 1, step: 2 });
     onProgress({ type: 'text-delta', delta: '结论是 A。' });
     onProgress({ type: 'assistant-message', text: '结论是 A。', hasToolCalls: false });
+    await settle();
     onProgress({ type: 'turn-end', reason: 'completed' });
     return { text: '结论是 A。' };
   });
@@ -996,6 +1002,59 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');
   assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
   assert.equal(gateway.calls.length, 0);
+});
+
+test('slow progress cards coalesce instead of queuing, refresh elapsed and finalize promptly on close', async (t) => {
+  const held = [];
+  let holdProgress = true;
+  const gateway = createCardGateway({
+    onUpdateCard: () => {
+      if (!holdProgress) return { messageId: 'om_card_1' };
+      return new Promise((resolve) => {
+        held.push({ resolve: () => resolve({ messageId: 'om_card_1' }) });
+      });
+    },
+  });
+  let ctx;
+  let releaseAgent = null;
+  const actions = createActions(({ onProgress }) => new Promise((resolve) => {
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    onProgress({ type: 'tool-call', callId: 'c0', name: 'pwsh', arguments: JSON.stringify({ command: 'echo hi' }) });
+    for (let index = 1; index <= 50; index += 1) {
+      ctx.state.now += 200;
+      onProgress({ type: 'tool-result', callId: `c${index - 1}`, isError: false });
+      onProgress({ type: 'tool-call', callId: `c${index}`, name: 'read', arguments: JSON.stringify({ file_path: `src/file-${index}.js` }) });
+    }
+    releaseAgent = () => resolve({ text: '最终答案' });
+  }));
+  ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_slow' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.updates.length === 1 && held.length === 1);
+  const before = gateway.updates.length;
+  ctx.state.now += 1000;
+  await ctx.scheduler.runIntervals();
+  await settle();
+  assert.equal(gateway.updates.length, before);
+  assert.equal(held.length, 1);
+
+  holdProgress = false;
+  held.shift().resolve();
+  await waitFor(() => gateway.updates.length === 2);
+  const latestText = cardText(gateway.updates.at(-1).card);
+  assert.match(latestText, /已用时 11 秒/);
+  assert.match(latestText, /正在读取/);
+  assert.match(latestText, /file-50\.js/);
+  assert.ok(gateway.updates.length <= 3);
+
+  releaseAgent();
+  await waitFor(() => gateway.updates.length >= 3);
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  const final = gateway.updates.at(-1).card;
+  assert.equal(final.body.elements.at(-1).content, '最终答案');
+  assert.equal(ctx.store.entries()[0].text, '最终答案');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+  assert.equal(gateway.updates.length, 3);
 });
 
 test('a failed agent run keeps the tool process collapsed and marks the card as failed', async (t) => {

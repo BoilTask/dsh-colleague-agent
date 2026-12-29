@@ -110,8 +110,11 @@ export class DshAgentRuntime {
   #runContexts = new Map();
   #policyBound = new WeakSet();
   #switchToolAgents = new WeakSet();
+  #rootDisposers = [];
+  #rootAnswerers = { approval: false, questions: false };
 
   constructor({
+    rootCtx = null,
     agents,
     defaultModel,
     approval = null,
@@ -136,10 +139,95 @@ export class DshAgentRuntime {
     this.questionBroker = questionBroker;
     this.getColleagues = getColleagues;
     this.logger = logger;
+    if (rootCtx && typeof rootCtx.on === 'function') {
+      this.#registerRootAnswerers(rootCtx);
+    }
   }
 
   setQuestionBroker(broker) {
     this.questionBroker = broker;
+  }
+
+  #registerRootAnswerers(rootCtx) {
+    const bind = (name, key, handler) => {
+      try {
+        const dispose = rootCtx.on(name, handler, { prepend: true });
+        if (typeof dispose !== 'function') throw new Error('注册监听未返回释放函数');
+        this.#rootDisposers.push(dispose);
+        this.#rootAnswerers[key] = true;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 注册 ${name} 应答器失败：${safeMessage(error)}`);
+      }
+    };
+    bind('approval/request', 'approval', async (request, next) => {
+      const agent = request?.agent;
+      const context = agent ? this.#runContexts.get(agent.id) : null;
+      if (!context) {
+        if (this.#isManagedAgent(agent)) return 'rejected';
+        return await next();
+      }
+      return await this.#resolveApproval(agent, request, context);
+    });
+    bind('user-questions/request', 'questions', async (request, next) => {
+      const agent = request?.agent;
+      const context = agent ? this.#runContexts.get(agent.id) : null;
+      if (!this.questionBroker || !context || typeof context.chatId !== 'string' || context.chatId === '') {
+        return await next();
+      }
+      return await this.questionBroker.request({
+        colleague: context.colleague,
+        chatId: context.chatId,
+        replyToMessageId: context.replyToMessageId,
+        replyInThread: context.replyInThread === true,
+        requesterName: context.requesterName ?? '',
+        triggerers: context.triggerers ?? [],
+        questions: request?.questions ?? [],
+        signal: request?.signal ?? null,
+      });
+    });
+  }
+
+  #isManagedAgent(agent) {
+    if (!agent || (typeof agent.id !== 'string' && typeof agent.id !== 'number')) return false;
+    for (const entry of this.#handles.values()) {
+      if (entry.agent === agent || entry.agent.id === agent.id) return true;
+    }
+    return false;
+  }
+
+  async #resolveApproval(agent, req, context) {
+    if (context?.adminBypass === true) return 'allowed-once';
+    if (!context?.approvalBroker) return 'rejected';
+    try {
+      const toolCall = await findToolCall(agent, req?.callId);
+      const toolName = typeof req?.toolName === 'string' && req.toolName !== ''
+        ? req.toolName
+        : (typeof toolCall?.name === 'string' && toolCall.name !== '' ? toolCall.name : '工具');
+      let args = null;
+      if (toolCall && typeof toolCall.arguments === 'string') {
+        try {
+          args = JSON.parse(toolCall.arguments);
+        } catch {
+          args = { raw: toolCall.arguments };
+        }
+      }
+      const reason = req?.reason ?? req?.displayReason?.zh ?? req?.displayReason?.en ?? '';
+      return await context.approvalBroker.request({
+        colleague: context.colleague,
+        chatId: context.chatId,
+        replyToMessageId: context.replyToMessageId,
+        replyInThread: context.replyInThread === true,
+        requesterName: context.requesterName ?? '',
+        toolName,
+        argsSummary: summarizeToolCall(toolName, args),
+        reason: typeof reason === 'string' ? reason : '',
+        triggerers: context.triggerers ?? [],
+        signal: req?.signal ?? null,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 处理工具审批请求失败，已拒绝：${safeMessage(error)}`);
+      return 'unavailable';
+    }
   }
 
   #agentOptions() {
@@ -194,6 +282,7 @@ export class DshAgentRuntime {
   }
 
   #bindQuestionAnswerer(agent) {
+    if (this.#rootAnswerers.questions) return;
     if (typeof agent.ctx?.on !== 'function') return;
     try {
       agent.ctx.on('user-questions/request', async (request, next) => {
@@ -369,41 +458,12 @@ export class DshAgentRuntime {
           return { kind: 'deny', reason: '工具策略判断失败，已拒绝' };
         }
       });
-      bind('approval/request', async (req) => {
-        const context = this.#runContexts.get(agent.id);
-        if (context?.adminBypass === true) return 'allowed-once';
-        if (!context?.approvalBroker) return 'rejected';
-        try {
-          const toolCall = await findToolCall(agent, req?.callId);
-          const toolName = typeof req?.toolName === 'string' && req.toolName !== ''
-            ? req.toolName
-            : (typeof toolCall?.name === 'string' && toolCall.name !== '' ? toolCall.name : '工具');
-          let args = null;
-          if (toolCall && typeof toolCall.arguments === 'string') {
-            try {
-              args = JSON.parse(toolCall.arguments);
-            } catch {
-              args = { raw: toolCall.arguments };
-            }
-          }
-          const reason = req?.reason ?? req?.displayReason?.zh ?? req?.displayReason?.en ?? '';
-          return await context.approvalBroker.request({
-            colleague: context.colleague,
-            chatId: context.chatId,
-            replyToMessageId: context.replyToMessageId,
-            replyInThread: context.replyInThread === true,
-            requesterName: context.requesterName ?? '',
-            toolName,
-            argsSummary: summarizeToolCall(toolName, args),
-            reason: typeof reason === 'string' ? reason : '',
-            triggerers: context.triggerers ?? [],
-            signal: req?.signal ?? null,
-          });
-        } catch (error) {
-          this.logger.warn?.(`[colleague-agent] 处理工具审批请求失败，已拒绝：${safeMessage(error)}`);
-          return 'unavailable';
-        }
-      });
+      if (!this.#rootAnswerers.approval) {
+        bind('approval/request', async (req) => {
+          const context = this.#runContexts.get(agent.id);
+          return await this.#resolveApproval(agent, req, context);
+        });
+      }
       this.#policyBound.add(agent);
     } catch (error) {
       for (const dispose of disposers) {
@@ -836,6 +896,14 @@ export class DshAgentRuntime {
   }
 
   async dispose() {
+    for (const dispose of this.#rootDisposers.splice(0)) {
+      try {
+        dispose();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 释放应答器监听失败：${safeMessage(error)}`);
+      }
+    }
+    this.#rootAnswerers = { approval: false, questions: false };
     const entries = [...this.#handles.values()];
     this.#handles.clear();
     await Promise.allSettled(entries.map(async (entry) => {

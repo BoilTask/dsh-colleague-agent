@@ -467,37 +467,40 @@ export class ReplyPipeline {
 
   #createProgressStream({ colleague, progress }) {
     const state = new ProgressState({ label: colleague.label, now: this.now });
-    let chain = Promise.resolve();
     let closed = false;
     let failed = false;
-    let pendingUpdates = 0;
-    let lastQueuedAt = this.now();
-    const queueUpdate = () => {
-      if (closed || failed) return;
-      pendingUpdates += 1;
+    let dirty = false;
+    let inFlight = null;
+    let lastSentAt = this.now();
+    const sendLatest = () => {
+      if (closed || failed || inFlight || !dirty) return;
+      dirty = false;
+      lastSentAt = this.now();
       const card = buildProgressCard({
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
         state,
       });
-      chain = chain.then(async () => {
-        if (failed) return;
-        try {
-          await this.gateway.updateCard(colleague.id, progress.messageId, card);
-        } catch (error) {
+      inFlight = Promise.resolve()
+        .then(() => this.gateway.updateCard(colleague.id, progress.messageId, card))
+        .catch((error) => {
           failed = true;
           this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
-        }
-      }).catch(() => {}).finally(() => {
-        pendingUpdates = Math.max(0, pendingUpdates - 1);
-      });
+        })
+        .finally(() => {
+          inFlight = null;
+          if (dirty && !closed && !failed) sendLatest();
+        });
+    };
+    const requestUpdate = ({ immediate = false } = {}) => {
+      if (closed || failed) return;
+      dirty = true;
+      if (inFlight) return;
+      if (!immediate && this.now() - lastSentAt < STREAM_UPDATE_INTERVAL_MS) return;
+      sendLatest();
     };
     const heartbeat = this.setIntervalFn(() => {
-      if (closed || failed || pendingUpdates > 0) return;
-      const now = this.now();
-      if (now - lastQueuedAt < STREAM_UPDATE_INTERVAL_MS) return;
-      lastQueuedAt = now;
-      queueUpdate();
+      requestUpdate();
     }, PROGRESS_HEARTBEAT_MS);
     heartbeat?.unref?.();
     return {
@@ -506,17 +509,14 @@ export class ReplyPipeline {
         if (closed) return;
         state.apply(event);
         const important = !['text-delta', 'assistant-start', 'assistant-end'].includes(event?.type);
-        const now = this.now();
-        if (important || now - lastQueuedAt >= STREAM_UPDATE_INTERVAL_MS) {
-          lastQueuedAt = now;
-          queueUpdate();
-        }
+        requestUpdate({ immediate: important });
       },
       close: async () => {
         if (closed) return;
         closed = true;
+        dirty = false;
         this.clearIntervalFn(heartbeat);
-        await chain.catch(() => {});
+        await (inFlight ?? Promise.resolve());
       },
     };
   }

@@ -6,8 +6,39 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
 
-function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }, onFollowup, resumeBehavior, setupCtx, seedEvents = [], noPresets = false, breakOn = null, sessionTitle = null } = {}) {
+function createHarness({
+  selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+  onFollowup,
+  resumeBehavior,
+  setupCtx,
+  seedEvents = [],
+  noPresets = false,
+  breakOn = null,
+  breakOnRoot = null,
+  sessionTitle = null,
+  builtinApprovalAnswerer = null,
+  builtinQuestionAnswerer = null,
+} = {}) {
   const records = { sections: [], restricts: [] };
+  const rootListeners = new Map();
+  const rootCtx = {
+    on(name, handler, options = {}) {
+      if (name === breakOnRoot) throw new Error('root listener registration refused');
+      let list = rootListeners.get(name);
+      if (!list) {
+        list = [];
+        rootListeners.set(name, list);
+      }
+      if (options?.prepend) list.unshift(handler);
+      else list.push(handler);
+      return () => {
+        const index = list.indexOf(handler);
+        if (index >= 0) list.splice(index, 1);
+      };
+    },
+  };
+  if (builtinApprovalAnswerer) rootCtx.on('approval/request', builtinApprovalAnswerer);
+  if (builtinQuestionAnswerer) rootCtx.on('user-questions/request', builtinQuestionAnswerer);
   const ctx = setupCtx ?? {
     systemPrompt: {
       getSectionOrder(name) { return name === 'DEPLOYMENT_PERSONA_PREFIX' ? 0 : 100; },
@@ -47,9 +78,19 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
         for (const handler of [...(listeners.get(name) ?? [])]) handler(...args);
       },
       async invokeEvent(name, ...args) {
-        const list = [...(listeners.get(name) ?? [])];
-        if (list.length === 0) return undefined;
-        return await list[0](...args);
+        const handlers = [...(rootListeners.get(name) ?? []), ...(listeners.get(name) ?? [])];
+        if (handlers.length === 0) return undefined;
+        const hasFallback = args.length > 0 && typeof args.at(-1) === 'function';
+        const fallback = hasFallback ? args.at(-1) : undefined;
+        const payload = hasFallback ? args.slice(0, -1) : args;
+        let index = 0;
+        const next = async () => {
+          if (index >= handlers.length) return typeof fallback === 'function' ? await fallback() : fallback;
+          const handler = handlers[index];
+          index += 1;
+          return await handler(...payload, next);
+        };
+        return await next();
       },
       listenerCount(name) { return listeners.get(name)?.size ?? 0; },
       append(type, data) {
@@ -105,8 +146,8 @@ function createHarness({ selection = { provider: 'deepseek', model: 'deepseek-ch
   const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
   const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
-  const runtime = new DshAgentRuntime({ agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
-  return { runtime, agents, handles, records, logger, approval, presets, ctx };
+  const runtime = new DshAgentRuntime({ rootCtx, agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
+  return { runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners };
 }
 
 function createStore(initialSessionId = null) {
@@ -416,15 +457,41 @@ test('a failed policy listener binding disposes the agent and never caches an un
   await runtime.dispose();
 });
 
-test('a failed approval listener binding rolls back the policy listener and disposes the agent', async (t) => {
+test('a failed root approval registration warns and falls back to per-agent approval handling', async (t) => {
   const { colleague } = await withWorkspace(t);
-  const { runtime, handles } = createHarness({ breakOn: 'approval/request' });
-  await assert.rejects(
-    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '运行命令' }),
-    /注册 approval\/request 监听失败/,
-  );
-  assert.equal(handles[0].disposed, 1);
-  assert.equal(handles[0].agent.listenerCount('tools/pre-execute'), 0);
+  const broker = {
+    requests: [],
+    async request(request) {
+      broker.requests.push(request);
+      return 'allowed-once';
+    },
+  };
+  let observed = null;
+  const { runtime, handles, logger } = createHarness({
+    breakOnRoot: 'approval/request',
+    onFollowup: async ({ agent }) => {
+      observed = await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => 'unavailable');
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '运行命令',
+    approvalContext: {
+      approvalBroker: broker,
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      requesterName: 'Alice',
+      triggerers: [{ id: 'ou_user' }],
+    },
+  });
+  assert.equal(observed, 'allowed-once');
+  assert.equal(broker.requests.length, 1);
+  assert.match(logger.warnings.join('\n'), /注册 approval\/request 应答器失败/);
+  assert.equal(handles[0].agent.listenerCount('approval/request'), 1);
   await runtime.dispose();
 });
 
@@ -721,6 +788,7 @@ test('agent user-questions requests go to the Feishu question broker only during
     onFollowup: async ({ agent }) => {
       if (phase === 'run') {
         observed.asked = await agent.invokeEvent('user-questions/request', {
+          agent,
           questions: [{ id: 'q1', question: '继续吗？' }],
           signal: null,
         }, async () => 'fallback');
@@ -754,9 +822,89 @@ test('agent user-questions requests go to the Feishu question broker only during
 
   const agent = handles[0].agent;
   const fallback = await agent.invokeEvent('user-questions/request', {
+    agent,
     questions: [{ id: 'q1', question: '空闲时的问题' }],
   }, async () => 'fallback');
   assert.equal(fallback, 'fallback');
   assert.equal(calls.length, 1);
+  await runtime.dispose();
+});
+
+test('root answerers are prepended ahead of DSH built-in answerers and let other agents fall through', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const builtin = { approvals: [], questions: [] };
+  const broker = {
+    requests: [],
+    async request(request) {
+      broker.requests.push(request);
+      return 'allowed-once';
+    },
+  };
+  const questionCalls = [];
+  const questionBroker = {
+    async request(args) {
+      questionCalls.push(args);
+      return { answers: [{ id: 'q1', selected: ['是'] }] };
+    },
+  };
+  const observed = {};
+  const { runtime, handles, rootListeners } = createHarness({
+    builtinApprovalAnswerer: async (request) => {
+      builtin.approvals.push(request.agent?.id ?? null);
+      return 'rejected';
+    },
+    builtinQuestionAnswerer: async (request) => {
+      builtin.questions.push(request.agent?.id ?? null);
+      return { answers: [] };
+    },
+    onFollowup: async ({ agent }) => {
+      observed.approval = await agent.invokeEvent(
+        'approval/request',
+        { agent, toolName: 'pwsh', callId: 'c1', reason: '运行命令需要审批' },
+        async () => 'unavailable',
+      );
+      observed.question = await agent.invokeEvent(
+        'user-questions/request',
+        { agent, questions: [{ id: 'q1', question: '继续吗？' }] },
+        async () => 'fallback',
+      );
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  runtime.setQuestionBroker(questionBroker);
+  assert.equal(rootListeners.get('approval/request').length, 2);
+  assert.equal(rootListeners.get('user-questions/request').length, 2);
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '审批',
+    approvalContext: {
+      approvalBroker: broker,
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      requesterName: 'Alice',
+      triggerers: [{ id: 'ou_user' }],
+    },
+  });
+  assert.equal(observed.approval, 'allowed-once');
+  assert.deepEqual(observed.question, { answers: [{ id: 'q1', selected: ['是'] }] });
+  assert.equal(broker.requests.length, 1);
+  assert.equal(questionCalls.length, 1);
+  assert.equal(builtin.approvals.length, 0);
+  assert.equal(builtin.questions.length, 0);
+
+  const agent = handles[0].agent;
+  assert.equal(
+    await agent.invokeEvent('approval/request', { agent: { id: 'other-session' }, toolName: 'pwsh' }),
+    'rejected',
+  );
+  assert.deepEqual(builtin.approvals, ['other-session']);
+  assert.deepEqual(
+    await agent.invokeEvent('user-questions/request', { agent: { id: 'other-session' }, questions: [] }),
+    { answers: [] },
+  );
+  assert.deepEqual(builtin.questions, ['other-session']);
   await runtime.dispose();
 });
