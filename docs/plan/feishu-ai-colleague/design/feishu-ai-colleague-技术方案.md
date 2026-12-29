@@ -26,14 +26,14 @@
 
 1. 事件处理函数在 3 秒内只做校验和落库，不在回调里等模型；异步任务再继续。
 2. 按 `message_id` 去重；未启用的同事、未允许的群、暂停状态或超限额的消息只记录、不调用模型。
-3. 同一群的新消息进入约 5 秒的合并窗口，形成一次触发批次；已有一个任务在跑时，新消息排队。群聊真人消息进入窗口后立即并行启动提前 Gate 预判（不等待窗口结束）：预判要回复时立刻贴 `Status_PrivateMessage` 表情（@ 消息本就即时贴）；窗口内没有新消息时，窗口结束后直接复用预判结果，不重复调用模型；有新消息时作废旧预判（取消在途请求）并在窗口结束时对完整批次重判；预判失败、降级或低置信度回退正常 Gate；提前预判只用于非话题群聊真人批次，机器人、私聊、话题沿用原链路。
+3. 同一群的新消息进入约 5 秒的合并窗口，形成一次触发批次；已有一个任务在跑时，新消息排队。群聊真人消息进入窗口后立即并行启动提前 Gate 预判（不等待窗口结束）：预判要回复时立刻贴 `Status_PrivateMessage` 表情（@ 消息本就即时贴）；窗口内没有新消息时，窗口结束后直接复用预判结果，不重复调用模型；有新消息时作废旧预判（取消在途请求）并在窗口结束时对完整批次重判；预判失败、降级或低置信度回退正常 Gate；提前预判只用于非话题群聊真人批次，机器人、私聊、话题沿用原链路。已有一条回复在执行时，同聊天新到的真人明确 @ 或私聊消息会并行做中断意图判断，命中后立即中止当前回合，再按原合并/排队顺序处理后续消息（见“按消息中断当前回复实现说明”）。
 4. **Gate** 只读本批消息、直接引用/话题上下文和少量群资料；需要时可用只读检索工具。它输出结构化判断：是否回复、是否在找它、置信度、理由、机器人对话是否收尾静默（`closeBotThread`），不调用写入或外部工具。拿不准时取“不回”；未直接 @ 的批次要求回复置信度至少 0.7，直接 @ 或机器人 @ 仍为 0.5。
 5. 只有 Gate 决定回复，才进入该群的 **Action Agent**：它拥有完整 DSH 工具权限，可继续按需检索上下文、生成回复或执行任务。
 6. Action Agent 发出敏感工具调用前先挂起；插件生成审批卡片，校验审批人的 `open_id`，批准后仅放行这一次调用。
 7. Agent 的最终答复经出站队列发回触发消息或原话题；先记录发送意图，再调用平台，未知结果不盲目重发。
 8. 回合结束后生成/更新会话摘要、来源引用和记忆；失败或拒绝也要留审计记录。
 
-同一组的 Gate 与 Action 串行；不同群可并发，但同一同事的写文件/命令任务互斥，避免两个任务改同一工作区。暂停或删除同事会取消其进行中的任务并让待审批项失效。
+同一组的 Gate 与 Action 串行；不同群可并发，但同一同事的写文件/命令任务互斥，避免两个任务改同一工作区。暂停或删除同事会取消其进行中的任务并让待审批项失效。同一聊天收到真人明确的中断指令时，只中止当前正在执行的那一条回复，已排队和合并窗口内的其他消息按原规则继续。
 
 ## 飞书接入与后台配置
 
@@ -214,8 +214,17 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 - 分流判定：`#processBatch` 在群聊批次中检查 `hasHumanDirectMention = messages.some(item => item.senderType === 'user' && item.mentionedAccount === true)`；初始 `isTopic` 为真（真实话题/话题群消息）或 `hasHumanDirectMention` 为真时维持原回复目标与主聊天流；否则为「话题分流」批次，Gate 判定 `reply=true` 后选定目标消息（`decision.replyToMessageId` 匹配本批消息，找不到则退回最后一条），设置 `effectiveThreadKey = replyTarget.messageId`、`isTopic = true`、`replyInThread = true`，会话键与投递状态切换到 `key:thread:<目标消息 ID>`，首轮提示词继续携带最近群聊上下文（`buildActionPrompt` 的 `isTopic` 参数在分流首轮为 false，系统提示与 runAction 的 `isTopic` 为 true），后续话题消息沿用现有独立话题会话与上下文逻辑。
 - 目标消息：`gate.js` 的 Gate 提示词要求 `reply=true` 时输出 `replyToMessageId`（必须是当前批次消息 ID），`parseGateDecision` 解析该字段、`Gate.judge` 校验不在本批时退回最后一条；直接 @ 快速通道返回本批最后一条 ID。回复目标 `replyTarget` 统一用于进度卡片、最终卡片/文本、附件、审批/提问卡片（`replyToMessageId`、`replyInThread`）以及 requesterName。
 - 机器人收尾静默：机器人批次（全为机器人消息）的 `botThreadClosed` 仍按进入时的会话键判断；若主聊天机器人 @ 被分流到新话题，关闭/重开静默同时记录到原会话键与新话题会话键，保证后续主聊天或新话题内的机器人消息都能继承静默状态，真人消息仍通过现有 `#noteHumanMessage` 清除。
-- 停止/撤回文字指令本轮不做；紧急停止沿用 DSH 设置中的暂停/停用同事。
+- 单独停止/撤回已发消息的文字指令仍不做；按消息中断当前回复并继续见下一节。
 - 自动化测试：`test/gate.test.mjs` 覆盖 `replyToMessageId` 解析、批内选择与回退；`test/reply-pipeline.test.mjs` 覆盖无 @ 主动回复进话题（含目标消息、卡片、审批上下文）、后续话题追问复用会话、真人明确 @ 留主流、机器人 @ 进话题、超过 6 条仍正常回复（旧 `maxAutoPerHour` 被忽略）、最小间隔延后与持久化；`test/config.test.mjs` 覆盖移除每小时上限及忽略旧配置字段。
+
+### 按消息中断当前回复实现说明（2026-12-29）
+
+- 中断意图识别（`src/host/interrupt-intent.js`）：`InterruptDetector` 复用 `DirectLlm`（与 Gate 共用实例，默认模型最低推理档、`lightweight: true`、128 token），仅在 `ReplyPipeline` 已记录同一聊天有运行中回合、且新消息为真人文本/富文本（群聊需 `mentionedAccount === true`、私聊直接发）时由 `#considerInterrupt` 触发；机器人消息、群聊未明确 @ 的消息不触发。`extractInterruptText` 去掉 `@_user_N` 占位后先检查高精度明确指令（如“中断之前的消息/回复/任务”“停止生成”“之前的消息不用回了”，或整句“停一下/停止/中断/取消”等），命中直接返回 `interrupt=true`；疑问、假设/示例与“不要中断”等否定句不命中明确规则，连同其他口语化表达交给模型判断。模型只输出 `{interrupt, confidence, reason}`；仅 `interrupt=true` 且置信度 ≥0.7 才中断，调用失败、输出非法与低置信度均按 `interrupt=false` 回退，消息照常排队。
+- 运行回合与中止（`ReplyPipeline`）：`#processBatch` 为每个聊天记录 `#runs`（`controller`、`triggerMessageId`、`startedAt`、`abortReason`、`checks`），并在 `#abortReason` 中记录来源中断消息与发送者。`#judgeInterrupt` 只读取同聊天最近 6 条上下文（排除新消息）与当前回合触发消息 ID/已用时长；判定命中后先确认仍是同一个 `run` 且未结束，才写入 `#interruptRequests`（按触发中断的消息 ID 保存，供后续批次注入提示）并 `controller.abort()`。检测使用独立 `AbortController`：回合结束、同事停用/移除或管道释放时会中止在途判断并清理，迟到的判定不会影响随后启动的新回合（`#runs.get(key) !== run`）。
+- 取消与结果文案：走现有 `controller.signal` 链路——Gate、最小间隔等待、`agent-runtime`（`agent.cancel({ kind: 'hook', reason: 'feishu-colleague cancelled' })`）及审批/提问 broker 的取消逻辑；`#abortOutcome(run)` 优先返回重载/停用的 `INTERRUPTED_TEXT`，其次在 `run.abortReason.kind === 'user'` 时返回 `INTERRUPTED_BY_USER_TEXT`「已按你的要求中断这次回复，接下来按新消息继续。」并使用橙色 `buildInterruptedByUserCard`，其余暂停/停用仍为灰色 `CANCELLED_TEXT`。进度卡片与 outbox 文本同步更新，不撤回已发出的消息或已完成的回答。
+- 后续批次与提示：`buildActionPrompt` 新增 `userInterrupts` 参数，批次含被标记的中断消息时在自动注入的会话背景里加入“上一轮回复已经中止，请不要继续旧任务或沿用旧理解，优先按最新消息的新要求处理”；提示只在含中断消息的批次生效，批次收尾时从 `#interruptRequests` 删除。触发中断的消息本身按原合并窗口进入 `#pending` 并与窗口内其他消息合并为新批次；`#drain` 仍按每聊天 FIFO 处理既有队列，不丢消息、不改变最小间隔；中断期间新到消息照常合并/排队。判定返回时原回合已完成或已在发送最终结果时不会中止；没有运行中回合时不做判断、消息按普通流程处理。
+- 优先级与清理：`dispose()` 先中止全部在途中断检查并清空待用中断提示，再进入原约 10 秒宽限期；超出宽限期仍按 `#shutdownInterrupted` 显示服务重启中断。`stopColleague` 中止该同事的在途中断检查并清除其待用提示。无新增依赖、配置项或数据库迁移。
+- 自动化测试：`test/interrupt-intent.test.mjs` 覆盖明确指令正反样例、空文本/非文本/机器人过滤、模型高置信与低置信、非法输出/调用失败回退、信号中止透传与提示词上下文；`test/reply-pipeline.test.mjs` 覆盖中断当前回复并按新消息继续、队列 FIFO 与仅中断批次带提示、同窗口合并、识别失败不中断、迟到判定不误伤下一回合、重载优先于用户中断、私聊无 @ 中断；`test/cards.test.mjs` 覆盖用户中断文案与重载中断/取消的区分。
 
 ### 插件重载与中断处理说明（2026-12-29）
 
