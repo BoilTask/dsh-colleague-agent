@@ -56,6 +56,23 @@ test('message formatting and gate prompt include mention markers and separate co
   assert.match(prompt, /\[机器人\] 另一个机器人/);
   assert.match(prompt, /closeBotThread/);
   assert.match(prompt, /兜圈子|推进核心需求/);
+  const closedPrompt = buildGateUserPrompt({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({
+      messageId: 'om_new_topic',
+      senderId: 'cli_other_bot',
+      senderName: '另一个机器人',
+      senderType: 'bot',
+      contentText: '新话题：下个版本的发布计划怎么排？',
+      mentionedAccount: true,
+    })],
+    now: 1_700_000_010_000,
+    botThreadClosed: true,
+  });
+  assert.match(closedPrompt, /此前已判定收尾静默/);
+  assert.match(closedPrompt, /新话题/);
+  assert.match(closedPrompt, /新的核心需求/);
 });
 
 test('parseGateDecision accepts plain and fenced JSON, clamps confidence and rejects malformed output', () => {
@@ -93,6 +110,18 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   assert.match(calls[0].system, /只输出一个 JSON/);
   assert.equal(calls[0].maxTokens, 2048);
   assert.equal(calls[0].lightweight, true);
+
+  llm.nextText = '{"reply":true,"confidence":0.88,"reason":"对方开启了新话题","closeBotThread":false}';
+  const reopened = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({ senderType: 'app', mentionedAccount: true })],
+    botThreadClosed: true,
+  });
+  assert.equal(reopened.reply, true);
+  assert.equal(reopened.closeBotThread, false);
+  assert.match(calls[1].prompt, /此前已判定收尾静默/);
+  assert.match(calls[1].prompt, /新话题/);
 
   llm.nextText = '{"reply":true,"confidence":0.3,"reason":"不太确定"}';
   const low = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message()] });

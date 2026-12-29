@@ -303,7 +303,7 @@ export class ReplyPipeline {
   #tasks = new Set();
   #tasksByColleague = new Map();
   #sentTimes = new Map();
-  #botSilence = new Map();
+  #botClosed = new Map();
   #humanEpoch = new Map();
   #titleWatchers = new Map();
   #cardKitBackoff = new Map();
@@ -359,14 +359,14 @@ export class ReplyPipeline {
 
   #noteHumanMessage(key) {
     this.#humanEpoch.set(key, (this.#humanEpoch.get(key) ?? 0) + 1);
-    for (const entryKey of [...this.#botSilence.keys()]) {
-      if (entryKey === key || entryKey.startsWith(`${key}:`)) this.#botSilence.delete(entryKey);
+    for (const entryKey of [...this.#botClosed.keys()]) {
+      if (entryKey === key || entryKey.startsWith(`${key}:`)) this.#botClosed.delete(entryKey);
     }
   }
 
-  #silenceBotConversation(conversationKey, reason, chatKey, expectedHumanEpoch) {
+  #closeBotConversation(conversationKey, reason, chatKey, expectedHumanEpoch) {
     if ((this.#humanEpoch.get(chatKey) ?? 0) !== expectedHumanEpoch) return false;
-    this.#botSilence.set(conversationKey, { reason: typeof reason === 'string' ? reason : '', at: this.now() });
+    this.#botClosed.set(conversationKey, { reason: typeof reason === 'string' ? reason : '', at: this.now() });
     return true;
   }
 
@@ -1062,8 +1062,10 @@ export class ReplyPipeline {
     const isBotBatch = messages.every((item) => isBotSenderType(item?.senderType));
     const conversationKey = this.#conversationKey(key, effectiveThreadKey);
     const humanEpoch = this.#humanEpoch.get(key) ?? 0;
+    const botThreadClosed = isBotBatch && this.#botClosed.has(conversationKey);
     let closeBotThread = false;
     let closeBotThreadReason = '';
+    let reopenBotThread = false;
     const triggerers = [];
     const seenTriggerers = new Set();
     for (const item of messages) {
@@ -1077,10 +1079,6 @@ export class ReplyPipeline {
     let progress = { mode: 'none' };
     let stream = null;
     try {
-      if (isBotBatch && this.#botSilence.has(conversationKey)) {
-        this.logger.info?.(`[colleague-agent] 机器人对话已静默，忽略本次机器人@（仍保留为上下文）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
-        return;
-      }
       const recent = !isTopic && typeof store.listRecentChatMessages === 'function'
         ? store.listRecentChatMessages(chatId, 20)
         : [];
@@ -1110,14 +1108,16 @@ export class ReplyPipeline {
           contextMessages: isTopic ? threadMessages : contextMessages,
           chatName: chatInfo.name,
           isTopic,
+          botThreadClosed,
           signal: controller.signal,
           now: this.now(),
         });
         const shouldCloseBotThread = isBotBatch && decision.closeBotThread === true;
-        this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）：${decision.reply ? '回复' : '沉默'}${shouldCloseBotThread ? '（收尾并静默机器人对话）' : ''}（置信度 ${decision.confidence}）：${decision.reason}`);
+        const stateNote = botThreadClosed ? '（已静默，重新分析新话题）' : '';
+        this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）${stateNote}：${decision.reply ? '回复' : '沉默'}${shouldCloseBotThread ? '（收尾并静默机器人对话）' : ''}（置信度 ${decision.confidence}）：${decision.reason}`);
         if (!decision.reply) {
           if (shouldCloseBotThread) {
-            const silenced = this.#silenceBotConversation(conversationKey, decision.reason, key, humanEpoch);
+            const silenced = this.#closeBotConversation(conversationKey, decision.reason, key, humanEpoch);
             if (silenced) {
               this.logger.info?.(`[colleague-agent] 机器人对话收尾并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
             }
@@ -1127,6 +1127,8 @@ export class ReplyPipeline {
         if (shouldCloseBotThread) {
           closeBotThread = true;
           closeBotThreadReason = decision.reason;
+        } else if (botThreadClosed) {
+          reopenBotThread = true;
         }
       }
       if (controller.signal.aborted) throw abortError();
@@ -1291,10 +1293,13 @@ export class ReplyPipeline {
       if (sent) {
         this.#recordSent(key, this.now());
         if (closeBotThread) {
-          const silenced = this.#silenceBotConversation(conversationKey, closeBotThreadReason, key, humanEpoch);
+          const silenced = this.#closeBotConversation(conversationKey, closeBotThreadReason, key, humanEpoch);
           if (silenced) {
             this.logger.info?.(`[colleague-agent] 机器人对话已收尾确认并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
           }
+        } else if (reopenBotThread) {
+          this.#botClosed.delete(conversationKey);
+          this.logger.info?.(`[colleague-agent] 机器人对话重新开启：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
         }
       }
     } finally {
@@ -1419,7 +1424,7 @@ export class ReplyPipeline {
     for (const key of [...this.#sentTimes.keys()]) {
       if (key.startsWith(prefix)) this.#sentTimes.delete(key);
     }
-    for (const map of [this.#botSilence, this.#humanEpoch]) {
+    for (const map of [this.#botClosed, this.#humanEpoch]) {
       for (const key of [...map.keys()]) {
         if (key.startsWith(prefix)) map.delete(key);
       }
@@ -1442,7 +1447,7 @@ export class ReplyPipeline {
     for (const controller of this.#controllers.values()) controller.abort();
     this.#controllers.clear();
     this.#cardKitBackoff.clear();
-    this.#botSilence.clear();
+    this.#botClosed.clear();
     this.#humanEpoch.clear();
     await Promise.allSettled([...this.#tasks]);
     await this.#reactions.clearAll();

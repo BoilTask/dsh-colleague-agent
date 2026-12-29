@@ -421,10 +421,13 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.equal(reactions.length, 0);
 });
 
-test('Gate closeBotThread sends one closing confirmation then silences bot mentions until a human speaks', async (t) => {
+test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot mentions while closed', async (t) => {
   const gate = createGate((request) => {
     if (request.batch.every((item) => item.senderType !== 'user')) {
-      return { reply: true, confidence: 0.9, reason: '收尾确认', closeBotThread: true };
+      if (!request.botThreadClosed) {
+        return { reply: true, confidence: 0.9, reason: '收尾确认', closeBotThread: true };
+      }
+      return { reply: false, confidence: 0.9, reason: '仍是旧话题，保持静默', closeBotThread: true };
     }
     return { reply: false, confidence: 0.9, reason: '真人只是补充上下文', closeBotThread: false };
   });
@@ -450,26 +453,70 @@ test('Gate closeBotThread sends one closing confirmation then silences bot menti
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
   await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 2);
   await settle();
-  assert.equal(gate.calls.length, 1);
+  assert.equal(gate.calls[1].botThreadClosed, true);
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.calls.length, 1);
 
   pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '继续聊发布' }), store);
   await scheduler.runPending();
-  await waitFor(() => gate.calls.length === 2);
+  await waitFor(() => gate.calls.length === 3);
+  assert.equal(gate.calls[2].botThreadClosed, false);
   assert.equal(actions.calls.length, 1);
 
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
-  assert.equal(gate.calls.length, 3);
+  assert.equal(gate.calls.length, 4);
+  assert.equal(gate.calls[3].botThreadClosed, false);
   assert.equal(actions.calls.length, 2);
   assert.match(actions.calls[1].prompt, /收尾确认/);
 });
 
-test('Gate can close a looping bot thread without replying and degraded Gate results never silence', async (t) => {
+test('closed bot thread reopens when Gate judges a new topic worth answering', async (t) => {
+  const gate = createGate((request) => {
+    if (!request.botThreadClosed) {
+      return { reply: true, confidence: 0.9, reason: '收尾确认', closeBotThread: true };
+    }
+    return { reply: true, confidence: 0.9, reason: '对方开启了新话题', closeBotThread: false };
+  });
+  const actions = createActions({ text: '针对这个新话题，我的建议是……' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+  const botMessage = (messageId, contentText) => message({
+    messageId,
+    senderId: 'cli_other_bot',
+    senderType: 'app',
+    senderName: '小蓝',
+    contentText: `@_user_1 ${contentText}`,
+    mentionedAccount: true,
+  });
+  pipeline.accept(state.colleague, botMessage('om_bot_1', '旧话题收尾'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_2', '新话题：下个版本的发布计划怎么排？'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(gate.calls.length, 2);
+  assert.equal(gate.calls[1].botThreadClosed, true);
+  assert.equal(actions.calls.length, 2);
+  assert.equal(actions.calls[1].prompt.includes('收尾确认'), false);
+  assert.match(actions.calls[1].prompt, /不要@其他机器人/);
+  assert.equal(gateway.calls[1].text, '针对这个新话题，我的建议是……');
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_3', '继续这个新话题'), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 3);
+  assert.equal(gate.calls[2].botThreadClosed, false);
+});
+
+test('Gate can close a looping bot thread without replying and degraded Gate results keep the closed state', async (t) => {
   let degraded = false;
   const gate = createGate((request) => {
     if (request.batch.every((item) => item.senderType !== 'user')) {
@@ -499,31 +546,43 @@ test('Gate can close a looping bot thread without replying and degraded Gate res
   assert.equal(gateway.calls.length, 0);
 
   state.now += 31_000;
+  degraded = true;
   pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
   await scheduler.runPending();
-  await settle();
-  assert.equal(gate.calls.length, 1);
-
-  degraded = true;
-  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '有新需求' }), store);
-  await scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
+  await settle();
+  assert.equal(gate.calls[1].botThreadClosed, true);
+  assert.equal(actions.calls.length, 0);
+
+  degraded = false;
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 3);
   await settle();
+  assert.equal(gate.calls[2].botThreadClosed, true);
   assert.equal(actions.calls.length, 0);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '有新需求' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 4);
+  assert.equal(gate.calls[3].botThreadClosed, false);
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_4'), store);
   await scheduler.runPending();
-  await waitFor(() => gate.calls.length === 4);
+  await waitFor(() => gate.calls.length === 5);
+  await settle();
+  assert.equal(gate.calls[4].botThreadClosed, false);
+  assert.equal(actions.calls.length, 0);
 });
 
-test('bot silence is scoped to the topic thread and human messages reset it', async (t) => {
+test('closed bot thread state is scoped to the topic thread and human messages reset it', async (t) => {
   const gate = createGate((request) => {
     if (request.batch.every((item) => item.senderType !== 'user')) {
-      return { reply: true, confidence: 0.9, reason: '收尾', closeBotThread: true };
+      if (!request.botThreadClosed) {
+        return { reply: true, confidence: 0.9, reason: '收尾', closeBotThread: true };
+      }
+      return { reply: false, confidence: 0.9, reason: '旧话题保持静默', closeBotThread: true };
     }
     return { reply: false, confidence: 0.9, reason: '真人消息', closeBotThread: false };
   });
@@ -547,14 +606,30 @@ test('bot silence is scoped to the topic thread and human messages reset it', as
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_t2'), store);
   await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 2);
   await settle();
-  assert.equal(gate.calls.length, 1);
+  assert.equal(gate.calls[1].botThreadClosed, true);
+  assert.equal(gateway.calls.length, 1);
 
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_main', { rootId: null }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
-  assert.equal(gate.calls.length, 2);
+  assert.equal(gate.calls.length, 3);
+  assert.equal(gate.calls[2].botThreadClosed, false);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_human_main', contentText: '真人回到群里' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 4);
+  assert.equal(gate.calls[3].botThreadClosed, false);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, botMessage('om_bot_t3'), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 3);
+  assert.equal(gate.calls.length, 5);
+  assert.equal(gate.calls[4].botThreadClosed, false);
 });
 
 test('debounces bursts into one batch, resets the timer and excludes the batch from context', async (t) => {
