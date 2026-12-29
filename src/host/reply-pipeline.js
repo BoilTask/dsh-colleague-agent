@@ -24,7 +24,8 @@ const DEFAULT_GUARD = Object.freeze({
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
-const REACTION_EMOJI = 'OnIt';
+const RECEIVED_REACTION_EMOJI = 'THINKING';
+const PROCESSING_REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
 const CARDKIT_FULL_INTERVAL_MS = 250;
@@ -43,6 +44,127 @@ function abortError() {
   const error = new Error('会话已取消');
   error.name = 'AbortError';
   return error;
+}
+
+class ReactionTracker {
+  #gateway;
+  #logger;
+  #states = new Map();
+  #chains = new Map();
+  #stopped = false;
+
+  constructor({ gateway, logger }) {
+    this.#gateway = gateway;
+    this.#logger = logger;
+  }
+
+  #add(colleagueId, messageId, emojiType) {
+    try {
+      const result = this.#gateway.addReaction(colleagueId, messageId, emojiType);
+      return Promise.resolve(result).then(
+        (value) => (typeof value?.reactionId === 'string' && value.reactionId !== '' ? value.reactionId : null),
+        (error) => {
+          this.#logger.info?.(`[colleague-agent] 添加消息表情失败（已忽略）：${colleagueId} / ${messageId} / ${emojiType} / ${safeMessage(error)}`);
+          return null;
+        },
+      );
+    } catch (error) {
+      this.#logger.info?.(`[colleague-agent] 添加消息表情失败（已忽略）：${colleagueId} / ${messageId} / ${emojiType} / ${safeMessage(error)}`);
+      return Promise.resolve(null);
+    }
+  }
+
+  async #remove(colleagueId, messageId, reactionId) {
+    if (typeof reactionId !== 'string' || reactionId === '') return;
+    if (typeof this.#gateway.removeReaction !== 'function') return;
+    try {
+      await this.#gateway.removeReaction(colleagueId, messageId, reactionId);
+    } catch (error) {
+      this.#logger.info?.(`[colleague-agent] 移除消息表情失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+    }
+  }
+
+  async #apply(state, target) {
+    const { colleagueId, messageId } = state;
+    if (target === 'received') {
+      if (state.phase !== 'new') return;
+      state.phase = 'received';
+      state.receivedId = await this.#add(colleagueId, messageId, RECEIVED_REACTION_EMOJI);
+      return;
+    }
+    if (target === 'processing') {
+      if (state.phase === 'processing' || state.phase === 'done') return;
+      if (state.phase === 'received') {
+        await this.#remove(colleagueId, messageId, state.receivedId);
+        state.receivedId = null;
+      }
+      state.phase = 'processing';
+      state.processingId = await this.#add(colleagueId, messageId, PROCESSING_REACTION_EMOJI);
+      return;
+    }
+    await this.#remove(colleagueId, messageId, state.receivedId);
+    state.receivedId = null;
+    await this.#remove(colleagueId, messageId, state.processingId);
+    state.processingId = null;
+    state.phase = 'done';
+  }
+
+  #enqueue(colleagueId, messageId, target) {
+    if (this.#stopped && target !== 'done') return Promise.resolve();
+    if (typeof this.#gateway.addReaction !== 'function') return Promise.resolve();
+    if (typeof messageId !== 'string' || messageId.trim() === '') return Promise.resolve();
+    const key = `${colleagueId}:${messageId}`;
+    let state = this.#states.get(key);
+    if (!state) {
+      state = { colleagueId, messageId, receivedId: null, processingId: null, phase: 'new' };
+      this.#states.set(key, state);
+    }
+    const previous = this.#chains.get(key) ?? Promise.resolve();
+    const step = previous
+      .then(() => this.#apply(state, target))
+      .catch((error) => {
+        this.#logger.info?.(`[colleague-agent] 更新消息表情失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+      });
+    const tracked = step.finally(() => {
+      if (this.#chains.get(key) !== tracked) return;
+      this.#chains.delete(key);
+      if (state.phase === 'done') this.#states.delete(key);
+    });
+    this.#chains.set(key, tracked);
+    return tracked;
+  }
+
+  received(colleagueId, messageId) {
+    return this.#enqueue(colleagueId, messageId, 'received');
+  }
+
+  processing(colleagueId, messageId) {
+    return this.#enqueue(colleagueId, messageId, 'processing');
+  }
+
+  clear(colleagueId, messageId) {
+    return this.#enqueue(colleagueId, messageId, 'done');
+  }
+
+  clearMany(colleagueId, messageIds) {
+    return Promise.all([...new Set(messageIds)].map((messageId) => this.clear(colleagueId, messageId)));
+  }
+
+  clearColleague(colleagueId) {
+    const messageIds = [...this.#states.values()]
+      .filter((state) => state.colleagueId === colleagueId)
+      .map((state) => state.messageId);
+    return this.clearMany(colleagueId, messageIds);
+  }
+
+  clearAll() {
+    const targets = [...this.#states.values()].map((state) => [state.colleagueId, state.messageId]);
+    return Promise.all(targets.map(([colleagueId, messageId]) => this.clear(colleagueId, messageId)));
+  }
+
+  stop() {
+    this.#stopped = true;
+  }
 }
 
 export function splitReplyText(text, maxChars = MAX_REPLY_CHARS) {
@@ -171,6 +293,7 @@ export class ReplyPipeline {
   #sentTimes = new Map();
   #titleWatchers = new Map();
   #cardKitBackoff = new Map();
+  #reactions;
   #disposed = false;
 
   constructor({
@@ -205,6 +328,7 @@ export class ReplyPipeline {
     this.approvalBroker = approvalBroker;
     this.logger = logger;
     this.now = now;
+    this.#reactions = new ReactionTracker({ gateway, logger });
     this.setTimeoutFn = setTimeoutFn;
     this.clearTimeoutFn = clearTimeoutFn;
     this.setIntervalFn = setIntervalFn;
@@ -229,6 +353,9 @@ export class ReplyPipeline {
     const isDirect = message.chatType === 'p2p';
     if (!isDirect && message.chatType !== 'group') return;
     if (!isDirect && !colleague.groups?.allow?.includes(message.chatId)) return;
+    if (isDirect || message.mentionedAccount === true) {
+      void this.#reactions.received(colleague.id, message.messageId);
+    }
     const key = this.#chatKey(colleague.id, message.chatId);
     const threadKey = messageThreadKey(message);
     const pendingKey = threadKey ? `${key}:thread:${threadKey}` : key;
@@ -337,25 +464,6 @@ export class ReplyPipeline {
     const times = (this.#sentTimes.get(key) ?? []).filter((time) => now - time < HOUR_MS);
     times.push(now);
     this.#sentTimes.set(key, times);
-  }
-
-  async #addReaction(colleague, message) {
-    if (typeof this.gateway.addReaction !== 'function') return null;
-    try {
-      return await this.gateway.addReaction(colleague.id, message.messageId, REACTION_EMOJI);
-    } catch (error) {
-      this.logger.info?.(`[colleague-agent] 添加处理中表情失败（已忽略）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
-      return null;
-    }
-  }
-
-  async #removeReaction(colleagueId, messageId, reaction) {
-    if (!reaction?.reactionId || typeof this.gateway.removeReaction !== 'function') return;
-    try {
-      await this.gateway.removeReaction(colleagueId, messageId, reaction.reactionId);
-    } catch (error) {
-      this.logger.info?.(`[colleague-agent] 移除处理中表情失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
-    }
   }
 
   #supportsCards() {
@@ -862,18 +970,24 @@ export class ReplyPipeline {
 
   async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages }) {
     const isDirect = chatType === 'p2p';
+    const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, messages.map((message) => message.messageId));
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
     if (!colleague) {
       this.logger.info?.(`[colleague-agent] 批次已取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
+      await clearBatchReactions();
       return;
     }
     const limitedBefore = this.#limitReason(key, colleague, this.now());
     if (limitedBefore) {
       this.logger.info?.(`[colleague-agent] 回复被护栏抑制（${limitedBefore}）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+      await clearBatchReactions();
       return;
     }
     const store = this.storeFor(colleagueId);
-    if (!store) return;
+    if (!store) {
+      await clearBatchReactions();
+      return;
+    }
     const controller = new AbortController();
     this.#controllers.set(key, controller);
     const last = messages[messages.length - 1];
@@ -916,11 +1030,9 @@ export class ReplyPipeline {
       const name = typeof item?.senderName === 'string' ? item.senderName.trim() : '';
       triggerers.push({ id, ...(name !== '' ? { name } : {}) });
     }
-    let reaction = null;
     let progress = { mode: 'none' };
     let stream = null;
     try {
-      reaction = await this.#addReaction(colleague, last);
       const recent = !isTopic && typeof store.listRecentChatMessages === 'function'
         ? store.listRecentChatMessages(chatId, 20)
         : [];
@@ -967,6 +1079,13 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（${limitedBeforeStart}）：${colleagueId} / ${chatId}`);
         return;
       }
+      const processingIds = new Set(
+        messages
+          .filter((item) => isDirect || item.mentionedAccount === true)
+          .map((item) => item.messageId),
+      );
+      processingIds.add(last.messageId);
+      await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
 
       const actionPrompt = buildActionUserPrompt({
         chatId,
@@ -1107,7 +1226,7 @@ export class ReplyPipeline {
       if (sent) this.#recordSent(key, this.now());
     } finally {
       if (stream) await stream.close();
-      if (reaction) await this.#removeReaction(colleagueId, last.messageId, reaction);
+      await clearBatchReactions();
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
     }
   }
@@ -1229,11 +1348,13 @@ export class ReplyPipeline {
     }
     const tasks = [...(this.#tasksByColleague.get(colleagueId) ?? [])];
     if (tasks.length > 0) await Promise.allSettled(tasks);
+    await this.#reactions.clearColleague(colleagueId);
   }
 
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#reactions.stop();
     for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     for (const pending of this.#pending.values()) {
       if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
@@ -1244,5 +1365,6 @@ export class ReplyPipeline {
     this.#controllers.clear();
     this.#cardKitBackoff.clear();
     await Promise.allSettled([...this.#tasks]);
+    await this.#reactions.clearAll();
   }
 }

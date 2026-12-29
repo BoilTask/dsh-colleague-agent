@@ -811,17 +811,202 @@ test('a finished reply card keeps following DSH session title changes until the 
   assert.equal(disposed, 2);
 });
 
-test('Gate silence shows no thinking card but removes the reaction', async (t) => {
+test('Gate silence on a non-mentioned message adds no reaction and shows no thinking card', async (t) => {
   const gateway = createCardGateway();
   const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
   const { pipeline, scheduler, state } = setup(t, { gateway, gate });
   pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
   await scheduler.runPending();
-  await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(gateway.reactionsAdded.length, 1);
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 0);
+  assert.equal(gateway.reactionsRemoved.length, 0);
   assert.equal(gateway.cardCalls.length, 0);
   assert.equal(gateway.updates.length, 0);
   assert.equal(gateway.calls.length, 0);
+});
+
+test('a mentioned group message gets THINKING immediately and switches to OnIt once Gate approves', async (t) => {
+  const gateway = createCardGateway();
+  let resolveGate = null;
+  const gate = createGate(() => new Promise((resolve) => {
+    resolveGate = () => resolve({ reply: true, confidence: 0.9, reason: '明确在问' });
+  }));
+  let releaseAction = null;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '好的' });
+  }));
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, gate, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_at', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'THINKING' }]);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 1);
+  resolveGate();
+  await waitFor(() => actions.calls.length === 1);
+  assert.deepEqual(gateway.reactionsAdded, [
+    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'OnIt' },
+  ]);
+  assert.deepEqual(gateway.reactionsRemoved, [
+    { colleagueId: 'colleague-1', messageId: 'om_at', reactionId: 'reaction_1' },
+  ]);
+  releaseAction();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.deepEqual(gateway.reactionsRemoved[1], {
+    colleagueId: 'colleague-1',
+    messageId: 'om_at',
+    reactionId: 'reaction_2',
+  });
+  assert.equal(gateway.cardCalls.length, 1);
+});
+
+test('a non-mentioned group message gets no reaction while Gate decides, then only OnIt', async (t) => {
+  const gateway = createCardGateway();
+  let resolveGate = null;
+  const gate = createGate(() => new Promise((resolve) => {
+    resolveGate = () => resolve({ reply: true, confidence: 0.9, reason: '在问我' });
+  }));
+  let releaseAction = null;
+  const actions = createActions(() => new Promise((resolve) => {
+    releaseAction = () => resolve({ text: '好的' });
+  }));
+  const { pipeline, scheduler, state } = setup(t, { gateway, gate, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_plain' }), null);
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 0);
+  await scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gateway.reactionsAdded.length, 0);
+  resolveGate();
+  await waitFor(() => actions.calls.length === 1);
+  assert.deepEqual(gateway.reactionsAdded, [
+    { colleagueId: 'colleague-1', messageId: 'om_plain', emojiType: 'OnIt' },
+  ]);
+  releaseAction();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.deepEqual(gateway.reactionsRemoved, [
+    { colleagueId: 'colleague-1', messageId: 'om_plain', reactionId: 'reaction_1' },
+  ]);
+});
+
+test('Gate silence removes the THINKING receipt from a mentioned message', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
+  const { pipeline, scheduler, state } = setup(t, { gateway, gate });
+  pipeline.accept(state.colleague, message({ messageId: 'om_at_silent', mentionedAccount: true }), null);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.deepEqual(gateway.reactionsAdded, [
+    { colleagueId: 'colleague-1', messageId: 'om_at_silent', emojiType: 'THINKING' },
+  ]);
+  assert.deepEqual(gateway.reactionsRemoved, [
+    { colleagueId: 'colleague-1', messageId: 'om_at_silent', reactionId: 'reaction_1' },
+  ]);
+  assert.equal(gateway.cardCalls.length, 0);
+  assert.equal(gateway.calls.length, 0);
+});
+
+test('all mentioned messages in one batch switch from THINKING to OnIt and are cleaned up', async (t) => {
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, store, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_a', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_b', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 2);
+  assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
+    ['om_a', 'THINKING'],
+    ['om_b', 'THINKING'],
+  ]);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 4);
+  const addedForA = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_a').map((entry) => entry.emojiType);
+  const addedForB = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_b').map((entry) => entry.emojiType);
+  assert.deepEqual(addedForA, ['THINKING', 'OnIt']);
+  assert.deepEqual(addedForB, ['THINKING', 'OnIt']);
+  assert.equal(gateway.reactionsAdded.filter((entry) => entry.emojiType === 'OnIt').length, 2);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.cardCalls[0].replyTo, 'om_b');
+});
+
+test('a mentioned message arriving during generation gets THINKING immediately without interrupting the current run', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirst = null;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '第二条答复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
+  const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), null);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const firstSignal = actions.calls[0].signal;
+  assert.equal(firstSignal.aborted, false);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', mentionedAccount: true, contentText: '又问一个' }), null);
+  await waitFor(() => gateway.reactionsAdded.some((entry) => entry.messageId === 'om_second' && entry.emojiType === 'THINKING'));
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(actions.calls.length, 1);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gate.calls.length, 1);
+  assert.deepEqual(
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    ['THINKING'],
+  );
+  releaseFirst();
+  await waitFor(() => gateway.cardCalls.length === 2 && gateway.reactionsRemoved.filter((entry) => entry.messageId === 'om_second').length === 2);
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(actions.calls.length, 2);
+  assert.deepEqual(gateway.cardCalls.map((call) => call.replyTo), ['om_first', 'om_second']);
+  assert.deepEqual(
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    ['THINKING', 'OnIt'],
+  );
+  assert.equal(gate.calls.length, 2);
+});
+
+test('stopping or disposing the pipeline clears pending THINKING receipts', async (t) => {
+  const gateway = createCardGateway();
+  const { pipeline, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_wait1', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'om_wait2', mentionedAccount: true }), null);
+  await waitFor(() => gateway.reactionsAdded.length === 2);
+  await pipeline.stopColleague('colleague-1');
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
+    ['om_wait1', 'THINKING'],
+    ['om_wait2', 'THINKING'],
+  ]);
+  assert.deepEqual(gateway.reactionsRemoved.map((entry) => entry.messageId).sort(), ['om_wait1', 'om_wait2']);
+
+  const secondGateway = createCardGateway();
+  const second = setup(t, { gateway: secondGateway });
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_dispose', mentionedAccount: true }), null);
+  await waitFor(() => secondGateway.reactionsAdded.length === 1);
+  await second.pipeline.dispose();
+  assert.deepEqual(secondGateway.reactionsRemoved.map((entry) => entry.messageId), ['om_dispose']);
+});
+
+test('reaction failures are logged and do not block replies', async (t) => {
+  const gateway = createCardGateway({
+    onAddReaction() { throw new Error('no reaction permission'); },
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_fail_reaction', mentionedAccount: true }), store);
+  await waitFor(() => gateway.reactionsAdded.length === 1);
+  await scheduler.runPending();
+  await waitFor(() => store.entries().length === 1);
+  assert.equal(store.entries()[0].status, 'sent');
+  assert.match(logger.infos.join('\n'), /添加消息表情失败/);
+  assert.equal(gateway.reactionsRemoved.length, 0);
 });
 
 test('long answers keep the first chunk in the card and send the rest as text replies', async (t) => {
@@ -931,7 +1116,7 @@ test('private chat with card gateway shows the thinking card, updates it and rem
   pipeline.accept(state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), store);
   assert.equal(scheduler.pending[0].delay, 1500);
   await scheduler.runPending();
-  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(gate.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.cardCalls[0].replyTo, 'om_dm1');
@@ -940,7 +1125,10 @@ test('private chat with card gateway shows the thinking card, updates it and rem
   assert.equal(gateway.updates.length, 1);
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
-  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' }]);
+  assert.deepEqual(gateway.reactionsAdded, [
+    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' },
+  ]);
 });
 
 test('streaming progress updates the card while the agent runs and finalizes with the final answer', async (t) => {
