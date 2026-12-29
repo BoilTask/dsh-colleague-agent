@@ -1,4 +1,5 @@
 import { mkdir } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { PRESET_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './tool-policy.js';
 import { isAdminTriggered } from './interaction-auth.js';
 
@@ -7,6 +8,8 @@ const TOOL_PRESET_ID = 'standard';
 const DEPLOYMENT_PERSONA_PREFIX = 'deployment:persona-prefix';
 const SWITCH_TOOL_NAME = 'switch_workspace';
 const MAX_WORKSPACE_SWITCHES = 2;
+const INJECTED_CONTEXT_SOURCE_KIND = 'plugin:colleague-agent';
+const CONTEXT_SUMMARY_MAX_CHARS = 120;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -20,6 +23,33 @@ function abortError() {
   const error = new Error('会话已取消');
   error.name = 'AbortError';
   return error;
+}
+
+function boundContextSummary(value, fallback = '飞书会话上下文') {
+  const normalized = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  const chars = Array.from(normalized === '' ? fallback : normalized);
+  return chars.length > CONTEXT_SUMMARY_MAX_CHARS
+    ? `${chars.slice(0, CONTEXT_SUMMARY_MAX_CHARS - 1).join('')}…`
+    : chars.join('');
+}
+
+function normalizeInjectedContext(items) {
+  const normalized = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (text !== '') normalized.push({ summary: boundContextSummary(''), text });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const text = typeof item.text === 'string' ? item.text.trim() : '';
+    if (text === '') continue;
+    normalized.push({
+      summary: boundContextSummary(item.summary),
+      text,
+    });
+  }
+  return normalized;
 }
 
 export function buildActionSystemPrompt(colleague, chatType = 'group', { chatName = '', isTopic = false } = {}) {
@@ -688,6 +718,7 @@ export class DshAgentRuntime {
     chatId,
     store,
     prompt,
+    injectedContext = [],
     signal,
     chatType = 'group',
     onProgress = null,
@@ -830,12 +861,47 @@ export class DshAgentRuntime {
         const workspacePrompt = workspace.mode === 'dsh'
           ? buildWorkspacePrompt({ workspace: workspaceState, cwd, switchAvailable, note })
           : note;
-        const finalPrompt = workspacePrompt ? `${prompt}\n\n${workspacePrompt}` : prompt;
-        agent.followup({
-          role: 'user',
-          content: [{ type: 'text', text: finalPrompt }],
-          source: { kind: 'user' },
-        });
+        const contextEntries = [
+          ...normalizeInjectedContext(injectedContext),
+          ...(workspacePrompt === '' ? [] : [{
+            summary: workspace.mode === 'dsh'
+              ? `工作区「${workspace.title}」${note ? ' · 已切换' : ''}`
+              : '工作区说明',
+            text: workspacePrompt,
+          }]),
+        ];
+        const injectedIds = [];
+        try {
+          for (const entry of contextEntries) {
+            const message = {
+              id: randomUUID(),
+              role: 'user',
+              content: [{ type: 'text', text: entry.text }],
+              source: {
+                kind: INJECTED_CONTEXT_SOURCE_KIND,
+                form: 'notice',
+                summary: boundContextSummary(entry.summary),
+              },
+            };
+            agent.inject(message);
+            injectedIds.push(message.id);
+          }
+          agent.followup({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: prompt }],
+            source: { kind: 'user' },
+          });
+        } catch (error) {
+          for (const id of injectedIds) {
+            try {
+              agent.inbox?.remove?.(id);
+            } catch (cleanupError) {
+              this.logger.warn?.(`[colleague-agent] 清理未领取的上下文注入失败（${agent.id}）：${safeMessage(cleanupError)}`);
+            }
+          }
+          throw error;
+        }
         await agent.whenIdle();
       } finally {
         signal?.removeEventListener('abort', onAbort);

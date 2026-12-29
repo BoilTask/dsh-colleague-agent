@@ -64,7 +64,16 @@ function createHarness({
     const agent = {
       id,
       followups: [],
+      injects: [],
+      called: [],
       cancels: [],
+      inbox: {
+        removed: [],
+        remove(id) {
+          agent.inbox.removed.push(id);
+          return true;
+        },
+      },
       session,
       ctx: {
         on(name, handler) {
@@ -102,8 +111,13 @@ function createHarness({
         events.push(event);
         return event;
       },
+      inject(input) {
+        agent.injects.push(input);
+        agent.called.push({ kind: 'inject', input });
+      },
       followup(input) {
         agent.followups.push(input);
+        agent.called.push({ kind: 'followup', input });
         if (onFollowup) {
           followupTask = Promise.resolve(onFollowup({ agent, input }));
           return followupTask;
@@ -246,11 +260,10 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
-  assert.deepEqual(handles[0].agent.followups[0], {
-    role: 'user',
-    content: [{ type: 'text', text: '请回复：在吗？' }],
-    source: { kind: 'user' },
-  });
+  assert.equal(handles[0].agent.followups[0].role, 'user');
+  assert.deepEqual(handles[0].agent.followups[0].content, [{ type: 'text', text: '请回复：在吗？' }]);
+  assert.deepEqual(handles[0].agent.followups[0].source, { kind: 'user' });
+  assert.equal(typeof handles[0].agent.followups[0].id, 'string');
   assert.deepEqual(store.setCalls, [['colleague-1:oc_g1', 'session-1']]);
 
   // 同群复用已缓存的句柄，不同群各自创建会话。
@@ -407,6 +420,62 @@ test('aborting the signal cancels the live agent turn and rejects with AbortErro
   controller.abort();
   await assert.rejects(promise, (error) => error.name === 'AbortError');
   assert.deepEqual(handles[0].agent.cancels, [{ kind: 'hook', reason: 'feishu-colleague cancelled' }]);
+  await runtime.dispose();
+});
+
+test('runAction injects plugin-sourced context before the clean user prompt', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, handles } = createHarness();
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '帮我查一下部署',
+    injectedContext: [
+      { summary: '群聊上下文 · 1 条', text: '【会话背景】历史消息' },
+      { summary: `回复要求 · ${'长'.repeat(140)}`, text: '【回复要求】保持简洁' },
+    ],
+  });
+  assert.equal(result.text, '好的，我来看看。');
+  const agent = handles[0].agent;
+  assert.deepEqual(agent.called.map((entry) => entry.kind), ['inject', 'inject', 'followup']);
+  assert.equal(agent.injects.length, 2);
+  assert.equal(agent.injects[0].role, 'user');
+  assert.equal(typeof agent.injects[0].id, 'string');
+  assert.match(agent.injects[0].content[0].text, /历史消息/);
+  assert.deepEqual(agent.injects[0].source, {
+    kind: 'plugin:colleague-agent',
+    form: 'notice',
+    summary: '群聊上下文 · 1 条',
+  });
+  assert.match(agent.injects[1].content[0].text, /保持简洁/);
+  assert.equal(Array.from(agent.injects[1].source.summary).length, 120);
+  assert.equal(agent.injects[1].source.summary.endsWith('…'), true);
+  assert.deepEqual(agent.followups[0].content, [{ type: 'text', text: '帮我查一下部署' }]);
+  assert.deepEqual(agent.followups[0].source, { kind: 'user' });
+  assert.equal(typeof agent.followups[0].id, 'string');
+  await runtime.dispose();
+});
+
+test('runAction removes unclaimed injected context when followup fails', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, handles } = createHarness({
+    onFollowup() { throw new Error('followup refused'); },
+  });
+  await assert.rejects(
+    () => runtime.runAction({
+      colleague,
+      chatId: 'oc_g1',
+      store: createStore(),
+      prompt: '你好',
+      injectedContext: [{ summary: '群聊上下文', text: '背景信息' }],
+    }),
+    /followup refused/,
+  );
+  const agent = handles[0].agent;
+  assert.equal(agent.injects.length, 1);
+  assert.deepEqual(agent.inbox.removed, [agent.injects[0].id]);
+  assert.equal(agent.followups.length, 1);
   await runtime.dispose();
 });
 

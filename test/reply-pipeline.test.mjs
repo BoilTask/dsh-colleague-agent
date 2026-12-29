@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
-import { ReplyPipeline, buildActionUserPrompt, buildTaskTitleLead, splitReplyText } from '../src/host/reply-pipeline.js';
+import { ReplyPipeline, buildActionPrompt, splitReplyText } from '../src/host/reply-pipeline.js';
 
 function cardText(card) {
   const parts = [];
@@ -48,6 +48,13 @@ function message(overrides = {}) {
     createdAt: 1_700_000_000_000,
     ...overrides,
   };
+}
+
+function actionText(call) {
+  return [
+    call.prompt,
+    ...(Array.isArray(call.injectedContext) ? call.injectedContext : []).map((item) => item.text),
+  ].join('\n');
 }
 
 class FakeScheduler {
@@ -302,21 +309,28 @@ test('splitReplyText splits at newlines or hard limits and drops empty input', (
   assert.deepEqual(splitReplyText('a'.repeat(4000)).map((chunk) => chunk.length), [3800, 200]);
 });
 
-test('buildActionUserPrompt renders context and pending batch separately', () => {
-  const prompt = buildActionUserPrompt({
+test('buildActionPrompt keeps the user prompt clean and moves background into injected context', () => {
+  const result = buildActionPrompt({
     chatId: 'oc_g1',
     contextMessages: [message({ messageId: 'om_old', contentText: '旧上下文' })],
     batch: [message({ messageId: 'om_new', contentText: '新问题' })],
     now: 1_700_000_010_000,
   });
-  assert.match(prompt, /最近的群聊上下文/);
-  assert.match(prompt, /旧上下文/);
-  assert.match(prompt, /当前需要回复的新消息/);
-  assert.match(prompt, /新问题/);
-  assert.match(prompt, /直接输出一条要发到这个群里的回复正文/);
+  assert.equal(result.prompt, 'Alice：新问题');
+  assert.equal(result.prompt.includes('oc_g1'), false);
+  assert.equal(result.prompt.includes('直接输出'), false);
+  const background = result.injectedContext[0];
+  assert.equal(background.summary, '群聊上下文 · 1 条');
+  assert.match(background.text, /【会话背景：自动注入，不是用户当前直接输入】/);
+  assert.match(background.text, /飞书群：oc_g1/);
+  assert.match(background.text, /最近的群聊上下文/);
+  assert.match(background.text, /旧上下文/);
+  const instructions = result.injectedContext.at(-1);
+  assert.equal(instructions.summary, '回复要求 · 飞书群聊');
+  assert.match(instructions.text, /直接输出一条要发到这个群里的回复正文/);
 });
 
-test('buildActionUserPrompt marks bot senders and adds closing instructions only for bot batches', () => {
+test('buildActionPrompt marks bot senders and adds closing instructions only for bot batches', () => {
   const botMessage = message({
     messageId: 'om_bot',
     senderId: 'ou_other_bot',
@@ -325,29 +339,31 @@ test('buildActionUserPrompt marks bot senders and adds closing instructions only
     contentText: '@_user_1 帮我核对发布状态',
     mentionedAccount: true,
   });
-  const normal = buildActionUserPrompt({
+  const normal = buildActionPrompt({
     chatId: 'oc_g1',
     batch: [botMessage],
     now: 1_700_000_010_000,
   });
-  assert.match(normal, /\[机器人\] 小蓝/);
-  assert.match(normal, /群成员 @ 映射/);
-  assert.match(normal, /- \[机器人\] 小蓝: ou_other_bot/);
-  assert.match(normal, /<at id=ou_xxx><\/at>/);
-  assert.match(normal, /回复中的 @ 提及/);
-  assert.match(normal, /正文中提到、回答某位成员/);
-  assert.match(normal, /请按上方规则 @ 对方/);
-  assert.equal(normal.includes('收尾确认'), false);
-  const closing = buildActionUserPrompt({
+  assert.equal(normal.prompt, '[机器人] 小蓝：帮我核对发布状态');
+  const normalText = normal.injectedContext.map((item) => item.text).join('\n');
+  assert.match(normalText, /群成员 @ 映射/);
+  assert.match(normalText, /- \[机器人\] 小蓝: ou_other_bot/);
+  assert.match(normalText, /<at id=ou_xxx><\/at>/);
+  assert.match(normalText, /回复中的 @ 提及/);
+  assert.match(normalText, /正文中提到、回答某位成员/);
+  assert.match(normalText, /请按上方规则 @ 对方/);
+  assert.equal(normalText.includes('收尾确认'), false);
+  const closing = buildActionPrompt({
     chatId: 'oc_g1',
     batch: [botMessage],
     now: 1_700_000_010_000,
     closingBotThread: true,
   });
-  assert.match(closing, /收尾确认/);
-  assert.match(closing, /不要继续展开/);
-  assert.match(closing, /可按上方规则 @ 对方/);
-  assert.equal(closing.includes('不要@其他机器人'), false);
+  const closingText = closing.injectedContext.map((item) => item.text).join('\n');
+  assert.match(closingText, /收尾确认/);
+  assert.match(closingText, /不要继续展开/);
+  assert.match(closingText, /可按上方规则 @ 对方/);
+  assert.equal(closingText.includes('不要@其他机器人'), false);
 });
 
 function dshFallbackTitle(prompt) {
@@ -360,33 +376,46 @@ function dshFallbackTitle(prompt) {
   return title.trimEnd();
 }
 
-test('action prompt starts with a task line that DSH fallback title derives from the user message', () => {
-  for (const [contentText, expected] of [
-    ['你好', '任务： 你好 飞书 群聊 消息'],
-    ['请帮我检查部署脚本为什么失败', '任务： 请帮我检查部署脚本为'],
-    ['deploy now', '任务： deploy now 飞书 群聊'],
-  ]) {
-    const prompt = buildActionUserPrompt({
+test('clean user prompt drives the DSH fallback title without leaking chat metadata', () => {
+  for (const contentText of ['你好', '请帮我检查部署脚本为什么失败', 'deploy now']) {
+    const { prompt } = buildActionPrompt({
       chatId: 'oc_secret_group_id',
       batch: [message({ contentText })],
       now: 1_700_000_010_000,
     });
     const title = dshFallbackTitle(prompt);
-    assert.equal(title, expected);
+    assert.ok(prompt.startsWith(title));
+    assert.equal(title.startsWith('Alice：'), true);
     assert.equal(title.includes('oc_secret_group_id'), false);
   }
-  const p2p = buildActionUserPrompt({
+  const p2p = buildActionPrompt({
     chatId: 'oc_secret_chat_id',
     batch: [message({ contentText: '你好' })],
     chatType: 'p2p',
     now: 1_700_000_010_000,
   });
-  assert.equal(dshFallbackTitle(p2p), '任务： 你好 飞书 私聊 消息');
-  assert.equal(buildTaskTitleLead([message({ contentText: '   ', mentionedAccount: true }), message({ contentText: null })]), '任务： 飞书 群聊 消息 请回复');
-  assert.equal(buildTaskTitleLead([
-    message({ contentText: '旧问题' }),
-    message({ contentText: '@_user_1 <at id="all"></at> 新问题' }),
-  ]), '任务： 新问题 飞书 群聊 消息');
+  assert.equal(p2p.prompt, '你好');
+  assert.equal(dshFallbackTitle(p2p.prompt), '你好');
+  const batch = buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [
+      message({ messageId: 'om_1', contentText: '旧问题' }),
+      message({
+        messageId: 'om_2',
+        senderId: 'ou_bob',
+        senderName: 'Bob',
+        contentText: '@_user_1 新问题',
+        mentions: [{ id: 'ou_bot', key: '@_user_1', name: '小同' }],
+      }),
+    ],
+    now: 1_700_000_010_000,
+  });
+  assert.equal(batch.prompt, 'Alice：旧问题\nBob：@小同 新问题');
+  assert.equal(buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ contentText: '   ', mentionedAccount: true })],
+    now: 1_700_000_010_000,
+  }).prompt, 'Alice：[text 消息，内容未展开]');
 });
 
 test('accept filters non-group, bot non-mention, disallowed and disabled colleagues', async (t) => {
@@ -427,9 +456,10 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.equal(gate.calls.length, 1);
   assert.equal(gate.calls[0].batch[0].senderType, 'app');
   assert.equal(actions.calls.length, 1);
-  assert.match(actions.calls[0].prompt, /\[机器人\] 小蓝/);
-  assert.match(actions.calls[0].prompt, /- \[机器人\] 小蓝: ou_other_bot/);
-  assert.match(actions.calls[0].prompt, /请按上方规则 @ 对方/);
+  assert.equal(actions.calls[0].prompt, '[机器人] 小蓝：发布状态现在正常吗？');
+  const botActionText = actionText(actions.calls[0]);
+  assert.match(botActionText, /- \[机器人\] 小蓝: ou_other_bot/);
+  assert.match(botActionText, /请按上方规则 @ 对方/);
   assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
@@ -466,8 +496,10 @@ test('action output mentions anywhere in the reply are normalized for cards and 
     gateway.calls[0].text,
     '<at user_id="ou_alice">Alice</at> 可以，部署环境现在正常；<at user_id="ou_bob">Bob</at> 请跟进一下回滚步骤。',
   );
-  assert.match(actions.calls[0].prompt, /- Alice: ou_alice/);
-  assert.match(actions.calls[0].prompt, /- Bob: ou_bob/);
+  assert.equal(actions.calls[0].prompt, 'Alice：部署能用吗？');
+  const mentionActionText = actionText(actions.calls[0]);
+  assert.match(mentionActionText, /- Alice: ou_alice/);
+  assert.match(mentionActionText, /- Bob: ou_bob/);
 
   const cardGateway = createCardGateway();
   const cardActions = createActions({ text: '<at user_id="ou_alice">Alice</at> 收到，我看一下。' });
@@ -524,8 +556,8 @@ test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot
   pipeline.accept(state.colleague, botMessage('om_bot_1'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
-  assert.match(actions.calls[0].prompt, /收尾确认/);
-  assert.match(actions.calls[0].prompt, /不要继续展开/);
+  assert.match(actionText(actions.calls[0]), /收尾确认/);
+  assert.match(actionText(actions.calls[0]), /不要继续展开/);
 
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
@@ -550,7 +582,7 @@ test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot
   assert.equal(gate.calls.length, 4);
   assert.equal(gate.calls[3].botThreadClosed, false);
   assert.equal(actions.calls.length, 2);
-  assert.match(actions.calls[1].prompt, /收尾确认/);
+  assert.match(actionText(actions.calls[1]), /收尾确认/);
 });
 
 test('closed bot thread reopens when Gate judges a new topic worth answering', async (t) => {
@@ -583,8 +615,8 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
   assert.equal(gate.calls.length, 2);
   assert.equal(gate.calls[1].botThreadClosed, true);
   assert.equal(actions.calls.length, 2);
-  assert.equal(actions.calls[1].prompt.includes('收尾确认'), false);
-  assert.match(actions.calls[1].prompt, /请按上方规则 @ 对方/);
+  assert.equal(actionText(actions.calls[1]).includes('收尾确认'), false);
+  assert.match(actionText(actions.calls[1]), /请按上方规则 @ 对方/);
   assert.equal(gateway.calls[1].text, '针对这个新话题，我的建议是……');
 
   state.now += 31_000;
@@ -736,7 +768,9 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
   assert.equal(gate.calls[0].colleague.id, 'colleague-1');
   assert.equal(gate.calls[0].chatId, 'oc_g1');
   assert.equal(actions.calls.length, 1);
-  assert.equal(actions.calls[0].prompt.includes('更早的上下文'), true);
+  assert.equal(actionText(actions.calls[0]).includes('更早的上下文'), true);
+  assert.equal(actionText(actions.calls[0]).includes('第三条'), true);
+  assert.equal(actions.calls[0].prompt.includes('更早的上下文'), false);
   assert.equal(actions.calls[0].prompt.includes('第三条'), true);
   assert.deepEqual(gateway.calls[0], {
     colleagueId: 'colleague-1',
@@ -808,10 +842,12 @@ test('Gate and Action context include this colleague’s own sent replies and sk
     ['om_question', 'om_bot_reply'],
   );
   assert.equal(gate.calls[0].contextMessages[1].senderType, 'self');
-  assert.match(actions.calls[0].prompt, /\[这位同事自己此前的发言\]/);
-  assert.match(actions.calls[0].prompt, /最近主要在聊重连问题/);
-  assert.equal(actions.calls[0].prompt.includes('正在处理'), false);
-  assert.equal(actions.calls[0].prompt.includes('另一个群的上下文不应混入'), false);
+  assert.equal(actions.calls[0].prompt, 'Alice：你觉得如果我把你拉进去有实际意义吗');
+  const ownReplyText = actionText(actions.calls[0]);
+  assert.match(ownReplyText, /\[这位同事自己此前的发言\]/);
+  assert.match(ownReplyText, /最近主要在聊重连问题/);
+  assert.equal(ownReplyText.includes('正在处理'), false);
+  assert.equal(ownReplyText.includes('另一个群的上下文不应混入'), false);
 });
 
 test('early Gate runs before the debounce window and shows a quick Status_PrivateMessage receipt for non-mentioned messages', async (t) => {
@@ -1118,19 +1154,21 @@ test('config changes during a batch prevent the reply from being sent', async (t
   assert.equal(store.entries().length, 0);
 });
 
-test('buildActionUserPrompt uses direct-chat wording for p2p', () => {
-  const prompt = buildActionUserPrompt({
+test('buildActionPrompt uses direct-chat wording and a clean prompt for p2p', () => {
+  const result = buildActionPrompt({
     chatId: 'oc_dm_1',
     chatType: 'p2p',
     contextMessages: [message({ messageId: 'om_old', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '之前的私聊' })],
     batch: [message({ messageId: 'om_new', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '在吗' })],
     now: 1_700_000_010_000,
   });
-  assert.match(prompt, /飞书私聊：oc_dm_1/);
-  assert.match(prompt, /最近的私聊上下文/);
-  assert.match(prompt, /之前的私聊/);
-  assert.match(prompt, /回复给对方的正文/);
-  assert.equal(prompt.includes('发到这个群里'), false);
+  assert.equal(result.prompt, '在吗');
+  const text = result.injectedContext.map((item) => item.text).join('\n');
+  assert.match(text, /飞书私聊：oc_dm_1/);
+  assert.match(text, /最近的私聊上下文/);
+  assert.match(text, /之前的私聊/);
+  assert.match(text, /回复给对方的正文/);
+  assert.equal(text.includes('发到这个群里'), false);
 });
 
 test('private messages bypass the group allowlist and Gate, use a short debounce and reply directly', async (t) => {
@@ -1150,7 +1188,8 @@ test('private messages bypass the group allowlist and Gate, use a short debounce
   assert.equal(gate.calls.length, 0);
   assert.equal(actions.calls.length, 1);
   assert.equal(actions.calls[0].chatType, 'p2p');
-  assert.match(actions.calls[0].prompt, /飞书私聊：oc_dm_1/);
+  assert.equal(actions.calls[0].prompt, '你好，帮我看个问题\n就是部署失败了');
+  assert.match(actionText(actions.calls[0]), /飞书私聊：oc_dm_1/);
   assert.match(actions.calls[0].prompt, /部署失败了/);
   assert.equal(actions.calls[0].signal instanceof AbortSignal, true);
   assert.deepEqual(gateway.calls[0], {
@@ -2040,23 +2079,29 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
   assert.match(failedCard.body.elements.at(-1).content, /没能生成回复/);
 });
 
-test('buildActionUserPrompt adds a recalled history section only when present', () => {
+test('buildActionPrompt adds a recalled history context only when present', () => {
   const recalled = [message({ messageId: 'om_old', contentText: '旧话题：部署窗口在周四' })];
-  const withRecall = buildActionUserPrompt({
+  const withRecall = buildActionPrompt({
     chatId: 'oc_g1',
     batch: [message({ messageId: 'om_new' })],
     recalledMessages: recalled,
     now: 1_700_000_010_000,
   });
-  assert.match(withRecall, /可能相关的历史群聊记录/);
-  assert.match(withRecall, /旧话题：部署窗口在周四/);
-  assert.ok(withRecall.indexOf('可能相关的历史群聊记录') < withRecall.indexOf('当前需要回复的新消息'));
-  const without = buildActionUserPrompt({
+  assert.equal(withRecall.prompt, 'Alice：小同，部署现在能用吗？');
+  const recallContext = withRecall.injectedContext.find((item) => item.summary.startsWith('可能相关的历史群聊记录'));
+  assert.ok(recallContext);
+  assert.match(recallContext.text, /可能相关的历史群聊记录/);
+  assert.match(recallContext.text, /旧话题：部署窗口在周四/);
+  assert.equal(recallContext.text.includes('小同，部署现在能用吗？'), false);
+  const recallIndex = withRecall.injectedContext.indexOf(recallContext);
+  const instructionIndex = withRecall.injectedContext.findIndex((item) => item.text.includes('【回复要求'));
+  assert.ok(recallIndex < instructionIndex);
+  const without = buildActionPrompt({
     chatId: 'oc_g1',
     batch: [message({ messageId: 'om_new' })],
     now: 1_700_000_010_000,
   });
-  assert.equal(without.includes('可能相关的历史群聊记录'), false);
+  assert.equal(without.injectedContext.some((item) => item.text.includes('可能相关的历史群聊记录')), false);
 });
 
 test('action prompt includes same-chat recalled history and thread messages without other chats', async (t) => {
@@ -2073,13 +2118,15 @@ test('action prompt includes same-chat recalled history and thread messages with
   }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  const prompt = actions.calls[0].prompt;
-  assert.match(prompt, /可能相关的历史群聊记录/);
-  assert.match(prompt, /\[om_old\].*部署窗口定在周四下午/);
-  assert.match(prompt, /\[om_thread\].*话题里的补充说明/);
-  assert.equal(prompt.includes('[om_other]'), false);
-  assert.equal(prompt.includes('已删除的旧消息'), false);
-  assert.equal((prompt.match(/\[om_now\]/g) ?? []).length, 1);
+  const call = actions.calls[0];
+  assert.equal(call.prompt, 'Alice：部署窗口定在什么时候？');
+  const text = actionText(call);
+  assert.match(text, /可能相关的历史群聊记录/);
+  assert.match(text, /\[om_old\].*部署窗口定在周四下午/);
+  assert.match(text, /\[om_thread\].*话题里的补充说明/);
+  assert.equal(text.includes('[om_other]'), false);
+  assert.equal(text.includes('已删除的旧消息'), false);
+  assert.equal(text.includes('[om_now]'), false);
 });
 
 test('pipeline passes the approval context to the agent runtime when a broker is configured', async (t) => {
@@ -2121,16 +2168,19 @@ test('messages in different topics batch separately, carry topic context and rep
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(actions.calls.length, 2);
-  const callA = actions.calls.find((call) => call.prompt.includes('[om_a2]'));
-  const callB = actions.calls.find((call) => call.prompt.includes('[om_b1]'));
+  const callA = actions.calls.find((call) => call.prompt.includes('A问题'));
+  const callB = actions.calls.find((call) => call.prompt.includes('B问题'));
+  assert.equal(callA.prompt, 'Alice：A问题');
+  assert.equal(callB.prompt, 'Alice：B问题');
   assert.equal(callA.threadKey, 'om_root_a');
   assert.equal(callA.isTopic, true);
-  assert.match(callA.prompt, /本话题上下文/);
-  assert.match(callA.prompt, /\[om_root_a\].*话题A的根消息/);
-  assert.equal(callA.prompt.includes('[om_b1]'), false);
+  const textA = actionText(callA);
+  assert.match(textA, /本话题上下文/);
+  assert.match(textA, /\[om_root_a\].*话题A的根消息/);
+  assert.equal(textA.includes('B问题'), false);
   assert.equal(callB.threadKey, 'om_root_b');
   assert.equal(callB.isTopic, true);
-  assert.equal(callB.prompt.includes('[om_root_a]'), false);
+  assert.equal(actionText(callB).includes('[om_root_a]'), false);
   const replyB = gateway.calls.find((call) => call.replyTo === 'om_b1');
   assert.equal(replyB.options.replyInThread, true);
   const gateB = gate.calls.find((call) => call.batch.some((item) => item.messageId === 'om_b1'));
@@ -2155,7 +2205,8 @@ test('a topic-mode root message uses its messageId as the topic key and shares i
   assert.equal(actions.calls[0].threadKey, 'om_root');
   assert.equal(actions.calls[0].isTopic, true);
   assert.equal(actions.calls[0].chatName, '研发群');
-  assert.match(actions.calls[0].prompt, /飞书群「研发群」/);
+  assert.equal(actions.calls[0].prompt, 'Alice：新话题');
+  assert.match(actionText(actions.calls[0]), /飞书群「研发群」/);
   const reply = message({ messageId: 'om_reply', threadId: null, rootId: 'om_root', contentText: '追问', createdAt: 2_000 });
   pipeline.accept(state.colleague, reply, store);
   await scheduler.runPending();
@@ -2164,8 +2215,8 @@ test('a topic-mode root message uses its messageId as the topic key and shares i
   assert.equal(actions.calls[1].isTopic, true);
 });
 
-test('buildActionUserPrompt renders chat name and topic context', () => {
-  const prompt = buildActionUserPrompt({
+test('buildActionPrompt renders chat name and topic context', () => {
+  const result = buildActionPrompt({
     chatId: 'oc_g1',
     chatName: '研发群',
     isTopic: true,
@@ -2173,16 +2224,20 @@ test('buildActionUserPrompt renders chat name and topic context', () => {
     threadMessages: [message({ messageId: 'om_root', contentText: '话题根消息', createdAt: 1_000 })],
     now: 1_700_000_010_000,
   });
-  assert.match(prompt, /飞书群「研发群」：oc_g1/);
-  assert.match(prompt, /本话题上下文（按时间从旧到新）/);
-  assert.match(prompt, /\[om_root\].*话题根消息/);
-  assert.equal(prompt.includes('最近的群聊上下文'), false);
-  const direct = buildActionUserPrompt({
+  assert.equal(result.prompt, 'Alice：现在的问题');
+  const text = result.injectedContext.map((item) => item.text).join('\n');
+  assert.match(text, /飞书群「研发群」：oc_g1/);
+  assert.match(text, /本话题上下文（按时间从旧到新）/);
+  assert.match(text, /\[om_root\].*话题根消息/);
+  assert.equal(text.includes('最近的群聊上下文'), false);
+  assert.equal(result.injectedContext[0].summary, '本话题上下文「研发群」 · 1 条');
+  const direct = buildActionPrompt({
     chatId: 'oc_dm',
     chatName: '张三',
     chatType: 'p2p',
     batch: [message({ messageId: 'om_dm', chatType: 'p2p', contentText: '你好' })],
     now: 1_700_000_010_000,
   });
-  assert.match(direct, /飞书私聊「张三」：oc_dm/);
+  assert.equal(direct.prompt, '你好');
+  assert.match(direct.injectedContext[0].text, /飞书私聊「张三」：oc_dm/);
 });

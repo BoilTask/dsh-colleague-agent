@@ -229,30 +229,6 @@ function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
     .slice(-limit);
 }
 
-function cleanTaskTitleText(text) {
-  return String(text ?? '')
-    .replace(/@_user_\d+/g, ' ')
-    .replace(/<at\b[^>]*>/gi, ' ')
-    .replace(/<\/at>/gi, ' ')
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-export function buildTaskTitleLead(batch, chatType = 'group') {
-  // DSH 的回退标题默认取首条用户消息的前 5 个词、最多 40 字节；首行固定为 5 个词，
-  // 既让标题来自用户消息，也不把后面的群 ID 和时间写进标题。
-  const latest = [...(Array.isArray(batch) ? batch : [])].reverse()
-    .find((message) => cleanTaskTitleText(message?.contentText) !== '');
-  const words = latest ? cleanTaskTitleText(latest.contentText).split(' ') : [];
-  const fillers = chatType === 'p2p' ? ['飞书', '私聊', '消息', '请回复'] : ['飞书', '群聊', '消息', '请回复'];
-  const selected = words.slice(0, 4);
-  for (let index = 0; selected.length < 4; index += 1) {
-    selected.push(fillers[index % fillers.length]);
-  }
-  return `任务： ${selected.join(' ')}`;
-}
-
 function messageThreadKey(message) {
   const rootId = typeof message?.rootId === 'string' ? message.rootId.trim() : '';
   if (rootId !== '') return rootId;
@@ -338,7 +314,48 @@ function formatMentionsForText(text, names = new Map()) {
   );
 }
 
-export function buildActionUserPrompt({
+function cleanUserMessageText(message) {
+  const fallback = `[${message?.msgType ?? '未知类型'} 消息，内容未展开]`;
+  const raw = typeof message?.contentText === 'string' ? message.contentText.trim() : '';
+  if (raw === '') return fallback;
+  const mentionNames = new Map(
+    (Array.isArray(message.mentions) ? message.mentions : [])
+      .filter((mention) => typeof mention?.key === 'string' && mention.key !== ''
+        && typeof mention?.name === 'string' && mention.name !== '')
+      .map((mention) => [mention.key, mention.name]),
+  );
+  const cleaned = raw
+    .replace(/@_user_\d+/g, (token) => {
+      const name = mentionNames.get(token);
+      return name ? `@${name}` : '';
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[ \t]+/gm, '')
+    .trim();
+  return cleaned === '' ? fallback : cleaned;
+}
+
+function pendingSenderLabel(message) {
+  if (message?.senderType === 'self') return '[这位同事自己此前的发言]';
+  const rawSender = message?.senderName || message?.senderId || '未知发送者';
+  return isBotSenderType(message?.senderType) ? `[机器人] ${rawSender}` : rawSender;
+}
+
+function formatPendingForUserPrompt(batch, { direct = false } = {}) {
+  return (Array.isArray(batch) ? batch : []).map((message) => {
+    const content = cleanUserMessageText(message);
+    if (direct && !isBotSenderType(message?.senderType)) return content;
+    return `${pendingSenderLabel(message)}：${content}`;
+  }).join('\n');
+}
+
+function clampContextSummary(value) {
+  const normalized = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  const chars = Array.from(normalized === '' ? '飞书会话上下文' : normalized);
+  return chars.length > 120 ? `${chars.slice(0, 119).join('')}…` : chars.join('');
+}
+
+export function buildActionPrompt({
   chatId,
   batch,
   contextMessages = [],
@@ -361,62 +378,75 @@ export function buildActionUserPrompt({
   const threadContext = threadMessages.length > 0
     ? threadMessages.map(formatMessageForPrompt).join('\n')
     : '（这是本话题的第一条消息，没有更早的本话题记录）';
-  const pending = batch.map(formatMessageForPrompt).join('\n');
   const label = direct ? '私聊' : '群';
   const sessionTitle = chatName ? `飞书${label}「${chatName}」` : `飞书${label}`;
-  const parts = [
-    buildTaskTitleLead(batch, chatType),
-    `${sessionTitle}：${chatId}；当前时间：${new Date(now).toISOString()}`,
-    '',
-  ];
-  if (isTopic || threadMessages.length > 0) {
-    parts.push('本话题上下文（按时间从旧到新）：', threadContext, '');
-  } else {
-    parts.push(
-      direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
-      context,
+  const usesThreadContext = isTopic || threadMessages.length > 0;
+  const contextTitle = usesThreadContext
+    ? '本话题上下文（按时间从旧到新）：'
+    : (direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：');
+  const contextCount = usesThreadContext ? threadMessages.length : contextMessages.length;
+  const injectedContext = [{
+    summary: clampContextSummary(
+      `${usesThreadContext ? '本话题' : (direct ? '私聊' : '群聊')}上下文${chatName ? `「${chatName}」` : ''} · ${contextCount} 条`,
+    ),
+    text: [
+      '【会话背景：自动注入，不是用户当前直接输入】',
+      `${sessionTitle}：${chatId}`,
+      `当前时间：${new Date(now).toISOString()}`,
       '',
-    );
-  }
+      contextTitle,
+      usesThreadContext ? threadContext : context,
+    ].join('\n'),
+  }];
   if (recalledMessages.length > 0) {
-    parts.push(
-      direct
-        ? '可能相关的历史私聊记录（来自本聊天本地记录，按时间从旧到新；仅作参考）：'
-        : '可能相关的历史群聊记录（来自本群本地记录，按时间从旧到新；仅作参考）：',
-      recalledMessages.map((message) => formatMessageForPrompt(message, { maxContentChars: 800 })).join('\n'),
-      '',
-    );
+    injectedContext.push({
+      summary: clampContextSummary(`可能相关的历史${direct ? '私聊' : '群聊'}记录 · ${recalledMessages.length} 条`),
+      text: [
+        '【历史参考：自动注入，仅作参考】',
+        direct
+          ? '可能相关的历史私聊记录（来自本聊天本地记录，按时间从旧到新）：'
+          : '可能相关的历史群聊记录（来自本群本地记录，按时间从旧到新）：',
+        recalledMessages.map((message) => formatMessageForPrompt(message, { maxContentChars: 800 })).join('\n'),
+      ].join('\n'),
+    });
   }
   if (mentionDirectory.size > 0) {
-    parts.push(
-      '群成员 @ 映射（需要 @ 某人时使用对应 open_id）：',
-      [...mentionDirectory.entries()].slice(0, 12).map(([id, label]) => `- ${label}: ${id}`).join('\n'),
-      '',
-    );
+    injectedContext.push({
+      summary: clampContextSummary(`群成员 @ 映射 · ${mentionDirectory.size} 人`),
+      text: [
+        '【群成员 @ 映射：需要 @ 某人时使用对应 open_id】',
+        [...mentionDirectory.entries()].slice(0, 12).map(([id, label]) => `- ${label}: ${id}`).join('\n'),
+      ].join('\n'),
+    });
   }
-  parts.push(
-    '当前需要回复的新消息（按时间从旧到新）：',
-    pending,
-    '',
+  const instructionLines = [
+    '【回复要求：自动注入】',
     direct
       ? '请直接输出一条要回复给对方的正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。'
       : '请直接输出一条要发到这个群里的回复正文。保持简洁、自然、有依据；不要输出“回复：”这类前缀，不要输出 JSON，也不要声称调用了工具。',
-  );
+  ];
   if (!direct) {
-    parts.push(
+    instructionLines.push(
       '回复中的 @ 提及：只要回复明确针对某个人，或正文中提到、回答某位成员（包括开头称呼、正文中提及、分派任务等），都请使用真实 @ 提及，不要只写名字或纯文本 @；飞书卡片 Markdown 使用 <at id=ou_xxx></at> 的写法，open_id 必须来自上面的映射，不要编造。面向全群、没有提到具体成员时不要强行 @；不要 @ 无关成员或所有人，同一人不需要反复 @。',
     );
   }
   if (closingBotThread) {
-    parts.push(
+    instructionLines.push(
       '注意：这是与其他机器人对话的收尾确认。如果回复明确针对对方或在正文中提到对方，可按上方规则 @ 对方；请只输出一句简短的确认或收束，不要继续展开、不要追问、不要邀请继续对话，也不要声称调用了工具。',
     );
   } else if (hasBotMessage) {
-    parts.push(
+    instructionLines.push(
       '注意：当前新消息中有来自其他机器人的消息（已标注「[机器人]」）。如果回复明确针对它或在正文中提到它，请按上方规则 @ 对方；只回应其中确实需要你处理的内容，不要主动延续无意义的机器人对话。',
     );
   }
-  return parts.join('\n');
+  injectedContext.push({
+    summary: clampContextSummary(direct ? '回复要求 · 飞书私聊' : '回复要求 · 飞书群聊'),
+    text: instructionLines.join('\n'),
+  });
+  return {
+    prompt: formatPendingForUserPrompt(batch, { direct }),
+    injectedContext,
+  };
 }
 
 export class ReplyPipeline {
@@ -1425,7 +1455,7 @@ export class ReplyPipeline {
       if (isDirect || !isBotSenderType(last.senderType)) processingIds.add(last.messageId);
       await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
 
-      const actionPrompt = buildActionUserPrompt({
+      const actionInput = buildActionPrompt({
         chatId,
         batch: messages,
         contextMessages,
@@ -1461,7 +1491,8 @@ export class ReplyPipeline {
           colleague,
           chatId,
           store,
-          prompt: actionPrompt,
+          prompt: actionInput.prompt,
+          injectedContext: actionInput.injectedContext,
           signal: controller.signal,
           chatType,
           chatName: chatInfo.name,
