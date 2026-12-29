@@ -25,7 +25,7 @@ const DEFAULT_GUARD = Object.freeze({
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
-const RECEIVED_REACTION_EMOJI = 'THINKING';
+const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
 const PROCESSING_REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
@@ -99,7 +99,7 @@ class ReactionTracker {
       if (state.phase === 'processing' || state.phase === 'done') return;
       state.phase = 'processing';
       state.processingId = await this.#add(colleagueId, messageId, PROCESSING_REACTION_EMOJI);
-      // 先确保 OnIt 已贴上再移除 THINKING，避免两次接口调用之间出现没有任何表情、卡片也未发出的空窗。
+      // 先确保 OnIt 已贴上再移除 Status_PrivateMessage，避免两次接口调用之间出现没有任何表情、卡片也未发出的空窗。
       if (state.processingId !== null && state.receivedId !== null) {
         if (await this.#remove(colleagueId, messageId, state.receivedId)) {
           state.receivedId = null;

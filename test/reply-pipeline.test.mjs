@@ -814,7 +814,7 @@ test('Gate and Action context include this colleague’s own sent replies and sk
   assert.equal(actions.calls[0].prompt.includes('另一个群的上下文不应混入'), false);
 });
 
-test('early Gate runs before the debounce window and shows a quick THINKING receipt for non-mentioned messages', async (t) => {
+test('early Gate runs before the debounce window and shows a quick Status_PrivateMessage receipt for non-mentioned messages', async (t) => {
   const gateway = createCardGateway();
   const gate = createGate({ reply: true, confidence: 0.9, reason: '接着对它说话' });
   const store = new FakeStore();
@@ -827,7 +827,7 @@ test('early Gate runs before the debounce window and shows a quick THINKING rece
   await waitFor(() => gate.calls.length === 1);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_fast', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_fast', emojiType: 'Status_PrivateMessage' },
   ]);
   assert.equal(scheduler.pending.length, 1);
   assert.equal(actions.calls.length, 0);
@@ -836,7 +836,7 @@ test('early Gate runs before the debounce window and shows a quick THINKING rece
   await waitFor(() => actions.calls.length === 1);
   await waitFor(() => gateway.cardCalls.length === 1);
   assert.equal(gate.calls.length, 1);
-  assert.deepEqual(gateway.reactionsAdded.map((entry) => entry.emojiType), ['THINKING', 'OnIt']);
+  assert.deepEqual(gateway.reactionsAdded.map((entry) => entry.emojiType), ['Status_PrivateMessage', 'OnIt']);
 });
 
 test('early Gate silence is reused without a second model call or reaction', async (t) => {
@@ -1330,7 +1330,7 @@ test('Gate silence on a non-mentioned message adds no reaction and shows no thin
   assert.equal(gateway.calls.length, 0);
 });
 
-test('a mentioned group message gets THINKING immediately and switches to OnIt once Gate approves', async (t) => {
+test('a mentioned group message gets Status_PrivateMessage immediately and switches to OnIt once Gate approves', async (t) => {
   const gateway = createCardGateway();
   let resolveGate = null;
   const gate = createGate(() => new Promise((resolve) => {
@@ -1343,7 +1343,7 @@ test('a mentioned group message gets THINKING immediately and switches to OnIt o
   const { pipeline, scheduler, store, state } = setup(t, { gateway, gate, actions });
   pipeline.accept(state.colleague, message({ messageId: 'om_at', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
-  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'THINKING' }]);
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'Status_PrivateMessage' }]);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
@@ -1351,7 +1351,7 @@ test('a mentioned group message gets THINKING immediately and switches to OnIt o
   resolveGate();
   await waitFor(() => actions.calls.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'Status_PrivateMessage' },
     { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'OnIt' },
   ]);
   assert.deepEqual(gateway.reactionsRemoved, [
@@ -1397,7 +1397,7 @@ test('a non-mentioned group message gets no reaction while Gate decides, then on
   ]);
 });
 
-test('Gate silence removes the THINKING receipt from a mentioned message', async (t) => {
+test('Gate silence removes the Status_PrivateMessage receipt from a mentioned message', async (t) => {
   const gateway = createCardGateway();
   const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
   const { pipeline, scheduler, state } = setup(t, { gateway, gate });
@@ -1406,7 +1406,7 @@ test('Gate silence removes the THINKING receipt from a mentioned message', async
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_at_silent', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_at_silent', emojiType: 'Status_PrivateMessage' },
   ]);
   assert.deepEqual(gateway.reactionsRemoved, [
     { colleagueId: 'colleague-1', messageId: 'om_at_silent', reactionId: 'reaction_1' },
@@ -1415,28 +1415,28 @@ test('Gate silence removes the THINKING receipt from a mentioned message', async
   assert.equal(gateway.calls.length, 0);
 });
 
-test('all mentioned messages in one batch switch from THINKING to OnIt and are cleaned up', async (t) => {
+test('all mentioned messages in one batch switch from Status_PrivateMessage to OnIt and are cleaned up', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, scheduler, store, state } = setup(t, { gateway });
   pipeline.accept(state.colleague, message({ messageId: 'om_a', mentionedAccount: true }), store);
   pipeline.accept(state.colleague, message({ messageId: 'om_b', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 2);
   assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
-    ['om_a', 'THINKING'],
-    ['om_b', 'THINKING'],
+    ['om_a', 'Status_PrivateMessage'],
+    ['om_b', 'Status_PrivateMessage'],
   ]);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 4);
   const addedForA = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_a').map((entry) => entry.emojiType);
   const addedForB = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_b').map((entry) => entry.emojiType);
-  assert.deepEqual(addedForA, ['THINKING', 'OnIt']);
-  assert.deepEqual(addedForB, ['THINKING', 'OnIt']);
+  assert.deepEqual(addedForA, ['Status_PrivateMessage', 'OnIt']);
+  assert.deepEqual(addedForB, ['Status_PrivateMessage', 'OnIt']);
   assert.equal(gateway.reactionsAdded.filter((entry) => entry.emojiType === 'OnIt').length, 2);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.cardCalls[0].replyTo, 'om_b');
 });
 
-test('a mentioned message arriving during generation gets THINKING immediately without interrupting the current run', async (t) => {
+test('a mentioned message arriving during generation gets Status_PrivateMessage immediately without interrupting the current run', async (t) => {
   const gateway = createCardGateway();
   let releaseFirst = null;
   const actions = createActions(() => {
@@ -1455,7 +1455,7 @@ test('a mentioned message arriving during generation gets THINKING immediately w
   const firstSignal = actions.calls[0].signal;
   assert.equal(firstSignal.aborted, false);
   pipeline.accept(state.colleague, message({ messageId: 'om_second', mentionedAccount: true, contentText: '又问一个' }), null);
-  await waitFor(() => gateway.reactionsAdded.some((entry) => entry.messageId === 'om_second' && entry.emojiType === 'THINKING'));
+  await waitFor(() => gateway.reactionsAdded.some((entry) => entry.messageId === 'om_second' && entry.emojiType === 'Status_PrivateMessage'));
   assert.equal(firstSignal.aborted, false);
   assert.equal(actions.calls.length, 1);
   await scheduler.runPending();
@@ -1463,7 +1463,7 @@ test('a mentioned message arriving during generation gets THINKING immediately w
   assert.equal(gate.calls.length, 1);
   assert.deepEqual(
     gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
-    ['THINKING'],
+    ['Status_PrivateMessage'],
   );
   releaseFirst();
   await waitFor(() => gateway.cardCalls.length === 2 && gateway.reactionsRemoved.filter((entry) => entry.messageId === 'om_second').length === 2);
@@ -1472,12 +1472,12 @@ test('a mentioned message arriving during generation gets THINKING immediately w
   assert.deepEqual(gateway.cardCalls.map((call) => call.replyTo), ['om_first', 'om_second']);
   assert.deepEqual(
     gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
-    ['THINKING', 'OnIt'],
+    ['Status_PrivateMessage', 'OnIt'],
   );
   assert.equal(gate.calls.length, 2);
 });
 
-test('stopping or disposing the pipeline clears pending THINKING receipts', async (t) => {
+test('stopping or disposing the pipeline clears pending Status_PrivateMessage receipts', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, state } = setup(t, { gateway });
   pipeline.accept(state.colleague, message({ messageId: 'om_wait1', mentionedAccount: true }), null);
@@ -1486,8 +1486,8 @@ test('stopping or disposing the pipeline clears pending THINKING receipts', asyn
   await pipeline.stopColleague('colleague-1');
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
-    ['om_wait1', 'THINKING'],
-    ['om_wait2', 'THINKING'],
+    ['om_wait1', 'Status_PrivateMessage'],
+    ['om_wait2', 'Status_PrivateMessage'],
   ]);
   assert.deepEqual(gateway.reactionsRemoved.map((entry) => entry.messageId).sort(), ['om_wait1', 'om_wait2']);
 
@@ -1513,7 +1513,7 @@ test('reaction failures are logged and do not block replies', async (t) => {
   assert.equal(gateway.reactionsRemoved.length, 0);
 });
 
-test('THINKING stays until OnIt is added so no reaction gap appears before the progress card', async (t) => {
+test('Status_PrivateMessage stays until OnIt is added so no reaction gap appears before the progress card', async (t) => {
   const events = [];
   let releaseOnIt = null;
   const gateway = createCardGateway({
@@ -1541,19 +1541,19 @@ test('THINKING stays until OnIt is added so no reaction gap appears before the p
   await waitFor(() => gateway.reactionsAdded.length === 1);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsAdded.length === 2 && releaseOnIt !== null);
-  assert.deepEqual(events, ['add:THINKING', 'add:OnIt']);
+  assert.deepEqual(events, ['add:Status_PrivateMessage', 'add:OnIt']);
   assert.equal(gateway.reactionsRemoved.length, 0);
   assert.equal(gateway.cardCalls.length, 0);
   releaseOnIt();
   await waitFor(() => actions.calls.length === 1);
   assert.equal(gateway.cardCalls.length, 1);
-  assert.deepEqual(events, ['add:THINKING', 'add:OnIt', 'remove:reaction_thinking']);
+  assert.deepEqual(events, ['add:Status_PrivateMessage', 'add:OnIt', 'remove:reaction_thinking']);
   releaseAction();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
-  assert.deepEqual(events, ['add:THINKING', 'add:OnIt', 'remove:reaction_thinking', 'remove:reaction_onit']);
+  assert.deepEqual(events, ['add:Status_PrivateMessage', 'add:OnIt', 'remove:reaction_thinking', 'remove:reaction_onit']);
 });
 
-test('when OnIt cannot be added the THINKING receipt stays until cleanup', async (t) => {
+test('when OnIt cannot be added the Status_PrivateMessage receipt stays until cleanup', async (t) => {
   const gateway = createCardGateway({
     onAddReaction({ emojiType }) {
       if (emojiType === 'OnIt') throw new Error('reaction rejected');
@@ -1696,7 +1696,7 @@ test('private chat with card gateway shows the thinking card, updates it and rem
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'THINKING' },
+    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'Status_PrivateMessage' },
     { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' },
   ]);
 });
