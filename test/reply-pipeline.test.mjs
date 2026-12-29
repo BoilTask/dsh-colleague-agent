@@ -189,6 +189,47 @@ function createCardGateway({ onReplyCard, onUpdateCard, onAddReaction, onRemoveR
   return gateway;
 }
 
+function createCardKitGateway({ onCreate, onReply, onUpdateEntity, onUpdateContent, onUpdateSettings } = {}) {
+  const gateway = createCardGateway();
+  gateway.createAttempts = 0;
+  gateway.createdCards = [];
+  gateway.entityReplies = [];
+  gateway.entityUpdates = [];
+  gateway.elementUpdates = [];
+  gateway.settingsUpdates = [];
+  gateway.cardkitOps = [];
+  gateway.createCardEntity = async (colleagueId, card) => {
+    gateway.createAttempts += 1;
+    if (onCreate) return onCreate({ colleagueId, card });
+    gateway.createdCards.push({ colleagueId, card });
+    return { cardId: 'card_1' };
+  };
+  gateway.replyCardEntity = async (colleagueId, replyTo, cardId, options) => {
+    if (onReply) return onReply({ colleagueId, replyTo, cardId, options });
+    gateway.entityReplies.push({ colleagueId, replyTo, cardId, options });
+    return { providerMessageId: 'om_card_1' };
+  };
+  gateway.updateCardEntity = async (colleagueId, cardId, card, sequence) => {
+    gateway.entityUpdates.push({ colleagueId, cardId, card, sequence });
+    gateway.cardkitOps.push({ kind: 'card', sequence });
+    if (onUpdateEntity) return onUpdateEntity({ colleagueId, cardId, card, sequence });
+    return { cardId };
+  };
+  gateway.updateCardElementContent = async (colleagueId, cardId, elementId, content, sequence) => {
+    gateway.elementUpdates.push({ colleagueId, cardId, elementId, content, sequence });
+    gateway.cardkitOps.push({ kind: 'element', sequence });
+    if (onUpdateContent) return onUpdateContent({ colleagueId, cardId, elementId, content, sequence });
+    return { cardId, elementId };
+  };
+  gateway.updateCardSettings = async (colleagueId, cardId, settings, sequence) => {
+    gateway.settingsUpdates.push({ colleagueId, cardId, settings, sequence });
+    gateway.cardkitOps.push({ kind: 'settings', sequence });
+    if (onUpdateSettings) return onUpdateSettings({ colleagueId, cardId, settings, sequence });
+    return { cardId };
+  };
+  return gateway;
+}
+
 function createLogger() {
   const logger = {
     infos: [],
@@ -922,7 +963,7 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.ok(gateway.updates.length >= 2);
   const streaming = gateway.updates[0];
   assert.equal(streaming.messageId, 'om_card_1');
-  assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\* · <font color='grey'>已用时 1 秒<\/font>$/);
+  assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\*<font color='grey'>·<\/font> · <font color='grey'>已用时 1 秒<\/font>$/);
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
@@ -1055,6 +1096,164 @@ test('slow progress cards coalesce instead of queuing, refresh elapsed and final
   assert.equal(ctx.store.entries()[0].text, '最终答案');
   assert.equal(ctx.store.entries()[0].status, 'sent');
   assert.equal(gateway.updates.length, 3);
+});
+
+test('CardKit flow creates a streaming card, updates the final card, closes streaming and follows title updates', async (t) => {
+  const gateway = createCardKitGateway();
+  const actions = createActions({ text: '可以，部署环境现在正常。', sessionId: 'session-ck' });
+  let titleChange = null;
+  actions.watchSessionTitle = (sessionId, onChange) => {
+    assert.equal(sessionId, 'session-ck');
+    titleChange = onChange;
+    return { title: '', dispose() {} };
+  };
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck1' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+
+  assert.equal(gateway.cardCalls.length, 0);
+  assert.equal(gateway.updates.length, 0);
+  assert.equal(gateway.createdCards.length, 1);
+  const initial = gateway.createdCards[0].card;
+  assert.equal(initial.schema, '2.0');
+  assert.equal(initial.config.update_multi, true);
+  assert.equal(initial.config.streaming_mode, true);
+  assert.deepEqual(initial.body.elements.map((element) => element.element_id), ['status', 'answer']);
+  assert.equal(gateway.entityReplies.length, 1);
+  assert.equal(gateway.entityReplies[0].cardId, 'card_1');
+  assert.equal(gateway.entityReplies[0].replyTo, 'om_ck1');
+  assert.equal(gateway.entityUpdates.length, 1);
+  assert.equal(gateway.entityUpdates[0].sequence, 1);
+  assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
+  assert.equal(gateway.entityUpdates[0].card.body.elements.at(-1).content, '可以，部署环境现在正常。');
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.equal(gateway.settingsUpdates[0].sequence, 2);
+  assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
+  assert.deepEqual(gateway.cardkitOps.map((op) => op.sequence), [1, 2]);
+  assert.equal(store.entries()[0].text, '可以，部署环境现在正常。');
+  assert.equal(store.entries()[0].status, 'sent');
+
+  assert.equal(typeof titleChange, 'function');
+  titleChange('部署排查完成');
+  await waitFor(() => gateway.entityUpdates.length === 2);
+  assert.equal(gateway.entityUpdates[1].card.header.title.content, '部署排查完成');
+  assert.equal(gateway.entityUpdates[1].sequence, 3);
+  assert.equal(gateway.updates.length, 0);
+});
+
+test('CardKit progress streams answer text through element content updates with monotonic sequences', async (t) => {
+  const gateway = createCardKitGateway();
+  let ctx;
+  const flush = async (advance = 300) => {
+    ctx.state.now += advance;
+    await ctx.scheduler.runPending();
+    await settle();
+  };
+  const actions = createActions(async ({ onProgress }) => {
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    await settle();
+    onProgress({ type: 'text-delta', delta: '你' });
+    await flush();
+    onProgress({ type: 'text-delta', delta: '好' });
+    await flush();
+    onProgress({ type: 'text-delta', delta: '！' });
+    await flush();
+    onProgress({ type: 'assistant-message', text: '你好！', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    await settle();
+    return { text: '你好！', sessionId: 'session-ck2' };
+  });
+  ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck2' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+
+  assert.ok(gateway.entityUpdates.length >= 2);
+  assert.ok(gateway.elementUpdates.length >= 2);
+  assert.deepEqual(gateway.elementUpdates.slice(0, 2).map((entry) => entry.content), ['你好', '你好！']);
+  assert.ok(gateway.elementUpdates.every((entry) => entry.elementId === 'answer' && entry.cardId === 'card_1'));
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
+  const lastEntityUpdate = gateway.entityUpdates.at(-1);
+  assert.equal(lastEntityUpdate.card.config.streaming_mode, false);
+  assert.equal(lastEntityUpdate.card.body.elements.at(-1).content, '你好！');
+  assert.equal(gateway.cardkitOps.at(-1).kind, 'settings');
+  assert.deepEqual(gateway.settingsUpdates.at(-1).settings, { config: { streaming_mode: false } });
+  assert.equal(ctx.store.entries()[0].text, '你好！');
+});
+
+test('CardKit entity creation failure falls back to the PATCH card and backs off', async (t) => {
+  let attempts = 0;
+  const gateway = createCardKitGateway({
+    onCreate: () => {
+      attempts += 1;
+      throw new FeishuGatewayError('missing cardkit permission', { outcome: 'failed', code: 230027 });
+    },
+  });
+  const actions = createActions({ text: '最终回答', sessionId: 'session-ck3' });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck3' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(attempts, 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.match(JSON.stringify(gateway.cardCalls[0].card), /正在处理/);
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, '最终回答');
+  assert.equal(gateway.entityReplies.length, 0);
+  assert.equal(store.entries()[0].text, '最终回答');
+  assert.match(logger.warnings.join('\n'), /创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片/);
+
+  state.now += 40_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck4' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.equal(attempts, 1);
+  assert.equal(gateway.cardCalls.length, 2);
+  assert.equal(gateway.updates.length, 2);
+});
+
+test('CardKit entity reply rejection falls back to the PATCH card', async (t) => {
+  const gateway = createCardKitGateway({
+    onReply: () => {
+      throw new FeishuGatewayError('reply failed', { outcome: 'failed' });
+    },
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck5' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.entityReplies.length, 0);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, '可以，部署环境现在正常。');
+  assert.equal(gateway.calls.length, 0);
+  const entries = store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_ck5:card']);
+  assert.equal(entries[0].status, 'sent');
+  assert.equal(entries[0].text, '可以，部署环境现在正常。');
+  assert.match(logger.warnings.join('\n'), /回退 PATCH 卡片/);
+});
+
+test('an unknown CardKit reply outcome does not resend the card and falls back to text', async (t) => {
+  const gateway = createCardKitGateway({
+    onReply: () => {
+      throw new FeishuGatewayError('network timeout', { outcome: 'unknown' });
+    },
+  });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck6' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.cardCalls.length, 0);
+  assert.equal(gateway.calls.length, 1);
+  assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
+  const entries = store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_ck6:card', 'reply:colleague-1:om_ck6:0']);
+  assert.equal(entries[0].status, 'unknown');
+  assert.equal(entries[1].status, 'sent');
+  assert.match(logger.warnings.join('\n'), /发送 CardKit 卡片失败/);
 });
 
 test('a failed agent run keeps the tool process collapsed and marks the card as failed', async (t) => {

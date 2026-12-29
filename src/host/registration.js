@@ -36,6 +36,7 @@ export const REGISTRATION_SCOPES = Object.freeze([
   'im:message:send_as_bot',
   'im:chat:readonly',
   'contact:user.base:readonly',
+  'cardkit:card:write',
   'im:resource',
 ]);
 

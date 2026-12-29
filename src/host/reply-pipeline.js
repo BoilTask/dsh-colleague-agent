@@ -8,6 +8,9 @@ import {
   buildAnswerCard,
   buildFinalCard,
   buildProgressCard,
+  buildCardKitThinkingCard,
+  buildCardKitProgressCard,
+  CARDKIT_ELEMENT_IDS,
   ProgressState,
   buildFailureCard,
   buildCancelledCard,
@@ -24,6 +27,9 @@ const DIRECT_DEBOUNCE_MS = 1500;
 const REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
+const CARDKIT_FULL_INTERVAL_MS = 250;
+const CARDKIT_STREAM_INTERVAL_MS = 150;
+const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -164,6 +170,7 @@ export class ReplyPipeline {
   #tasksByColleague = new Map();
   #sentTimes = new Map();
   #titleWatchers = new Map();
+  #cardKitBackoff = new Map();
   #disposed = false;
 
   constructor({
@@ -408,7 +415,97 @@ export class ReplyPipeline {
       .slice(-limit);
   }
 
-  async #beginProgressReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+  #supportsCardKit() {
+    return typeof this.gateway.createCardEntity === 'function'
+      && typeof this.gateway.replyCardEntity === 'function'
+      && typeof this.gateway.updateCardEntity === 'function'
+      && typeof this.gateway.updateCardElementContent === 'function'
+      && typeof this.gateway.updateCardSettings === 'function';
+  }
+
+  async #beginProgressReply(colleague, message, store, options = {}) {
+    if (!this.#supportsCards()) return { mode: 'none' };
+    if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
+      const result = await this.#beginCardKitReply(colleague, message, store, options);
+      if (result !== null) return result;
+    }
+    return await this.#beginPatchProgressReply(colleague, message, store, options);
+  }
+
+  async #beginCardKitReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+    let cardId;
+    try {
+      ({ cardId } = await this.gateway.createCardEntity(colleague.id, buildCardKitThinkingCard({ label: colleague.label })));
+    } catch (error) {
+      this.#cardKitBackoff.set(colleague.id, this.now() + CARDKIT_BACKOFF_MS);
+      this.logger.warn?.(`[colleague-agent] 创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片（${colleague.id}）：${safeMessage(error)}`);
+      return null;
+    }
+    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey,
+        chatId: message.chatId,
+        replyToMessageId: message.messageId,
+        text: THINKING_TEXT,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录回复卡片意图失败：${safeMessage(error)}`);
+      return { mode: 'none' };
+    }
+    if (!intent.created) {
+      return intent.entry.providerMessageId
+        ? { mode: 'card', intentId: intent.entry.id, messageId: intent.entry.providerMessageId }
+        : { mode: 'none' };
+    }
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+      const result = await this.gateway.replyCardEntity(colleague.id, message.messageId, cardId, { replyInThread });
+      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
+      return {
+        mode: 'card',
+        intentId: intent.entry.id,
+        messageId: result.providerMessageId,
+        cardkit: { cardId, sequence: 0 },
+      };
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      if (outcome === 'failed') {
+        this.logger.warn?.(`[colleague-agent] 发送 CardKit 卡片未成功，回退 PATCH 卡片：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+        try {
+          store.updateOutboxStatus(intent.entry.id, 'sending');
+          const fallback = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
+            replyInThread,
+          });
+          store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: fallback.providerMessageId });
+          this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
+          return { mode: 'card', intentId: intent.entry.id, messageId: fallback.providerMessageId };
+        } catch (fallbackError) {
+          const fallbackOutcome = fallbackError instanceof FeishuGatewayError ? fallbackError.outcome : 'unknown';
+          const fallbackStatus = fallbackOutcome === 'failed' ? 'failed' : 'unknown';
+          try {
+            store.updateOutboxStatus(intent.entry.id, fallbackStatus, { error: safeMessage(fallbackError) });
+          } catch (statusError) {
+            this.logger.warn?.(`[colleague-agent] 更新回复卡片出站状态失败：${safeMessage(statusError)}`);
+          }
+          this.logger.warn?.(`[colleague-agent] 回退 PATCH 卡片也失败，将改用文本回复（${fallbackStatus}）：${colleague.id} / ${message.messageId} / ${safeMessage(fallbackError)}`);
+          return { mode: 'none' };
+        }
+      }
+      const status = outcome === 'failed' ? 'failed' : 'unknown';
+      try {
+        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
+      } catch (statusError) {
+        this.logger.warn?.(`[colleague-agent] 更新回复卡片出站状态失败：${safeMessage(statusError)}`);
+      }
+      this.logger.warn?.(`[colleague-agent] 发送 CardKit 卡片失败，将改用文本回复（${status}）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      return { mode: 'none' };
+    }
+  }
+
+  async #beginPatchProgressReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
     let intent;
@@ -452,7 +549,11 @@ export class ReplyPipeline {
   async #finishProgressCard({ progress, colleague, store, card, text }) {
     if (!progress || progress.mode !== 'card') return false;
     try {
-      await this.gateway.updateCard(colleague.id, progress.messageId, card);
+      if (progress.cardkit) {
+        await this.#updateCardKitCard(colleague, progress, card, { closeStreaming: true });
+      } else {
+        await this.gateway.updateCard(colleague.id, progress.messageId, card);
+      }
       try {
         store.updateOutboxStatus(progress.intentId, 'sent', { text });
       } catch (error) {
@@ -465,7 +566,33 @@ export class ReplyPipeline {
     }
   }
 
+  #nextCardKitSequence(progress) {
+    progress.cardkit.sequence += 1;
+    return progress.cardkit.sequence;
+  }
+
+  async #updateCardKitCard(colleague, progress, card, { closeStreaming = false } = {}) {
+    const cardkit = progress.cardkit;
+    const payload = closeStreaming
+      ? { ...card, config: { ...(card.config ?? {}), update_multi: true, streaming_mode: false } }
+      : card;
+    await this.gateway.updateCardEntity(colleague.id, cardkit.cardId, payload, this.#nextCardKitSequence(progress));
+    if (closeStreaming && typeof this.gateway.updateCardSettings === 'function') {
+      try {
+        await this.gateway.updateCardSettings(
+          colleague.id,
+          cardkit.cardId,
+          { config: { streaming_mode: false } },
+          this.#nextCardKitSequence(progress),
+        );
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 关闭 CardKit 流式模式失败（已忽略）：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+      }
+    }
+  }
+
   #createProgressStream({ colleague, progress }) {
+    if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress });
     const state = new ProgressState({ label: colleague.label, now: this.now });
     let closed = false;
     let failed = false;
@@ -521,6 +648,151 @@ export class ReplyPipeline {
     };
   }
 
+  #createCardKitProgressStream({ colleague, progress }) {
+    const state = new ProgressState({ label: colleague.label, now: this.now });
+    const cardkit = progress.cardkit;
+    let closed = false;
+    let failed = false;
+    let inFlight = null;
+    let inFlightKind = null;
+    let inFlightSignature = null;
+    let timer = null;
+    let lastSentAt = -Infinity;
+    let lastFullSignature = null;
+    let lastAnswerText = null;
+    let pendingFull = null;
+    let pendingAnswer = null;
+
+    const snapshot = () => {
+      const card = buildCardKitProgressCard({
+        label: state.sessionTitle || colleague.label,
+        colleagueLabel: colleague.label,
+        state,
+      });
+      const answer = card.body.elements.find((element) => element.element_id === CARDKIT_ELEMENT_IDS.answer);
+      const answerText = typeof answer?.content === 'string' ? answer.content : '\u200b';
+      const signature = JSON.stringify({
+        header: card.header,
+        elements: card.body.elements.filter((element) => element.element_id !== CARDKIT_ELEMENT_IDS.answer),
+      });
+      return { card, answerText, signature };
+    };
+    const clearTimer = () => {
+      if (timer === null) return;
+      this.clearTimeoutFn(timer);
+      timer = null;
+    };
+    const schedule = (delay) => {
+      if (closed || failed || timer !== null) return;
+      timer = this.setTimeoutFn(() => {
+        timer = null;
+        if (!closed && !failed) pump();
+      }, Math.max(0, delay));
+      timer?.unref?.();
+    };
+    const finishOperation = () => {
+      inFlight = null;
+      inFlightKind = null;
+      inFlightSignature = null;
+      if (!closed && !failed) pump();
+    };
+    const refresh = () => {
+      if (closed || failed) return;
+      const next = snapshot();
+      const baseline = pendingFull !== null
+        ? pendingFull.signature
+        : (inFlightKind === 'card' ? inFlightSignature : lastFullSignature);
+      if (next.signature !== baseline) {
+        pendingFull = next;
+        pendingAnswer = null;
+      } else if (pendingFull !== null) {
+        pendingFull = next;
+      } else if (next.answerText !== lastAnswerText) {
+        pendingAnswer = next.answerText;
+      }
+      pump();
+    };
+    const pump = () => {
+      if (closed || failed || inFlight) return;
+      let kind = null;
+      let value = null;
+      if (pendingFull !== null) {
+        kind = 'card';
+        value = pendingFull;
+      } else if (pendingAnswer !== null && pendingAnswer !== lastAnswerText) {
+        kind = 'answer';
+        value = pendingAnswer;
+      } else {
+        return;
+      }
+      const minInterval = kind === 'card' ? CARDKIT_FULL_INTERVAL_MS : CARDKIT_STREAM_INTERVAL_MS;
+      const elapsed = this.now() - lastSentAt;
+      if (elapsed < minInterval) {
+        schedule(minInterval - elapsed);
+        return;
+      }
+      clearTimer();
+      lastSentAt = this.now();
+      if (kind === 'card') {
+        pendingFull = null;
+        pendingAnswer = null;
+        inFlightKind = 'card';
+        inFlightSignature = value.signature;
+        inFlight = Promise.resolve()
+          .then(() => this.#updateCardKitCard(colleague, progress, value.card))
+          .then(() => {
+            lastFullSignature = value.signature;
+            lastAnswerText = value.answerText;
+          })
+          .catch((error) => {
+            failed = true;
+            this.logger.warn?.(`[colleague-agent] CardKit 进度卡片更新失败，完成时将重试最终更新：${safeMessage(error)}`);
+          })
+          .finally(finishOperation);
+      } else {
+        pendingAnswer = null;
+        inFlightKind = 'answer';
+        inFlight = Promise.resolve()
+          .then(() => this.gateway.updateCardElementContent(
+            colleague.id,
+            cardkit.cardId,
+            CARDKIT_ELEMENT_IDS.answer,
+            value,
+            this.#nextCardKitSequence(progress),
+          ))
+          .then(() => {
+            lastAnswerText = value;
+          })
+          .catch((error) => {
+            failed = true;
+            this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败，完成时将重试最终更新：${safeMessage(error)}`);
+          })
+          .finally(finishOperation);
+      }
+    };
+    const heartbeat = this.setIntervalFn(() => {
+      refresh();
+    }, PROGRESS_HEARTBEAT_MS);
+    heartbeat?.unref?.();
+    return {
+      state,
+      onEvent: (event) => {
+        if (closed) return;
+        state.apply(event);
+        refresh();
+      },
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        pendingFull = null;
+        pendingAnswer = null;
+        this.clearIntervalFn(heartbeat);
+        clearTimer();
+        await (inFlight ?? Promise.resolve());
+      },
+    };
+  }
+
   #stopTitleWatcher(key) {
     const watcher = this.#titleWatchers.get(key);
     if (!watcher) return;
@@ -536,7 +808,7 @@ export class ReplyPipeline {
     return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
   }
 
-  #watchCardTitle({ key, colleague, messageId, buildCard, initialTitle = '', sessionId = '' }) {
+  #watchCardTitle({ key, colleague, messageId, buildCard, updateCard = null, initialTitle = '', sessionId = '' }) {
     this.#stopTitleWatcher(key);
     if (!sessionId || typeof this.actions.watchSessionTitle !== 'function') return;
     let active = true;
@@ -563,7 +835,11 @@ export class ReplyPipeline {
       chain = chain.then(async () => {
         if (!active) return;
         try {
-          await this.gateway.updateCard(colleague.id, messageId, buildCard(title));
+          if (typeof updateCard === 'function') {
+            await updateCard(buildCard(title));
+          } else {
+            await this.gateway.updateCard(colleague.id, messageId, buildCard(title));
+          }
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 更新回复卡片标题失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
           stop();
@@ -860,6 +1136,9 @@ export class ReplyPipeline {
         colleague,
         messageId: progress.messageId,
         buildCard,
+        updateCard: progress.cardkit
+          ? (card) => this.#updateCardKitCard(colleague, progress, card)
+          : null,
         initialTitle,
         sessionId,
       });
@@ -962,6 +1241,7 @@ export class ReplyPipeline {
     this.#queues.clear();
     for (const controller of this.#controllers.values()) controller.abort();
     this.#controllers.clear();
+    this.#cardKitBackoff.clear();
     await Promise.allSettled([...this.#tasks]);
   }
 }

@@ -89,7 +89,7 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   const streaming = buildProgressCard({ label: '小同', state });
   assert.equal(streaming.header.subtitle.content, '正在整理回答');
   assert.equal(streaming.header.template, 'wathet');
-  assert.match(streaming.body.elements[0].content, /^\*\*正在整理回答·\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(streaming.body.elements[0].content, /^\*\*正在整理回答·\*\*<font color='grey'>··<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
   assert.equal(streaming.body.elements.at(-1).content, '先查一下');
 
   state.apply({ type: 'assistant-message', text: '先查一下', hasToolCalls: true });
@@ -150,14 +150,33 @@ test('progress status line animates dots and shows elapsed time', () => {
   let clock = 1000;
   const state = new ProgressState({ label: '小同', now: () => clock });
   const first = buildProgressCard({ label: '小同', state }).body.elements[0].content;
-  assert.match(first, /^\*\*正在处理·\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(first, /^\*\*正在处理·\*\*<font color='grey'>··<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
   clock += 700;
   const second = buildProgressCard({ label: '小同', state }).body.elements[0].content;
-  assert.match(second, /^\*\*正在处理··\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.match(second, /^\*\*正在处理··\*\*<font color='grey'>·<\/font> · <font color='grey'>已用时 0 秒<\/font>$/);
   assert.notEqual(first, second);
   clock += 1000;
   const third = buildProgressCard({ label: '小同', state }).body.elements[0].content;
   assert.match(third, /^\*\*正在处理···\*\* · <font color='grey'>已用时 1 秒<\/font>$/);
+});
+
+test('status line animation keeps the command target position fixed', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
+  const cards = [];
+  for (const offset of [0, 700, 1400]) {
+    clock = 1000 + offset;
+    const statusElement = buildProgressCard({ label: '小同', state }).body.elements
+      .find((element) => element.tag === 'markdown' && element.content.includes('正在运行命令'));
+    cards.push(statusElement.content);
+  }
+  const visible = cards.map((content) => content.replace(/<[^>]+>/g, '').replace(/\*\*/g, ''));
+  assert.equal(new Set(visible.map((text) => text.length)).size, 1);
+  assert.equal(new Set(visible.map((text) => text.indexOf('`npm test`'))).size, 1);
+  assert.equal(new Set(cards).size, 3);
+  assert.ok(visible.every((text) => text.includes('正在运行命令··· `npm test`')));
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {

@@ -98,6 +98,34 @@ function createFakeSdk({ failHttp = null } = {}) {
           },
         },
       };
+      this.cardkit = {
+        v1: {
+          card: {
+            create: async (payload) => {
+              this.calls.push(['cardCreate', payload]);
+              if (state.cardkitResponder) return state.cardkitResponder('cardCreate', payload);
+              return { code: 0, data: { card_id: 'card_1' } };
+            },
+            update: async (payload) => {
+              this.calls.push(['cardUpdate', payload]);
+              if (state.cardkitResponder) return state.cardkitResponder('cardUpdate', payload);
+              return { code: 0, data: {} };
+            },
+            settings: async (payload) => {
+              this.calls.push(['cardSettings', payload]);
+              if (state.cardkitResponder) return state.cardkitResponder('cardSettings', payload);
+              return { code: 0, data: {} };
+            },
+          },
+          cardElement: {
+            content: async (payload) => {
+              this.calls.push(['cardElementContent', payload]);
+              if (state.cardkitResponder) return state.cardkitResponder('cardElementContent', payload);
+              return { code: 0, data: {} };
+            },
+          },
+        },
+      };
     }
   }
   const sdk = {
@@ -333,6 +361,67 @@ test('getChatInfo reads group names and falls back to the peer user name for pri
     return true;
   });
   await assert.rejects(() => gateway.getChatInfo('xiaotong', ''), /chat_id 为空/);
+});
+
+test('CardKit methods create, reply, update, stream text and close streaming with sequence', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  const card = {
+    schema: '2.0',
+    config: { update_multi: true, streaming_mode: true },
+    header: { title: { tag: 'plain_text', content: '小同' } },
+    body: { elements: [{ tag: 'markdown', element_id: 'answer', content: ' ' }] },
+  };
+  assert.deepEqual(await gateway.createCardEntity('xiaotong', card), { cardId: 'card_1' });
+  assert.equal(client.calls[0][0], 'cardCreate');
+  assert.equal(client.calls[0][1].data.type, 'card_json');
+  assert.deepEqual(JSON.parse(client.calls[0][1].data.data), card);
+
+  assert.deepEqual(await gateway.replyCardEntity('xiaotong', 'om_1', 'card_1', { replyInThread: true }), { providerMessageId: 'om_reply_1' });
+  assert.equal(client.calls[1][0], 'reply');
+  assert.equal(client.calls[1][1].data.msg_type, 'interactive');
+  assert.deepEqual(JSON.parse(client.calls[1][1].data.content), { type: 'card', data: { card_id: 'card_1' } });
+  assert.equal(client.calls[1][1].data.reply_in_thread, true);
+
+  await gateway.updateCardEntity('xiaotong', 'card_1', card, 1);
+  assert.equal(client.calls[2][0], 'cardUpdate');
+  assert.equal(client.calls[2][1].path.card_id, 'card_1');
+  assert.equal(client.calls[2][1].data.sequence, 1);
+  assert.equal(client.calls[2][1].data.card.type, 'card_json');
+  assert.deepEqual(JSON.parse(client.calls[2][1].data.card.data), card);
+
+  await gateway.updateCardElementContent('xiaotong', 'card_1', 'answer', '你好', 2);
+  assert.equal(client.calls[3][0], 'cardElementContent');
+  assert.deepEqual(client.calls[3][1], {
+    path: { card_id: 'card_1', element_id: 'answer' },
+    data: { content: '你好', sequence: 2 },
+  });
+
+  await gateway.updateCardSettings('xiaotong', 'card_1', { config: { streaming_mode: false } }, 3);
+  assert.equal(client.calls[4][0], 'cardSettings');
+  assert.equal(client.calls[4][1].path.card_id, 'card_1');
+  assert.equal(client.calls[4][1].data.sequence, 3);
+  assert.deepEqual(JSON.parse(client.calls[4][1].data.settings), { config: { streaming_mode: false } });
+
+  state.cardkitResponder = (action) => (action === 'cardCreate'
+    ? { code: 230027, msg: 'permission denied' }
+    : { code: 300317, msg: 'sequence not incremented' });
+  await assert.rejects(() => gateway.createCardEntity('xiaotong', card), (error) => {
+    assert.ok(error instanceof FeishuGatewayError);
+    assert.equal(error.code, 230027);
+    assert.match(error.message, /创建卡片实体失败/);
+    return true;
+  });
+  await assert.rejects(() => gateway.updateCardEntity('xiaotong', 'card_1', card, 1), /更新卡片实体失败/);
+  await assert.rejects(() => gateway.updateCardElementContent('xiaotong', 'card_1', 'answer', 'x', 1), /流式更新卡片文本失败/);
+  await assert.rejects(() => gateway.updateCardSettings('xiaotong', 'card_1', {}, 1), /更新卡片实体配置失败/);
+  await assert.rejects(() => gateway.updateCardEntity('xiaotong', '', card, 1), /卡片实体 ID 为空/);
+  await assert.rejects(() => gateway.updateCardEntity('xiaotong', 'card_1', card, 0), /序号无效/);
+  await assert.rejects(() => gateway.updateCardElementContent('xiaotong', 'card_1', 'answer', '', 1), /文本为空/);
+  await assert.rejects(() => gateway.replyCardEntity('xiaotong', 'om_1', ''), /card_id 为空/);
 });
 
 test('card action callbacks are routed to onCardAction and return its toast response', async (t) => {

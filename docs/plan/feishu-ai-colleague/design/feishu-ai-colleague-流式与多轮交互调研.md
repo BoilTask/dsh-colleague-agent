@@ -1,6 +1,6 @@
 # 飞书流式回复与多轮工具交互调研
 
-状态：阶段 1 已实现并完成卡片样式优化（2026-12-28；无新权限的节流伪流式、卡片头折叠过程区、工具动作摘要、隐藏思考与中间说明、等待审批状态与语义色）；阶段 2（CardKit 真流式）待确认
+状态：阶段 1 与阶段 2 均已实现（2026-12-28/29；无新权限的节流伪流式、卡片头折叠过程区、工具动作摘要、隐藏思考与中间说明、等待审批状态与语义色；2026-12-29 加入 CardKit 流式卡片实体作为主路径，PATCH 卡片保留为回退；状态行动画改为固定三点宽度）
 什么时候读我：准备实现流式回复、工具步骤展示或审批卡片交互前读。
 
 ## 当前已实现的交互基线
@@ -29,10 +29,11 @@
 
 ### 2. CardKit 流式更新（真流式）
 
-- 流程：`POST /open-apis/cardkit/v1/cards` 创建开启 `streaming_mode` 的卡片实体 → 发送引用 `card_id` 的消息 → `PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content` 传**全量文本**并带严格递增 `sequence` → 结束后调用 `PUT /open-apis/cardkit/v1/cards/:card_id/settings` 关闭 `streaming_mode`（并保留 `update_multi`）。
-- 权限：`cardkit:card:write`（创建与更新卡片），当前**未申请**；需要加入权限清单并通过“补齐权限”扫码、发布/审批后生效。
-- 特点：飞书原生打字机效果、增量渲染更平滑；`sequence` 必须严格递增，需处理并发与失败重试。
-- 结论：真流式体验最好，但多一个租户权限与一次发布/审批；需确认是否值得。
+- 流程（2026-12-29 已实现）：`POST /open-apis/cardkit/v1/cards` 创建开启 `streaming_mode` 的卡片实体 → 通过消息回复引用 `{"type":"card","data":{"card_id":"..."}}` 发送卡片 → 正文用 `PUT /open-apis/cardkit/v1/cards/:card_id/elements/answer/content` 传**全量文本**并带严格递增 `sequence`（约 150ms 合并，飞书客户端按 `print_frequency_ms=70`、`print_step=1`、`print_strategy=fast` 做原生打字机效果）；状态行/过程面板/标题用卡片实体全量更新（约 250ms 合并），全部操作共用同一递增 `sequence` → 结束后更新最终卡片并调用 `PATCH /open-apis/cardkit/v1/cards/:card_id/settings` 将 `streaming_mode` 置为 `false`。
+- 权限：`cardkit:card:write`（创建与更新卡片），已加入 `REGISTRATION_SCOPES`；已有应用需通过“补齐权限”扫码并完成发布/审批后生效。
+- 特点：飞书原生打字机效果、增量渲染更平滑；`sequence` 必须严格递增（同一张卡片的所有 OpenAPI 操作共用）；卡片实体 14 天有效且只能发送一次；流式模式下卡片不能转发，结束必须关闭流式模式；卡片客户端需 7.20 及以上。
+- 回退：创建卡片实体失败时回退 PATCH 卡片并暂停尝试 CardKit 5 分钟；CardKit 发送被明确拒绝时回退 PATCH 卡片；发送结果未知时不重发，最终答案以文本兜底；CardKit 进度更新失败后由最终更新重试，最终更新失败仍回退文本。
+- 结论：实现“CardKit 优先、PATCH 回退、文本兜底”的三层方案；没有 CardKit 权限不会阻塞回复。
 
 ### 3. 卡片按钮回调（审批卡片前置）
 
@@ -94,10 +95,11 @@
 
 ### 4. 分阶段实施建议
 
-- **阶段 1（已实现，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 卡片头折叠过程区 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。审批卡片与白名单已另行实现。
-- **阶段 2（需确认）**：申请 `cardkit:card:write` 并改用 CardKit 真流式；当前保持 PATCH 伪流式。
+- **阶段 1（已实现，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 卡片头折叠过程区 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。审批卡片与白名单已另行实现。PATCH 路径在 2026-12-29 改为单飞行合并 + 1 秒心跳刷新 + 收尾只等待当前在途请求，避免更新队列积压。
+- **阶段 2（已实现，2026-12-29）**：申请并加入 `cardkit:card:write`，默认使用 CardKit 流式卡片实体（`answer` 元素流式文本 + 卡片实体全量更新的状态/过程/标题 + 结束时关闭 `streaming_mode`），CardKit 不可用或创建/发送失败时自动回退到 PATCH 卡片，最终失败回退文本。
+- **状态行动画（2026-12-29）**：固定三个点，只移动加粗位置，命令目标位置不再随动画长度变化而抖动。
 
 ## 待确认
 
-- 是否申请 `cardkit:card:write` 走真流式，还是继续用无新权限的 PATCH 伪流式。
-- 折叠面板在整卡 PATCH 更新（流式正文或标题更新）后，用户手动展开的状态是否保留，需真机验证；当前每次构建均为默认收起。
+- 真机验证：CardKit 打字机效果、折叠面板在整卡/元素更新后的展开状态、回复消息引用卡片实体在话题中的表现、转发限制与流式关闭、旧客户端（<7.20）降级表现，仍需在真实测试群确认。
+- 流式更新总览一处写“流式模式下不触发接口 QPS 限制”，注意事项又写单卡片实体操作上限 10 次/秒；当前实现按保守值 10 次/秒以下合并更新（正文约 150ms、全量约 250ms）。

@@ -3,6 +3,17 @@ import { formatPerson } from './interaction-auth.js';
 export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
+export const CARDKIT_ELEMENT_IDS = Object.freeze({
+  status: 'status',
+  process: 'process_panel',
+  answer: 'answer',
+});
+export const CARDKIT_STREAMING_CONFIG = Object.freeze({
+  print_frequency_ms: Object.freeze({ default: 70, android: 70, ios: 70, pc: 70 }),
+  print_step: Object.freeze({ default: 1, android: 1, ios: 1, pc: 1 }),
+  print_strategy: 'fast',
+});
+const CARDKIT_EMPTY_ANSWER = '\u200b';
 export const STATUS_LABELS = Object.freeze({
   thinking: '正在处理…',
   answering: '正在整理回答…',
@@ -391,7 +402,11 @@ function buildProcessPanel(state, { final = false } = {}) {
 function buildStatusLine(state) {
   const elapsed = Math.max(0, state.now() - state.startedAt);
   const base = currentStatusText(state).replace(/…$/, '');
-  const dots = '·'.repeat(1 + (Math.floor(elapsed / 700) % 3));
+  // 固定三个点，只移动加粗位置，保证后续命令文字的水平位置不随动画跳动。
+  const lit = 1 + (Math.floor(elapsed / 700) % 3);
+  const pulse = lit === 3
+    ? `**${base}···**`
+    : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const running = state.status === 'tool' ? runningStep(state) : null;
   const target = running?.target
     ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
@@ -399,7 +414,7 @@ function buildStatusLine(state) {
   const done = state.steps.filter((step) => step.status === 'done').length;
   const meta = [`已用时 ${formatElapsed(elapsed)}`];
   if (done > 0) meta.push(`已完成 ${done} 步`);
-  return `**${base}${dots}**${target} · <font color='grey'>${meta.join(' · ')}</font>`;
+  return `${pulse}${target} · <font color='grey'>${meta.join(' · ')}</font>`;
 }
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
@@ -432,6 +447,51 @@ export function buildProgressCard({ label, state, colleagueLabel = '' }) {
     subtitle,
     elements,
     template: state.status === 'waiting-approval' ? 'orange' : 'wathet',
+  });
+}
+
+function buildCardKitCard({ label, elements, template = 'blue', subtitle = '', streaming = true }) {
+  const card = buildCardWithElements({ label, elements, template, subtitle });
+  card.config = streaming
+    ? { update_multi: true, streaming_mode: true, streaming_config: CARDKIT_STREAMING_CONFIG }
+    : { update_multi: true };
+  return card;
+}
+
+export function buildCardKitThinkingCard({ label }) {
+  return buildCardKitCard({
+    label,
+    subtitle: '正在处理',
+    template: 'wathet',
+    elements: [
+      { tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: `**${THINKING_TEXT}**` },
+      { tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.answer, content: CARDKIT_EMPTY_ANSWER },
+    ],
+  });
+}
+
+export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) {
+  const title = label || state.sessionTitle || state.label || '';
+  const colleague = colleagueLabel || state.label || '';
+  const elements = [];
+  const panel = buildProcessPanel(state);
+  if (panel) elements.push(panel);
+  elements.push({ tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: buildStatusLine(state) });
+  const current = state.currentText.trim();
+  elements.push({
+    tag: 'markdown',
+    element_id: CARDKIT_ELEMENT_IDS.answer,
+    content: current !== '' ? neutralizeMentions(truncateForCard(current, 3500)) : CARDKIT_EMPTY_ANSWER,
+  });
+  const shortStatus = currentStatusShort(state);
+  const subtitle = normalizeText(colleague) !== '' && normalizeText(colleague) !== normalizeText(title)
+    ? `${colleague} · ${shortStatus}`
+    : shortStatus;
+  return buildCardKitCard({
+    label: title,
+    subtitle,
+    template: state.status === 'waiting-approval' ? 'orange' : 'wathet',
+    elements,
   });
 }
 

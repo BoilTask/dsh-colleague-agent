@@ -519,6 +519,175 @@ export class FeishuGateway {
     }
   }
 
+  async createCardEntity(colleagueId, card) {
+    const entry = this.#requireEntry(colleagueId);
+    const cardkit = entry.client?.cardkit?.v1;
+    if (!cardkit?.card?.create) {
+      throw new FeishuGatewayError('飞书 SDK 缺少 CardKit 能力', { outcome: 'failed' });
+    }
+    const data = serializeCard(card);
+    try {
+      const response = await cardkit.card.create({ data: { type: 'card_json', data } });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`创建卡片实体失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const cardId = response.data?.card_id;
+      if (!cardId) throw new FeishuGatewayError('飞书已响应，但未返回卡片实体 ID', { outcome: 'unknown' });
+      return { cardId: String(cardId) };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`创建卡片实体失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async replyCardEntity(colleagueId, replyToMessageId, cardId, { replyInThread = false } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
+      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
+    }
+    if (typeof cardId !== 'string' || cardId.trim() === '') {
+      throw new FeishuGatewayError('回复目标 card_id 为空', { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.im.v1.message.reply({
+        path: { message_id: replyToMessageId },
+        data: {
+          msg_type: 'interactive',
+          content: JSON.stringify({ type: 'card', data: { card_id: cardId } }),
+          ...(replyInThread ? { reply_in_thread: true } : {}),
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`发送卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const providerMessageId = response.data?.message_id ?? null;
+      if (!providerMessageId) {
+        throw new FeishuGatewayError('飞书已响应，但未返回卡片消息的 message_id', { outcome: 'unknown' });
+      }
+      return { providerMessageId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`发送卡片失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async updateCardEntity(colleagueId, cardId, card, sequence) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof cardId !== 'string' || cardId.trim() === '') {
+      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
+    }
+    if (!Number.isInteger(sequence) || sequence < 1) {
+      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
+    }
+    const data = serializeCard(card);
+    try {
+      const response = await entry.client.cardkit.v1.card.update({
+        path: { card_id: cardId },
+        data: { card: { type: 'card_json', data }, sequence },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`更新卡片实体失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      return { cardId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`更新卡片实体失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async updateCardElementContent(colleagueId, cardId, elementId, content, sequence) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof cardId !== 'string' || cardId.trim() === '') {
+      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
+    }
+    if (typeof elementId !== 'string' || elementId.trim() === '') {
+      throw new FeishuGatewayError('待更新的卡片组件 ID 为空', { outcome: 'failed' });
+    }
+    if (!Number.isInteger(sequence) || sequence < 1) {
+      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
+    }
+    if (typeof content !== 'string' || content.length === 0) {
+      throw new FeishuGatewayError('卡片组件文本为空', { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.cardkit.v1.cardElement.content({
+        path: { card_id: cardId, element_id: elementId },
+        data: { content, sequence },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`流式更新卡片文本失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      return { cardId, elementId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`流式更新卡片文本失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async updateCardSettings(colleagueId, cardId, settings, sequence) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof cardId !== 'string' || cardId.trim() === '') {
+      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
+    }
+    if (!Number.isInteger(sequence) || sequence < 1) {
+      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
+    }
+    let serialized;
+    try {
+      serialized = JSON.stringify(settings);
+    } catch {
+      throw new FeishuGatewayError('卡片配置无法序列化', { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.cardkit.v1.card.settings({
+        path: { card_id: cardId },
+        data: { settings: serialized, sequence },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`更新卡片实体配置失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      return { cardId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`更新卡片实体配置失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
   async addReaction(colleagueId, messageId, emojiType = 'OnIt') {
     const entry = this.#requireEntry(colleagueId);
     if (typeof messageId !== 'string' || messageId.trim() === '') {
