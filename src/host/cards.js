@@ -10,6 +10,8 @@ export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回�
 export const INTERRUPTED_BY_USER_TEXT = '已按你的要求中断这次回复，接下来按新消息继续。';
 export const CARDKIT_ELEMENT_IDS = Object.freeze({
   status: 'status',
+  statusDetail: 'status_detail',
+  statusMeta: 'status_meta',
   process: 'process_panel',
   subtasks: 'subtasks_panel',
   steps: 'steps_panel',
@@ -110,7 +112,7 @@ export function buildThinkingCard({ label, spinnerImageKey = '' }) {
     label,
     template: 'wathet',
     subtitle: '正在处理',
-    elements: [buildStatusRow({ content: `**${THINKING_TEXT}**`, spinnerImageKey })],
+    elements: buildStatusElements({ action: `**${THINKING_TEXT}**`, spinnerImageKey }),
   });
 }
 
@@ -719,7 +721,7 @@ function buildProcessPanel(state, { final = false } = {}) {
   });
 }
 
-function buildStatusLine(state) {
+function buildStatusParts(state) {
   const elapsed = Math.max(0, state.now() - state.startedAt);
   const base = currentStatusText(state).replace(/…$/, '');
   // 固定三个点，只移动加粗位置，保证后续命令文字的水平位置不随动画跳动。
@@ -728,53 +730,77 @@ function buildStatusLine(state) {
     ? `**${base}···**`
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const running = state.status === 'tool' ? runningStep(state) : null;
-  const target = running ? formatStepTarget(running) : '';
+  const detail = running ? formatStepTarget(running) : '';
   const done = state.steps.filter((step) => step.status === 'done').length;
   const meta = [];
   if (done > 0) meta.push(`已完成 ${done} 步`);
   meta.push(`已用时 ${formatElapsed(elapsed)}`);
-  const lines = [pulse];
-  if (target !== '') lines.push(target);
-  lines.push(`<font color='grey'>${meta.join(' · ')}</font>`);
-  return lines.join('\n');
+  return {
+    action: pulse,
+    detail,
+    meta: `<font color='grey'>${meta.join(' · ')}</font>`,
+  };
 }
 
-function buildStatusRow({ content, spinnerImageKey = '', markdownId = null }) {
-  const markdown = { tag: 'markdown', content };
+function buildStatusElements({
+  action,
+  detail = '',
+  meta = '',
+  spinnerImageKey = '',
+  markdownId = null,
+  detailId = null,
+  metaId = null,
+}) {
+  const elements = [];
+  const markdown = { tag: 'markdown', content: action };
   if (typeof markdownId === 'string' && markdownId !== '') markdown.element_id = markdownId;
   const imageKey = typeof spinnerImageKey === 'string' ? spinnerImageKey.trim() : '';
-  if (imageKey === '') return markdown;
-  return {
-    tag: 'column_set',
-    element_id: 'status_row',
-    horizontal_spacing: '4px',
-    columns: [
-      {
-        tag: 'column',
-        element_id: 'spinner_col',
-        width: 'auto',
-        vertical_align: 'center',
-        elements: [{
-          tag: 'img',
-          element_id: 'spinner',
-          img_key: imageKey,
-          alt: { tag: 'plain_text', content: '' },
-          size: '16px 16px',
-          scale_type: 'crop_center',
-          transparent: true,
-          preview: false,
-        }],
-      },
-      {
-        tag: 'column',
-        element_id: 'status_col',
-        width: 'weighted',
-        weight: 1,
-        vertical_align: 'center',
-        elements: [markdown],
-      },
-    ],
-  };
+  if (imageKey === '') {
+    elements.push(markdown);
+  } else {
+    elements.push({
+      tag: 'column_set',
+      element_id: 'status_row',
+      horizontal_spacing: '4px',
+      columns: [
+        {
+          tag: 'column',
+          element_id: 'spinner_col',
+          width: 'auto',
+          vertical_align: 'center',
+          elements: [{
+            tag: 'img',
+            element_id: 'spinner',
+            img_key: imageKey,
+            alt: { tag: 'plain_text', content: '' },
+            size: '16px 16px',
+            scale_type: 'crop_center',
+            transparent: true,
+            preview: false,
+          }],
+        },
+        {
+          tag: 'column',
+          element_id: 'status_col',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'center',
+          elements: [markdown],
+        },
+      ],
+    });
+  }
+  if (typeof detail === 'string' && detail !== '') {
+    const detailElement = { tag: 'markdown', content: detail };
+    if (typeof detailId === 'string' && detailId !== '') detailElement.element_id = detailId;
+    elements.push(detailElement);
+  }
+  if (typeof meta === 'string' && meta !== '') {
+    const metaElement = { tag: 'markdown', content: meta };
+    if (typeof metaId === 'string' && metaId !== '') metaElement.element_id = metaId;
+    elements.push(metaElement);
+  }
+  return elements;
 }
 
 function buildDenialNotice(state) {
@@ -802,13 +828,13 @@ export function buildProgressCard({ label, state, colleagueLabel = '', spinnerIm
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
-  elements.push(buildStatusRow({ content: buildStatusLine(state), spinnerImageKey }));
+  const panel = buildProcessPanel(state);
+  if (panel) elements.push(panel);
   const subtaskPanel = buildSubtaskPanel(state);
   if (subtaskPanel) elements.push(subtaskPanel);
   const progressNotesPanel = buildProgressNotesPanel(state);
   if (progressNotesPanel) elements.push(progressNotesPanel);
-  const panel = buildProcessPanel(state);
-  if (panel) elements.push(panel);
+  elements.push(...buildStatusElements({ ...buildStatusParts(state), spinnerImageKey }));
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({ tag: 'markdown', content: neutralizeMentions(truncateForCard(current, 3500)) });
@@ -834,13 +860,11 @@ export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
     label,
     subtitle: '正在处理',
     template: 'wathet',
-    elements: [
-      buildStatusRow({
-        content: `**${THINKING_TEXT}**`,
-        spinnerImageKey,
-        markdownId: CARDKIT_ELEMENT_IDS.status,
-      }),
-    ],
+    elements: buildStatusElements({
+      action: `**${THINKING_TEXT}**`,
+      spinnerImageKey,
+      markdownId: CARDKIT_ELEMENT_IDS.status,
+    }),
   });
 }
 
@@ -861,17 +885,19 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '', sp
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
-  elements.push(buildStatusRow({
-    content: buildStatusLine(state),
-    spinnerImageKey,
-    markdownId: CARDKIT_ELEMENT_IDS.status,
-  }));
+  const panel = buildProcessPanel(state);
+  if (panel) elements.push(panel);
   const subtaskPanel = buildSubtaskPanel(state);
   if (subtaskPanel) elements.push(subtaskPanel);
   const progressNotesPanel = buildProgressNotesPanel(state);
   if (progressNotesPanel) elements.push(progressNotesPanel);
-  const panel = buildProcessPanel(state);
-  if (panel) elements.push(panel);
+  elements.push(...buildStatusElements({
+    ...buildStatusParts(state),
+    spinnerImageKey,
+    markdownId: CARDKIT_ELEMENT_IDS.status,
+    detailId: CARDKIT_ELEMENT_IDS.statusDetail,
+    metaId: CARDKIT_ELEMENT_IDS.statusMeta,
+  }));
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({
