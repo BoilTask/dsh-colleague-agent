@@ -40,7 +40,12 @@ const TOOL_ACTIONS = Object.freeze({
   pwsh: '运行命令',
   web_search: '联网搜索',
   skill: '加载技能',
-  switch_workspace: '切换工作区',
+  colleague_switch_workspace: '切换工作区',
+  colleague_send_attachment: '发送附件',
+  colleague_memory_search: '检索记忆',
+  colleague_history_search: '检索历史消息',
+  colleague_memory_save: '记录记忆',
+  colleague_memory_forget: '删除记忆',
   ask_user_question: '向你提问',
   cua_run_code: '操作电脑',
   cua: '操作电脑',
@@ -54,7 +59,12 @@ const TOOL_TARGET_FIELDS = Object.freeze({
   pwsh: ['command'],
   web_search: ['query'],
   skill: ['name'],
-  switch_workspace: ['workspace', 'subdir'],
+  colleague_switch_workspace: ['workspace', 'subdir'],
+  colleague_send_attachment: ['path'],
+  colleague_memory_search: ['query'],
+  colleague_history_search: ['query'],
+  colleague_memory_save: ['content'],
+  colleague_memory_forget: ['id'],
   cua_run_code: ['description'],
   cua: ['description'],
 });
@@ -410,7 +420,7 @@ export class ProgressState {
         this.currentStep = null;
         this.suppressText = false;
         for (const step of this.steps) {
-          if (step.name === 'switch_workspace' && step.status === 'running') step.status = 'done';
+          if (step.name === 'colleague_switch_workspace' && step.status === 'running') step.status = 'done';
         }
         const title = typeof event.title === 'string' && event.title.trim() !== '' ? event.title.trim() : '新工作区';
         const targetCwd = typeof event.cwd === 'string' ? event.cwd.trim() : '';

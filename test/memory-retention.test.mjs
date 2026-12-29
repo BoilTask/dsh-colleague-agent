@@ -194,11 +194,11 @@ test('memory tools verify sources before returning history or memory results', a
     { ctx: { tools: { register(tool) { tools.set(tool.name, tool); } } } },
     { getContext: () => context, memory, logger: { info() {}, warn() {} } },
   );
-  const history = await tools.get('search_history').execute({ query: '部署' });
+  const history = await tools.get('colleague_history_search').execute({ query: '部署' });
   assert.match(history.message, /部署窗口改到周五/);
   assert.equal(history.message.includes('部署窗口原先在周四'), false);
   assert.equal(store.getMemory('mem_1').status, 'stale');
-  const recalled = await tools.get('search_memory').execute({ query: '部署' });
+  const recalled = await tools.get('colleague_memory_search').execute({ query: '部署' });
   assert.equal(recalled.message.includes('mem_1'), false);
   assert.equal(recalled.message.includes('mem_2'), false);
   assert.match(recalled.message, /没有找到/);

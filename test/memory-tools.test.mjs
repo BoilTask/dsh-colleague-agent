@@ -48,11 +48,11 @@ async function setup(t, { sharedKnowledge = [] } = {}) {
   return { store, context, tools };
 }
 
-test('remember_memory writes chat-scoped memories, supports update, candidate nomination and forget', async (t) => {
+test('colleague_memory_save writes chat-scoped memories, supports update, candidate nomination and forget', async (t) => {
   const { store, context, tools } = await setup(t);
   store.recordInboundMessage(inbound());
   context.sourceMessageIds = ['om_1'];
-  const remember = tools.get('remember_memory');
+  const remember = tools.get('colleague_memory_save');
   const created = await remember.execute({ content: '发布窗口定在周四下午，负责人是小王。', kind: 'decision' });
   assert.equal(created.created, true);
   assert.equal(created.shareStatus, 'none');
@@ -80,17 +80,17 @@ test('remember_memory writes chat-scoped memories, supports update, candidate no
   const missing = assert.rejects(() => remember.execute({ id: 'mem_missing', content: '不存在' }), /找不到要更新的记忆/);
   await missing;
 
-  const forgot = await tools.get('forget_memory').execute({ id: created.id });
+  const forgot = await tools.get('colleague_memory_forget').execute({ id: created.id });
   assert.equal(forgot.deleted, true);
   assert.equal(store.getMemory(created.id), null);
-  await assert.rejects(() => tools.get('forget_memory').execute({ id: created.id }), /找不到要删除的记忆/);
+  await assert.rejects(() => tools.get('colleague_memory_forget').execute({ id: created.id }), /找不到要删除的记忆/);
 });
 
-test('remember_memory rejects sources and updates outside the current chat or scope', async (t) => {
+test('colleague_memory_save rejects sources and updates outside the current chat or scope', async (t) => {
   const { store, tools } = await setup(t);
   store.recordInboundMessage(inbound({ messageId: 'om_1', eventId: 'e1', chatId: 'oc_a' }));
   store.recordInboundMessage(inbound({ messageId: 'om_other', eventId: 'e2', chatId: 'oc_b', contentText: '别的群消息' }));
-  const remember = tools.get('remember_memory');
+  const remember = tools.get('colleague_memory_save');
   await assert.rejects(
     () => remember.execute({ content: '错误来源', source_message_ids: ['om_other'] }),
     /来源消息不属于当前聊天/,
@@ -102,14 +102,14 @@ test('remember_memory rejects sources and updates outside the current chat or sc
   );
   const other = store.createMemory({ chatId: 'oc_b', content: '别的群记忆' });
   await assert.rejects(
-    () => tools.get('forget_memory').execute({ id: other.id }),
+    () => tools.get('colleague_memory_forget').execute({ id: other.id }),
     /只能删除本群记忆/,
   );
   assert.equal(store.getMemory(global.id).content, '全局共享内容');
   assert.ok(store.getMemory(other.id));
 });
 
-test('search_memory returns chat memories, promoted globals, summaries and shared knowledge only when relevant', async (t) => {
+test('colleague_memory_search returns chat memories, promoted globals, summaries and shared knowledge only when relevant', async (t) => {
   const { store, context, tools } = await setup(t, {
     sharedKnowledge: [
       { id: 'kb_1', title: '发布流程', content: '发布前需要完成回归测试并通知测试群。' },
@@ -124,7 +124,7 @@ test('search_memory returns chat memories, promoted globals, summaries and share
   store.createMemory({ chatId: 'oc_a', content: '小王喜欢喝无糖可乐。', kind: 'preference' });
   store.saveChatSummary({ chatId: 'oc_a', summary: '本群讨论过发布窗口和部署清单，发布负责人是小王。' });
 
-  const search = tools.get('search_memory');
+  const search = tools.get('colleague_memory_search');
   const result = await search.execute({ query: '发布窗口' });
   assert.ok(result.count >= 3);
   assert.match(result.message, new RegExp(`\\[${local.id}\\]`));
@@ -147,13 +147,13 @@ test('search_memory returns chat memories, promoted globals, summaries and share
   assert.match(lonely.message, /没有找到/);
 });
 
-test('search_history only reads the current chat and supports keywords, ids and time windows', async (t) => {
+test('colleague_history_search only reads the current chat and supports keywords, ids and time windows', async (t) => {
   const { store, context, tools } = await setup(t);
   store.recordInboundMessage(inbound({ messageId: 'om_old', eventId: 'e1', chatId: 'oc_a', contentText: '旧消息：部署窗口在周四', createdAt: 1_000 }));
   store.recordInboundMessage(inbound({ messageId: 'om_mid', eventId: 'e2', chatId: 'oc_a', contentText: '中间的闲聊', createdAt: 2_000 }));
   store.recordInboundMessage(inbound({ messageId: 'om_new', eventId: 'e3', chatId: 'oc_a', contentText: '新消息：部署窗口改到周五', createdAt: 3_000 }));
   store.recordInboundMessage(inbound({ messageId: 'om_other', eventId: 'e4', chatId: 'oc_b', contentText: '别的群：部署窗口在周一', createdAt: 2_500 }));
-  const search = tools.get('search_history');
+  const search = tools.get('colleague_history_search');
   const byKeyword = await search.execute({ query: '部署窗口' });
   assert.equal(byKeyword.count, 2);
   assert.match(byKeyword.message, /om_old/);

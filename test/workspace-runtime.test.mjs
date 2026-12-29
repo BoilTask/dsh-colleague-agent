@@ -273,7 +273,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   assert.match(workspaceContext, /当前工作区：「SS」（id: ws-ss）/);
   assert.match(workspaceContext, /允许的工作区：/);
   assert.match(workspaceContext, /「Other」id: ws-other/);
-  assert.match(workspaceContext, /switch_workspace/);
+  assert.match(workspaceContext, /colleague_switch_workspace/);
   assert.equal(capturedContext.some((text) => text.includes('当前工作区')), false);
 
   assert.equal(policyDenyOther.kind, 'deny');
@@ -294,7 +294,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   await second.runtime.dispose();
 });
 
-test('switch_workspace changes cwd inside the same workspace immediately and policy follows the new cwd', async (t) => {
+test('colleague_switch_workspace changes cwd inside the same workspace immediately and policy follows the new cwd', async (t) => {
   let toolResult = null;
   let policyAfterSwitch = null;
   let agentRef = null;
@@ -304,8 +304,8 @@ test('switch_workspace changes cwd inside the same workspace immediately and pol
     behavior: async ({ agent, tools }) => {
       agentRef = agent;
       agent.append('turn/start', { turn: 1 });
-      const tool = tools.get('switch_workspace');
-      assert.ok(tool, '应注册 switch_workspace 工具');
+      const tool = tools.get('colleague_switch_workspace');
+      assert.ok(tool, '应注册 colleague_switch_workspace 工具');
       toolResult = await tool.execute({ subdir: 'Projects/main', reason: '进入子项目' }, { signal: undefined });
       policyAfterSwitch = await agent.invoke('tools/pre-execute', {
         name: 'read',
@@ -336,7 +336,7 @@ test('switch_workspace changes cwd inside the same workspace immediately and pol
   await harness.runtime.dispose();
 });
 
-test('switch_workspace to another allowed workspace starts a new attached session and reruns the request', async (t) => {
+test('colleague_switch_workspace to another allowed workspace starts a new attached session and reruns the request', async (t) => {
   const progress = [];
   const prompts = [];
   const workspaceBySession = new Map();
@@ -347,7 +347,7 @@ test('switch_workspace to another allowed workspace starts a new attached sessio
       workspaceBySession.set(agent.id, harness.sections.get('colleague:workspace')?.text() ?? '');
       if (agent.id === 'session-1') {
         agent.append('turn/start', { turn: 1 });
-        const tool = tools.get('switch_workspace');
+        const tool = tools.get('colleague_switch_workspace');
         await tool.execute({ workspace: 'Other', subdir: 'sub', reason: '用户问的是另一个项目' }, { signal: undefined });
         assert.equal(cancelled.length, 1);
         agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
@@ -406,13 +406,13 @@ test('switch_workspace to another allowed workspace starts a new attached sessio
   await harness.runtime.dispose();
 });
 
-test('switch_workspace rejects targets outside the allowlist and subdirectories outside the workspace', async (t) => {
+test('colleague_switch_workspace rejects targets outside the allowlist and subdirectories outside the workspace', async (t) => {
   const errors = [];
   const harness = await createHarness(t, {
     colleague: baseColleague,
     behavior: async ({ agent, tools }) => {
       agent.append('turn/start', { turn: 1 });
-      const tool = tools.get('switch_workspace');
+      const tool = tools.get('colleague_switch_workspace');
       const attempt = async (args) => {
         try {
           await tool.execute(args, { signal: undefined });
@@ -470,13 +470,13 @@ test('a stored session for the same chat and workspace resumes with its persiste
   await harness.runtime.dispose();
 });
 
-test('send_attachment queues readable files from any workspace and rejects missing paths or directories', async (t) => {
+test('colleague_send_attachment queues readable files from any workspace and rejects missing paths or directories', async (t) => {
   const toolResults = [];
   const harness = await createHarness(t, {
     colleague: baseColleague,
     behavior: async ({ agent, tools }) => {
-      const tool = tools.get('send_attachment');
-      assert.ok(tool, '应注册 send_attachment 工具');
+      const tool = tools.get('colleague_send_attachment');
+      assert.ok(tool, '应注册 colleague_send_attachment 工具');
       toolResults.push(await tool.execute({ path: 'report.html' }, {}));
       toolResults.push(await tool.execute({ path: 'photo.png' }, {}));
       toolResults.push(await tool.execute({ path: 'clip.mp4' }, {}));

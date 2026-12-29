@@ -21,7 +21,7 @@ export const PRESET_TOOL_NAMES = Object.freeze([
 // CUA 由 DSH 直接注册在 Agent 作用域，tools.restrict 遮不住也列不进 allow；
 // 这些名字由前置策略逐次审批，不能依赖预设裁剪。
 export const CUA_TOOL_NAMES = Object.freeze(['cua_run_code', 'cua']);
-export const ATTACHMENT_TOOL_NAME = 'send_attachment';
+export const ATTACHMENT_TOOL_NAME = 'colleague_send_attachment';
 export const ALLOWED_TOOL_NAMES = Object.freeze([
   ...PRESET_TOOL_NAMES,
   ...CUA_TOOL_NAMES,
@@ -113,7 +113,7 @@ export function summarizeToolCall(toolName, args) {
     }
     return truncate(parts.join('；') || '电脑操作', 300);
   }
-  if (toolName === 'switch_workspace') {
+  if (toolName === 'colleague_switch_workspace') {
     const target = [input.workspace, input.subdir].filter((value) => typeof value === 'string' && value.trim() !== '').join(' / ');
     return `切换工作区：${truncate(target || safeJson(input), 200)}`;
   }
@@ -121,10 +121,10 @@ export function summarizeToolCall(toolName, args) {
     const file = typeof input.path === 'string' ? input.path : safeJson(input);
     return `发送附件：${truncate(file, 240)}`;
   }
-  if (toolName === 'search_memory') return `检索记忆：${truncate(input.query ?? '', 120)}`;
-  if (toolName === 'search_history') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
-  if (toolName === 'remember_memory') return `记录记忆：${truncate(input.content ?? '', 160)}`;
-  if (toolName === 'forget_memory') return `删除记忆：${truncate(input.id ?? '', 80)}`;
+  if (toolName === 'colleague_memory_search') return `检索记忆：${truncate(input.query ?? '', 120)}`;
+  if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
+  if (toolName === 'colleague_memory_save') return `记录记忆：${truncate(input.content ?? '', 160)}`;
+  if (toolName === 'colleague_memory_forget') return `删除记忆：${truncate(input.id ?? '', 80)}`;
   return truncate(safeJson(input), 200);
 }
 
@@ -181,7 +181,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
     ? exec.arguments
     : {};
-  if (name === 'switch_workspace') return { kind: 'allow' };
+  if (name === 'colleague_switch_workspace') return { kind: 'allow' };
   const pathOptions = { workspace, workspaceRoots, cwd, otherWorkspaces };
   if (MEMORY_TOOL_NAMES.includes(name)) return { kind: 'allow' };
   if (name === 'web_search') return { kind: 'allow' };

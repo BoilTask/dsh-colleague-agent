@@ -3,10 +3,10 @@ import { isBotSenderType } from './event-normalizer.js';
 import { buildMemoryTerms } from './memory.js';
 
 export const MEMORY_TOOL_NAMES = Object.freeze([
-  'search_memory',
-  'search_history',
-  'remember_memory',
-  'forget_memory',
+  'colleague_memory_search',
+  'colleague_history_search',
+  'colleague_memory_save',
+  'colleague_memory_forget',
 ]);
 
 const KIND_LABELS = Object.freeze({
@@ -106,7 +106,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
   };
 
   const searchMemoryTool = {
-    name: 'search_memory',
+    name: 'colleague_memory_search',
     description: '检索长期记忆：本群记忆、当前会话摘要、已确认跨群共享的记忆和团队公共资料。返回条目 ID、内容、时间与来源消息 ID；需要了解过去聊过什么、用户偏好或决定时调用。不会返回其他群的原文。',
     parameters: {
       type: 'object',
@@ -182,7 +182,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
   };
 
   const searchHistoryTool = {
-    name: 'search_history',
+    name: 'colleague_history_search',
     description: '检索当前飞书聊天（含本群话题）的历史消息。可按关键词、时间范围或消息 ID 查询；只返回当前聊天，不跨群。原文已清理的消息会标注，需要时可凭消息 ID 回源核对。',
     parameters: {
       type: 'object',
@@ -264,7 +264,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
   };
 
   const rememberMemoryTool = {
-    name: 'remember_memory',
+    name: 'colleague_memory_save',
     description: '记录或更新一条本群长期记忆（事实、偏好、决定、待办等）。当用户明确说“记住/记一下”，或出现长期有效的偏好、决定时调用；传 id 表示更新已有本群记忆。可以把 share_candidate 设为 true 提名给管理员确认后跨群共享，但带“只在本群/别外传”的内容不得提名共享。全局共享记忆与团队公共资料只能由管理员维护。',
     parameters: {
       type: 'object',
@@ -346,7 +346,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
   };
 
   const forgetMemoryTool = {
-    name: 'forget_memory',
+    name: 'colleague_memory_forget',
     description: '删除一条本群记忆（当用户明确要求忘掉某条信息，或该记忆已错误/过期时）。只能删除当前群的本群记忆；全局共享记忆与团队公共资料由管理员维护。',
     parameters: {
       type: 'object',

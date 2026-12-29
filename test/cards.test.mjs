@@ -538,11 +538,11 @@ test('approval cards show the real action, approval code and callback buttons, a
 test('workspace switch progress marks the switch tool done and shows the new workspace note', () => {
   const state = new ProgressState({ label: '小同' });
   state.apply({ type: 'assistant-start', turn: 1, step: 1 });
-  state.apply({ type: 'tool-call', callId: 'switch-1', name: 'switch_workspace', arguments: '{"workspace":"ws-other"}' });
+  state.apply({ type: 'tool-call', callId: 'switch-1', name: 'colleague_switch_workspace', arguments: '{"workspace":"ws-other"}' });
   state.apply({ type: 'workspace-switch', workspaceId: 'ws-other', title: 'Other', cwd: 'C:\\Other\\sub', reason: '更合适的项目' });
   state.apply({ type: 'assistant-start', turn: 1, step: 2 });
   state.apply({ type: 'text-delta', delta: '已在 Other 继续处理。' });
-  assert.equal(state.steps.find((step) => step.name === 'switch_workspace').status, 'done');
+  assert.equal(state.steps.find((step) => step.name === 'colleague_switch_workspace').status, 'done');
   assert.match(state.notes.at(-1), /已切换到工作区「Other」/);
   assert.match(state.notes.at(-1), /C:\\Other\\sub/);
   const card = buildProgressCard({ label: '小同', state });

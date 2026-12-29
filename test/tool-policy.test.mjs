@@ -25,7 +25,7 @@ async function withWorkspace(t) {
 test('only the curated tool set is exposed to colleagues', () => {
   assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question', 'skill']);
   assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
-  assert.equal(ATTACHMENT_TOOL_NAME, 'send_attachment');
+  assert.equal(ATTACHMENT_TOOL_NAME, 'colleague_send_attachment');
   assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
 });
 
@@ -41,14 +41,14 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('web_search', { queries: ['部署'] }), { kind: 'allow' });
   assert.deepEqual(policy('ask_user_question', { questions: [{ id: 'q1', question: '继续吗？' }] }), { kind: 'allow' });
   assert.deepEqual(policy('skill', { name: 'coding-standards' }), { kind: 'allow' });
-  assert.deepEqual(policy('send_attachment', { path: 'report.html' }), { kind: 'allow' });
+  assert.deepEqual(policy('colleague_send_attachment', { path: 'report.html' }), { kind: 'allow' });
   for (const name of MEMORY_TOOL_NAMES) {
     assert.deepEqual(policy(name, {}), { kind: 'allow' });
   }
-  const outsideAttachment = policy('send_attachment', { path: path.join(dir, 'outside.html') });
+  const outsideAttachment = policy('colleague_send_attachment', { path: path.join(dir, 'outside.html') });
   assert.equal(outsideAttachment.kind, 'ask');
   assert.match(outsideAttachment.reason, /发送工作区外文件/);
-  assert.equal(policy('send_attachment', {}).kind, 'deny');
+  assert.equal(policy('colleague_send_attachment', {}).kind, 'deny');
 
   const pwsh = policy('pwsh', { command: 'npm test' });
   assert.equal(pwsh.kind, 'ask');
@@ -144,14 +144,14 @@ test('relative paths resolve against the session cwd and all workspace environme
   assert.equal(evaluate('glob', {}).kind, 'allow');
   assert.equal(evaluate('read', { file_path: '../../../outside.txt' }).kind, 'ask');
   assert.equal(evaluate('read', { file_path: path.join(dir, 'other-workspace', 'secret.txt') }).kind, 'deny');
-  assert.equal(evaluate('switch_workspace', { workspace: 'SS', subdir: 'Projects/main' }).kind, 'allow');
+  assert.equal(evaluate('colleague_switch_workspace', { workspace: 'SS', subdir: 'Projects/main' }).kind, 'allow');
 });
 
 test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('pwsh', { command: 'npm   test' }), /^命令：npm test$/);
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
   assert.equal(summarizeToolCall('skill', { name: 'coding-standards' }), '加载技能：coding-standards');
-  assert.equal(summarizeToolCall('send_attachment', { path: 'out/report.html' }), '发送附件：out/report.html');
+  assert.equal(summarizeToolCall('colleague_send_attachment', { path: 'out/report.html' }), '发送附件：out/report.html');
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
