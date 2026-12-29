@@ -1525,6 +1525,161 @@ test('pausing a colleague during the minimum-interval wait cancels the deferred 
   assert.equal(gateway.calls.length, 1);
 });
 
+test('queued @ batches show one queue card and merge follow-ups arriving while waiting', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirst = null;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '合并后的答复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+
+  state.now = 1_005_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_q1', contentText: '@_user_1 追问一', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_q2', contentText: '@_user_1 追问二', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  assert.equal(gateway.cardCalls[1].replyTo, 'om_q2');
+  assert.match(cardText(gateway.cardCalls[1].card), /已排队/);
+  assert.match(cardText(gateway.cardCalls[1].card), /前面还有 1 条回复/);
+  assert.equal(actions.calls.length, 1);
+
+  state.now = 1_010_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_q3', contentText: '@_user_1 追问三', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(gateway.cardCalls.length, 2);
+  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('已合并 3 条消息')));
+  assert.equal(actions.calls.length, 1);
+
+  releaseFirst();
+  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('第一条答复')));
+  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('等待发送间隔约 30 秒')));
+  assert.equal(actions.calls.length, 1);
+  state.now = 1_040_000;
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2);
+  assert.match(actions.calls[1].prompt, /追问一/);
+  assert.match(actions.calls[1].prompt, /追问二/);
+  assert.match(actions.calls[1].prompt, /追问三/);
+  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('合并后的答复')));
+  assert.equal(actions.calls.length, 2);
+  assert.equal(gateway.cardCalls.length, 2);
+});
+
+test('a reply deferred by the minimum interval shows a queued card until the wait ends', async (t) => {
+  const gateway = createCardGateway();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
+  const { pipeline, scheduler, actions, store, state } = setup(t, { gateway, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true, contentText: '第一问' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 1 && gateway.updates.some((item) => cardText(item.card).includes('可以，部署环境现在正常。')));
+  state.now = 1_010_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true, contentText: '第二问' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  assert.equal(gateway.cardCalls[1].replyTo, 'om_2');
+  assert.match(cardText(gateway.cardCalls[1].card), /已排队/);
+  assert.match(cardText(gateway.cardCalls[1].card), /等待发送间隔约 20 秒/);
+  assert.equal(actions.calls.length, 1);
+  state.now = 1_030_000;
+  await scheduler.runPending();
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
+  assert.equal(actions.calls.length, 2);
+});
+
+test('recalling the only message in a queued batch cancels its queue card', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirst = null;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '不该回复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  await pipeline.handleMessageRecalled('colleague-1', 'om_q');
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已取消这次回复。')));
+  releaseFirst();
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_1' && cardText(item.card).includes('第一条答复')));
+  assert.equal(actions.calls.length, 1);
+  assert.equal(gateway.cardCalls.length, 2);
+});
+
+test('stopping a colleague cancels queued batches and their queue cards', async (t) => {
+  const gateway = createCardGateway();
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '不该回复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  state.colleague = { ...state.colleague, enabled: false };
+  await pipeline.stopColleague('colleague-1');
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已取消这次回复。')));
+  assert.equal(actions.calls.length, 1);
+  assert.equal(gateway.cardCalls.length, 2);
+});
+
+test('disposing with a queued batch marks its queue card as interrupted', async (t) => {
+  const gateway = createCardGateway();
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '不该回复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague, shutdownGraceMs: 0 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  await pipeline.dispose();
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes(INTERRUPTED_TEXT)));
+  assert.equal(actions.calls.length, 1);
+  assert.equal(gateway.cardCalls.length, 2);
+});
+
 test('empty Agent output is skipped and long replies are split into deduped outbox chunks', async (t) => {
   const empty = setup(t, { actions: createActions({ text: '   ' }) });
   empty.pipeline.accept(empty.state.colleague, message(), empty.store);

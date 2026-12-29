@@ -4,6 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   THINKING_TEXT,
+  QUEUED_TEXT,
   FAILURE_TEXT,
   CANCELLED_TEXT,
   INTERRUPTED_TEXT,
@@ -14,10 +15,12 @@ import {
   buildInterruptedByUserCard,
   buildFailureCard,
   buildThinkingCard,
+  buildQueuedCard,
   buildProgressCard,
   buildFinalCard,
   buildContinuationCard,
   buildCardKitThinkingCard,
+  buildCardKitQueuedCard,
   buildCardKitProgressCard,
   buildApprovalCard,
   ProgressState,
@@ -91,6 +94,25 @@ test('reply cards are shared schema 2.0 cards with markdown content', () => {
   assert.match(INTERRUPTED_BY_USER_TEXT, /按你的要求中断这次回复/);
   assert.notEqual(INTERRUPTED_BY_USER_TEXT, CANCELLED_TEXT);
   assert.notEqual(INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT);
+});
+
+test('queued cards show queue state and hint in PATCH and CardKit variants', () => {
+  const patch = buildQueuedCard({ label: '小同', hint: '前面还有 1 条回复，轮到后自动开始' });
+  assert.equal(patch.schema, '2.0');
+  assert.equal(patch.header.subtitle.content, QUEUED_TEXT);
+  assert.equal(patch.header.template, 'wathet');
+  assert.equal(QUEUED_TEXT, '已排队');
+  assert.equal(patch.body.elements[0].content, "**已排队**\n<font color='grey'>前面还有 1 条回复，轮到后自动开始</font>");
+
+  const plain = buildQueuedCard({ label: '小同' });
+  assert.equal(plain.body.elements[0].content, '**已排队**');
+
+  const kit = buildCardKitQueuedCard({ label: '小同', hint: '等待发送间隔约 30 秒，随后自动开始' });
+  assert.equal(kit.header.subtitle.content, '已排队');
+  assert.equal(kit.config.streaming_mode, true);
+  assert.equal(kit.body.elements[0].element_id, 'status');
+  assert.match(kit.body.elements[0].content, /等待发送间隔约 30 秒/);
+  assert.equal(JSON.stringify(buildQueuedCard({ label: '小同', hint: '<at id=ou_x></at>' })).includes('<at '), false);
 });
 
 test('answer cards keep markdown but neutralize mention tags from model output', () => {

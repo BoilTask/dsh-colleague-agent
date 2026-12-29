@@ -3,6 +3,7 @@ import { redactSensitiveText } from './outbound-policy.js';
 import { describeToolCall, stripActionEllipsis } from './tool-title.js';
 
 export const THINKING_TEXT = '正在处理…';
+export const QUEUED_TEXT = '已排队';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
 export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。';
@@ -110,6 +111,22 @@ export function buildThinkingCard({ label, spinnerImageKey = '' }) {
     template: 'wathet',
     subtitle: '正在处理',
     elements: [buildStatusRow({ content: `**${THINKING_TEXT}**`, spinnerImageKey })],
+  });
+}
+
+function queuedCardContent(hint) {
+  const detail = clampChars(normalizeText(hint), 80);
+  return detail === ''
+    ? `**${QUEUED_TEXT}**`
+    : `**${QUEUED_TEXT}**\n<font color='grey'>${neutralizeMentions(detail)}</font>`;
+}
+
+export function buildQueuedCard({ label, hint = '' }) {
+  return buildCardWithElements({
+    label,
+    template: 'wathet',
+    subtitle: QUEUED_TEXT,
+    elements: [{ tag: 'markdown', content: queuedCardContent(hint) }],
   });
 }
 
@@ -824,6 +841,19 @@ export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
         markdownId: CARDKIT_ELEMENT_IDS.status,
       }),
     ],
+  });
+}
+
+export function buildCardKitQueuedCard({ label, hint = '' }) {
+  return buildCardKitCard({
+    label,
+    subtitle: QUEUED_TEXT,
+    template: 'wathet',
+    elements: [{
+      tag: 'markdown',
+      element_id: CARDKIT_ELEMENT_IDS.status,
+      content: queuedCardContent(hint),
+    }],
   });
 }
 
