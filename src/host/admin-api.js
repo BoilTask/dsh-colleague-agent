@@ -1,6 +1,7 @@
 import { ConfigValidationError } from '../shared/config.js';
 
 export const ADMIN_API_PREFIX = '/api/colleague-agent';
+export const REGISTRATION_QR_PATH = `${ADMIN_API_PREFIX}/registration/qr.png`;
 
 export class ApiError extends Error {
   constructor(status, message) {
@@ -96,6 +97,39 @@ export function buildAdminRoutes(service, log = console, { getClientRevision = (
   });
 }
 
+export function buildRegistrationQrRoute(service, log = console) {
+  return {
+    path: REGISTRATION_QR_PATH,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const headers = { 'cache-control': 'no-store' };
+      try {
+        const attempt = new URL(request.url).searchParams.get('attempt') ?? '';
+        const png = typeof service.getRegistrationQrPng === 'function'
+          ? await service.getRegistrationQrPng(attempt)
+          : null;
+        if (!png || png.length === 0) {
+          return new Response('二维码不存在或已过期', {
+            status: 404,
+            headers: { ...headers, 'content-type': 'text/plain; charset=utf-8' },
+          });
+        }
+        return new Response(png, {
+          status: 200,
+          headers: { ...headers, 'content-type': 'image/png', 'content-length': String(png.length) },
+        });
+      } catch (error) {
+        log.error?.(`[colleague-agent] 获取扫码二维码失败：${publicErrorMessage(error)}`);
+        return new Response('获取二维码失败', {
+          status: 500,
+          headers: { ...headers, 'content-type': 'text/plain; charset=utf-8' },
+        });
+      }
+    },
+  };
+}
+
 export function installAdminApi(ctx, service, log = console) {
   const getClientRevision = () => {
     try {
@@ -112,7 +146,11 @@ export function installAdminApi(ctx, service, log = console) {
       log.warn?.('[colleague-agent] 当前 DSH 缺少 connection.fetch 路由能力，后台接口不可用');
       return;
     }
-    for (const route of buildAdminRoutes(service, log, { getClientRevision })) {
+    const routes = [
+      ...buildAdminRoutes(service, log, { getClientRevision }),
+      buildRegistrationQrRoute(service, log),
+    ];
+    for (const route of routes) {
       connectionCtx.effect(
         () => register(route),
         `colleague-agent: ${route.methods.join(',')} ${route.path}`,

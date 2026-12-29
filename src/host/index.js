@@ -10,6 +10,7 @@ import {
   normalizeColleague,
 } from '../shared/config.js';
 import { ApiError, installAdminApi } from './admin-api.js';
+import { installConfigTools } from './config-tools.js';
 import { ConfigStore, ConfigStoreError } from './config-store.js';
 import { CredentialStore } from './credentials.js';
 import {
@@ -1029,6 +1030,10 @@ export class FeishuColleagueService {
     return this.registrationManager.status();
   }
 
+  async getRegistrationQrPng(attemptId) {
+    return this.registrationManager.qrPng(attemptId);
+  }
+
   cancelRegistration() {
     return this.registrationManager.cancel();
   }
@@ -1480,6 +1485,7 @@ export function apply(ctx) {
     void service.publishActivity();
   });
   installAdminApi(ctx, service, logger);
+  installConfigTools(ctx, service, { logger, agentRuntime });
   ctx.effect(() => {
     void service.start().catch((error) => {
       logger.error?.(`[colleague-agent] 启动失败：${safeLogMessage(error)}`);

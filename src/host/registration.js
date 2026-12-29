@@ -11,6 +11,7 @@ const ACTIVE_STATES = new Set([
   'saving',
 ]);
 const POLLING_STATES = new Set(['polling', 'slow_down', 'domain_switched']);
+const QR_VISIBLE_STATES = new Set(['qr_ready', 'polling', 'slow_down', 'domain_switched']);
 const ACCOUNTS_DOMAINS = Object.freeze({
   feishu: 'accounts.feishu.cn',
   lark: 'accounts.larksuite.com',
@@ -311,6 +312,20 @@ export class RegistrationManager {
       snapshot.remainingSeconds = this.#remainingSeconds(this.#active);
     }
     return snapshot;
+  }
+
+  async qrPng(attemptId) {
+    this.#expireIfNeeded();
+    const run = this.#active;
+    if (!run || run.settled || typeof run.qrUrl !== 'string' || run.qrUrl === '') return null;
+    if (typeof attemptId !== 'string' || attemptId === '' || attemptId !== run.attemptId) return null;
+    if (!QR_VISIBLE_STATES.has(this.#snapshot.state)) return null;
+    return QRCode.toBuffer(run.qrUrl, {
+      type: 'png',
+      margin: 1,
+      width: 240,
+      errorCorrectionLevel: 'M',
+    });
   }
 
   cancel() {

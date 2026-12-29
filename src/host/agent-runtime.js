@@ -13,6 +13,7 @@ import {
 import { isAdminBatchTriggered } from './interaction-auth.js';
 import { MAX_OUTBOUND_ATTACHMENTS, classifyOutboundAttachment, sniffImageMediaType } from './attachments.js';
 import { registerMemoryTools } from './memory-tools.js';
+import { CONFIG_TOOL_NAMES } from './config-tools.js';
 import {
   SENSITIVE_SHARE_TOOL_NAME,
   isCredentialLikeFileName,
@@ -611,6 +612,10 @@ export class DshAgentRuntime {
     return false;
   }
 
+  isManagedAgent(agent) {
+    return this.#isManagedAgent(agent);
+  }
+
   async #resolveApproval(agent, req, context) {
     if (context?.adminBypass === true) return 'allowed-once';
     if (!context?.approvalBroker) return 'rejected';
@@ -728,6 +733,9 @@ export class DshAgentRuntime {
         }
         // CUA 工具注册在 Agent 作用域，不属于可裁剪的继承工具，由前置策略逐次审批。
         agentCtx.tools.restrict({ allow: [...PRESET_TOOL_NAMES] });
+      }
+      if (agentCtx?.tools && typeof agentCtx.tools.restrict === 'function') {
+        agentCtx.tools.restrict({ deny: [...CONFIG_TOOL_NAMES] });
       }
     };
   }

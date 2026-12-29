@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigValidationError } from '../src/shared/config.js';
-import { ADMIN_API_PREFIX, ApiError, buildAdminRoutes } from '../src/host/admin-api.js';
+import {
+  ADMIN_API_PREFIX,
+  ApiError,
+  REGISTRATION_QR_PATH,
+  buildAdminRoutes,
+  buildRegistrationQrRoute,
+} from '../src/host/admin-api.js';
 
 function createService() {
   const calls = [];
@@ -226,4 +232,49 @@ test('client revision route exposes the current client bundle revision', async (
     new Request('http://local/api/colleague-agent/client-revision'),
   );
   assert.deepEqual(await none.json(), { rev: null });
+});
+
+test('registration QR route serves the active PNG only for the matching attempt', async () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+  const attempts = [];
+  const service = {
+    async getRegistrationQrPng(attemptId) {
+      attempts.push(attemptId);
+      return attemptId === 'qr-1' ? png : null;
+    },
+  };
+  const route = buildRegistrationQrRoute(service);
+  assert.equal(route.path, REGISTRATION_QR_PATH);
+  assert.deepEqual(route.methods, ['GET']);
+
+  const response = await route.fetch(new Request(`http://local${REGISTRATION_QR_PATH}?attempt=qr-1`));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/png');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('content-length'), String(png.length));
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), png);
+
+  const missing = await route.fetch(new Request(`http://local${REGISTRATION_QR_PATH}?attempt=qr-2`));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.deepEqual(attempts, ['qr-1', 'qr-2']);
+
+  const absent = await buildRegistrationQrRoute({}).fetch(new Request(`http://local${REGISTRATION_QR_PATH}`));
+  assert.equal(absent.status, 404);
+});
+
+test('registration QR route hides internal failures and logs them', async () => {
+  const logged = [];
+  const route = buildRegistrationQrRoute({
+    async getRegistrationQrPng() {
+      throw new Error('render failed Bearer secret-token-123');
+    },
+  }, { error(message) { logged.push(message); } });
+  const response = await route.fetch(new Request(`http://local${REGISTRATION_QR_PATH}?attempt=qr-1`));
+  assert.equal(response.status, 500);
+  assert.equal(await response.text(), '获取二维码失败');
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /获取扫码二维码失败/);
+  assert.match(logged[0], /\[已隐藏\]/);
+  assert.equal(logged[0].includes('secret-token-123'), false);
 });

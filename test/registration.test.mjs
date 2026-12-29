@@ -398,3 +398,25 @@ test('start validates update target fields before calling registerApp', (t) => {
   assert.throws(() => manager.start({ brand: 'feishu', target: { colleagueId: 'colleague-old', appId: 'bad' } }), /appId/);
   assert.equal(env.options.captured, undefined);
 });
+
+test('qrPng returns a PNG only while the matching QR is scannable', async (t) => {
+  const env = baseOptions();
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'feishu' });
+  assert.equal(await manager.qrPng('qr-1'), null);
+
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/example', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  const png = await manager.qrPng('qr-1');
+  assert.equal(Buffer.isBuffer(png), true);
+  assert.deepEqual([...png.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+  assert.equal(await manager.qrPng('qr-2'), null);
+  assert.equal(await manager.qrPng(''), null);
+  assert.equal(await manager.qrPng(), null);
+
+  env.options.captured.onStatusChange({ status: 'polling' });
+  assert.equal(Buffer.isBuffer(await manager.qrPng('qr-1')), true);
+  manager.cancel();
+  assert.equal(await manager.qrPng('qr-1'), null);
+});
