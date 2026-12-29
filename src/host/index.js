@@ -1413,8 +1413,9 @@ export function apply(ctx) {
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
     logger,
   });
+  const dataDir = resolveDataDir();
   const service = new FeishuColleagueService({
-    dataDir: resolveDataDir(),
+    dataDir,
     credentials: ctx.credentials,
     logger,
     agentRuntime,
@@ -1460,6 +1461,7 @@ export function apply(ctx) {
     actions: agentRuntime,
     approvalBroker,
     logger,
+    spinnerCacheFile: path.join(dataDir, 'loading-spinners.json'),
   });
   service.setPipeline(pipeline);
   service.setMemory(memory);

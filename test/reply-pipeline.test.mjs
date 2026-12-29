@@ -348,6 +348,8 @@ function setup(t, overrides = {}) {
     clearTimeoutFn: scheduler.clearTimeout,
     setIntervalFn: scheduler.setInterval,
     clearIntervalFn: scheduler.clearInterval,
+    ...(overrides.spinnerCacheFile !== undefined ? { spinnerCacheFile: overrides.spinnerCacheFile } : {}),
+    ...(overrides.spinnerImagePath !== undefined ? { spinnerImagePath: overrides.spinnerImagePath } : {}),
     ...(overrides.shutdownGraceMs !== undefined ? { shutdownGraceMs: overrides.shutdownGraceMs } : {}),
   });
   t.after(() => pipeline.dispose());
@@ -2833,7 +2835,7 @@ test('CardKit progress streams answer text through element content updates with 
   assert.equal(ctx.store.entries()[0].text, '你好！');
 });
 
-test('CardKit progress switches to plain full-card updates before the streaming window expires', async (t) => {
+test('CardKit progress reopens streaming mode before the 10 minute window expires', async (t) => {
   const gateway = createCardKitGateway();
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -2862,30 +2864,33 @@ test('CardKit progress switches to plain full-card updates before the streaming 
   ctx.state.now += 9 * 60 * 1000 + 30 * 1000;
   await ctx.scheduler.runIntervals();
   await settle();
-  const switched = gateway.entityUpdates.at(-1);
-  assert.equal(switched.card.config.streaming_mode, false);
-  assert.match(JSON.stringify(switched.card), /第一段，继续/);
-  assert.match(ctx.logger.infos.join('\n'), /CardKit 流式模式即将到期，改为非流式全量更新/);
-  const elementUpdatesAfterSwitch = gateway.elementUpdates.length;
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.equal(gateway.settingsUpdates[0].settings.config.streaming_mode, true);
+  assert.equal(gateway.settingsUpdates[0].settings.config.streaming_config.print_strategy, 'fast');
+  assert.match(ctx.logger.infos.join('\n'), /CardKit 流式模式已重新开启/);
+  const renewed = gateway.entityUpdates.at(-1);
+  assert.equal(renewed.card.config.streaming_mode, true);
+  assert.match(JSON.stringify(renewed.card), /第一段，继续/);
 
   onProgress({ type: 'text-delta', delta: '，再继续' });
-  await flush(1200);
-  assert.equal(gateway.elementUpdates.length, elementUpdatesAfterSwitch);
-  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /第一段，继续，再继续/);
+  await flush(300);
+  assert.ok(gateway.elementUpdates.length >= 1);
+  assert.equal(gateway.elementUpdates.at(-1).content, '第一段，继续，再继续');
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
 
   release();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(gateway.settingsUpdates.length, 0);
+  assert.equal(gateway.settingsUpdates.length, 2);
+  assert.deepEqual(gateway.settingsUpdates[1].settings, { config: { streaming_mode: false } });
   const final = gateway.entityUpdates.at(-1);
   assert.equal(final.card.config.streaming_mode, false);
   assert.equal(final.card.body.elements.at(-1).content, '第一段完成');
-  const operations = gateway.cardkitOps.map((op) => op.sequence);
-  assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '第一段完成');
   assert.equal(ctx.store.entries()[0].status, 'sent');
 });
 
-test('CardKit streaming timeout errors fall back to plain full-card updates without stopping refresh', async (t) => {
+test('CardKit streaming timeout errors reopen streaming mode and continue refreshing', async (t) => {
   let contentFailure = true;
   const gateway = createCardKitGateway({
     onUpdateContent: () => {
@@ -2909,42 +2914,159 @@ test('CardKit streaming timeout errors fall back to plain full-card updates with
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
+  const flush = async (advance) => {
+    ctx.state.now += advance;
+    await ctx.scheduler.runPending();
+    await settle();
+  };
 
   onProgress({ type: 'assistant-start', turn: 1, step: 1 });
   onProgress({ type: 'text-delta', delta: '你好' });
-  ctx.state.now += 300;
-  await ctx.scheduler.runPending();
-  await settle();
+  await flush(300);
   assert.equal(gateway.elementUpdates.length, 0);
   assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /你好/);
 
   onProgress({ type: 'text-delta', delta: '！' });
-  ctx.state.now += 300;
-  await ctx.scheduler.runPending();
-  await settle();
+  await flush(300);
   assert.equal(gateway.elementUpdates.length, 1);
-  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式正文更新失败，改为非流式全量更新/);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式正文更新失败，尝试重新开启流式模式/);
+  assert.match(ctx.logger.infos.join('\n'), /CardKit 流式模式已重新开启/);
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.equal(gateway.settingsUpdates[0].settings.config.streaming_mode, true);
+  assert.equal(gateway.settingsUpdates[0].settings.config.streaming_config.print_strategy, 'fast');
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, true);
 
-  ctx.state.now += 1200;
-  await ctx.scheduler.runPending();
-  await settle();
-  const fallback = gateway.entityUpdates.at(-1);
-  assert.equal(fallback.card.config.streaming_mode, false);
-  assert.match(JSON.stringify(fallback.card), /你好！/);
+  await flush(300);
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /你好！/);
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, true);
 
   onProgress({ type: 'text-delta', delta: '继续' });
-  ctx.state.now += 1200;
-  await ctx.scheduler.runPending();
-  await settle();
-  assert.equal(gateway.elementUpdates.length, 1);
-  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /你好！继续/);
+  await flush(300);
+  const latest = gateway.elementUpdates.length > 1
+    ? gateway.elementUpdates.at(-1).content
+    : JSON.stringify(gateway.entityUpdates.at(-1).card);
+  assert.match(latest, /你好！继续/);
   const operations = gateway.cardkitOps.map((op) => op.sequence);
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
 
   release();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(gateway.settingsUpdates.length, 0);
+  assert.equal(gateway.settingsUpdates.length, 2);
+  assert.deepEqual(gateway.settingsUpdates[1].settings, { config: { streaming_mode: false } });
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, false);
   assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(ctx.store.entries()[0].text, '最终回答');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+});
+
+test('CardKit streaming renewal failures fall back to plain full-card updates', async (t) => {
+  const gateway = createCardKitGateway({
+    onUpdateSettings: () => {
+      throw new FeishuGatewayError('更新卡片配置失败（code 300122）', { outcome: 'failed', code: 300122 });
+    },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '最终回答', sessionId: 'session-ck-renew-fail' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_renew_fail' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+  const flush = async (advance) => {
+    ctx.state.now += advance;
+    await ctx.scheduler.runPending();
+    await settle();
+  };
+
+  onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+  onProgress({ type: 'text-delta', delta: '第一段' });
+  await flush(300);
+  onProgress({ type: 'text-delta', delta: '，继续' });
+  ctx.state.now += 9 * 60 * 1000 + 30 * 1000;
+  await ctx.scheduler.runIntervals();
+  await settle();
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式续期失败（第 1 次，1000ms 后重试）/);
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, true);
+
+  await flush(1200);
+  assert.equal(gateway.settingsUpdates.length, 2);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式续期失败，改为非流式全量更新/);
+  const fallback = gateway.entityUpdates.at(-1);
+  assert.equal(fallback.card.config.streaming_mode, false);
+  assert.match(JSON.stringify(fallback.card), /第一段，继续/);
+  const elementUpdatesAfterFallback = gateway.elementUpdates.length;
+
+  onProgress({ type: 'text-delta', delta: '，再继续' });
+  await flush(1200);
+  assert.equal(gateway.elementUpdates.length, elementUpdatesAfterFallback);
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /第一段，继续，再继续/);
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.settingsUpdates.length, 2);
+  const final = gateway.entityUpdates.at(-1);
+  assert.equal(final.card.config.streaming_mode, false);
+  assert.equal(final.card.body.elements.at(-1).content, '最终回答');
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
+  assert.equal(ctx.store.entries()[0].text, '最终回答');
+});
+
+test('CardKit progress retries a transient answer element failure in streaming mode', async (t) => {
+  let failuresLeft = 1;
+  const gateway = createCardKitGateway({
+    onUpdateContent: () => {
+      if (failuresLeft <= 0) return;
+      failuresLeft -= 1;
+      throw new FeishuGatewayError('流式更新卡片文本失败：socket hang up', { outcome: 'unknown' });
+    },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '最终回答', sessionId: 'session-ck-answer-retry' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_answer_retry' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+  const flush = async (advance) => {
+    ctx.state.now += advance;
+    await ctx.scheduler.runPending();
+    await settle();
+  };
+
+  onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+  onProgress({ type: 'text-delta', delta: '你好' });
+  await flush(300);
+  onProgress({ type: 'text-delta', delta: '！' });
+  await flush(300);
+  assert.equal(gateway.elementUpdates.length, 1);
+  assert.equal(gateway.settingsUpdates.length, 0);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式正文更新失败（第 1 次，1000ms 后重试）/);
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, true);
+
+  await flush(1200);
+  assert.equal(gateway.elementUpdates.length, 2);
+  assert.equal(gateway.elementUpdates.at(-1).content, '你好！');
+  assert.equal(gateway.settingsUpdates.length, 0);
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
+  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '最终回答');
   assert.equal(ctx.store.entries()[0].status, 'sent');
 });
@@ -3006,6 +3128,144 @@ test('CardKit progress retries transient full-card update failures instead of st
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '最终回答');
   assert.equal(ctx.store.entries()[0].status, 'sent');
+});
+
+test('progress cards upload the spinner image once per colleague and reuse the persisted key', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-spinner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cacheFile = path.join(dir, 'loading-spinners.json');
+  const uploads = [];
+  const gateway = createCardKitGateway();
+  gateway.uploadImage = async (colleagueId, imagePath) => {
+    uploads.push({ colleagueId, imagePath });
+    return { imageKey: 'img_spinner_cached' };
+  };
+  const first = setup(t, {
+    gateway,
+    actions: createActions({ text: '第一轮回答', sessionId: 'session-spin-1' }),
+    spinnerCacheFile: cacheFile,
+  });
+  first.pipeline.accept(first.state.colleague, message({ messageId: 'om_spin_1' }), first.store);
+  await first.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(uploads.length, 1);
+  assert.equal(path.basename(uploads[0].imagePath), 'loading-spinner.gif');
+  const statusRow = gateway.createdCards[0].card.body.elements[0];
+  assert.equal(statusRow.tag, 'column_set');
+  const spinner = statusRow.columns[0].elements[0];
+  assert.equal(spinner.tag, 'img');
+  assert.equal(spinner.img_key, 'img_spinner_cached');
+  assert.equal(spinner.size, '16px 16px');
+  assert.equal(spinner.transparent, true);
+  assert.equal(spinner.preview, false);
+  assert.match(statusRow.columns[1].elements[0].content, /正在处理/);
+  assert.equal(first.store.entries()[0].text, '第一轮回答');
+  const cached = JSON.parse(await readFile(cacheFile, 'utf8'));
+  assert.equal(cached.colleagues['colleague-1'].imageKey, 'img_spinner_cached');
+
+  const restartedGateway = createCardKitGateway();
+  let restartedUploads = 0;
+  restartedGateway.uploadImage = async () => {
+    restartedUploads += 1;
+    return { imageKey: 'img_spinner_new' };
+  };
+  const restarted = setup(t, {
+    gateway: restartedGateway,
+    actions: createActions({ text: '第二轮回答', sessionId: 'session-spin-2' }),
+    spinnerCacheFile: cacheFile,
+  });
+  restarted.pipeline.accept(restarted.state.colleague, message({ messageId: 'om_spin_2' }), restarted.store);
+  await restarted.scheduler.runPending();
+  await waitFor(() => restartedGateway.reactionsRemoved.length === 1);
+  assert.equal(restartedUploads, 0);
+  const restartedRow = restartedGateway.createdCards[0].card.body.elements[0];
+  assert.equal(restartedRow.tag, 'column_set');
+  assert.equal(restartedRow.columns[0].elements[0].img_key, 'img_spinner_cached');
+});
+
+test('spinner upload failures fall back to plain status rows and retry after the cooldown', async (t) => {
+  let attempts = 0;
+  const gateway = createCardKitGateway();
+  gateway.uploadImage = async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      throw new FeishuGatewayError('上传图片失败（code 230027）', { outcome: 'failed', code: 230027 });
+    }
+    return { imageKey: 'img_spinner_retry' };
+  };
+  let reply = 0;
+  const actions = createActions(async () => {
+    reply += 1;
+    return { text: `第 ${reply} 轮回答`, sessionId: `session-spin-fail-${reply}` };
+  });
+  const ctx = setup(t, { gateway, actions });
+  for (const [index, advance] of [[1, 0], [2, 40_000]]) {
+    if (advance > 0) ctx.state.now += advance;
+    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `om_spin_fail_${index}` }), ctx.store);
+    await ctx.scheduler.runPending();
+    await waitFor(() => gateway.reactionsRemoved.length === index);
+  }
+  assert.equal(attempts, 1);
+  assert.equal(gateway.createdCards[0].card.body.elements[0].tag, 'markdown');
+  assert.equal(gateway.createdCards[1].card.body.elements[0].tag, 'markdown');
+  assert.match(ctx.logger.warnings.join('\n'), /上传进度转圈图失败，暂时使用无图状态行/);
+
+  ctx.state.now += 5 * 60 * 1000;
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_fail_3' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 3);
+  assert.equal(attempts, 2);
+  const row = gateway.createdCards[2].card.body.elements[0];
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.columns[0].elements[0].img_key, 'img_spinner_retry');
+  assert.equal(ctx.store.entries().filter((entry) => entry.status === 'sent').length, 3);
+});
+
+test('a spinner card creation failure clears the cached image, retries without it and re-uploads on the next reply', async (t) => {
+  const gateway = createCardKitGateway();
+  let createCalls = 0;
+  let uploads = 0;
+  const createdCards = [];
+  gateway.createCardEntity = async (colleagueId, card) => {
+    createCalls += 1;
+    createdCards.push(card);
+    if (createCalls === 1) {
+      throw new FeishuGatewayError('生成卡片内容失败（code 200220）', { outcome: 'failed', code: 200220 });
+    }
+    return { cardId: `card_${createCalls}` };
+  };
+  gateway.uploadImage = async () => {
+    uploads += 1;
+    return { imageKey: `img_spinner_${uploads}` };
+  };
+  let reply = 0;
+  const actions = createActions(async () => {
+    reply += 1;
+    return { text: `第 ${reply} 轮回答`, sessionId: `session-spin-create-${reply}` };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_1' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(uploads, 1);
+  assert.equal(createCalls, 2);
+  const first = createdCards[0].body.elements[0];
+  assert.equal(first.tag, 'column_set');
+  assert.equal(first.columns[0].elements[0].img_key, 'img_spinner_1');
+  assert.equal(createdCards[1].body.elements[0].tag, 'markdown');
+  assert.match(ctx.logger.warnings.join('\n'), /清掉转圈图缓存并改为无图重试/);
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+
+  ctx.state.now += 40_000;
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_2' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+  assert.equal(uploads, 2);
+  assert.equal(createCalls, 3);
+  const retried = createdCards[2].body.elements[0];
+  assert.equal(retried.tag, 'column_set');
+  assert.equal(retried.columns[0].elements[0].img_key, 'img_spinner_2');
+  assert.equal(ctx.store.entries().filter((entry) => entry.status === 'sent').length, 2);
 });
 
 test('CardKit entity creation failure falls back to the PATCH card and backs off', async (t) => {

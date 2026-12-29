@@ -131,8 +131,13 @@ export function buildCard({ label, content, template = 'blue', subtitle = '', al
   });
 }
 
-export function buildThinkingCard({ label }) {
-  return buildCard({ label, content: `**${THINKING_TEXT}**`, template: 'wathet', subtitle: '正在处理' });
+export function buildThinkingCard({ label, spinnerImageKey = '' }) {
+  return buildCardWithElements({
+    label,
+    template: 'wathet',
+    subtitle: '正在处理',
+    elements: [buildStatusRow({ content: `**${THINKING_TEXT}**`, spinnerImageKey })],
+  });
 }
 
 export function buildAnswerCard({ label, text, colleagueLabel = '' }) {
@@ -562,6 +567,43 @@ function buildStatusLine(state) {
   return `${pulse}${target}\n<font color='grey'>${meta.join(' · ')}</font>`;
 }
 
+function buildStatusRow({ content, spinnerImageKey = '', markdownId = null }) {
+  const markdown = { tag: 'markdown', content };
+  if (typeof markdownId === 'string' && markdownId !== '') markdown.element_id = markdownId;
+  const imageKey = typeof spinnerImageKey === 'string' ? spinnerImageKey.trim() : '';
+  if (imageKey === '') return markdown;
+  return {
+    tag: 'column_set',
+    element_id: 'status_row',
+    horizontal_spacing: '4px',
+    columns: [
+      {
+        tag: 'column',
+        element_id: 'spinner_col',
+        width: 'auto',
+        vertical_align: 'center',
+        elements: [{
+          tag: 'img',
+          element_id: 'spinner',
+          img_key: imageKey,
+          alt: { tag: 'plain_text', content: '' },
+          size: '16px 16px',
+          transparent: true,
+          preview: false,
+        }],
+      },
+      {
+        tag: 'column',
+        element_id: 'status_col',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        elements: [markdown],
+      },
+    ],
+  };
+}
+
 function buildDenialNotice(state) {
   const denials = Array.isArray(state?.denials) ? state.denials : [];
   if (denials.length === 0) return null;
@@ -583,7 +625,7 @@ function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
   return buildCardWithElements({ label: title, subtitle: colleagueSubtitle(title, colleague), elements, template });
 }
 
-export function buildProgressCard({ label, state, colleagueLabel = '' }) {
+export function buildProgressCard({ label, state, colleagueLabel = '', spinnerImageKey = '' }) {
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
@@ -591,7 +633,7 @@ export function buildProgressCard({ label, state, colleagueLabel = '' }) {
   if (panel) elements.push(panel);
   const progressNotesPanel = buildProgressNotesPanel(state);
   if (progressNotesPanel) elements.push(progressNotesPanel);
-  elements.push({ tag: 'markdown', content: buildStatusLine(state) });
+  elements.push(buildStatusRow({ content: buildStatusLine(state), spinnerImageKey }));
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({ tag: 'markdown', content: neutralizeMentions(truncateForCard(current, 3500)) });
@@ -616,18 +658,22 @@ function buildCardKitCard({ label, elements, template = 'blue', subtitle = '', s
   return card;
 }
 
-export function buildCardKitThinkingCard({ label }) {
+export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
   return buildCardKitCard({
     label,
     subtitle: '正在处理',
     template: 'wathet',
     elements: [
-      { tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: `**${THINKING_TEXT}**` },
+      buildStatusRow({
+        content: `**${THINKING_TEXT}**`,
+        spinnerImageKey,
+        markdownId: CARDKIT_ELEMENT_IDS.status,
+      }),
     ],
   });
 }
 
-export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) {
+export function buildCardKitProgressCard({ label, state, colleagueLabel = '', spinnerImageKey = '' }) {
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
@@ -635,7 +681,11 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) 
   if (panel) elements.push(panel);
   const progressNotesPanel = buildProgressNotesPanel(state);
   if (progressNotesPanel) elements.push(progressNotesPanel);
-  elements.push({ tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: buildStatusLine(state) });
+  elements.push(buildStatusRow({
+    content: buildStatusLine(state),
+    spinnerImageKey,
+    markdownId: CARDKIT_ELEMENT_IDS.status,
+  }));
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({

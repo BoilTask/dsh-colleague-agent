@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   THINKING_TEXT,
   FAILURE_TEXT,
@@ -293,6 +295,60 @@ test('CardKit cards omit the answer element until visible answer text exists', (
   const foldedThinking = folded.body.elements[1];
   assert.equal(foldedThinking.expanded, true);
   assert.match(foldedThinking.elements[0].content, /正在排查/);
+});
+
+test('in-progress cards place a 16px transparent spinner before the status text only when an image key exists', () => {
+  const state = new ProgressState({ label: '小同' });
+  const thinking = buildCardKitThinkingCard({ label: '小同', spinnerImageKey: 'img_spinner' });
+  const row = thinking.body.elements[0];
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.element_id, 'status_row');
+  assert.equal(row.columns.length, 2);
+  assert.equal(row.columns[0].width, 'auto');
+  assert.equal(row.columns[1].width, 'weighted');
+  const spinner = row.columns[0].elements[0];
+  assert.equal(spinner.tag, 'img');
+  assert.equal(spinner.element_id, 'spinner');
+  assert.equal(spinner.img_key, 'img_spinner');
+  assert.equal(spinner.size, '16px 16px');
+  assert.equal(spinner.transparent, true);
+  assert.equal(spinner.preview, false);
+  assert.equal(row.columns[1].elements[0].element_id, 'status');
+  assert.match(row.columns[1].elements[0].content, /正在处理/);
+
+  const statusElements = (card) => card.body.elements.filter((element) => element.tag !== 'answer');
+  const kitProgress = buildCardKitProgressCard({ label: '小同', state, spinnerImageKey: 'img_spinner' });
+  const kitRow = statusElements(kitProgress).at(-1);
+  assert.equal(kitRow.tag, 'column_set');
+  assert.equal(kitRow.columns[0].elements[0].img_key, 'img_spinner');
+  assert.equal(kitRow.columns[1].elements[0].element_id, 'status');
+  const plainProgress = buildProgressCard({ label: '小同', state, spinnerImageKey: 'img_spinner' });
+  const plainRow = plainProgress.body.elements.find((element) => element.element_id === 'status_row');
+  assert.ok(plainRow);
+  assert.equal(plainRow.columns[0].elements[0].img_key, 'img_spinner');
+  assert.equal(plainRow.columns[1].elements[0].tag, 'markdown');
+  const patchThinking = buildThinkingCard({ label: '小同', spinnerImageKey: 'img_spinner' });
+  assert.equal(patchThinking.body.elements[0].tag, 'column_set');
+  assert.equal(patchThinking.header.template, 'wathet');
+
+  assert.equal(buildCardKitThinkingCard({ label: '小同' }).body.elements[0].tag, 'markdown');
+  assert.equal(buildProgressCard({ label: '小同', state }).body.elements[0].tag, 'markdown');
+  const final = buildFinalCard({ label: '小同', colleagueLabel: '小同', state, text: '完成' });
+  assert.equal(JSON.stringify(final).includes('img_spinner'), false);
+  assert.equal(JSON.stringify(final).includes('"tag":"img"'), false);
+});
+
+test('the bundled loading spinner is a small looping GIF sized for the 16px status slot', () => {
+  const bytes = readFileSync(fileURLToPath(new URL('../assets/loading-spinner.gif', import.meta.url)));
+  assert.equal(bytes.subarray(0, 6).toString('ascii'), 'GIF89a');
+  assert.equal(bytes.readUInt16LE(6), 32);
+  assert.equal(bytes.readUInt16LE(8), 32);
+  assert.ok(bytes.length <= 10 * 1024, `loading-spinner.gif 过大：${bytes.length} 字节`);
+  const netscape = bytes.indexOf(Buffer.from('NETSCAPE2.0'));
+  assert.ok(netscape >= 0);
+  assert.equal(bytes.readUInt16LE(netscape + 13), 0);
+  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
+  assert.ok(pkg.files.includes('assets'));
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {

@@ -1,3 +1,6 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { formatMessageForPrompt, isActionableDirectMention } from './gate.js';
 import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
@@ -21,6 +24,7 @@ import {
   buildCardKitThinkingCard,
   buildCardKitProgressCard,
   CARDKIT_ELEMENT_IDS,
+  CARDKIT_STREAMING_CONFIG,
   ProgressState,
   buildFailureCard,
   buildCancelledCard,
@@ -43,14 +47,18 @@ const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
 const CARDKIT_FULL_INTERVAL_MS = 250;
 const CARDKIT_STREAM_INTERVAL_MS = 150;
-// 飞书卡片流式模式在创建约 10 分钟后自动关闭（200850/300309），到期前改为关闭流式的全量更新。
+// 飞书卡片流式模式在距上次开启约 10 分钟后自动关闭（200850/300309），到期前调用更新卡片配置重新开启。
 const CARDKIT_STREAMING_TTL_MS = 10 * 60 * 1000;
-const CARDKIT_STREAMING_SWITCH_MS = CARDKIT_STREAMING_TTL_MS - 30 * 1000;
+const CARDKIT_STREAMING_RENEW_MS = CARDKIT_STREAMING_TTL_MS - 30 * 1000;
 const CARDKIT_PLAIN_FULL_INTERVAL_MS = 1000;
 const CARDKIT_RETRY_BASE_MS = 1000;
 const CARDKIT_RETRY_MAX_MS = 5000;
+const CARDKIT_RENEW_MAX_ATTEMPTS = 2;
+const CARDKIT_RENEW_COOLDOWN_MS = 60 * 1000;
 const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
 const CARD_SPLIT_TIMEOUT_MS = 60000;
+const SPINNER_IMAGE_PATH = fileURLToPath(new URL('../../assets/loading-spinner.gif', import.meta.url));
+const SPINNER_IMAGE_RETRY_MS = 5 * 60 * 1000;
 const RECALL_MAX_TERMS = 18;
 const RECALL_STOP_TERMS = new Set([
   '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
@@ -684,6 +692,11 @@ export class ReplyPipeline {
   #humanEpoch = new Map();
   #titleWatchers = new Map();
   #cardKitBackoff = new Map();
+  #spinnerImages = new Map();
+  #spinnerImageInflight = new Map();
+  #spinnerImageFailures = new Map();
+  #spinnerCacheFile = null;
+  #spinnerCacheLoaded = false;
   #deliveryStates = new Map();
   #reactions;
   #disposed = false;
@@ -712,6 +725,8 @@ export class ReplyPipeline {
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
     shutdownGraceMs = DEFAULT_SHUTDOWN_GRACE_MS,
+    spinnerImagePath = SPINNER_IMAGE_PATH,
+    spinnerCacheFile = null,
   }) {
     if (typeof getColleague !== 'function' || typeof storeFor !== 'function') {
       throw new TypeError('ReplyPipeline 需要配置读取回调');
@@ -741,6 +756,8 @@ export class ReplyPipeline {
     this.clearTimeoutFn = clearTimeoutFn;
     this.setIntervalFn = setIntervalFn;
     this.clearIntervalFn = clearIntervalFn;
+    this.spinnerImagePath = spinnerImagePath;
+    this.#spinnerCacheFile = typeof spinnerCacheFile === 'string' && spinnerCacheFile !== '' ? spinnerCacheFile : null;
     this.shutdownGraceMs = Number.isFinite(shutdownGraceMs) && shutdownGraceMs >= 0
       ? Math.trunc(shutdownGraceMs)
       : DEFAULT_SHUTDOWN_GRACE_MS;
@@ -1376,19 +1393,111 @@ export class ReplyPipeline {
       && typeof this.gateway.updateCardSettings === 'function';
   }
 
-  async #beginProgressReply(colleague, message, store, options = {}) {
-    if (!this.#supportsCards()) return { mode: 'none' };
-    if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
-      const result = await this.#beginCardKitReply(colleague, message, store, options);
-      if (result !== null) return result;
+  #loadSpinnerCache() {
+    if (this.#spinnerCacheLoaded) return;
+    this.#spinnerCacheLoaded = true;
+    if (this.#spinnerCacheFile === null) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.#spinnerCacheFile, 'utf8'));
+      const entries = parsed?.colleagues;
+      if (!entries || typeof entries !== 'object') return;
+      for (const [colleagueId, entry] of Object.entries(entries)) {
+        if (typeof entry?.imageKey === 'string' && entry.imageKey.trim() !== '') {
+          this.#spinnerImages.set(colleagueId, {
+            imageKey: entry.imageKey.trim(),
+            appId: typeof entry.appId === 'string' ? entry.appId : '',
+          });
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        this.logger.warn?.(`[colleague-agent] 读取进度转圈图缓存失败，将重新上传：${safeMessage(error)}`);
+      }
     }
-    return await this.#beginPatchProgressReply(colleague, message, store, options);
   }
 
-  async #beginCardKitReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '' } = {}) {
+  #saveSpinnerCache() {
+    if (this.#spinnerCacheFile === null) return;
+    try {
+      mkdirSync(path.dirname(this.#spinnerCacheFile), { recursive: true });
+      writeFileSync(
+        this.#spinnerCacheFile,
+        JSON.stringify({ version: 1, colleagues: Object.fromEntries(this.#spinnerImages) }, null, 2),
+        'utf8',
+      );
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 写入进度转圈图缓存失败（已忽略）：${safeMessage(error)}`);
+    }
+  }
+
+  #invalidateSpinnerImage(colleagueId) {
+    const hadCached = this.#spinnerImages.delete(colleagueId);
+    this.#spinnerImageFailures.delete(colleagueId);
+    if (hadCached) this.#saveSpinnerCache();
+  }
+
+  async #spinnerImageKey(colleague) {
+    const colleagueId = typeof colleague?.id === 'string' ? colleague.id : '';
+    if (colleagueId === '') return '';
+    this.#loadSpinnerCache();
+    const appId = typeof colleague?.feishu?.appId === 'string' ? colleague.feishu.appId : '';
+    const cached = this.#spinnerImages.get(colleagueId);
+    if (cached && cached.appId === appId) return cached.imageKey;
+    if (cached) this.#spinnerImages.delete(colleagueId);
+    if (this.now() < (this.#spinnerImageFailures.get(colleagueId) ?? 0)) return '';
+    const inflight = this.#spinnerImageInflight.get(colleagueId);
+    if (inflight) return inflight;
+    if (typeof this.gateway.uploadImage !== 'function' || typeof this.spinnerImagePath !== 'string' || this.spinnerImagePath === '') {
+      return '';
+    }
+    const task = Promise.resolve()
+      .then(() => this.gateway.uploadImage(colleagueId, this.spinnerImagePath))
+      .then((result) => {
+        const imageKey = typeof result?.imageKey === 'string' ? result.imageKey.trim() : '';
+        if (imageKey === '') throw new Error('上传进度转圈图未返回 image_key');
+        this.#spinnerImages.set(colleagueId, { imageKey, appId });
+        this.#spinnerImageFailures.delete(colleagueId);
+        this.#saveSpinnerCache();
+        return imageKey;
+      })
+      .catch((error) => {
+        this.#spinnerImageFailures.set(colleagueId, this.now() + SPINNER_IMAGE_RETRY_MS);
+        this.logger.warn?.(`[colleague-agent] 上传进度转圈图失败，暂时使用无图状态行：${colleagueId} / ${safeMessage(error)}`);
+        return '';
+      })
+      .finally(() => {
+        this.#spinnerImageInflight.delete(colleagueId);
+      });
+    this.#spinnerImageInflight.set(colleagueId, task);
+    return task;
+  }
+
+  async #beginProgressReply(colleague, message, store, options = {}) {
+    if (!this.#supportsCards()) return { mode: 'none' };
+    const spinnerImageKey = await this.#spinnerImageKey(colleague);
+    const beginOptions = { ...options, spinnerImageKey };
+    if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
+      const result = await this.#beginCardKitReply(colleague, message, store, beginOptions);
+      if (result !== null) return result;
+    }
+    return await this.#beginPatchProgressReply(colleague, message, store, beginOptions);
+  }
+
+  async #beginCardKitReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '', spinnerImageKey = '' } = {}) {
     let cardId;
     try {
-      ({ cardId } = await this.gateway.createCardEntity(colleague.id, buildCardKitThinkingCard({ label: colleague.label })));
+      try {
+        ({ cardId } = await this.gateway.createCardEntity(
+          colleague.id,
+          buildCardKitThinkingCard({ label: colleague.label, spinnerImageKey }),
+        ));
+      } catch (error) {
+        if (spinnerImageKey === '') throw error;
+        this.#invalidateSpinnerImage(colleague.id);
+        spinnerImageKey = '';
+        this.logger.warn?.(`[colleague-agent] 带转圈图的 CardKit 卡片创建失败，清掉转圈图缓存并改为无图重试（${colleague.id}）：${safeMessage(error)}`);
+        ({ cardId } = await this.gateway.createCardEntity(colleague.id, buildCardKitThinkingCard({ label: colleague.label })));
+      }
     } catch (error) {
       this.#cardKitBackoff.set(colleague.id, this.now() + CARDKIT_BACKOFF_MS);
       this.logger.warn?.(`[colleague-agent] 创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片（${colleague.id}）：${safeMessage(error)}`);
@@ -1422,6 +1531,7 @@ export class ReplyPipeline {
         intentId: intent.entry.id,
         messageId: result.providerMessageId,
         cardkit: { cardId, sequence: 0, createdAt: this.now() },
+        spinnerImageKey,
       };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
@@ -1429,12 +1539,12 @@ export class ReplyPipeline {
         this.logger.warn?.(`[colleague-agent] 发送 CardKit 卡片未成功，回退 PATCH 卡片：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
         try {
           store.updateOutboxStatus(intent.entry.id, 'sending');
-          const fallback = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
+          const fallback = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label, spinnerImageKey }), {
             replyInThread,
           });
           store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: fallback.providerMessageId });
           this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
-          return { mode: 'card', intentId: intent.entry.id, messageId: fallback.providerMessageId };
+          return { mode: 'card', intentId: intent.entry.id, messageId: fallback.providerMessageId, spinnerImageKey };
         } catch (fallbackError) {
           const fallbackOutcome = fallbackError instanceof FeishuGatewayError ? fallbackError.outcome : 'unknown';
           const fallbackStatus = fallbackOutcome === 'failed' ? 'failed' : 'unknown';
@@ -1458,7 +1568,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #beginPatchProgressReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '' } = {}) {
+  async #beginPatchProgressReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '', spinnerImageKey = '' } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
     let intent;
@@ -1480,12 +1590,24 @@ export class ReplyPipeline {
     }
     try {
       store.updateOutboxStatus(intent.entry.id, 'sending');
-      const result = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
-        replyInThread,
-      });
+      let result;
+      try {
+        result = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label, spinnerImageKey }), {
+          replyInThread,
+        });
+      } catch (error) {
+        const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+        if (outcome !== 'failed' || spinnerImageKey === '') throw error;
+        this.#invalidateSpinnerImage(colleague.id);
+        spinnerImageKey = '';
+        this.logger.warn?.(`[colleague-agent] 带转圈图的进度卡片发送失败，清掉转圈图缓存并改为无图重试（${colleague.id}）：${safeMessage(error)}`);
+        result = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
+          replyInThread,
+        });
+      }
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
       this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
-      return { mode: 'card', intentId: intent.entry.id, messageId: result.providerMessageId };
+      return { mode: 'card', intentId: intent.entry.id, messageId: result.providerMessageId, spinnerImageKey };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
       const status = outcome === 'failed' ? 'failed' : 'unknown';
@@ -1561,6 +1683,7 @@ export class ReplyPipeline {
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
         state,
+        spinnerImageKey: progress.spinnerImageKey,
       });
       inFlight = Promise.resolve()
         .then(() => this.gateway.updateCard(colleague.id, progress.messageId, card))
@@ -1605,7 +1728,7 @@ export class ReplyPipeline {
   #createCardKitProgressStream({ colleague, progress }) {
     const state = new ProgressState({ label: colleague.label, now: this.now });
     const cardkit = progress.cardkit;
-    const streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
+    let streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
     let closed = false;
     let fullOnly = cardkit.streamingClosed === true;
     let inFlight = null;
@@ -1619,12 +1742,15 @@ export class ReplyPipeline {
     let pendingAnswer = null;
     let retryAt = -Infinity;
     let consecutiveFailures = 0;
+    let renewPending = false;
+    let lastRenewAt = -Infinity;
 
     const snapshot = () => {
       const card = buildCardKitProgressCard({
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
         state,
+        spinnerImageKey: progress.spinnerImageKey,
       });
       const answer = card.body.elements.find((element) => element.element_id === CARDKIT_ELEMENT_IDS.answer);
       const answerText = typeof answer?.content === 'string' ? answer.content : null;
@@ -1652,6 +1778,7 @@ export class ReplyPipeline {
       if (fullOnly) return false;
       fullOnly = true;
       cardkit.streamingClosed = true;
+      renewPending = false;
       lastFullSignature = null;
       lastAnswerText = null;
       pendingFull = null;
@@ -1662,18 +1789,22 @@ export class ReplyPipeline {
       return true;
     };
     const enforceStreamingWindow = () => {
-      if (fullOnly) return;
-      if (this.now() - streamingStartedAt < CARDKIT_STREAMING_SWITCH_MS) return;
-      if (!switchToFullOnly()) return;
-      pendingFull = snapshot();
-      pendingAnswer = null;
-      this.logger.info?.(`[colleague-agent] CardKit 流式模式即将到期，改为非流式全量更新：${colleague.id} / ${cardkit.cardId}`);
+      if (fullOnly || renewPending) return;
+      if (this.now() - streamingStartedAt < CARDKIT_STREAMING_RENEW_MS) return;
+      renewPending = true;
     };
     const isStreamingUnavailable = (error) => (
       error?.code === 200850
       || error?.code === 300309
       || /streaming (?:timeout|closed)/i.test(String(error?.message ?? ''))
     );
+    const recentlyRenewed = () => this.now() - lastRenewAt < CARDKIT_RENEW_COOLDOWN_MS;
+    const degradeToFullOnly = (reason, error) => {
+      if (!switchToFullOnly()) return;
+      pendingFull = snapshot();
+      pendingAnswer = null;
+      this.logger.warn?.(`[colleague-agent] ${reason}：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+    };
     const finishOperation = () => {
       inFlight = null;
       inFlightKind = null;
@@ -1703,6 +1834,42 @@ export class ReplyPipeline {
       enforceStreamingWindow();
       if (this.now() < retryAt) {
         schedule(retryAt - this.now());
+        return;
+      }
+      if (!fullOnly && renewPending) {
+        clearTimer();
+        inFlightKind = 'renew';
+        inFlight = Promise.resolve()
+          .then(() => this.gateway.updateCardSettings(
+            colleague.id,
+            cardkit.cardId,
+            { config: { streaming_mode: true, streaming_config: CARDKIT_STREAMING_CONFIG } },
+            this.#nextCardKitSequence(progress),
+          ))
+          .then(() => {
+            streamingStartedAt = this.now();
+            lastRenewAt = this.now();
+            renewPending = false;
+            consecutiveFailures = 0;
+            retryAt = -Infinity;
+            lastFullSignature = null;
+            lastAnswerText = null;
+            pendingFull = snapshot();
+            pendingAnswer = null;
+            this.logger.info?.(`[colleague-agent] CardKit 流式模式已重新开启：${colleague.id} / ${cardkit.cardId}`);
+          })
+          .catch((error) => {
+            if (fullOnly) return;
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= CARDKIT_RENEW_MAX_ATTEMPTS) {
+              degradeToFullOnly('CardKit 流式续期失败，改为非流式全量更新', error);
+              return;
+            }
+            const delay = Math.min(CARDKIT_RETRY_MAX_MS, CARDKIT_RETRY_BASE_MS * 2 ** (consecutiveFailures - 1));
+            retryAt = this.now() + delay;
+            this.logger.warn?.(`[colleague-agent] CardKit 流式续期失败（第 ${consecutiveFailures} 次，${delay}ms 后重试）：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+          })
+          .finally(finishOperation);
         return;
       }
       let kind = null;
@@ -1741,10 +1908,14 @@ export class ReplyPipeline {
           })
           .catch((error) => {
             if (!fullOnly && isStreamingUnavailable(error)) {
-              switchToFullOnly();
-              pendingFull = snapshot();
-              pendingAnswer = null;
-              this.logger.warn?.(`[colleague-agent] CardKit 流式模式不可用，改为非流式全量更新：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+              if (!recentlyRenewed()) {
+                renewPending = true;
+                if (pendingFull === null) pendingFull = value;
+                retryAt = -Infinity;
+                this.logger.warn?.(`[colleague-agent] CardKit 流式模式不可用，尝试重新开启后继续更新：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+                return;
+              }
+              degradeToFullOnly('CardKit 流式模式刚续期又被关闭，改为非流式全量更新', error);
               return;
             }
             consecutiveFailures += 1;
@@ -1771,10 +1942,26 @@ export class ReplyPipeline {
             lastAnswerText = value;
           })
           .catch((error) => {
-            switchToFullOnly();
-            pendingFull = snapshot();
-            pendingAnswer = null;
-            this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败，改为非流式全量更新：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+            if (!fullOnly && isStreamingUnavailable(error) && !recentlyRenewed()) {
+              renewPending = true;
+              if (pendingAnswer === null) pendingAnswer = value;
+              retryAt = -Infinity;
+              this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败，尝试重新开启流式模式：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+              return;
+            }
+            if (isStreamingUnavailable(error)) {
+              degradeToFullOnly('CardKit 流式正文更新失败，改为非流式全量更新', error);
+              return;
+            }
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 3) {
+              degradeToFullOnly('CardKit 流式正文更新多次失败，改为非流式全量更新', error);
+              return;
+            }
+            const delay = Math.min(CARDKIT_RETRY_MAX_MS, CARDKIT_RETRY_BASE_MS * 2 ** (consecutiveFailures - 1));
+            retryAt = this.now() + delay;
+            if (pendingAnswer === null) pendingAnswer = value;
+            this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败（第 ${consecutiveFailures} 次，${delay}ms 后重试）：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
           })
           .finally(finishOperation);
       }
