@@ -205,14 +205,15 @@ export class FeishuColleagueService {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    // 先让回复管道在宽限期内自然收尾在途任务；此时审批/提问与长连接仍可用。
+    await this.pipeline?.dispose().catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
+    });
     await this.approvalBroker?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止审批处理时出错：${safeLogMessage(error)}`);
     });
     await this.questionBroker?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止提问处理时出错：${safeLogMessage(error)}`);
-    });
-    await this.pipeline?.dispose().catch((error) => {
-      this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
     });
     this.registrationManager.dispose();
     await this.agentRuntime?.dispose().catch((error) => {

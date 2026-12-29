@@ -9,6 +9,7 @@ import {
   THINKING_TEXT,
   FAILURE_TEXT,
   CANCELLED_TEXT,
+  INTERRUPTED_TEXT,
   buildThinkingCard,
   buildAnswerCard,
   buildFinalCard,
@@ -19,6 +20,7 @@ import {
   ProgressState,
   buildFailureCard,
   buildCancelledCard,
+  buildInterruptedCard,
 } from './cards.js';
 
 const DEFAULT_GUARD = Object.freeze({
@@ -27,6 +29,7 @@ const DEFAULT_GUARD = Object.freeze({
 });
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
+const DEFAULT_SHUTDOWN_GRACE_MS = 10000;
 const DIRECT_DEBOUNCE_MS = 1500;
 const DIRECT_MENTION_DEBOUNCE_MS = 250;
 const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
@@ -588,6 +591,7 @@ export class ReplyPipeline {
   #deliveryStates = new Map();
   #reactions;
   #disposed = false;
+  #shutdownInterrupted = false;
 
   constructor({
     getColleague,
@@ -605,6 +609,7 @@ export class ReplyPipeline {
     clearTimeoutFn = clearTimeout,
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
+    shutdownGraceMs = DEFAULT_SHUTDOWN_GRACE_MS,
   }) {
     if (typeof getColleague !== 'function' || typeof storeFor !== 'function') {
       throw new TypeError('ReplyPipeline 需要配置读取回调');
@@ -628,6 +633,9 @@ export class ReplyPipeline {
     this.clearTimeoutFn = clearTimeoutFn;
     this.setIntervalFn = setIntervalFn;
     this.clearIntervalFn = clearIntervalFn;
+    this.shutdownGraceMs = Number.isFinite(shutdownGraceMs) && shutdownGraceMs >= 0
+      ? Math.trunc(shutdownGraceMs)
+      : DEFAULT_SHUTDOWN_GRACE_MS;
   }
 
   #chatKey(colleagueId, chatId) {
@@ -1447,7 +1455,14 @@ export class ReplyPipeline {
       colleagueLabel: colleague.label,
       state: state ?? null,
     };
+    if (kind === 'interrupted') return buildInterruptedCard(options);
     return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
+  }
+
+  #abortOutcome() {
+    return this.#shutdownInterrupted
+      ? { kind: 'interrupted', text: INTERRUPTED_TEXT }
+      : { kind: 'cancelled', text: CANCELLED_TEXT };
   }
 
   #watchCardTitle({ key, colleague, messageId, buildCard, updateCard = null, initialTitle = '', sessionId = '' }) {
@@ -1833,12 +1848,13 @@ export class ReplyPipeline {
         await stream?.close();
         if (progress.mode === 'card') {
           const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
+          const outcome = cancelled ? this.#abortOutcome() : { kind: 'failure', text: FAILURE_TEXT };
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
-            card: this.#outcomeCard(cancelled ? 'cancelled' : 'failure', colleague, stream?.state ?? null),
-            text: cancelled ? CANCELLED_TEXT : FAILURE_TEXT,
+            card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
+            text: outcome.text,
           });
         }
         throw error;
@@ -1847,12 +1863,13 @@ export class ReplyPipeline {
         delivery.deliveredIds.clear();
         await stream?.close();
         if (progress.mode === 'card') {
+          const outcome = this.#abortOutcome();
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
-            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
-            text: CANCELLED_TEXT,
+            card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
+            text: outcome.text,
           });
         }
         throw abortError();
@@ -1912,16 +1929,34 @@ export class ReplyPipeline {
         return;
       }
       colleague = latest;
-      const sendGuard = await this.#waitForMinInterval({
-        key,
-        colleagueId,
-        chatId,
-        chatType,
-        messages,
-        colleague,
-        store,
-        signal: controller.signal,
-      });
+      let sendGuard;
+      try {
+        sendGuard = await this.#waitForMinInterval({
+          key,
+          colleagueId,
+          chatId,
+          chatType,
+          messages,
+          colleague,
+          store,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (error?.name === 'AbortError' || controller.signal.aborted) {
+          const outcome = this.#abortOutcome();
+          await stream?.close();
+          if (progress.mode === 'card') {
+            await this.#finishProgressCard({
+              progress,
+              colleague,
+              store,
+              card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
+              text: outcome.text,
+            });
+          }
+        }
+        throw error;
+      }
       if (!sendGuard.colleague) {
         this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         await stream?.close();
@@ -2205,6 +2240,22 @@ export class ReplyPipeline {
     await this.#reactions.clearColleague(colleagueId);
   }
 
+  #waitForOpenTasks(tasks, timeoutMs) {
+    if (tasks.length === 0 || timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer?.unref?.();
+      void Promise.allSettled(tasks).then(finish);
+    });
+  }
+
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
@@ -2216,13 +2267,21 @@ export class ReplyPipeline {
     }
     this.#pending.clear();
     this.#queues.clear();
-    for (const controller of this.#controllers.values()) controller.abort();
-    this.#controllers.clear();
+    const activeTasks = [...this.#tasks];
+    if (activeTasks.length > 0) {
+      await this.#waitForOpenTasks(activeTasks, this.shutdownGraceMs);
+    }
+    if (this.#tasks.size > 0) {
+      this.#shutdownInterrupted = true;
+      for (const controller of [...this.#controllers.values()]) controller.abort();
+      this.#controllers.clear();
+      await Promise.allSettled([...this.#tasks]);
+    }
+    for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     this.#cardKitBackoff.clear();
     this.#botClosed.clear();
     this.#humanEpoch.clear();
     this.#deliveryStates.clear();
-    await Promise.allSettled([...this.#tasks]);
     await this.#reactions.clearAll();
   }
 }

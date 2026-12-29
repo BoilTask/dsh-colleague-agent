@@ -3,6 +3,7 @@ import { formatPerson } from './interaction-auth.js';
 export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
+export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。';
 export const CARDKIT_ELEMENT_IDS = Object.freeze({
   status: 'status',
   process: 'process_panel',
@@ -149,6 +150,10 @@ export function buildFailureCard({ label, colleagueLabel = '', state = null }) {
 
 export function buildCancelledCard({ label, colleagueLabel = '', state = null }) {
   return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: CANCELLED_TEXT });
+}
+
+export function buildInterruptedCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: INTERRUPTED_TEXT });
 }
 
 function sanitizeToolName(name) {

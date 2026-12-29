@@ -5,6 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
+import { INTERRUPTED_TEXT } from '../src/host/cards.js';
 import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
 
 function cardText(card) {
@@ -314,6 +315,7 @@ function setup(t, overrides = {}) {
     clearTimeoutFn: scheduler.clearTimeout,
     setIntervalFn: scheduler.setInterval,
     clearIntervalFn: scheduler.clearInterval,
+    ...(overrides.shutdownGraceMs !== undefined ? { shutdownGraceMs: overrides.shutdownGraceMs } : {}),
   });
   t.after(() => pipeline.dispose());
   return { pipeline, scheduler, store, gate, actions, gateway, logger, state };
@@ -2088,6 +2090,57 @@ test('stopColleague during generation updates the thinking card to cancelled bef
   assert.equal(logger.warnings.length, 0);
   assert.equal(gateway.reactionsRemoved.length, 1);
   assert.equal(store.entries()[0].text, '已取消这次回复。');
+});
+
+test('dispose waits for an in-flight reply to finish within the grace window instead of cancelling it', async (t) => {
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  let releaseAction;
+  const actions = createActions(() => {
+    markStarted();
+    return new Promise((resolve) => {
+      releaseAction = () => resolve({ text: '重载前完成的回复' });
+    });
+  });
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, shutdownGraceMs: 500 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_grace', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await started;
+  const disposing = pipeline.dispose();
+  releaseAction();
+  await disposing;
+  assert.equal(gateway.updates.at(-1).card.body.elements.at(-1).content, '重载前完成的回复');
+  assert.equal(store.entries()[0].status, 'sent');
+  assert.equal(store.entries()[0].text, '重载前完成的回复');
+  assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes('插件正在重载或服务重启')), false);
+});
+
+test('dispose timeout marks the interrupted reply as reload/service interruption instead of cancelled', async (t) => {
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  let actionSignal = null;
+  const actions = createActions(({ signal }) => new Promise((resolve, reject) => {
+    actionSignal = signal;
+    markStarted();
+    signal.addEventListener('abort', () => {
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    }, { once: true });
+  }));
+  const gateway = createCardGateway();
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, shutdownGraceMs: 20 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await started;
+  await pipeline.dispose();
+  assert.equal(actionSignal.aborted, true);
+  const finalCard = gateway.updates.at(-1).card;
+  assert.equal(finalCard.header.template, 'orange');
+  assert.match(JSON.stringify(finalCard), /插件正在重载或服务重启，这次回复被中断/);
+  assert.equal(store.entries()[0].text, INTERRUPTED_TEXT);
+  assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes('已取消这次回复。')), false);
 });
 
 test('private chat with card gateway shows the thinking card, updates it and removes the reaction', async (t) => {
