@@ -621,6 +621,7 @@ export class ReplyPipeline {
     approvalBroker = null,
     interruptDetector = null,
     llm = null,
+    memory = null,
     logger = console,
     now = Date.now,
     setTimeoutFn = setTimeout,
@@ -648,6 +649,7 @@ export class ReplyPipeline {
       ? interruptDetector
       : null;
     this.llm = llm && typeof llm.complete === 'function' ? llm : null;
+    this.memory = memory && typeof memory.enqueueSummary === 'function' ? memory : null;
     this.logger = logger;
     this.now = now;
     this.#reactions = new ReactionTracker({ gateway, logger });
@@ -1104,6 +1106,20 @@ export class ReplyPipeline {
     } catch (error) {
       this.logger.info?.(`[colleague-agent] 读取同事此前的回复记录失败（已忽略）：${safeMessage(error)}`);
       return [];
+    }
+  }
+
+  #enqueueMemorySummary({ store, colleague, chatId, threadKey }) {
+    if (!this.memory) return;
+    try {
+      const task = this.memory.enqueueSummary({ store, chatId, threadKey: threadKey || '', colleague });
+      if (task && typeof task.catch === 'function') {
+        task.catch((error) => {
+          this.logger.warn?.(`[colleague-agent] 异步更新会话摘要失败（已忽略）：${safeMessage(error)}`);
+        });
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 触发会话摘要更新失败（已忽略）：${safeMessage(error)}`);
     }
   }
 
@@ -2202,6 +2218,7 @@ export class ReplyPipeline {
       }
       if (delivered) {
         this.#recordSent(key, colleague, this.now(), store);
+        this.#enqueueMemorySummary({ store, colleague, chatId, threadKey: effectiveThreadKey });
         if (closeBotThread) {
           let silenced = false;
           for (const closedKey of new Set([botStateKey, conversationKey])) {

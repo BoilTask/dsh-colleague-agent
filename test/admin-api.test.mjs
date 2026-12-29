@@ -32,6 +32,10 @@ function createService() {
       calls.push(['setGroupAllowed', body]);
       return this.state;
     },
+    async rebuildSummary(body) {
+      calls.push(['rebuildSummary', body]);
+      return { updated: true, colleagueId: body.id, chatId: body.chatId, threadKey: body.threadKey ?? '' };
+    },
     async startRegistration(body) {
       calls.push(['startRegistration', body]);
       return { attemptId: 'qr-1', state: 'starting', brand: body?.brand ?? 'feishu', qrSvg: null };
@@ -64,12 +68,28 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/colleague/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/colleague/test`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/groups/allow`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/summary/rebuild`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/client-revision`, 'GET', 'buffered'],
     ],
   );
+});
+
+test('POST memory summary rebuild forwards the request to the service', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/memory/summary/rebuild`).fetch(
+    new Request('http://local/api/colleague-agent/memory/summary/rebuild', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'colleague-1', chatId: 'oc_g1' }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { updated: true, colleagueId: 'colleague-1', chatId: 'oc_g1', threadKey: '' });
+  assert.deepEqual(service.calls.at(-1), ['rebuildSummary', { id: 'colleague-1', chatId: 'oc_g1' }]);
 });
 
 test('GET state returns the service snapshot as JSON without caching', async () => {

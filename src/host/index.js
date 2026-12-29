@@ -28,6 +28,7 @@ import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
 import { InterruptDetector } from './interrupt-intent.js';
 import { DirectLlm } from './llm-client.js';
+import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
@@ -153,6 +154,7 @@ export class FeishuColleagueService {
     agentRuntime = null,
     approvalBroker = null,
     questionBroker = null,
+    memory = null,
     workspaceResolver = null,
     registerApp,
     renderQr,
@@ -190,6 +192,7 @@ export class FeishuColleagueService {
     this.agentRuntime = agentRuntime;
     this.approvalBroker = approvalBroker;
     this.questionBroker = questionBroker;
+    this.memory = memory;
     this.workspaceResolver = workspaceResolver;
     this.stores = new Map();
     this.disposed = false;
@@ -248,6 +251,9 @@ export class FeishuColleagueService {
     });
     await this.questionBroker?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止提问处理时出错：${safeLogMessage(error)}`);
+    });
+    await this.memory?.dispose?.().catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 停止记忆处理时出错：${safeLogMessage(error)}`);
     });
     this.registrationManager.dispose();
     await this.agentRuntime?.dispose().catch((error) => {
@@ -308,6 +314,32 @@ export class FeishuColleagueService {
 
   setQuestionBroker(broker) {
     this.questionBroker = broker;
+  }
+
+  setMemory(memory) {
+    this.memory = memory;
+  }
+
+  async rebuildSummary(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('summary', '应为对象');
+    const colleague = this.#requireColleague(input.id);
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (chatId === '') throw new ConfigValidationError('chatId', '不能为空');
+    const threadKey = typeof input.threadKey === 'string' ? input.threadKey.trim() : '';
+    if (!this.memory) throw new ApiError(503, '记忆服务不可用');
+    const store = this.#tryStore(colleague.id);
+    if (!store) throw new ApiError(500, '同事的本地数据库不可用');
+    const result = await this.memory.summarizeConversation({
+      store,
+      chatId,
+      threadKey,
+      colleague,
+      forceRebuild: true,
+    });
+    if (result.reason === 'failed') {
+      throw new ApiError(500, `重建摘要失败：${result.error || '模型调用失败'}`);
+    }
+    return { ...result, colleagueId: colleague.id, chatId, threadKey };
   }
 
   #tryStore(colleagueId) {
@@ -1207,6 +1239,7 @@ export function apply(ctx) {
   const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
   const gate = new Gate({ llm, logger });
   const interruptDetector = new InterruptDetector({ llm, logger });
+  const memory = new MemoryService({ llm, logger });
   const pipeline = new ReplyPipeline({
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,
@@ -1225,11 +1258,13 @@ export function apply(ctx) {
     gate,
     interruptDetector,
     llm,
+    memory,
     actions: agentRuntime,
     approvalBroker,
     logger,
   });
   service.setPipeline(pipeline);
+  service.setMemory(memory);
   pipeline.setActivityListener(() => {
     void service.publishActivity();
   });

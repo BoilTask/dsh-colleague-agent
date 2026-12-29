@@ -1192,7 +1192,7 @@ export class ColleagueStore {
     return rows.map(mapChatSummary);
   }
 
-  listMessagesForSummary(chatId, { threadKey = '', afterCreatedAt = null, afterMessageId = null, limit = 200 } = {}) {
+  listMessagesForSummary(chatId, { threadKey = '', afterCreatedAt = null, afterMessageId = null, latest = false, limit = 200 } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 500);
@@ -1218,10 +1218,10 @@ export class ColleagueStore {
     const rows = this.db.prepare(`
       SELECT * FROM messages
       WHERE ${conditions.join(' AND ')}
-      ORDER BY created_at ASC, message_id ASC
+      ORDER BY created_at ${latest ? 'DESC' : 'ASC'}, message_id ${latest ? 'DESC' : 'ASC'}
       LIMIT ?
     `).all(...params, bounded);
-    return rows.map(mapMessage);
+    return latest ? rows.map(mapMessage).reverse() : rows.map(mapMessage);
   }
 
   createMemory(entry) {

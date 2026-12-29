@@ -336,6 +336,7 @@ function setup(t, overrides = {}) {
     gate,
     ...(overrides.interruptDetector ? { interruptDetector: overrides.interruptDetector } : {}),
     ...(overrides.llm ? { llm: overrides.llm } : {}),
+    ...(overrides.memory ? { memory: overrides.memory } : {}),
     actions,
     ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
     ...(overrides.resolveWorkspace ? { resolveWorkspace: overrides.resolveWorkspace } : {}),
@@ -516,6 +517,51 @@ test('recall uses keyword terms instead of the whole sentence and logs hit count
   assert.ok(seen[0].query.includes('部署'));
   assert.equal(seen[0].query.includes('小同，部署现在能用吗？'), false);
   assert.match(logger.infos.join('\n'), /历史消息召回（colleague-1 \/ oc_g1）：关键词 \d+ 个，候选 1 条，命中 1 条/);
+});
+
+test('a delivered reply schedules a conversation summary only after the reply is sent', async (t) => {
+  const events = [];
+  const summaryCalls = [];
+  const memory = {
+    enqueueSummary({ chatId, threadKey, colleague }) {
+      events.push('summary');
+      summaryCalls.push({ chatId, threadKey, colleagueId: colleague.id });
+      return Promise.resolve({ updated: true });
+    },
+  };
+  const gateway = createGateway(() => {
+    events.push('reply');
+    return { providerMessageId: 'om_reply_1' };
+  });
+  const { pipeline, scheduler, store, state } = setup(t, { memory, gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
+  await scheduler.runPending();
+  await waitFor(() => events.includes('summary'));
+  assert.deepEqual(events.slice(0, 2), ['reply', 'summary']);
+  assert.equal(summaryCalls.length, 1);
+  assert.equal(summaryCalls[0].chatId, 'oc_g1');
+  assert.equal(summaryCalls[0].threadKey, '');
+  assert.equal(summaryCalls[0].colleagueId, 'colleague-1');
+});
+
+test('a failed reply does not schedule a conversation summary', async (t) => {
+  const events = [];
+  const memory = {
+    enqueueSummary() {
+      events.push('summary');
+      return Promise.resolve({ updated: true });
+    },
+  };
+  const gateway = createGateway(() => {
+    events.push('reply');
+    throw new Error('发送失败');
+  });
+  const { pipeline, scheduler, store, state } = setup(t, { memory, gateway });
+  pipeline.accept(state.colleague, message({ messageId: 'om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
+  await scheduler.runPending();
+  await waitFor(() => events.includes('reply'));
+  await settle();
+  assert.equal(events.includes('summary'), false);
 });
 
 test('buildActionPrompt marks bot senders and adds closing instructions only for bot batches', () => {

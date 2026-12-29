@@ -50,6 +50,7 @@ export function buildAdminRoutes(service, log = console, { getClientRevision = (
     ['/colleague/remove', 'POST', (body) => service.removeColleague(body)],
     ['/colleague/test', 'POST', (body) => service.testColleague(body)],
     ['/groups/allow', 'POST', (body) => service.setGroupAllowed(body)],
+    ['/memory/summary/rebuild', 'POST', (body) => service.rebuildSummary(body)],
     ['/registration/start', 'POST', (body) => service.startRegistration(body)],
     ['/registration/status', 'GET', () => service.getRegistration()],
     ['/registration/cancel', 'POST', () => service.cancelRegistration()],
