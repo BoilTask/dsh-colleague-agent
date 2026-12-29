@@ -2143,6 +2143,53 @@ test('dispose timeout marks the interrupted reply as reload/service interruption
   assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes('已取消这次回复。')), false);
 });
 
+test('activity reports pending, queued and active replies and clears when idle', async (t) => {
+  let releaseFirst;
+  const actions = createActions(() => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve({ text: '第一条完成' });
+      });
+    }
+    return { text: '第二条完成' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, gateway, store, state } = setup(t, { actions, shutdownGraceMs: 50, colleague });
+  const snapshots = [];
+  pipeline.setActivityListener((activity) => snapshots.push(activity));
+  pipeline.accept(state.colleague, message({ messageId: 'om_1', contentText: '第一个问题', createdAt: 1_000 }), store);
+  assert.equal(pipeline.getActivity().pendingMessages, 1);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  let activity = pipeline.getActivity();
+  assert.equal(activity.idle, false);
+  assert.equal(activity.activeReplies.length, 1);
+  assert.equal(activity.activeReplies[0].colleagueId, 'colleague-1');
+  assert.equal(activity.activeReplies[0].colleagueLabel, '小同');
+  assert.equal(activity.activeReplies[0].chatId, 'oc_g1');
+  assert.equal(activity.activeReplies[0].triggerMessageId, 'om_1');
+  assert.equal(Number.isFinite(activity.activeReplies[0].startedAt), true);
+  assert.equal(Number.isFinite(activity.activeReplies[0].elapsedMs), true);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_2', contentText: '第二个问题', createdAt: 2_000 }), store);
+  await scheduler.runPending();
+  await settle();
+  activity = pipeline.getActivity();
+  assert.equal(activity.pendingMessages, 0);
+  assert.equal(activity.queuedBatches, 1);
+  assert.equal(activity.activeReplies.length, 1);
+
+  releaseFirst();
+  await waitFor(() => gateway.calls.length === 2);
+  await waitFor(() => pipeline.getActivity().idle === true);
+  activity = pipeline.getActivity();
+  assert.equal(activity.activeReplies.length, 0);
+  assert.equal(activity.queuedBatches, 0);
+  assert.equal(activity.pendingMessages, 0);
+  assert.equal(snapshots.length > 0, true);
+  assert.equal(snapshots.at(-1).idle, true);
+});
+
 test('private chat with card gateway shows the thinking card, updates it and removes the reaction', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, scheduler, gate, store, state } = setup(t, { gateway });

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,63 @@ import { REGISTRATION_SCOPES } from '../src/host/registration.js';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
+
+test('service writes activity.json and exposes live pipeline activity in state', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-activity-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const credentials = {
+    async resolve() { return undefined; },
+    async describe() { return { configured: false, source: null, writable: true }; },
+    async set() {},
+    async unset() {},
+  };
+  const snapshot = {
+    idle: false,
+    activeReplies: [{
+      id: 'active-1',
+      colleagueId: 'colleague-1',
+      colleagueLabel: '小同',
+      chatId: 'oc_1',
+      chatName: '研发群',
+      chatType: 'group',
+      triggerMessageId: 'om_1',
+      startedAt: 1_000,
+      elapsedMs: 2_000,
+    }],
+    queuedBatches: 2,
+    pendingMessages: 1,
+  };
+  const pipeline = {
+    accept() {},
+    stopColleague() {},
+    async dispose() {},
+    getActivity() { return snapshot; },
+    setActivityListener() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    gateway: new FakeGateway(),
+    pipeline,
+  });
+  t.after(async () => { await service.dispose(); });
+  await service.start();
+  await service.publishActivity();
+  const state = await service.getState();
+  assert.equal(state.activity.idle, false);
+  assert.equal(state.activity.activeReplies.length, 1);
+  assert.equal(state.activity.activeReplies[0].chatName, '研发群');
+  assert.equal(state.activity.activeReplies[0].triggerMessageId, 'om_1');
+  assert.equal(state.activity.queuedBatches, 2);
+  assert.equal(state.activity.pendingMessages, 1);
+  assert.equal(typeof state.activity.updatedAt, 'number');
+  const written = JSON.parse(await readFile(path.join(dataDir, 'activity.json'), 'utf8'));
+  assert.equal(written.idle, false);
+  assert.equal(written.activeReplies.length, 1);
+  assert.equal(written.queuedBatches, 2);
+  assert.equal(written.pendingMessages, 1);
+});
 
 class FakeGateway {
   constructor() {

@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import {
   COLLEAGUE_ID_PATTERN,
   ConfigValidationError,
@@ -138,6 +139,7 @@ export class FeishuColleagueService {
   #chatInfoCache = new Map();
   #chatInfoInflight = new Map();
   #chatInfoFailures = new Map();
+  #activityWrite = Promise.resolve();
 
   constructor({
     dataDir,
@@ -159,6 +161,7 @@ export class FeishuColleagueService {
   }) {
     if (typeof dataDir !== 'string' || dataDir === '') throw new TypeError('dataDir 不能为空');
     this.dataDir = dataDir;
+    this.activityFile = path.join(dataDir, 'activity.json');
     this.logger = logger;
     this.defaultWorkspace = defaultWorkspace;
     this.configStore = new ConfigStore({ dataDir, defaultWorkspace });
@@ -196,10 +199,40 @@ export class FeishuColleagueService {
     if (this.started) return;
     this.started = true;
     await this.configStore.load();
+    void this.publishActivity();
     const config = this.configStore.snapshot();
     for (const colleague of config.colleagues) {
       if (colleague.enabled) this.#scheduleConnection(colleague);
     }
+  }
+
+  getActivity() {
+    const activity = this.pipeline?.getActivity?.() ?? {
+      idle: true,
+      activeReplies: [],
+      queuedBatches: 0,
+      pendingMessages: 0,
+    };
+    return {
+      ...activity,
+      updatedAt: Date.now(),
+      disposed: this.disposed,
+    };
+  }
+
+  publishActivity() {
+    const snapshot = this.getActivity();
+    this.#activityWrite = this.#activityWrite.then(async () => {
+      try {
+        await mkdir(this.dataDir, { recursive: true });
+        const temporary = `${this.activityFile}.tmp`;
+        await writeFile(temporary, JSON.stringify(snapshot, null, 2), 'utf8');
+        await rename(temporary, this.activityFile);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 写入活动状态文件失败：${safeLogMessage(error)}`);
+      }
+    });
+    return this.#activityWrite;
   }
 
   async dispose() {
@@ -234,6 +267,7 @@ export class FeishuColleagueService {
     this.#chatInfoCache.clear();
     this.#chatInfoInflight.clear();
     this.#chatInfoFailures.clear();
+    await this.publishActivity();
   }
 
   #track(promise, label) {
@@ -527,6 +561,7 @@ export class FeishuColleagueService {
     return {
       version: 1,
       loadError: this.configStore.loadError,
+      activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
       colleagues,
     };
@@ -1188,6 +1223,9 @@ export function apply(ctx) {
     logger,
   });
   service.setPipeline(pipeline);
+  pipeline.setActivityListener(() => {
+    void service.publishActivity();
+  });
   installAdminApi(ctx, service, logger);
   ctx.effect(() => {
     void service.start().catch((error) => {

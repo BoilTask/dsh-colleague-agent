@@ -592,6 +592,8 @@ export class ReplyPipeline {
   #reactions;
   #disposed = false;
   #shutdownInterrupted = false;
+  #activeReplies = new Map();
+  #activityListener = null;
 
   constructor({
     getColleague,
@@ -636,6 +638,40 @@ export class ReplyPipeline {
     this.shutdownGraceMs = Number.isFinite(shutdownGraceMs) && shutdownGraceMs >= 0
       ? Math.trunc(shutdownGraceMs)
       : DEFAULT_SHUTDOWN_GRACE_MS;
+  }
+
+  setActivityListener(listener) {
+    this.#activityListener = typeof listener === 'function' ? listener : null;
+  }
+
+  getActivity(now = this.now()) {
+    const activeReplies = [...this.#activeReplies.values()].map((entry) => ({
+      ...entry,
+      elapsedMs: Math.max(0, now - entry.startedAt),
+    }));
+    let queuedBatches = 0;
+    for (const queue of this.#queues.values()) {
+      if (Array.isArray(queue)) queuedBatches += queue.length;
+    }
+    let pendingMessages = 0;
+    for (const pending of this.#pending.values()) {
+      if (Array.isArray(pending.messages)) pendingMessages += pending.messages.length;
+    }
+    return {
+      idle: activeReplies.length === 0 && queuedBatches === 0 && pendingMessages === 0,
+      activeReplies,
+      queuedBatches,
+      pendingMessages,
+    };
+  }
+
+  #notifyActivity() {
+    if (typeof this.#activityListener !== 'function') return;
+    try {
+      this.#activityListener(this.getActivity());
+    } catch {
+      // 活动状态刷新失败不能影响回复流程。
+    }
   }
 
   #chatKey(colleagueId, chatId) {
@@ -733,6 +769,7 @@ export class ReplyPipeline {
     }, delay);
     pending.timer?.unref?.();
     if (!isDirect && !isBot) this.#scheduleEarlyGate(pending, pendingKey, store);
+    this.#notifyActivity();
   }
 
   #enqueue(item) {
@@ -744,6 +781,7 @@ export class ReplyPipeline {
       this.#queues.set(key, queue);
     }
     queue.push(item);
+    this.#notifyActivity();
     if (this.#running.has(key)) return;
     this.#running.add(key);
     const task = this.#drain(key)
@@ -788,6 +826,7 @@ export class ReplyPipeline {
       this.#running.delete(key);
       const queue = this.#queues.get(key);
       if (!queue || queue.length === 0) this.#queues.delete(key);
+      this.#notifyActivity();
     }
   }
 
@@ -1620,7 +1659,20 @@ export class ReplyPipeline {
     }
     let progress = { mode: 'none' };
     let stream = null;
+    let activityId = null;
     try {
+      activityId = `${key}:${last.messageId}:${this.now()}`;
+      this.#activeReplies.set(activityId, {
+        id: activityId,
+        colleagueId,
+        colleagueLabel: colleague.label,
+        chatId,
+        chatName: chatInfo.name || '',
+        chatType,
+        triggerMessageId: last.messageId,
+        startedAt: this.now(),
+      });
+      this.#notifyActivity();
       const batchIds = new Set(messages.map((message) => message.messageId));
       const sentReplies = this.#sentOutboxReplies(store, chatId);
       const contextMessages = isTopic
@@ -2010,6 +2062,10 @@ export class ReplyPipeline {
       if (stream) await stream.close();
       await clearBatchReactions();
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
+      if (activityId !== null) {
+        this.#activeReplies.delete(activityId);
+        this.#notifyActivity();
+      }
     }
   }
 
@@ -2236,6 +2292,7 @@ export class ReplyPipeline {
       if (key.startsWith(prefix)) this.#deliveryStates.delete(key);
     }
     const tasks = [...(this.#tasksByColleague.get(colleagueId) ?? [])];
+    this.#notifyActivity();
     if (tasks.length > 0) await Promise.allSettled(tasks);
     await this.#reactions.clearColleague(colleagueId);
   }
@@ -2267,6 +2324,7 @@ export class ReplyPipeline {
     }
     this.#pending.clear();
     this.#queues.clear();
+    this.#notifyActivity();
     const activeTasks = [...this.#tasks];
     if (activeTasks.length > 0) {
       await this.#waitForOpenTasks(activeTasks, this.shutdownGraceMs);
@@ -2283,5 +2341,6 @@ export class ReplyPipeline {
     this.#humanEpoch.clear();
     this.#deliveryStates.clear();
     await this.#reactions.clearAll();
+    this.#notifyActivity();
   }
 }

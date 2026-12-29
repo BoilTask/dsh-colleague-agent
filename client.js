@@ -30,6 +30,16 @@ window.__ModuleLoader__.load({
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
+      activity: {
+        title: '未完成的回复',
+        item: '{label} · {chat} · 已进行 {duration}',
+        chatFallback: '会话',
+        queued: '另有 {batches} 个批次排队、{messages} 条消息待合并。',
+        hint: '如需重载或重启插件，请先等这些回复完成，或明确选择立即中断并重启。',
+        durationSeconds: '{seconds} 秒',
+        durationMinutes: '{minutes} 分 {seconds} 秒',
+        durationHours: '{hours} 小时 {minutes} 分',
+      },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
         newTitle: '添加同事',
@@ -163,6 +173,16 @@ window.__ModuleLoader__.load({
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
+      activity: {
+        title: 'Unfinished replies',
+        item: '{label} · {chat} · running for {duration}',
+        chatFallback: 'Chat',
+        queued: '{batches} queued batches and {messages} pending messages in total.',
+        hint: 'Before reloading or restarting the plugin, wait for these replies to finish or choose to interrupt and restart now.',
+        durationSeconds: '{seconds}s',
+        durationMinutes: '{minutes}m {seconds}s',
+        durationHours: '{hours}h {minutes}m',
+      },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
       form: {
         newTitle: 'Add colleague',
@@ -866,6 +886,41 @@ window.__ModuleLoader__.load({
         return h('details', { className: 'fcol-section fcol-details' }, summary, rows);
       };
 
+      const formatElapsed = (ms) => {
+        const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+        if (totalSeconds < 60) return interpolate(t('activity.durationSeconds'), { seconds: totalSeconds });
+        const totalMinutes = Math.floor(totalSeconds / 60);
+        if (totalMinutes < 60) {
+          return interpolate(t('activity.durationMinutes'), { minutes: totalMinutes, seconds: totalSeconds % 60 });
+        }
+        return interpolate(t('activity.durationHours'), { hours: Math.floor(totalMinutes / 60), minutes: totalMinutes % 60 });
+      };
+
+      const renderActivity = () => {
+        const activity = state?.activity;
+        if (!activity || activity.idle !== false) return null;
+        const active = Array.isArray(activity.activeReplies) ? activity.activeReplies : [];
+        const waiting = (activity.queuedBatches ?? 0) + (activity.pendingMessages ?? 0) > 0;
+        const children = [
+          h('strong', { key: 'title' }, t('activity.title')),
+          ...active.map((entry) => h('div', { key: entry.id || `${entry.colleagueId}:${entry.chatId}`, className: 'fcol-message-text' },
+            interpolate(t('activity.item'), {
+              label: entry.colleagueLabel || entry.colleagueId || '',
+              chat: entry.chatName || entry.chatId || t('activity.chatFallback'),
+              duration: formatElapsed(entry.elapsedMs),
+            }))),
+        ];
+        if (waiting) {
+          children.push(h('div', { key: 'queued', className: 'fcol-hint' },
+            interpolate(t('activity.queued'), {
+              batches: activity.queuedBatches ?? 0,
+              messages: activity.pendingMessages ?? 0,
+            })));
+        }
+        children.push(h('div', { key: 'hint', className: 'fcol-hint' }, t('activity.hint')));
+        return h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' }, children);
+      };
+
       return h('div', { className: 'fcol-page' },
         h('style', null, STYLE_TEXT),
         h('header', { className: 'fcol-header' },
@@ -876,6 +931,7 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'fcol-btn', onClick: reload }, t('refresh')),
             h('button', { type: 'button', className: 'fcol-btn', onClick: () => openQrPanel() }, t('qr.open')),
             h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: openNewForm }, t('add')))),
+        renderActivity(),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
         state?.loadError ? h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' },
