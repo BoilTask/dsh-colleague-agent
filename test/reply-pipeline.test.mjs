@@ -1828,7 +1828,7 @@ test('a non-mentioned group message gets no reaction while Gate decides, then on
   ]);
 });
 
-test('early Gate skips the thinking receipt for a non-mentioned message while the chat is busy', async (t) => {
+test('early Gate and thinking receipt are skipped for a non-mentioned message while the chat is busy', async (t) => {
   const gateway = createCardGateway();
   let releaseFirstAction = null;
   const actions = createActions(() => {
@@ -1846,8 +1846,8 @@ test('early Gate skips the thinking receipt for a non-mentioned message while th
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '接着问一个' }), store);
-  await waitFor(() => gate.calls.length === 2);
   await settle();
+  assert.equal(gate.calls.length, 1);
   assert.deepEqual(
     gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second'),
     [],
@@ -1855,6 +1855,7 @@ test('early Gate skips the thinking receipt for a non-mentioned message while th
   releaseFirstAction();
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2);
+  assert.equal(gate.calls.length, 2);
   assert.deepEqual(
     gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
     ['OnIt'],

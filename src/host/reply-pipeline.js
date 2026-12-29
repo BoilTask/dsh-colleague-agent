@@ -1138,6 +1138,8 @@ export class ReplyPipeline {
     if (messages.some((message) => isBotSenderType(message?.senderType))) return;
     if (pending.threadKey) return;
     if (messages.some((message) => messageThreadKey(message) !== '')) return;
+    // 同聊已有回复在生成或排队时先不预判，等轮到这一批真正处理时再按最新上下文由 Gate 判断是否回复、是否恢复。
+    if (this.#isChatBusy(`${pending.colleagueId}:${pending.chatId}`)) return;
     pending.earlyAttempted = true;
     const controller = new AbortController();
     const early = {
