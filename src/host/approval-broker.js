@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { buildApprovalCard } from './cards.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
+import { messageThreadKey } from './topic.js';
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -29,6 +30,7 @@ export class ApprovalBroker {
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
     timeoutMs = 120000,
+    storeFor = null,
   } = {}) {
     if (!gateway || typeof gateway.replyCard !== 'function' || typeof gateway.updateCard !== 'function') {
       throw new TypeError('ApprovalBroker 需要支持卡片的 gateway');
@@ -39,6 +41,7 @@ export class ApprovalBroker {
     this.setTimeoutFn = setTimeoutFn;
     this.clearTimeoutFn = clearTimeoutFn;
     this.timeoutMs = timeoutMs;
+    this.storeFor = typeof storeFor === 'function' ? storeFor : null;
   }
 
   #newCode() {
@@ -52,6 +55,19 @@ export class ApprovalBroker {
   #remove(entry) {
     this.#pending.delete(entry.id);
     if (this.#byCode.get(entry.code) === entry) this.#byCode.delete(entry.code);
+    try {
+      this.storeFor?.(entry.colleagueId)?.deletePendingApproval?.(entry.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理持久化审批记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
+    }
+  }
+
+  #persist(entry) {
+    try {
+      this.storeFor?.(entry.colleagueId)?.savePendingApproval?.(entry);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 保存待审批记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
+    }
   }
 
   async #updateCardSafe(entry, status, decidedBy) {
@@ -179,6 +195,7 @@ export class ApprovalBroker {
       await this.#updateCardSafe(entry, entry.status, entry.decidedBy);
       return decision;
     }
+    this.#persist(entry);
     entry.timer = this.setTimeoutFn(() => {
       void this.#expire(entry);
     }, this.timeoutMs);
@@ -238,7 +255,7 @@ export class ApprovalBroker {
       const notice = `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作。`;
       try {
         await this.gateway.replyText?.(entry.colleagueId, message.messageId, notice, {
-          replyInThread: Boolean(message.threadId),
+          replyInThread: messageThreadKey(message) !== '',
         });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 发送无权限提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
@@ -261,6 +278,40 @@ export class ApprovalBroker {
   async cancelColleague(colleagueId) {
     const entries = [...this.#pending.values()].filter((entry) => entry.colleagueId === colleagueId);
     await Promise.allSettled(entries.map((entry) => this.#settle(entry, 'cancelled', { status: 'cancelled' })));
+  }
+
+  async recoverStale(colleagueId) {
+    if (this.#disposed) return 0;
+    const store = this.storeFor?.(colleagueId);
+    if (!store || typeof store.listPendingApprovals !== 'function') return 0;
+    let rows = [];
+    try {
+      rows = store.listPendingApprovals(colleagueId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取遗留审批记录失败：${colleagueId} / ${safeMessage(error)}`);
+      return 0;
+    }
+    let recovered = 0;
+    for (const payload of Array.isArray(rows) ? rows : []) {
+      if (!payload || typeof payload.id !== 'string' || this.#pending.has(payload.id)) continue;
+      const entry = {
+        ...payload,
+        authorizedIds: new Set(Array.isArray(payload.authorizedIds) ? payload.authorizedIds : []),
+        authorizedPeople: Array.isArray(payload.authorizedPeople) ? payload.authorizedPeople : [],
+      };
+      const status = Number(payload.expiresAt) <= this.now() ? 'expired' : 'cancelled';
+      await this.#updateCardSafe(entry, status, null);
+      try {
+        store.deletePendingApproval?.(payload.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理遗留审批记录失败：${colleagueId} / ${payload.id} / ${safeMessage(error)}`);
+      }
+      recovered += 1;
+    }
+    if (recovered > 0) {
+      this.logger.info?.(`[colleague-agent] 已处理 ${recovered} 条遗留审批记录（标记为已过期或已取消）：${colleagueId}`);
+    }
+    return recovered;
   }
 
   async dispose() {

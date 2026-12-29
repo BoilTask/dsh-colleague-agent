@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 
 const SCHEMA_SQL = `
@@ -87,6 +87,27 @@ CREATE TABLE IF NOT EXISTS gate_decisions (
   degraded INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reply_sends (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  colleague_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  sent_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS reply_sends_chat_time_idx ON reply_sends(colleague_id, chat_id, sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+  id TEXT PRIMARY KEY,
+  colleague_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_id TEXT,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS pending_approvals_colleague_idx ON pending_approvals(colleague_id);
 `;
 
 function requireNonEmptyString(value, field) {
@@ -703,5 +724,98 @@ export class ColleagueStore {
     this.#assertOpen();
     const prefix = requireNonEmptyString(colleagueId, 'colleagueId');
     return this.db.prepare('DELETE FROM chat_workspaces WHERE chat_key LIKE ?').run(`${prefix}:%`).changes;
+  }
+
+  recordReplySent(colleagueId, chatId, sentAt = this.now()) {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const chat = requireNonEmptyString(chatId, 'chatId');
+    const at = Number(sentAt);
+    if (!Number.isFinite(at) || at <= 0) throw new TypeError('sentAt 应为毫秒时间戳');
+    const cutoff = at - 24 * 60 * 60 * 1000;
+    return this.#transaction(() => {
+      this.db.prepare('INSERT INTO reply_sends(colleague_id, chat_id, sent_at) VALUES (?, ?, ?)')
+        .run(colleague, chat, Math.trunc(at));
+      this.db.prepare('DELETE FROM reply_sends WHERE colleague_id = ? AND chat_id = ? AND sent_at < ?')
+        .run(colleague, chat, cutoff);
+      return Math.trunc(at);
+    });
+  }
+
+  listReplySentTimes(colleagueId, chatId, since = 0) {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const chat = requireNonEmptyString(chatId, 'chatId');
+    const from = Number(since);
+    if (!Number.isFinite(from)) throw new TypeError('since 应为毫秒时间戳');
+    return this.db.prepare(`
+      SELECT sent_at FROM reply_sends
+      WHERE colleague_id = ? AND chat_id = ? AND sent_at >= ?
+      ORDER BY sent_at ASC, id ASC
+    `).all(colleague, chat, Math.trunc(from)).map((row) => row.sent_at);
+  }
+
+  savePendingApproval(entry) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(entry?.id, 'approval.id');
+    const colleagueId = requireNonEmptyString(entry?.colleagueId, 'approval.colleagueId');
+    const chatId = requireNonEmptyString(entry?.chatId, 'approval.chatId');
+    const createdAt = Number(entry?.createdAt);
+    const expiresAt = Number(entry?.expiresAt);
+    if (!Number.isFinite(createdAt) || !Number.isFinite(expiresAt)) throw new TypeError('审批时间应为毫秒时间戳');
+    const payload = {
+      id,
+      code: typeof entry.code === 'string' ? entry.code : '',
+      colleagueId,
+      colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
+      chatId,
+      replyToMessageId: typeof entry.replyToMessageId === 'string' ? entry.replyToMessageId : '',
+      replyInThread: entry.replyInThread === true,
+      requesterName: typeof entry.requesterName === 'string' ? entry.requesterName : '',
+      toolName: typeof entry.toolName === 'string' ? entry.toolName : '',
+      argsSummary: typeof entry.argsSummary === 'string' ? entry.argsSummary : '',
+      reason: typeof entry.reason === 'string' ? entry.reason : '',
+      authorizedIds: entry.authorizedIds instanceof Set ? [...entry.authorizedIds] : (Array.isArray(entry.authorizedIds) ? entry.authorizedIds : []),
+      authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
+      createdAt: Math.trunc(createdAt),
+      expiresAt: Math.trunc(expiresAt),
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+    };
+    this.db.prepare(`
+      INSERT INTO pending_approvals(id, colleague_id, chat_id, message_id, payload_json, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        colleague_id = excluded.colleague_id,
+        chat_id = excluded.chat_id,
+        message_id = excluded.message_id,
+        payload_json = excluded.payload_json,
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at
+    `).run(id, colleagueId, chatId, payload.messageId, JSON.stringify(payload), payload.createdAt, payload.expiresAt);
+    return payload;
+  }
+
+  deletePendingApproval(id) {
+    this.#assertOpen();
+    const approvalId = requireNonEmptyString(id, 'approval.id');
+    return this.db.prepare('DELETE FROM pending_approvals WHERE id = ?').run(approvalId).changes > 0;
+  }
+
+  listPendingApprovals(colleagueId = null) {
+    this.#assertOpen();
+    const rows = colleagueId === null
+      ? this.db.prepare('SELECT payload_json FROM pending_approvals ORDER BY created_at ASC, id ASC').all()
+      : this.db.prepare('SELECT payload_json FROM pending_approvals WHERE colleague_id = ? ORDER BY created_at ASC, id ASC')
+        .all(requireNonEmptyString(colleagueId, 'colleagueId'));
+    const entries = [];
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json);
+        if (payload && typeof payload === 'object' && typeof payload.id === 'string') entries.push(payload);
+      } catch {
+        // 损坏的历史审批记录不再用于恢复，避免阻塞启动。
+      }
+    }
+    return entries;
   }
 }

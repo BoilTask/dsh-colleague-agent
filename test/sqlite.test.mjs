@@ -372,3 +372,49 @@ test('chat workspace state persists, can be deleted and is scoped per colleague'
     reopened.close();
   }
 });
+
+test('reply send counters and pending approvals persist across reopen', async (t) => {
+  const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_000 });
+  store.recordReplySent('colleague-1', 'oc_g1', 1_700_000_000_000);
+  store.recordReplySent('colleague-1', 'oc_g1', 1_700_000_010_000);
+  store.recordReplySent('colleague-2', 'oc_g1', 1_700_000_020_000);
+  assert.deepEqual(store.listReplySentTimes('colleague-1', 'oc_g1', 1_700_000_005_000), [1_700_000_010_000]);
+  assert.deepEqual(store.listReplySentTimes('colleague-1', 'oc_g1', 0), [1_700_000_000_000, 1_700_000_010_000]);
+
+  const approval = {
+    id: 'approval-1',
+    code: 'ABCDEF',
+    colleagueId: 'colleague-1',
+    colleagueLabel: '小同',
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_1',
+    replyInThread: true,
+    requesterName: 'Alice',
+    toolName: 'pwsh',
+    argsSummary: '命令：npm test',
+    reason: '运行命令',
+    authorizedIds: new Set(['ou_alice']),
+    authorizedPeople: [{ id: 'ou_alice', name: 'Alice' }],
+    createdAt: 1_700_000_000_000,
+    expiresAt: 1_700_000_120_000,
+    messageId: 'om_card_1',
+  };
+  store.savePendingApproval(approval);
+  assert.equal(store.listPendingApprovals('colleague-1').length, 1);
+  assert.equal(store.listPendingApprovals('colleague-1')[0].authorizedIds[0], 'ou_alice');
+  assert.equal(store.listPendingApprovals('colleague-2').length, 0);
+  store.close();
+
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.deepEqual(reopened.listReplySentTimes('colleague-1', 'oc_g1', 0), [1_700_000_000_000, 1_700_000_010_000]);
+    assert.equal(reopened.listPendingApprovals('colleague-1')[0].id, 'approval-1');
+    assert.equal(reopened.deletePendingApproval('approval-1'), true);
+    assert.equal(reopened.deletePendingApproval('approval-1'), false);
+    assert.deepEqual(reopened.listPendingApprovals('colleague-1'), []);
+    reopened.recordReplySent('colleague-1', 'oc_g1', 1_700_100_000_000);
+    assert.deepEqual(reopened.listReplySentTimes('colleague-1', 'oc_g1', 0), [1_700_100_000_000]);
+  } finally {
+    reopened.close();
+  }
+});

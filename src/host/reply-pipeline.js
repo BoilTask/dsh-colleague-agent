@@ -789,23 +789,52 @@ export class ReplyPipeline {
     }
   }
 
-  #limitReason(key, colleague, now) {
+  #chatIdFromKey(key, colleague) {
+    const prefix = `${colleague.id}:`;
+    return key.startsWith(prefix) ? key.slice(prefix.length) : '';
+  }
+
+  #sentTimesFor(key, colleague, now, store = null) {
+    const times = new Set((this.#sentTimes.get(key) ?? []).filter((time) => now - time < HOUR_MS));
+    const chatId = this.#chatIdFromKey(key, colleague);
+    if (store && chatId !== '' && typeof store.listReplySentTimes === 'function') {
+      try {
+        for (const time of store.listReplySentTimes(colleague.id, chatId, now - HOUR_MS)) {
+          if (Number.isFinite(time) && now - time < HOUR_MS) times.add(time);
+        }
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 读取已持久化的回复计数失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
+    const sorted = [...times].sort((left, right) => left - right);
+    if (sorted.length === 0) this.#sentTimes.delete(key);
+    else this.#sentTimes.set(key, sorted);
+    return sorted;
+  }
+
+  #limitReason(key, colleague, now, store = null) {
     const guard = colleague.replyGuard ?? DEFAULT_GUARD;
     const maxPerHour = Number.isInteger(guard.maxAutoPerHour) ? guard.maxAutoPerHour : DEFAULT_GUARD.maxAutoPerHour;
     const minInterval = Number.isFinite(guard.minIntervalMs) ? guard.minIntervalMs : DEFAULT_GUARD.minIntervalMs;
-    const times = (this.#sentTimes.get(key) ?? []).filter((time) => now - time < HOUR_MS);
-    if (times.length === 0) this.#sentTimes.delete(key);
-    else this.#sentTimes.set(key, times);
+    const times = this.#sentTimesFor(key, colleague, now, store);
     if (times.length >= maxPerHour) return 'hourly_limit';
     const last = times.at(-1);
     if (last !== undefined && now - last < minInterval) return 'min_interval';
     return null;
   }
 
-  #recordSent(key, now) {
-    const times = (this.#sentTimes.get(key) ?? []).filter((time) => now - time < HOUR_MS);
+  #recordSent(key, colleague, now, store = null) {
+    const times = this.#sentTimesFor(key, colleague, now, store);
     times.push(now);
     this.#sentTimes.set(key, times);
+    const chatId = this.#chatIdFromKey(key, colleague);
+    if (store && chatId !== '' && typeof store.recordReplySent === 'function') {
+      try {
+        store.recordReplySent(colleague.id, chatId, now);
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 持久化回复计数失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
   }
 
   #supportsCards() {
@@ -918,7 +947,7 @@ export class ReplyPipeline {
         if (this.#pending.get(pendingKey) === pending && pending.early === early
           && decision?.reply === true && decision.degraded !== true) {
           const key = `${pending.colleagueId}:${pending.chatId}`;
-          if (!this.#limitReason(key, colleague, this.now())) {
+          if (!this.#limitReason(key, colleague, this.now(), store)) {
             for (const message of messages) {
               if (message.senderType === 'user') {
                 void this.#reactions.received(pending.colleagueId, message.messageId);
@@ -1423,16 +1452,16 @@ export class ReplyPipeline {
       await clearBatchReactions();
       return;
     }
-    const limitedBefore = this.#limitReason(key, colleague, this.now());
-    if (limitedBefore) {
-      early?.controller?.abort();
-      this.logger.info?.(`[colleague-agent] 回复被护栏抑制（${limitedBefore}）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
-      await clearBatchReactions();
-      return;
-    }
     const store = this.storeFor(colleagueId);
     if (!store) {
       early?.controller?.abort();
+      await clearBatchReactions();
+      return;
+    }
+    const limitedBefore = this.#limitReason(key, colleague, this.now(), store);
+    if (limitedBefore) {
+      early?.controller?.abort();
+      this.logger.info?.(`[colleague-agent] 回复被护栏抑制（${limitedBefore}）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
       await clearBatchReactions();
       return;
     }
@@ -1605,7 +1634,7 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         return;
       }
-      const limitedBeforeStart = this.#limitReason(key, colleague, this.now());
+      const limitedBeforeStart = this.#limitReason(key, colleague, this.now(), store);
       if (limitedBeforeStart) {
         this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（${limitedBeforeStart}）：${colleagueId} / ${chatId}`);
         return;
@@ -1748,7 +1777,7 @@ export class ReplyPipeline {
         return;
       }
       colleague = latest;
-      const limitedBeforeSend = this.#limitReason(key, colleague, this.now());
+      const limitedBeforeSend = this.#limitReason(key, colleague, this.now(), store);
       if (limitedBeforeSend) {
         this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（${limitedBeforeSend}）：${colleagueId} / ${chatId}`);
         await stream?.close();
@@ -1778,7 +1807,7 @@ export class ReplyPipeline {
         })
         : await this.#sendReply(colleague, last, text, store, { replyInThread, mentionNames });
       if (sent) {
-        this.#recordSent(key, this.now());
+        this.#recordSent(key, colleague, this.now(), store);
         if (closeBotThread) {
           const silenced = this.#closeBotConversation(conversationKey, closeBotThreadReason, key, humanEpoch);
           if (silenced) {

@@ -102,6 +102,7 @@ class FakeStore {
     this.nextId = 1;
     this.updates = [];
     this.gateDecisions = [];
+    this.replySends = [];
   }
   listRecentChatMessages(chatId, limit = 20) {
     return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
@@ -134,6 +135,15 @@ class FakeStore {
   }
   recordGateDecision(decision) {
     this.gateDecisions.push(decision);
+  }
+  recordReplySent(colleagueId, chatId, sentAt) {
+    this.replySends.push({ colleagueId, chatId, sentAt });
+  }
+  listReplySentTimes(colleagueId, chatId, since = 0) {
+    return this.replySends
+      .filter((entry) => entry.colleagueId === colleagueId && entry.chatId === chatId && entry.sentAt >= since)
+      .map((entry) => entry.sentAt)
+      .sort((left, right) => left - right);
   }
 }
 
@@ -1140,6 +1150,29 @@ test('hourly cap blocks after the configured number of replies even when interva
   assert.equal(gate.calls.length, 1);
   assert.equal(gateway.calls.length, 1);
   assert.match(logger.infos.find((line) => line.includes('hourly_limit')), /om_2/);
+});
+
+test('persisted reply counts keep rate limits after the pipeline is reloaded', async (t) => {
+  const store = new FakeStore();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000, maxAutoPerHour: 2 } };
+  const first = setup(t, { store, colleague, now: 1_000_000 });
+  first.pipeline.accept(first.state.colleague, message({ messageId: 'om_1' }), store);
+  await first.scheduler.runPending();
+  await waitFor(() => first.gateway.calls.length === 1);
+  assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000]);
+
+  const second = setup(t, { store, colleague, now: 1_010_000 });
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_2' }), store);
+  await second.scheduler.runPending();
+  await waitFor(() => second.logger.infos.some((line) => line.includes('min_interval')));
+  assert.equal(second.gate.calls.length, 0);
+  assert.equal(second.gateway.calls.length, 0);
+
+  second.state.now = 1_031_000;
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_3' }), store);
+  await second.scheduler.runPending();
+  await waitFor(() => second.gateway.calls.length === 1);
+  assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000, 1_031_000]);
 });
 
 test('empty Agent output is skipped and long replies are split into deduped outbox chunks', async (t) => {

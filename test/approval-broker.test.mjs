@@ -60,6 +60,7 @@ function createBroker(overrides = {}) {
     setTimeoutFn: timers.setTimeoutFn,
     clearTimeoutFn: timers.clearTimeoutFn,
     timeoutMs: overrides.timeoutMs ?? 120000,
+    ...(overrides.storeFor ? { storeFor: overrides.storeFor } : {}),
   });
   return { broker, gateway, timers, logs };
 }
@@ -103,6 +104,26 @@ function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'o
     context: { open_chat_id: chatId, open_message_id: 'om_appr_1' },
   };
   return envelope ? { schema: '2.0', event } : event;
+}
+
+function createApprovalStore() {
+  const rows = new Map();
+  return {
+    rows,
+    savePendingApproval(entry) {
+      rows.set(entry.id, {
+        ...entry,
+        authorizedIds: [...entry.authorizedIds],
+        authorizedPeople: [...entry.authorizedPeople],
+      });
+    },
+    deletePendingApproval(id) {
+      return rows.delete(id);
+    },
+    listPendingApprovals(colleagueId = null) {
+      return [...rows.values()].filter((entry) => colleagueId === null || entry.colleagueId === colleagueId);
+    },
+  };
 }
 
 test('request sends an approval card and only a whitelisted card click grants one-shot approval', async (t) => {
@@ -216,6 +237,73 @@ test('requests fail closed without a whitelist or when the card cannot be sent',
   gateway.failReply = new Error('card send failed');
   assert.equal(await broker.request(requestArgs()), 'unavailable');
   assert.equal(broker.pendingCount(), 0);
+});
+
+test('pending approvals persist while waiting and are removed on settle', async (t) => {
+  const store = createApprovalStore();
+  const { broker, gateway } = createBroker({ storeFor: () => store });
+  t.after(() => broker.dispose());
+  const first = broker.request(requestArgs());
+  await waitFor(() => gateway.cardReplies.length === 1);
+  assert.equal(store.rows.size, 1);
+  const { approvalId } = approvalInfo(gateway.cardReplies[0].card);
+  await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'allow' }));
+  assert.equal(await first, 'allowed-once');
+  assert.equal(store.rows.size, 0);
+});
+
+test('recoverStale closes leftover approval cards as expired or cancelled after a restart', async (t) => {
+  const store = createApprovalStore();
+  const now = 1_700_000_200_000;
+  store.savePendingApproval({
+    id: 'approval-expired',
+    code: 'AAAAAA',
+    colleagueId: 'colleague-1',
+    colleagueLabel: '小同',
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_1',
+    replyInThread: false,
+    requesterName: 'Alice',
+    toolName: 'pwsh',
+    argsSummary: '命令：npm test',
+    reason: '运行命令',
+    authorizedIds: new Set(['ou_approver']),
+    authorizedPeople: [{ id: 'ou_approver', name: '管理员' }],
+    createdAt: now - 200_000,
+    expiresAt: now - 80_000,
+    messageId: 'om_card_expired',
+  });
+  store.savePendingApproval({
+    id: 'approval-cancelled',
+    code: 'BBBBBB',
+    colleagueId: 'colleague-1',
+    colleagueLabel: '小同',
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_2',
+    replyInThread: false,
+    requesterName: 'Alice',
+    toolName: 'pwsh',
+    argsSummary: '命令：npm run build',
+    reason: '运行命令',
+    authorizedIds: new Set(['ou_approver']),
+    authorizedPeople: [{ id: 'ou_approver', name: '管理员' }],
+    createdAt: now - 10_000,
+    expiresAt: now + 110_000,
+    messageId: 'om_card_cancelled',
+  });
+  const { broker, gateway } = createBroker({ now: () => now, storeFor: () => store });
+  t.after(() => broker.dispose());
+  assert.equal(await broker.recoverStale('colleague-1'), 2);
+  assert.equal(store.rows.size, 0);
+  assert.equal(gateway.cardUpdates.length, 2);
+  const byMessage = new Map(gateway.cardUpdates.map((entry) => [entry.messageId, entry.card]));
+  const expiredText = byMessage.get('om_card_expired').body.elements.map((element) => element.content ?? '').join('\n');
+  const cancelledText = byMessage.get('om_card_cancelled').body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(expiredText, /已过期，未执行/);
+  assert.match(cancelledText, /已取消/);
+  assert.equal(byMessage.get('om_card_expired').body.elements.some((element) => element.tag === 'button'), false);
+  assert.equal(byMessage.get('om_card_cancelled').body.elements.some((element) => element.tag === 'button'), false);
+  assert.equal(await broker.recoverStale('colleague-1'), 0);
 });
 
 test('approval times out after two minutes and aborts as cancelled', async (t) => {

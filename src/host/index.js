@@ -295,6 +295,11 @@ export class FeishuColleagueService {
       this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
       return;
     }
+    try {
+      await this.approvalBroker?.recoverStale?.(colleague.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复遗留审批记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
     for (const chatId of latest.groups?.allow ?? []) {
@@ -1136,7 +1141,11 @@ export function apply(ctx) {
     agentRuntime,
     workspaceResolver,
   });
-  const approvalBroker = new ApprovalBroker({ gateway: service.gateway, logger });
+  const approvalBroker = new ApprovalBroker({
+    gateway: service.gateway,
+    logger,
+    storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
+  });
   service.setApprovalBroker(approvalBroker);
   const questionBroker = new QuestionBroker({ gateway: service.gateway, logger });
   service.setQuestionBroker(questionBroker);
