@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { buildApprovalCard } from './cards.js';
+import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -67,6 +68,7 @@ export class ApprovalBroker {
         status,
         decidedBy,
         approvalId: entry.id,
+        authorizedPeople: entry.authorizedPeople,
       }));
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
@@ -108,12 +110,13 @@ export class ApprovalBroker {
     toolName = '',
     argsSummary = '',
     reason = '',
+    triggerers = [],
     signal = null,
   }) {
     if (this.#disposed) return 'unavailable';
-    const whitelist = Array.isArray(colleague?.approvals?.whitelist) ? colleague.approvals.whitelist : [];
-    if (whitelist.length === 0) {
-      this.logger.info?.(`[colleague-agent] 未配置审批白名单，已拒绝工具审批：${colleague?.id} / ${toolName}`);
+    const authorization = buildAuthorization(colleague, triggerers);
+    if (authorization.ids.size === 0) {
+      this.logger.info?.(`[colleague-agent] 没有可操作的审批人，已拒绝工具审批：${colleague?.id} / ${toolName}`);
       return 'rejected';
     }
     if (signal?.aborted) return 'cancelled';
@@ -134,7 +137,8 @@ export class ApprovalBroker {
       toolName,
       argsSummary,
       reason,
-      whitelist: new Set(whitelist),
+      authorizedIds: authorization.ids,
+      authorizedPeople: authorization.list,
       status: 'pending',
       createdAt,
       expiresAt,
@@ -162,6 +166,7 @@ export class ApprovalBroker {
         expiresAt,
         status: 'pending',
         approvalId: id,
+        authorizedPeople: entry.authorizedPeople,
       }), { replyInThread: entry.replyInThread });
     } catch (error) {
       this.#remove(entry);
@@ -203,9 +208,9 @@ export class ApprovalBroker {
     if (!entry || entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
       return { toast: { type: 'info', content: '这条审批已失效或已处理' } };
     }
-    if (!entry.whitelist.has(operator)) {
-      this.logger.info?.(`[colleague-agent] 非白名单成员尝试审批，已忽略：${colleagueId} / ${entry.toolName} / ${operator}`);
-      return { toast: { type: 'error', content: '只有审批白名单成员可以操作' } };
+    if (!entry.authorizedIds.has(operator)) {
+      this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已忽略：${colleagueId} / ${entry.toolName} / ${operator}`);
+      return { toast: { type: 'error', content: `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作` } };
     }
     void this.#settle(entry, outcome, {
       status: outcome === 'allowed-once' ? 'approved' : 'rejected',
@@ -228,9 +233,17 @@ export class ApprovalBroker {
     if (!match) return false;
     const entry = this.#byCode.get(match[2].toUpperCase());
     if (!entry || entry.colleagueId !== colleague.id || entry.chatId !== message.chatId) return false;
-    if (!entry.whitelist.has(message.senderId)) {
-      this.logger.info?.(`[colleague-agent] 非白名单成员尝试审批，已忽略：${colleague.id} / ${entry.toolName} / ${message.senderId}`);
-      return false;
+    if (!entry.authorizedIds.has(message.senderId)) {
+      this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已回复提示：${colleague.id} / ${entry.toolName} / ${message.senderId}`);
+      const notice = `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作。`;
+      try {
+        await this.gateway.replyText?.(entry.colleagueId, message.messageId, notice, {
+          replyInThread: Boolean(message.threadId),
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 发送无权限提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      }
+      return true;
     }
     const outcome = match[1] === '批准' ? 'allowed-once' : 'rejected';
     await this.#settle(entry, outcome, {

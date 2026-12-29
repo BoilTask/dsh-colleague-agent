@@ -12,8 +12,13 @@ function createGateway() {
   const gateway = {
     cardReplies: [],
     cardUpdates: [],
+    textReplies: [],
     failReply: null,
     failUpdate: null,
+    async replyText(colleagueId, replyTo, text, options) {
+      gateway.textReplies.push({ colleagueId, replyTo, text, options });
+      return { providerMessageId: `om_text_${gateway.textReplies.length}` };
+    },
     async replyCard(colleagueId, replyTo, card, options) {
       if (gateway.failReply) throw gateway.failReply;
       gateway.cardReplies.push({ colleagueId, replyTo, card, options });
@@ -127,7 +132,8 @@ test('request sends an approval card and only a whitelisted card click grants on
 
   const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));
   assert.equal(denied.toast.type, 'error');
-  assert.match(denied.toast.content, /白名单/);
+  assert.match(denied.toast.content, /无权限/);
+  assert.match(denied.toast.content, /ou_approver/);
   assert.equal(broker.pendingCount(), 1);
   assert.equal(gateway.cardUpdates.length, 0);
 
@@ -157,7 +163,11 @@ test('text fallback commands approve or reject only from whitelisted members in 
   const first = broker.request(requestArgs());
   await waitFor(() => gateway.cardReplies.length === 1);
   const { code } = approvalInfo(gateway.cardReplies[0].card);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_other' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { messageId: 'om_cmd_other', contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_other' }), true);
+  assert.equal(gateway.textReplies.length, 1);
+  assert.equal(gateway.textReplies[0].replyTo, 'om_cmd_other');
+  assert.match(gateway.textReplies[0].text, /无权限/);
+  assert.match(gateway.textReplies[0].text, /ou_approver/);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_other', senderId: 'ou_approver' }), false);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: '批准 FFFFFF', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: '你好', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
@@ -170,6 +180,32 @@ test('text fallback commands approve or reject only from whitelisted members in 
   const secondCode = approvalInfo(gateway.cardReplies[1].card).code;
   assert.equal(await broker.handleTextCommand(colleague, { contentText: `拒绝 ${secondCode}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
   assert.equal(await second, 'rejected');
+});
+
+test('triggerers in the current batch can approve alongside administrators', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const first = broker.request(requestArgs({ triggerers: [{ id: 'ou_alice', name: 'Alice' }] }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const text = gateway.cardReplies[0].card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /可操作人/);
+  assert.match(text, /ou_approver/);
+  assert.match(text, /Alice（ou_alice）/);
+  const { approvalId } = approvalInfo(gateway.cardReplies[0].card);
+  const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));
+  assert.equal(denied.toast.type, 'error');
+  assert.match(denied.toast.content, /Alice（ou_alice）/);
+  assert.match(denied.toast.content, /ou_approver/);
+  const approved = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_alice', approvalId, decision: 'allow' }));
+  assert.equal(approved.toast.type, 'success');
+  assert.equal(await first, 'allowed-once');
+
+  const noAdmin = { ...colleague, approvals: { whitelist: [] } };
+  const second = broker.request(requestArgs({ colleague: noAdmin, triggerers: [{ id: 'ou_alice', name: 'Alice' }] }));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  const secondCode = approvalInfo(gateway.cardReplies[1].card).code;
+  assert.equal(await broker.handleTextCommand(noAdmin, { messageId: 'om_cmd_alice', contentText: `批准 ${secondCode}`, chatId: 'oc_g1', senderId: 'ou_alice' }), true);
+  assert.equal(await second, 'allowed-once');
 });
 
 test('requests fail closed without a whitelist or when the card cannot be sent', async (t) => {

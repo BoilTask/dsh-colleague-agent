@@ -23,6 +23,7 @@ const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
 const REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
+const PROGRESS_HEARTBEAT_MS = 1000;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -145,6 +146,8 @@ export class ReplyPipeline {
     now = Date.now,
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
   }) {
     if (typeof getColleague !== 'function' || typeof storeFor !== 'function') {
       throw new TypeError('ReplyPipeline 需要配置读取回调');
@@ -163,6 +166,8 @@ export class ReplyPipeline {
     this.now = now;
     this.setTimeoutFn = setTimeoutFn;
     this.clearTimeoutFn = clearTimeoutFn;
+    this.setIntervalFn = setIntervalFn;
+    this.clearIntervalFn = clearIntervalFn;
   }
 
   #chatKey(colleagueId, chatId) {
@@ -394,13 +399,15 @@ export class ReplyPipeline {
   }
 
   #createProgressStream({ colleague, progress }) {
-    const state = new ProgressState({ label: colleague.label });
+    const state = new ProgressState({ label: colleague.label, now: this.now });
     let chain = Promise.resolve();
     let closed = false;
     let failed = false;
+    let pendingUpdates = 0;
     let lastQueuedAt = this.now();
     const queueUpdate = () => {
       if (closed || failed) return;
+      pendingUpdates += 1;
       const card = buildProgressCard({
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
@@ -414,8 +421,18 @@ export class ReplyPipeline {
           failed = true;
           this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        pendingUpdates = Math.max(0, pendingUpdates - 1);
+      });
     };
+    const heartbeat = this.setIntervalFn(() => {
+      if (closed || failed || pendingUpdates > 0) return;
+      const now = this.now();
+      if (now - lastQueuedAt < STREAM_UPDATE_INTERVAL_MS) return;
+      lastQueuedAt = now;
+      queueUpdate();
+    }, PROGRESS_HEARTBEAT_MS);
+    heartbeat?.unref?.();
     return {
       state,
       onEvent: (event) => {
@@ -431,6 +448,7 @@ export class ReplyPipeline {
       close: async () => {
         if (closed) return;
         closed = true;
+        this.clearIntervalFn(heartbeat);
         await chain.catch(() => {});
       },
     };
@@ -515,6 +533,15 @@ export class ReplyPipeline {
     const controller = new AbortController();
     this.#controllers.set(key, controller);
     const last = messages[messages.length - 1];
+    const triggerers = [];
+    const seenTriggerers = new Set();
+    for (const item of messages) {
+      const id = typeof item?.senderId === 'string' ? item.senderId.trim() : '';
+      if (id === '' || seenTriggerers.has(id)) continue;
+      seenTriggerers.add(id);
+      const name = typeof item?.senderName === 'string' ? item.senderName.trim() : '';
+      triggerers.push({ id, ...(name !== '' ? { name } : {}) });
+    }
     let reaction = null;
     let progress = { mode: 'none' };
     let stream = null;
@@ -580,17 +607,16 @@ export class ReplyPipeline {
           signal: controller.signal,
           chatType,
           ...(stream ? { onProgress: (event) => stream.onEvent(event) } : {}),
-          ...(this.approvalBroker ? {
-            approvalContext: {
-              approvalBroker: this.approvalBroker,
-              colleague,
-              chatId,
-              replyToMessageId: last.messageId,
-              replyInThread: Boolean(last.threadId),
-              requesterName: last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'),
-              otherWorkspaces,
-            },
-          } : {}),
+          approvalContext: {
+            approvalBroker: this.approvalBroker,
+            colleague,
+            chatId,
+            replyToMessageId: last.messageId,
+            replyInThread: Boolean(last.threadId),
+            requesterName: last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'),
+            triggerers,
+            otherWorkspaces,
+          },
         });
       } catch (error) {
         await stream?.close();

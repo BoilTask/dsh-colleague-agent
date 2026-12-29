@@ -12,6 +12,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   'grep',
   'pwsh',
   'web_search',
+  'ask_user_question',
 ]);
 
 function isInside(root, target) {
@@ -126,6 +127,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     .filter((item) => typeof item === 'string' && item.trim() !== '')
     .map((item) => realResolve(path.resolve(item)));
   if (name === 'web_search') return { kind: 'allow' };
+  if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'pwsh') {
     return {
       kind: 'ask',

@@ -885,6 +885,95 @@ test('service consumes approval text commands, forwards card actions and cancels
   assert.equal(flags.disposed, true);
 });
 
+test('service routes question commands and card actions to the question broker and cancels on stop', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-question-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const questionCommands = [];
+  const questionCards = [];
+  const questionCancels = [];
+  const questionFlags = { disposed: false };
+  const pipeline = {
+    accept(colleague, message) { accepted.push(message.messageId); },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const approvalBroker = {
+    async handleTextCommand() { return false; },
+    async decideFromCard() { return { toast: { type: 'info', content: 'approval' } }; },
+    async cancelColleague() {},
+    async dispose() {},
+  };
+  const questionBroker = {
+    async handleTextCommand(colleague, message) {
+      questionCommands.push(message.messageId);
+      return message.contentText.startsWith('回答 ABCDEF');
+    },
+    async decideFromCard(colleagueId, payload) {
+      questionCards.push({ colleagueId, payload });
+      return { toast: { type: 'success', content: 'answered' } };
+    },
+    async cancelColleague(id) { questionCancels.push(id); },
+    async dispose() { questionFlags.disposed = true; },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+    approvalBroker,
+    questionBroker,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_group1'] },
+    approvals: { whitelist: ['ou_approver'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_answer', messageId: 'om_answer', chatId: 'oc_group1', text: '回答 ABCDEF 继续', mentions: false,
+  }));
+  assert.deepEqual(questionCommands, ['om_answer']);
+  assert.deepEqual(accepted, []);
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_normal_q', messageId: 'om_normal_q', chatId: 'oc_group1', text: '@_user_1 你好',
+  }));
+  assert.deepEqual(accepted, ['om_normal_q']);
+  const questionPayload = { event: { action: { value: { action: 'answer_question', questionId: 'q1' } } } };
+  assert.deepEqual(await service.handleCardAction(id, questionPayload), {
+    toast: { type: 'success', content: 'answered' },
+  });
+  assert.equal(questionCards.length, 1);
+  assert.deepEqual(await service.handleCardAction(id, { event: { action: { value: {} } } }), {
+    toast: { type: 'info', content: 'approval' },
+  });
+  await service.toggleColleague({ id, enabled: false });
+  assert.deepEqual(questionCancels, [id]);
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await service.removeColleague({ id });
+  assert.deepEqual(questionCancels, [id, id]);
+  await service.dispose();
+  assert.equal(questionFlags.disposed, true);
+});
+
 test('service exposes DSH workspaces, validates bindings and releases agents when workspace settings change', async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-workspaces-'));
   const secrets = new Map();

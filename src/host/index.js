@@ -19,6 +19,7 @@ import {
 } from './event-normalizer.js';
 import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
 import { ApprovalBroker } from './approval-broker.js';
+import { QuestionBroker } from './question-broker.js';
 import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
 import { DirectLlm } from './llm-client.js';
@@ -130,6 +131,7 @@ export class FeishuColleagueService {
     pipeline = null,
     agentRuntime = null,
     approvalBroker = null,
+    questionBroker = null,
     workspaceResolver = null,
     registerApp,
     renderQr,
@@ -164,6 +166,7 @@ export class FeishuColleagueService {
     this.pipeline = pipeline;
     this.agentRuntime = agentRuntime;
     this.approvalBroker = approvalBroker;
+    this.questionBroker = questionBroker;
     this.workspaceResolver = workspaceResolver;
     this.stores = new Map();
     this.disposed = false;
@@ -185,6 +188,9 @@ export class FeishuColleagueService {
     this.disposed = true;
     await this.approvalBroker?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止审批处理时出错：${safeLogMessage(error)}`);
+    });
+    await this.questionBroker?.dispose?.().catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 停止提问处理时出错：${safeLogMessage(error)}`);
     });
     await this.pipeline?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
@@ -240,6 +246,10 @@ export class FeishuColleagueService {
 
   setApprovalBroker(broker) {
     this.approvalBroker = broker;
+  }
+
+  setQuestionBroker(broker) {
+    this.questionBroker = broker;
   }
 
   #tryStore(colleagueId) {
@@ -449,6 +459,7 @@ export class FeishuColleagueService {
     const echoChanged = Boolean(existing) && existing.diagnosticEcho !== normalized.diagnosticEcho;
     if (!normalized.enabled || identityChanged || echoChanged) {
       await this.approvalBroker?.cancelColleague?.(normalized.id);
+      await this.questionBroker?.cancelColleague?.(normalized.id);
       await this.pipeline?.stopColleague?.(normalized.id);
     }
     if (!normalized.enabled || (normalized.enabled && identityChanged)) {
@@ -475,6 +486,7 @@ export class FeishuColleagueService {
     }
     if (!normalized.enabled) {
       await this.approvalBroker?.cancelColleague?.(normalized.id);
+      await this.questionBroker?.cancelColleague?.(normalized.id);
       await this.pipeline?.stopColleague?.(normalized.id);
       await this.agentRuntime?.releaseColleague?.(normalized.id);
       await this.gateway.disconnect(normalized.id);
@@ -489,6 +501,7 @@ export class FeishuColleagueService {
     if (!isRecord(input)) throw new ConfigValidationError('remove', '应为对象');
     const existing = this.#requireColleague(input.id);
     await this.approvalBroker?.cancelColleague?.(existing.id);
+    await this.questionBroker?.cancelColleague?.(existing.id);
     await this.pipeline?.stopColleague?.(existing.id);
     await this.agentRuntime?.releaseColleague?.(existing.id);
     await this.gateway.disconnect(existing.id);
@@ -711,6 +724,10 @@ export class FeishuColleagueService {
       this.logger.info?.(`[colleague-agent] 已处理审批指令：${colleagueId} / ${message.messageId}`);
       return;
     }
+    if (this.questionBroker && await this.questionBroker.handleTextCommand(colleague, message)) {
+      this.logger.info?.(`[colleague-agent] 已处理提问回答：${colleagueId} / ${message.messageId}`);
+      return;
+    }
     if (isDirect) {
       // 私聊直接发给这位同事，不走群白名单与诊断回声（回声只用于群聊链路测试）。
       this.pipeline?.accept(colleague, message, store);
@@ -877,9 +894,16 @@ export class FeishuColleagueService {
   }
 
   async handleCardAction(colleagueId, payload) {
-    if (!this.approvalBroker) return { toast: { type: 'info', content: '审批功能未启用' } };
     const colleague = this.configStore.findColleague(colleagueId);
     if (!colleague) return { toast: { type: 'error', content: '同事配置不存在' } };
+    const value = payload?.event?.action?.value ?? payload?.action?.value;
+    const action = value !== null && typeof value === 'object' ? value.action : '';
+    if (action === 'answer_question' || action === 'submit_question') {
+      if (!this.questionBroker) return { toast: { type: 'info', content: '问答功能未启用' } };
+      const result = await this.questionBroker.decideFromCard(colleagueId, payload);
+      return result ?? { toast: { type: 'warning', content: '无法识别的回答操作' } };
+    }
+    if (!this.approvalBroker) return { toast: { type: 'info', content: '审批功能未启用' } };
     return this.approvalBroker.decideFromCard(colleagueId, payload);
   }
 }
@@ -907,6 +931,9 @@ export function apply(ctx) {
   });
   const approvalBroker = new ApprovalBroker({ gateway: service.gateway, logger });
   service.setApprovalBroker(approvalBroker);
+  const questionBroker = new QuestionBroker({ gateway: service.gateway, logger });
+  service.setQuestionBroker(questionBroker);
+  agentRuntime.setQuestionBroker(questionBroker);
   const gate = new Gate({
     llm: new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger }),
     logger,

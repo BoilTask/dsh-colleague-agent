@@ -1,5 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import { ALLOWED_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './tool-policy.js';
+import { isAdminTriggered } from './interaction-auth.js';
 
 const PERSONA_SECTION = 'colleague:persona';
 const TOOL_PRESET_ID = 'standard';
@@ -111,6 +112,7 @@ export class DshAgentRuntime {
     workspaceResolver = null,
     workingDirectory = null,
     sessionTitle = null,
+    questionBroker = null,
     getColleagues = null,
     logger = console,
   }) {
@@ -124,8 +126,13 @@ export class DshAgentRuntime {
     this.workspaceResolver = workspaceResolver;
     this.workingDirectory = workingDirectory;
     this.sessionTitle = sessionTitle;
+    this.questionBroker = questionBroker;
     this.getColleagues = getColleagues;
     this.logger = logger;
+  }
+
+  setQuestionBroker(broker) {
+    this.questionBroker = broker;
   }
 
   #agentOptions() {
@@ -176,6 +183,31 @@ export class DshAgentRuntime {
     }
     this.#bindPolicy(agent);
     this.#registerSwitchTool(agent);
+    this.#bindQuestionAnswerer(agent);
+  }
+
+  #bindQuestionAnswerer(agent) {
+    if (typeof agent.ctx?.on !== 'function') return;
+    try {
+      agent.ctx.on('user-questions/request', async (request, next) => {
+        const context = this.#runContexts.get(agent.id);
+        if (!this.questionBroker || !context || typeof context.chatId !== 'string' || context.chatId === '') {
+          return await next();
+        }
+        return await this.questionBroker.request({
+          colleague: context.colleague,
+          chatId: context.chatId,
+          replyToMessageId: context.replyToMessageId,
+          replyInThread: context.replyInThread === true,
+          requesterName: context.requesterName ?? '',
+          triggerers: context.triggerers ?? [],
+          questions: request?.questions ?? [],
+          signal: request?.signal ?? null,
+        });
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 注册提问回答器失败：${safeMessage(error)}`);
+    }
   }
 
   #registerSwitchTool(agent) {
@@ -314,6 +346,10 @@ export class DshAgentRuntime {
             otherWorkspaces: context.otherWorkspaces ?? [],
           });
           if (decision.kind === 'ask') {
+            if (context.adminBypass === true) {
+              this.logger.info?.(`[colleague-agent] 管理员触发，自动放行需审批操作：${agent.id} / ${exec?.name ?? '工具'}`);
+              return await next();
+            }
             if (typeof this.approval?.setPolicy !== 'function') {
               return { kind: 'deny', reason: '审批服务不可用，已拒绝需要审批的操作' };
             }
@@ -328,6 +364,7 @@ export class DshAgentRuntime {
       });
       bind('approval/request', async (req) => {
         const context = this.#runContexts.get(agent.id);
+        if (context?.adminBypass === true) return 'allowed-once';
         if (!context?.approvalBroker) return 'rejected';
         try {
           const toolCall = await findToolCall(agent, req?.callId);
@@ -352,6 +389,7 @@ export class DshAgentRuntime {
             toolName,
             argsSummary: summarizeToolCall(toolName, args),
             reason: typeof reason === 'string' ? reason : '',
+            triggerers: context.triggerers ?? [],
             signal: req?.signal ?? null,
           });
         } catch (error) {
@@ -550,11 +588,15 @@ export class DshAgentRuntime {
       forcedCwd = null;
       const workspaceState = { ...workspace, cwd };
       const otherWorkspaces = this.#otherWorkspacesFor(colleague) ?? approvalContext?.otherWorkspaces ?? [];
+      const triggerers = Array.isArray(approvalContext?.triggerers) ? approvalContext.triggerers : [];
+      const adminBypass = isAdminTriggered(colleague, triggerers);
       const runContext = {
         ...(approvalContext ?? {}),
         colleague,
         chatId,
         store,
+        triggerers,
+        adminBypass,
         workspace: workspaceState,
         otherWorkspaces,
         switchCount,

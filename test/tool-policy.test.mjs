@@ -19,7 +19,7 @@ async function withWorkspace(t) {
 }
 
 test('only the curated tool set is exposed to colleagues', () => {
-  assert.deepEqual([...ALLOWED_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search']);
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question']);
 });
 
 test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
@@ -31,6 +31,7 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('glob', {}), { kind: 'allow' });
   assert.deepEqual(policy('grep', { path: '.' }), { kind: 'allow' });
   assert.deepEqual(policy('web_search', { queries: ['部署'] }), { kind: 'allow' });
+  assert.deepEqual(policy('ask_user_question', { questions: [{ id: 'q1', question: '继续吗？' }] }), { kind: 'allow' });
 
   const pwsh = policy('pwsh', { command: 'npm test' });
   assert.equal(pwsh.kind, 'ask');

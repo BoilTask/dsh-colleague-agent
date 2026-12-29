@@ -1,3 +1,5 @@
+import { formatPerson } from './interaction-auth.js';
+
 export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
@@ -25,6 +27,7 @@ const TOOL_ACTIONS = Object.freeze({
   pwsh: '运行命令',
   web_search: '联网搜索',
   switch_workspace: '切换工作区',
+  ask_user_question: '向你提问',
 });
 const TOOL_TARGET_FIELDS = Object.freeze({
   read: ['file_path', 'path'],
@@ -165,6 +168,14 @@ function truncateForCard(text, maxChars) {
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 1000) return '';
   const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes} 分` : `${minutes} 分 ${seconds} 秒`;
+}
+
+function formatElapsed(ms) {
+  const totalSeconds = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
   if (totalSeconds < 60) return `${totalSeconds} 秒`;
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -378,10 +389,17 @@ function buildProcessPanel(state, { final = false } = {}) {
 }
 
 function buildStatusLine(state) {
-  const text = currentStatusText(state);
+  const elapsed = Math.max(0, state.now() - state.startedAt);
+  const base = currentStatusText(state).replace(/…$/, '');
+  const dots = '·'.repeat(1 + (Math.floor(elapsed / 700) % 3));
+  const running = state.status === 'tool' ? runningStep(state) : null;
+  const target = running?.target
+    ? ` \`${running.target}\`${running.targetExtra ? ` ${running.targetExtra}` : ''}`
+    : '';
   const done = state.steps.filter((step) => step.status === 'done').length;
-  if (done > 0) return `**${text}** · <font color='grey'>已完成 ${done} 步</font>`;
-  return `**${text}**`;
+  const meta = [`已用时 ${formatElapsed(elapsed)}`];
+  if (done > 0) meta.push(`已完成 ${done} 步`);
+  return `**${base}${dots}**${target} · <font color='grey'>${meta.join(' · ')}</font>`;
 }
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
@@ -470,6 +488,7 @@ export function buildApprovalCard({
   status = 'pending',
   decidedBy = null,
   approvalId = '',
+  authorizedPeople = [],
 }) {
   const colleagueLabel = safeInline(label || 'AI 同事', 60);
   const lines = [
@@ -479,6 +498,9 @@ export function buildApprovalCard({
     `**操作**：${safeInline(summary || '（无参数摘要）', 320)}`,
   ];
   if (reason) lines.push(`**原因**：${safeInline(reason, 200)}`);
+  if (status === 'pending' && Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
+    lines.push(`**可操作人**：${safeInline(authorizedPeople.map(formatPerson).join('、'), 400)}`);
+  }
   if (status === 'pending') {
     lines.push(`**审批码**：**${safeInline(code, 12)}**（${formatClock(expiresAt)} 前有效，仅本次有效）`);
   }
@@ -499,7 +521,7 @@ export function buildApprovalCard({
       },
       {
         tag: 'markdown',
-        content: `仅审批白名单成员可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
+        content: `仅管理员和本次触发消息的发送者可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
       },
     );
   } else {
@@ -513,5 +535,131 @@ export function buildApprovalCard({
     label: colleagueLabel,
     elements,
     template: APPROVAL_TEMPLATES[status] ?? 'orange',
+  });
+}
+
+const QUESTION_TEMPLATES = Object.freeze({
+  pending: 'orange',
+  answered: 'green',
+  cancelled: 'grey',
+  expired: 'grey',
+});
+
+const QUESTION_STATUS_TEXT = Object.freeze({
+  answered: '已回答',
+  cancelled: '已取消',
+  expired: '已超时',
+});
+
+function answerText(answer) {
+  const selected = Array.isArray(answer?.selected) ? answer.selected.filter((item) => typeof item === 'string' && item !== '') : [];
+  const custom = typeof answer?.custom === 'string' ? answer.custom.trim() : '';
+  const parts = [];
+  if (selected.length > 0) parts.push(selected.join('、'));
+  if (custom !== '') parts.push(custom);
+  return parts.join('；');
+}
+
+export function buildQuestionCard({
+  label,
+  requester = '',
+  code = '',
+  questions = [],
+  answers = [],
+  authorizedPeople = [],
+  status = 'pending',
+  answeredBy = null,
+  questionId = '',
+}) {
+  const colleagueLabel = safeInline(label || 'AI 同事', 60);
+  const answerById = new Map(
+    (Array.isArray(answers) ? answers : [])
+      .filter((item) => item && typeof item.id === 'string')
+      .map((item) => [item.id, item]),
+  );
+  const elements = [];
+  const headerLines = [
+    `**同事**：${colleagueLabel}`,
+    `**请求人**：${safeInline(requester || '未知', 80)}`,
+  ];
+  if (status === 'pending') headerLines.push(`**回答码**：**${safeInline(code, 12)}**`);
+  elements.push({ tag: 'markdown', content: headerLines.join('\n') });
+
+  const needsSubmit = status === 'pending' && questions.some((question) => question.multiSelect === true);
+  questions.forEach((question, questionIndex) => {
+    const answer = answerById.get(question.id) ?? null;
+    const selected = new Set(Array.isArray(answer?.selected) ? answer.selected : []);
+    const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.question, 300)}`];
+    if (question.detail) lines.push(`> ${safeInline(question.detail, 300)}`);
+    for (const option of question.options ?? []) {
+      if (typeof option.description === 'string' && option.description.trim() !== '') {
+        lines.push(`<font color='grey'>${safeInline(option.label, 40)}：${safeInline(option.description, 120)}</font>`);
+      }
+    }
+    const current = answerText(answer);
+    if (current !== '') lines.push(`<font color='grey'>当前回答：${safeInline(current, 200)}</font>`);
+    if (question.multiSelect === true && (question.options?.length ?? 0) > 0) {
+      lines.push("<font color='grey'>可多选，选完后点击“提交回答”。</font>");
+    }
+    elements.push({ tag: 'markdown', content: lines.join('\n') });
+
+    if (status !== 'pending' || !Array.isArray(question.options) || question.options.length === 0) return;
+    question.options.forEach((option, optionIndex) => {
+      const isSelected = selected.has(option.label);
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: `${isSelected ? '✓ ' : ''}${safeInline(option.label, 30)}` },
+        type: isSelected ? 'primary' : 'default',
+        behaviors: [{
+          type: 'callback',
+          value: {
+            action: 'answer_question',
+            questionId,
+            questionIndex,
+            optionIndex,
+          },
+        }],
+      });
+    });
+  });
+
+  if (status === 'pending') {
+    if (needsSubmit) {
+      elements.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: '提交回答' },
+        type: 'primary',
+        behaviors: [{ type: 'callback', value: { action: 'submit_question', questionId } }],
+      });
+    }
+    if (Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
+      elements.push({
+        tag: 'markdown',
+        content: `**可操作人**：${safeInline(authorizedPeople.map(formatPerson).join('、'), 400)}`,
+      });
+    }
+    const multiple = questions.length > 1;
+    elements.push({
+      tag: 'markdown',
+      content: `仅管理员和本次触发消息的发送者可操作。也可在本对话回复：回答 ${safeInline(code, 12)} <答案>${multiple ? '（多个问题用 1=答案 2=答案）' : ''}。`,
+    });
+  } else {
+    const statusText = QUESTION_STATUS_TEXT[status] ?? '已结束';
+    const lines = [`**状态**：${statusText}`];
+    if (answeredBy) lines.push(`**操作者**：${safeInline(answeredBy, 80)}`);
+    if (status === 'answered') {
+      questions.forEach((question, questionIndex) => {
+        const text = answerText(answerById.get(question.id));
+        lines.push(`**问题 ${questionIndex + 1}**：${safeInline(text || '未回答', 240)}`);
+      });
+    }
+    elements.push({ tag: 'markdown', content: lines.join('\n') });
+  }
+
+  return buildCardWithElements({
+    label: colleagueLabel,
+    subtitle: status === 'pending' ? '需要你回答' : (QUESTION_STATUS_TEXT[status] ?? ''),
+    elements,
+    template: QUESTION_TEMPLATES[status] ?? 'orange',
   });
 }

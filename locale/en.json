@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AI colleagues",
-    "description": "Lets AI colleagues join Feishu group chats as bots. Current connectivity foundation: configure multiple custom Feishu apps in DSH Settings → AI colleagues; each colleague has its own workspace and credentials. Validates the long connection, inbound group messages, and replies only; decision-making, memory, and tool approvals are not connected yet."
+    "description": "Lets AI colleagues join Feishu group chats and private chats as bots. Configure multiple custom Feishu apps in DSH Settings → AI colleagues; each colleague has its own workspace, credentials, tool permissions, and in-Feishu approvals and questions."
   }
 }

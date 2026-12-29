@@ -52,6 +52,7 @@ function message(overrides = {}) {
 
 class FakeScheduler {
   timers = [];
+  intervals = [];
   setTimeout = (fn, delay) => {
     const timer = { fn, delay, cleared: false, unref() {} };
     this.timers.push(timer);
@@ -60,12 +61,25 @@ class FakeScheduler {
   clearTimeout = (timer) => {
     timer.cleared = true;
   };
+  setInterval = (fn, delay) => {
+    const timer = { fn, delay, cleared: false, unref() {} };
+    this.intervals.push(timer);
+    return timer;
+  };
+  clearInterval = (timer) => {
+    timer.cleared = true;
+  };
   get pending() {
     return this.timers.filter((timer) => !timer.cleared);
   }
   async runPending() {
     const due = this.timers.splice(0);
     for (const timer of due) {
+      if (!timer.cleared) await timer.fn();
+    }
+  }
+  async runIntervals() {
+    for (const timer of this.intervals) {
       if (!timer.cleared) await timer.fn();
     }
   }
@@ -220,6 +234,8 @@ function setup(t, overrides = {}) {
     now: () => state.now,
     setTimeoutFn: scheduler.setTimeout,
     clearTimeoutFn: scheduler.clearTimeout,
+    setIntervalFn: scheduler.setInterval,
+    clearIntervalFn: scheduler.clearInterval,
   });
   t.after(() => pipeline.dispose());
   return { pipeline, scheduler, store, gate, actions, gateway, logger, state };
@@ -905,7 +921,7 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.ok(gateway.updates.length >= 2);
   const streaming = gateway.updates[0];
   assert.equal(streaming.messageId, 'om_card_1');
-  assert.equal(streaming.card.body.elements[0].content, '**正在整理回答…**');
+  assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\* · <font color='grey'>已用时 1 秒<\/font>$/);
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
@@ -914,6 +930,33 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.equal(ctx.store.entries()[0].text, '你好');
   assert.equal(ctx.store.entries()[0].status, 'sent');
   assert.equal(ctx.gate.calls.length, 1);
+});
+
+test('progress card heartbeat refreshes elapsed status while the agent is busy', async (t) => {
+  const gateway = createCardGateway();
+  let release = null;
+  const actions = createActions(({ onProgress }) => new Promise((resolve) => {
+    onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+    onProgress({ type: 'tool-call', callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
+    release = () => resolve({ text: '完成' });
+  }));
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_busy' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => ctx.scheduler.intervals.length === 1);
+  await waitFor(() => gateway.updates.length >= 1);
+  await settle();
+  const before = gateway.updates.length;
+  ctx.state.now += 1000;
+  await ctx.scheduler.runIntervals();
+  await waitFor(() => gateway.updates.length > before);
+  const text = cardText(gateway.updates.at(-1).card);
+  assert.equal(ctx.scheduler.intervals[0].cleared, false);
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(ctx.scheduler.intervals[0].cleared, true);
+  assert.match(text, /已用时 1 秒/);
+  assert.match(text, /正在运行命令/);
 });
 
 test('tool steps and waiting states are shown during a multi-step agent run', async (t) => {
@@ -1028,5 +1071,6 @@ test('pipeline passes the approval context to the agent runtime when a broker is
   assert.equal(context.replyToMessageId, 'om_1');
   assert.equal(context.requesterName, 'Alice');
   assert.equal(context.replyInThread, false);
+  assert.deepEqual(context.triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
   assert.deepEqual(context.otherWorkspaces, ['C:\\colleagues\\other']);
 });

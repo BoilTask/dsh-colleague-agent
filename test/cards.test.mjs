@@ -89,7 +89,7 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   const streaming = buildProgressCard({ label: '小同', state });
   assert.equal(streaming.header.subtitle.content, '正在整理回答');
   assert.equal(streaming.header.template, 'wathet');
-  assert.equal(streaming.body.elements[0].content, '**正在整理回答…**');
+  assert.match(streaming.body.elements[0].content, /^\*\*正在整理回答·\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
   assert.equal(streaming.body.elements.at(-1).content, '先查一下');
 
   state.apply({ type: 'assistant-message', text: '先查一下', hasToolCalls: true });
@@ -106,19 +106,19 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.match(panel.header.title.content, /执行过程/);
   assert.match(panel.header.title.content, /1 步进行中/);
   assert.match(panel.elements[0].content, /搜索内容 `部署` · \*\*进行中\*\*/);
-  assert.match(toolCard.body.elements[1].content, /正在搜索内容…/);
+  assert.match(toolCard.body.elements[1].content, /正在搜索内容·/);
   state.apply({ type: 'paused', id: 'pause-1' });
   assert.equal(state.status, 'waiting-approval');
   const waiting = buildProgressCard({ label: '小同', state });
   assert.equal(waiting.header.template, 'orange');
   assert.equal(waiting.header.subtitle.content, '等待审批');
-  assert.match(waiting.body.elements[1].content, /等待你的审批…/);
+  assert.match(waiting.body.elements[1].content, /等待你的审批·/);
   state.apply({ type: 'resumed', id: 'pause-1' });
   assert.equal(state.status, 'tool');
   state.apply({ type: 'tool-result', callId: 'call_1', isError: false });
   assert.equal(state.steps[0].status, 'done');
   assert.equal(state.status, 'thinking');
-  assert.match(buildProgressCard({ label: '小同', state }).body.elements[1].content, /正在处理…/);
+  assert.match(buildProgressCard({ label: '小同', state }).body.elements[1].content, /正在处理·/);
 
   state.apply({ type: 'tool-call', callId: 'call_2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
   state.apply({ type: 'tool-result', callId: 'call_2', isError: true });
@@ -144,6 +144,20 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.equal(final.body.elements[0].tag, 'collapsible_panel');
   assert.equal(final.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
   assert.equal(cardText(final).includes('先查一下'), false);
+});
+
+test('progress status line animates dots and shows elapsed time', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  const first = buildProgressCard({ label: '小同', state }).body.elements[0].content;
+  assert.match(first, /^\*\*正在处理·\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
+  clock += 700;
+  const second = buildProgressCard({ label: '小同', state }).body.elements[0].content;
+  assert.match(second, /^\*\*正在处理··\*\* · <font color='grey'>已用时 0 秒<\/font>$/);
+  assert.notEqual(first, second);
+  clock += 1000;
+  const third = buildProgressCard({ label: '小同', state }).body.elements[0].content;
+  assert.match(third, /^\*\*正在处理···\*\* · <font color='grey'>已用时 1 秒<\/font>$/);
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {

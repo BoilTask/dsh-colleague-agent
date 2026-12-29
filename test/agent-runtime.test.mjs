@@ -606,3 +606,118 @@ test('tool policy and approval requests are wired per agent and fail closed with
   assert.equal(broker.requests[0].requesterName, 'Alice');
   await runtime.dispose();
 });
+
+test('administrator-triggered batches bypass approval while hard denies and non-admin triggers keep their rules', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const adminColleague = { ...colleague, approvals: { whitelist: ['ou_admin'] } };
+  const observed = {};
+  let phase = 'admin';
+  const broker = {
+    requests: [],
+    async request(request) {
+      broker.requests.push(request);
+      return 'allowed-once';
+    },
+  };
+  const { runtime, handles } = createHarness({
+    onFollowup: async ({ agent }) => {
+      if (phase === 'admin') {
+        observed.adminPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' }));
+        observed.adminOutside = await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, async () => ({ kind: 'allow' }));
+        observed.adminDeny = await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: path.join(os.homedir(), '.dsh', 'config.json') } }, async () => ({ kind: 'allow' }));
+        observed.adminApproval = await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => 'unavailable');
+      } else {
+        observed.userPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' }));
+        observed.userApproval = await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => 'unavailable');
+      }
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  const store = createStore();
+  const approvalContext = {
+    approvalBroker: broker,
+    colleague: adminColleague,
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_1',
+    replyInThread: false,
+    requesterName: '管理员',
+    triggerers: [{ id: 'ou_admin', name: '管理员' }],
+  };
+  await runtime.runAction({ colleague: adminColleague, chatId: 'oc_g1', store, prompt: '管理员请求', approvalContext });
+  assert.deepEqual(observed.adminPwsh, { kind: 'allow' });
+  assert.deepEqual(observed.adminOutside, { kind: 'allow' });
+  assert.equal(observed.adminDeny.kind, 'deny');
+  assert.equal(observed.adminApproval, 'allowed-once');
+  assert.equal(broker.requests.length, 0);
+
+  phase = 'user';
+  await runtime.runAction({
+    colleague: adminColleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '普通成员请求',
+    approvalContext: { ...approvalContext, triggerers: [{ id: 'ou_user', name: 'Bob' }] },
+  });
+  assert.equal(observed.userPwsh.kind, 'ask');
+  assert.equal(observed.userApproval, 'allowed-once');
+  assert.equal(broker.requests.length, 1);
+  assert.deepEqual(broker.requests[0].triggerers, [{ id: 'ou_user', name: 'Bob' }]);
+  assert.equal(handles[0].agent.followups.at(-1).role, 'user');
+  await runtime.dispose();
+});
+
+test('agent user-questions requests go to the Feishu question broker only during an active run', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const calls = [];
+  const questionBroker = {
+    async request(args) {
+      calls.push(args);
+      return { answers: [{ id: 'q1', selected: ['是'] }] };
+    },
+  };
+  const observed = {};
+  let phase = 'run';
+  const { runtime, handles } = createHarness({
+    onFollowup: async ({ agent }) => {
+      if (phase === 'run') {
+        observed.asked = await agent.invokeEvent('user-questions/request', {
+          questions: [{ id: 'q1', question: '继续吗？' }],
+          signal: null,
+        }, async () => 'fallback');
+      }
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  runtime.setQuestionBroker(questionBroker);
+  const store = createStore();
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '问一下',
+    approvalContext: {
+      colleague,
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      replyInThread: false,
+      requesterName: 'Alice',
+      triggerers: [{ id: 'ou_alice', name: 'Alice' }],
+    },
+  });
+  assert.deepEqual(observed.asked, { answers: [{ id: 'q1', selected: ['是'] }] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].chatId, 'oc_g1');
+  assert.equal(calls[0].replyToMessageId, 'om_1');
+  assert.deepEqual(calls[0].triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
+  assert.equal(calls[0].questions[0].question, '继续吗？');
+
+  const agent = handles[0].agent;
+  const fallback = await agent.invokeEvent('user-questions/request', {
+    questions: [{ id: 'q1', question: '空闲时的问题' }],
+  }, async () => 'fallback');
+  assert.equal(fallback, 'fallback');
+  assert.equal(calls.length, 1);
+  await runtime.dispose();
+});
