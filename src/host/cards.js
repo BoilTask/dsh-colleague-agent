@@ -38,6 +38,8 @@ const TOOL_ACTIONS = Object.freeze({
   web_search: '联网搜索',
   switch_workspace: '切换工作区',
   ask_user_question: '向你提问',
+  cua_run_code: '操作电脑',
+  cua: '操作电脑',
 });
 const TOOL_TARGET_FIELDS = Object.freeze({
   read: ['file_path', 'path'],
@@ -48,6 +50,8 @@ const TOOL_TARGET_FIELDS = Object.freeze({
   pwsh: ['command'],
   web_search: ['query'],
   switch_workspace: ['workspace', 'subdir'],
+  cua_run_code: ['description'],
+  cua: ['description'],
 });
 const PATH_TARGET_FIELDS = new Set(['file_path', 'path', 'subdir']);
 const TOOL_TARGET_MAX_CHARS = 28;
@@ -199,6 +203,7 @@ export class ProgressState {
     this.status = 'thinking';
     this.steps = [];
     this.notes = [];
+    this.denials = [];
     this.currentText = '';
     this.waiting = 0;
     this.suppressText = false;
@@ -279,6 +284,14 @@ export class ProgressState {
           this.status = this.steps.some((item) => item.status === 'running')
             ? 'tool'
             : (this.currentText.trim() !== '' ? 'answering' : 'thinking');
+        }
+        break;
+      }
+      case 'tool-denied': {
+        const name = sanitizeToolName(event.name);
+        const reason = normalizeText(event.reason).slice(0, 200);
+        if (!this.denials.some((item) => item.name === name && item.reason === reason)) {
+          this.denials.push({ name, reason });
         }
         break;
       }
@@ -417,10 +430,21 @@ function buildStatusLine(state) {
   return `${pulse}${target}\n<font color='grey'>${meta.join(' · ')}</font>`;
 }
 
+function buildDenialNotice(state) {
+  const denials = Array.isArray(state?.denials) ? state.denials : [];
+  if (denials.length === 0) return null;
+  const lines = denials.slice(-3).map((item) => (
+    `- 工具 \`${safeInline(item.name, 60)}\` 未执行：${safeInline(item.reason || '未在授权范围内', 160)}`
+  ));
+  return { tag: 'markdown', content: neutralizeMentions(`**已拒绝的工具调用**\n${lines.join('\n')}`) };
+}
+
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
   const elements = [];
   const panel = state ? buildProcessPanel(state, { final: true }) : null;
   if (panel) elements.push(panel);
+  const denial = buildDenialNotice(state);
+  if (denial) elements.push(denial);
   elements.push({ tag: 'markdown', content: notice });
   const title = label || state?.sessionTitle || state?.label || '';
   const colleague = colleagueLabel || state?.label || '';
@@ -502,6 +526,8 @@ export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
   if (panel) elements.push(panel);
   const body = neutralizeMentions(String(text ?? '').trim());
   elements.push({ tag: 'markdown', content: body === '' ? '…' : body });
+  const denial = buildDenialNotice(state);
+  if (denial) elements.push(denial);
   const title = label || state?.sessionTitle || state?.label || '';
   const colleague = colleagueLabel || state?.label || '';
   return buildCardWithElements({
@@ -612,11 +638,15 @@ const QUESTION_STATUS_TEXT = Object.freeze({
   expired: '已超时',
 });
 
-function answerText(answer) {
+function answerText(answer, question = null) {
   const selected = Array.isArray(answer?.selected) ? answer.selected.filter((item) => typeof item === 'string' && item !== '') : [];
   const custom = typeof answer?.custom === 'string' ? answer.custom.trim() : '';
+  const labels = new Map(
+    (Array.isArray(question?.options) ? question.options : [])
+      .map((option) => [option.label, option.displayLabel ?? option.label]),
+  );
   const parts = [];
-  if (selected.length > 0) parts.push(selected.join('、'));
+  if (selected.length > 0) parts.push(selected.map((label) => labels.get(label) ?? label).join('、'));
   if (custom !== '') parts.push(custom);
   return parts.join('；');
 }
@@ -638,11 +668,15 @@ export function buildQuestionCard({
       .filter((item) => item && typeof item.id === 'string')
       .map((item) => [item.id, item]),
   );
+  const isApproval = questions.some((question) => question?.kind === 'approval');
+  const isNotice = questions.length === 1 && questions[0]?.kind === 'notice';
   const elements = [];
   const headerLines = [
     `**同事**：${colleagueLabel}`,
     `**请求人**：${safeInline(requester || '未知', 80)}`,
   ];
+  if (isApproval) headerLines.push('**类型**：需要审批（批准后才会继续执行）');
+  else if (isNotice) headerLines.push('**类型**：自动电脑操作说明');
   if (status === 'pending') headerLines.push(`**回答码**：**${safeInline(code, 12)}**`);
   elements.push({ tag: 'markdown', content: headerLines.join('\n') });
 
@@ -650,14 +684,18 @@ export function buildQuestionCard({
   questions.forEach((question, questionIndex) => {
     const answer = answerById.get(question.id) ?? null;
     const selected = new Set(Array.isArray(answer?.selected) ? answer.selected : []);
-    const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.question, 300)}`];
-    if (question.detail) lines.push(`> ${safeInline(question.detail, 300)}`);
+    const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.displayQuestion ?? question.question, 300)}`];
+    const detail = question.displayDetail ?? question.detail;
+    if (detail) lines.push(`> ${safeInline(detail, 300)}`);
     for (const option of question.options ?? []) {
       if (typeof option.description === 'string' && option.description.trim() !== '') {
-        lines.push(`<font color='grey'>${safeInline(option.label, 40)}：${safeInline(option.description, 120)}</font>`);
+        lines.push(`<font color='grey'>${safeInline(option.displayLabel ?? option.label, 40)}：${safeInline(option.description, 120)}</font>`);
       }
     }
-    const current = answerText(answer);
+    if (question.kind === 'approval' && (question.options ?? []).some((option) => option.label === 'Always allow' || option.label === 'Always deny')) {
+      lines.push("<font color='grey'>「始终允许/始终拒绝」会保存为持久授权，可在 DSH 插件设置中管理。</font>");
+    }
+    const current = answerText(answer, question);
     if (current !== '') lines.push(`<font color='grey'>当前回答：${safeInline(current, 200)}</font>`);
     if (question.multiSelect === true && (question.options?.length ?? 0) > 0) {
       lines.push("<font color='grey'>可多选，选完后点击“提交回答”。</font>");
@@ -669,7 +707,7 @@ export function buildQuestionCard({
       const isSelected = selected.has(option.label);
       elements.push({
         tag: 'button',
-        text: { tag: 'plain_text', content: `${isSelected ? '✓ ' : ''}${safeInline(option.label, 30)}` },
+        text: { tag: 'plain_text', content: `${isSelected ? '✓ ' : ''}${safeInline(option.displayLabel ?? option.label, 30)}` },
         type: isSelected ? 'primary' : 'default',
         behaviors: [{
           type: 'callback',
@@ -710,7 +748,7 @@ export function buildQuestionCard({
     if (answeredBy) lines.push(`**操作者**：${safeInline(answeredBy, 80)}`);
     if (status === 'answered') {
       questions.forEach((question, questionIndex) => {
-        const text = answerText(answerById.get(question.id));
+        const text = answerText(answerById.get(question.id), question);
         lines.push(`**问题 ${questionIndex + 1}**：${safeInline(text || '未回答', 240)}`);
       });
     }
@@ -719,7 +757,9 @@ export function buildQuestionCard({
 
   return buildCardWithElements({
     label: colleagueLabel,
-    subtitle: status === 'pending' ? '需要你回答' : (QUESTION_STATUS_TEXT[status] ?? ''),
+    subtitle: status === 'pending'
+      ? (isApproval ? '需要你审批' : (isNotice ? '电脑操作说明' : '需要你回答'))
+      : (QUESTION_STATUS_TEXT[status] ?? ''),
     elements,
     template: QUESTION_TEMPLATES[status] ?? 'orange',
   });

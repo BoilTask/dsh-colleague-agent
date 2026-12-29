@@ -17,6 +17,67 @@ function cardEvent(payload) {
   return payload;
 }
 
+const CUA_FIRST_USE_DETAIL = 'DeepSeek Harness 现在可以协助你操作桌面应用。智能体访问任何应用前，都会先征得你的同意。操作会尽量在后台完成，除非你允许，否则不会接管你的鼠标和键盘。在对话中点击停止即可终止所有操作。在「插件 → 自动电脑操作」中，你可以随时开启或关闭此功能，并配置应用权限和偏好设置。';
+const APPROVAL_OPTION_LABELS = Object.freeze({
+  'Allow for this session': '本会话允许',
+  Deny: '拒绝',
+  'Always allow': '始终允许',
+  'Always deny': '始终拒绝',
+});
+
+function pickZh(value) {
+  if (value && typeof value === 'object' && typeof value.zh === 'string' && value.zh.trim() !== '') {
+    return value.zh.trim();
+  }
+  return '';
+}
+
+function isCuaFirstUseQuestion(item) {
+  return item.id === 'cua-first-use'
+    && item.intent === undefined
+    && item.question === 'New feature: computer use'
+    && Array.isArray(item.options)
+    && item.options.length === 1
+    && item.options[0]?.label === 'Got it';
+}
+
+function localizeQuestion(item, question) {
+  if (isCuaFirstUseQuestion(item)) {
+    return {
+      ...question,
+      kind: 'notice',
+      displayQuestion: '新功能：自动电脑操作',
+      displayDetail: CUA_FIRST_USE_DETAIL,
+      options: question.options.map((option) => ({
+        ...option,
+        displayLabel: option.label === 'Got it' ? '知道了' : option.label,
+      })),
+    };
+  }
+  const intent = item.intent;
+  if (!intent || typeof intent !== 'object' || intent.kind !== 'approval') return question;
+  const display = intent.display && typeof intent.display === 'object' ? intent.display : {};
+  const subject = intent.subject && typeof intent.subject === 'object' ? intent.subject : {};
+  const subjectName = typeof subject.name === 'string' ? subject.name.trim() : '';
+  const baseQuestion = pickZh(display.question) || question.question;
+  const displayQuestion = subjectName !== '' && !baseQuestion.includes(subjectName)
+    ? `${baseQuestion}（${subjectName}）`
+    : baseQuestion;
+  const displayDetail = pickZh(display.detail) || question.detail;
+  const approveLabel = pickZh(display.approve) || APPROVAL_OPTION_LABELS[intent.approve] || null;
+  const displayLabel = (label) => {
+    if (label === intent.approve && approveLabel) return approveLabel;
+    return APPROVAL_OPTION_LABELS[label] ?? label;
+  };
+  return {
+    ...question,
+    kind: 'approval',
+    displayQuestion,
+    displayDetail,
+    options: question.options.map((option) => ({ ...option, displayLabel: displayLabel(option.label) })),
+  };
+}
+
 function normalizeQuestions(raw) {
   if (!Array.isArray(raw)) return [];
   const list = [];
@@ -40,14 +101,18 @@ function normalizeQuestions(raw) {
             : {}),
         }))
       : [];
-    list.push({
+    const base = {
       id,
       question,
       detail: typeof item.detail === 'string' ? item.detail.trim() : '',
       header: typeof item.header === 'string' ? item.header.trim() : '',
       multiSelect: item.multiSelect === true,
-      options,
-    });
+      kind: 'question',
+      displayQuestion: question,
+      displayDetail: typeof item.detail === 'string' ? item.detail.trim() : '',
+      options: options.map((option) => ({ ...option, displayLabel: option.label })),
+    };
+    list.push(localizeQuestion(item, base));
   }
   return list;
 }
@@ -64,7 +129,9 @@ function parseTextAnswer(question, text) {
       return Number.isInteger(index) && index >= 0 && index < options.length ? options[index].label : null;
     }
     const lower = candidate.toLowerCase();
-    return options.find((option) => option.label.toLowerCase() === lower)?.label ?? null;
+    return options.find((option) => (
+      option.label.toLowerCase() === lower || (option.displayLabel ?? option.label).toLowerCase() === lower
+    ))?.label ?? null;
   };
   if (question.multiSelect === true) {
     const tokens = value.split(/[,，、;；]+/).map((item) => item.trim()).filter((item) => item !== '');

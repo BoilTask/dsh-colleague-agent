@@ -398,3 +398,34 @@ test('progress state tracks DSH session titles and resets them on workspace swit
   state.apply({ type: 'session-title', title: '   ' });
   assert.equal(state.sessionTitle, '');
 });
+
+test('CUA tool steps show a readable action and policy denials are explicit in the final card', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({
+    type: 'tool-call',
+    callId: 'cua-1',
+    name: 'cua_run_code',
+    arguments: JSON.stringify({ description: '打开设置页', code: 'const app = await cua.getApp("设置");' }),
+  });
+  state.apply({
+    type: 'tool-denied',
+    name: 'mcp__dbx__dbx_list_tables',
+    reason: '工具 mcp__dbx__dbx_list_tables 未在授权范围内',
+  });
+  state.apply({ type: 'tool-denied', name: 'mcp__dbx__dbx_list_tables', reason: '工具 mcp__dbx__dbx_list_tables 未在授权范围内' });
+  assert.equal(state.denials.length, 1);
+  state.apply({ type: 'tool-result', callId: 'cua-1', isError: true });
+  state.apply({ type: 'assistant-start', turn: 1, step: 2 });
+  state.apply({ type: 'assistant-message', text: '没能完成。', hasToolCalls: false });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const panel = processPanel(buildProgressCard({ label: '小同', state }));
+  assert.match(panel.elements[0].content, /操作电脑 `打开设置页`/);
+  assert.match(panel.elements[0].content, /失败/);
+  const final = buildFinalCard({ label: '小同', state, text: '没能完成。' });
+  const notice = final.body.elements.at(-1);
+  assert.match(notice.content, /已拒绝的工具调用/);
+  assert.match(notice.content, /mcp__dbx__dbx_list_tables/);
+  assert.match(notice.content, /未在授权范围内/);
+  assert.equal(cardText(final).includes('没能完成。'), true);
+});

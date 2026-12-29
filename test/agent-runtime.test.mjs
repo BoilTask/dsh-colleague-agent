@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
-import { ALLOWED_TOOL_NAMES } from '../src/host/tool-policy.js';
+import { PRESET_TOOL_NAMES } from '../src/host/tool-policy.js';
 
 function createHarness({
   selection = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
@@ -18,10 +18,14 @@ function createHarness({
   sessionTitle = null,
   builtinApprovalAnswerer = null,
   builtinQuestionAnswerer = null,
+  userQuestions = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
   const rootCtx = {
+    get(name) {
+      return name === 'userQuestions' ? userQuestions : undefined;
+    },
     on(name, handler, options = {}) {
       if (name === breakOnRoot) throw new Error('root listener registration refused');
       let list = rootListeners.get(name);
@@ -143,7 +147,13 @@ function createHarness({
     },
   };
   const defaultModel = selection === null ? { currentSelection: () => null } : { currentSelection: () => selection };
-  const logger = { warnings: [], info() {}, warn(text) { logger.warnings.push(text); }, error() {} };
+  const logger = {
+    warnings: [],
+    infos: [],
+    info(text) { logger.infos.push(text); },
+    warn(text) { logger.warnings.push(text); },
+    error() {},
+  };
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
   const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
   const runtime = new DshAgentRuntime({ rootCtx, agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
@@ -233,7 +243,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(harness.presets.calls.length, 1);
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
-  assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(handles[0].agent.followups[0], {
@@ -311,7 +321,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(typeof agents.resumes[0].setup, 'function');
   assert.equal(records.sections.length, 2);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
-  assert.deepEqual(records.restricts, [{ allow: [...ALLOWED_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, [{ allow: [...PRESET_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(store.setCalls, []);
   await runtime.dispose();
@@ -640,6 +650,7 @@ test('tool policy and approval requests are wired per agent and fail closed with
   const { colleague } = await withWorkspace(t);
   let phase = 'first';
   let observed = {};
+  const progress = [];
   let nextCalls = 0;
   const nextAllow = async () => {
     nextCalls += 1;
@@ -652,14 +663,18 @@ test('tool policy and approval requests are wired per agent and fail closed with
       return 'allowed-once';
     },
   };
-  const { runtime, handles, approval } = createHarness({
+  const { runtime, handles, approval, logger } = createHarness({
     onFollowup: async ({ agent }) => {
       if (phase === 'test') {
         observed = {
           read: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, nextAllow),
           pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow),
           outside: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, nextAllow),
-          unknown: await agent.invokeEvent('tools/pre-execute', { name: 'cua_run_code', arguments: {} }, nextAllow),
+          cua: await agent.invokeEvent('tools/pre-execute', {
+            name: 'cua_run_code',
+            arguments: { description: '打开设置页', code: 'const app = await cua.getApp("设置");' },
+          }, nextAllow),
+          unknown: await agent.invokeEvent('tools/pre-execute', { name: 'mcp__dbx__dbx_list_tables', arguments: {} }, nextAllow),
           downstreamDeny: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, async () => ({ kind: 'deny', reason: '下游策略拒绝' })),
         };
         agent.append('tool/call', { turn: 2, step: 1, callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ command: 'echo hi' }) });
@@ -687,6 +702,7 @@ test('tool policy and approval requests are wired per agent and fail closed with
     chatId: 'oc_g1',
     store,
     prompt: '执行',
+    onProgress: (event) => progress.push(event),
     approvalContext: {
       approvalBroker: broker,
       colleague,
@@ -702,7 +718,16 @@ test('tool policy and approval requests are wired per agent and fail closed with
   assert.equal(observed.pwsh.kind, 'ask');
   assert.match(observed.pwsh.reason, /运行命令/);
   assert.equal(observed.outside.kind, 'ask');
+  assert.equal(observed.cua.kind, 'ask');
+  assert.match(observed.cua.reason, /桌面应用/);
   assert.equal(observed.unknown.kind, 'deny');
+  assert.match(observed.unknown.reason, /未在授权范围/);
+  assert.deepEqual(progress.find((event) => event.type === 'tool-denied'), {
+    type: 'tool-denied',
+    name: 'mcp__dbx__dbx_list_tables',
+    reason: '工具 mcp__dbx__dbx_list_tables 未在授权范围内',
+  });
+  assert.equal(logger.infos.some((text) => text.includes('已拒绝工具调用') && text.includes('mcp__dbx__dbx_list_tables')), true);
   assert.equal(observed.approval, 'allowed-once');
   assert.equal(broker.requests.length, 1);
   assert.equal(broker.requests[0].toolName, 'pwsh');
@@ -729,6 +754,10 @@ test('administrator-triggered batches bypass approval while hard denies and non-
     onFollowup: async ({ agent }) => {
       if (phase === 'admin') {
         observed.adminPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, async () => ({ kind: 'allow' }));
+        observed.adminCua = await agent.invokeEvent('tools/pre-execute', {
+          name: 'cua_run_code',
+          arguments: { description: '查看窗口', code: 'inspect(await cua.listApps());' },
+        }, async () => ({ kind: 'allow' }));
         observed.adminOutside = await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: '../secret.txt' } }, async () => ({ kind: 'allow' }));
         observed.adminDeny = await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: path.join(os.homedir(), '.dsh', 'config.json') } }, async () => ({ kind: 'allow' }));
         observed.adminApproval = await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => 'unavailable');
@@ -752,6 +781,7 @@ test('administrator-triggered batches bypass approval while hard denies and non-
   };
   await runtime.runAction({ colleague: adminColleague, chatId: 'oc_g1', store, prompt: '管理员请求', approvalContext });
   assert.deepEqual(observed.adminPwsh, { kind: 'allow' });
+  assert.deepEqual(observed.adminCua, { kind: 'allow' });
   assert.deepEqual(observed.adminOutside, { kind: 'allow' });
   assert.equal(observed.adminDeny.kind, 'deny');
   assert.equal(observed.adminApproval, 'allowed-once');
@@ -783,13 +813,38 @@ test('agent user-questions requests go to the Feishu question broker only during
     },
   };
   const observed = {};
+  const held = [];
+  const userQuestions = {
+    holdTimeout(agent, timeoutId) {
+      held.push([agent.id, timeoutId]);
+      return true;
+    },
+  };
   let phase = 'run';
   const { runtime, handles } = createHarness({
+    userQuestions,
     onFollowup: async ({ agent }) => {
       if (phase === 'run') {
         observed.asked = await agent.invokeEvent('user-questions/request', {
           agent,
           questions: [{ id: 'q1', question: '继续吗？' }],
+          signal: null,
+        }, async () => 'fallback');
+        observed.cuaApproval = await agent.invokeEvent('user-questions/request', {
+          agent,
+          questions: [{
+            id: 'cua-app-access',
+            question: 'Allow computer use to read and control 设置?',
+            detail: 'Allow access.',
+            options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+            intent: {
+              kind: 'approval',
+              approve: 'Allow for this session',
+              reject: 'Deny',
+              display: { question: { zh: '允许智能体自动操作此应用吗？' }, detail: { zh: '允许后可以操作此应用。' } },
+            },
+          }],
+          timeout: { id: 'timeout-1' },
           signal: null,
         }, async () => 'fallback');
       }
@@ -814,11 +869,14 @@ test('agent user-questions requests go to the Feishu question broker only during
     },
   });
   assert.deepEqual(observed.asked, { answers: [{ id: 'q1', selected: ['是'] }] });
-  assert.equal(calls.length, 1);
+  assert.deepEqual(observed.cuaApproval, { answers: [{ id: 'q1', selected: ['是'] }] });
+  assert.deepEqual(held, [['session-1', 'timeout-1']]);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].chatId, 'oc_g1');
   assert.equal(calls[0].replyToMessageId, 'om_1');
   assert.deepEqual(calls[0].triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
   assert.equal(calls[0].questions[0].question, '继续吗？');
+  assert.equal(calls[1].questions[0].id, 'cua-app-access');
 
   const agent = handles[0].agent;
   const fallback = await agent.invokeEvent('user-questions/request', {
@@ -826,7 +884,7 @@ test('agent user-questions requests go to the Feishu question broker only during
     questions: [{ id: 'q1', question: '空闲时的问题' }],
   }, async () => 'fallback');
   assert.equal(fallback, 'fallback');
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   await runtime.dispose();
 });
 

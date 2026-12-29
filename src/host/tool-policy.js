@@ -2,8 +2,8 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// 首版只向飞书同事暴露这组工具；其余（MCP、CUA、子代理等）不开放。
-export const ALLOWED_TOOL_NAMES = Object.freeze([
+// standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
+export const PRESET_TOOL_NAMES = Object.freeze([
   'read',
   'write',
   'edit',
@@ -14,6 +14,11 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   'web_search',
   'ask_user_question',
 ]);
+
+// CUA 由 DSH 直接注册在 Agent 作用域，tools.restrict 遮不住也列不进 allow；
+// 这些名字由前置策略逐次审批，不能依赖预设裁剪。
+export const CUA_TOOL_NAMES = Object.freeze(['cua_run_code', 'cua']);
+export const ALLOWED_TOOL_NAMES = Object.freeze([...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES]);
 
 function isInside(root, target) {
   const rel = path.relative(root, target);
@@ -84,6 +89,17 @@ export function summarizeToolCall(toolName, args) {
     const queries = Array.isArray(input.queries) ? input.queries.join('；') : '';
     return `搜索：${truncate(queries || safeJson(input), 200)}`;
   }
+  if (CUA_TOOL_NAMES.includes(toolName)) {
+    const description = typeof input.description === 'string' ? input.description.trim() : '';
+    const code = typeof input.code === 'string' ? input.code.trim() : '';
+    const parts = [];
+    if (description !== '') parts.push(`电脑操作：${description}`);
+    if (code !== '') {
+      const firstLine = code.split(/\r?\n/)[0] ?? '';
+      parts.push(`代码：${truncate(firstLine, 120)}${code.includes('\n') ? '…' : ''}（${code.length} 字）`);
+    }
+    return truncate(parts.join('；') || '电脑操作', 300);
+  }
   if (toolName === 'switch_workspace') {
     const target = [input.workspace, input.subdir].filter((value) => typeof value === 'string' && value.trim() !== '').join(' / ');
     return `切换工作区：${truncate(target || safeJson(input), 200)}`;
@@ -113,6 +129,11 @@ const OUTSIDE_APPROVAL = Object.freeze({
   zh: '访问或修改工作区外路径需要审批',
 });
 
+const CUA_APPROVAL = Object.freeze({
+  en: 'Control desktop applications (approval required)',
+  zh: '操作本机桌面应用需要审批',
+});
+
 export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
   const name = typeof exec?.name === 'string' ? exec.name : '';
   const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
@@ -128,6 +149,13 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     .map((item) => realResolve(path.resolve(item)));
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
+  if (CUA_TOOL_NAMES.includes(name)) {
+    return {
+      kind: 'ask',
+      reason: '操作本机桌面应用需要白名单成员批准一次；批准后仍会按应用请求授权',
+      displayReason: CUA_APPROVAL,
+    };
+  }
   if (name === 'pwsh') {
     return {
       kind: 'ask',

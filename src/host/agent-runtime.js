@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { ALLOWED_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './tool-policy.js';
+import { PRESET_TOOL_NAMES, evaluateToolPolicy, summarizeToolCall } from './tool-policy.js';
 import { isAdminTriggered } from './interaction-auth.js';
 
 const PERSONA_SECTION = 'colleague:persona';
@@ -94,6 +94,15 @@ function turnFailure(reason) {
   return new Error(`Agent 回合异常结束：${reason.kind}`);
 }
 
+function needsFeishuTimeoutHold(questions) {
+  if (!Array.isArray(questions)) return false;
+  return questions.some((item) => (
+    item && typeof item === 'object'
+    && (item.intent?.kind === 'approval'
+      || (typeof item.id === 'string' && item.id.startsWith('cua-')))
+  ));
+}
+
 async function findToolCall(agent, callId) {
   if (typeof callId !== 'string' || callId === '') return null;
   try {
@@ -139,6 +148,7 @@ export class DshAgentRuntime {
     this.questionBroker = questionBroker;
     this.getColleagues = getColleagues;
     this.logger = logger;
+    this.rootCtx = rootCtx;
     if (rootCtx && typeof rootCtx.on === 'function') {
       this.#registerRootAnswerers(rootCtx);
     }
@@ -174,6 +184,7 @@ export class DshAgentRuntime {
       if (!this.questionBroker || !context || typeof context.chatId !== 'string' || context.chatId === '') {
         return await next();
       }
+      this.#holdQuestionTimeout(agent, request);
       return await this.questionBroker.request({
         colleague: context.colleague,
         chatId: context.chatId,
@@ -185,6 +196,23 @@ export class DshAgentRuntime {
         signal: request?.signal ?? null,
       });
     });
+  }
+
+  #holdQuestionTimeout(agent, request) {
+    const timeoutId = request?.timeout?.id;
+    if (!timeoutId || !needsFeishuTimeoutHold(request?.questions)) return;
+    try {
+      const service = this.rootCtx?.get?.('userQuestions');
+      if (!service || typeof service.holdTimeout !== 'function') {
+        this.logger.warn?.('[colleague-agent] DSH 提问服务不可用，无法暂停飞书授权提问超时');
+        return;
+      }
+      if (!service.holdTimeout(agent, timeoutId)) {
+        this.logger.warn?.(`[colleague-agent] 未能暂停飞书授权提问超时：${agent?.id ?? '未知'}`);
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 暂停飞书授权提问超时失败：${safeMessage(error)}`);
+    }
   }
 
   #isManagedAgent(agent) {
@@ -266,7 +294,8 @@ export class DshAgentRuntime {
         text: systemPrompt,
         interpolate: false,
       });
-      agentCtx.tools.restrict({ allow: [...ALLOWED_TOOL_NAMES] });
+      // CUA 工具注册在 Agent 作用域，不属于可裁剪的继承工具，由前置策略逐次审批。
+      agentCtx.tools.restrict({ allow: [...PRESET_TOOL_NAMES] });
     };
   }
 
@@ -290,6 +319,7 @@ export class DshAgentRuntime {
         if (!this.questionBroker || !context || typeof context.chatId !== 'string' || context.chatId === '') {
           return await next();
         }
+        this.#holdQuestionTimeout(agent, request);
         return await this.questionBroker.request({
           colleague: context.colleague,
           chatId: context.chatId,
@@ -433,7 +463,7 @@ export class DshAgentRuntime {
     try {
       bind('tools/pre-execute', async (exec, next) => {
         const context = this.#runContexts.get(agent.id);
-        if (!context) return { kind: 'deny', reason: '当前没有可用的审批上下文，已拒绝工具调用' };
+        if (!context) return this.#denyTool(agent, null, exec, '当前没有可用的审批上下文，已拒绝工具调用');
         try {
           const decision = evaluateToolPolicy(exec, {
             workspace: context.workspace?.mainDirectory ?? context.colleague.workspace,
@@ -447,15 +477,15 @@ export class DshAgentRuntime {
               return await next();
             }
             if (typeof this.approval?.setPolicy !== 'function') {
-              return { kind: 'deny', reason: '审批服务不可用，已拒绝需要审批的操作' };
+              return this.#denyTool(agent, context, exec, '审批服务不可用，已拒绝需要审批的操作');
             }
             return { kind: 'ask', reason: decision.reason, displayReason: decision.displayReason };
           }
-          if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
+          if (decision.kind === 'deny') return this.#denyTool(agent, context, exec, decision.reason);
           return await next();
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 工具策略判断失败：${safeMessage(error)}`);
-          return { kind: 'deny', reason: '工具策略判断失败，已拒绝' };
+          return this.#denyTool(agent, context, exec, '工具策略判断失败，已拒绝');
         }
       });
       if (!this.#rootAnswerers.approval) {
@@ -475,6 +505,17 @@ export class DshAgentRuntime {
       }
       throw error;
     }
+  }
+
+  #denyTool(agent, context, exec, reason) {
+    const toolName = typeof exec?.name === 'string' && exec.name !== '' ? exec.name : '未知';
+    this.logger.info?.(`[colleague-agent] 已拒绝工具调用：${agent.id} / ${toolName} / ${reason}`);
+    try {
+      context?.onToolDenied?.({ name: toolName, reason });
+    } catch {
+      // 进度通知失败不能改变拒绝结论。
+    }
+    return { kind: 'deny', reason };
   }
 
   #workspaceSessionKey(colleague, chatId, workspace, threadKey = '') {
@@ -773,6 +814,13 @@ export class DshAgentRuntime {
           if (payload?.agent && payload.agent.id !== agent.id) return;
           emit({ type: 'resumed', id: String(payload?.id ?? ''), cancelled: payload?.cancelled === true });
         });
+        runContext.onToolDenied = (info) => {
+          emit({
+            type: 'tool-denied',
+            name: typeof info?.name === 'string' ? info.name : '',
+            reason: typeof info?.reason === 'string' ? info.reason : '',
+          });
+        };
       }
       try {
         const initialTitle = this.#sessionTitleOf(agent);

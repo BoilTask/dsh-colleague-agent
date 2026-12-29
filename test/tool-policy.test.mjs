@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   ALLOWED_TOOL_NAMES,
+  CUA_TOOL_NAMES,
+  PRESET_TOOL_NAMES,
   evaluateToolPolicy,
   extractPatchPaths,
   summarizeToolCall,
@@ -19,7 +21,9 @@ async function withWorkspace(t) {
 }
 
 test('only the curated tool set is exposed to colleagues', () => {
-  assert.deepEqual([...ALLOWED_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question']);
+  assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question']);
+  assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES]);
 });
 
 test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
@@ -54,7 +58,11 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.equal(other.kind, 'deny');
   assert.match(other.reason, /其他同事的工作区/);
 
-  assert.equal(policy('cua_run_code', {}).kind, 'deny');
+  const cua = policy('cua_run_code', { description: '查看浏览器', code: 'const app = await cua.getApp("chrome");' });
+  assert.equal(cua.kind, 'ask');
+  assert.match(cua.reason, /桌面应用/);
+  assert.equal(cua.displayReason.zh, '操作本机桌面应用需要审批');
+  assert.equal(policy('cua', {}).kind, 'ask');
   assert.equal(policy('mcp__dbx__dbx_list_tables', {}).kind, 'deny');
   assert.equal(policy('read', {}).kind, 'deny');
 });
@@ -131,5 +139,10 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
+  assert.match(
+    summarizeToolCall('cua_run_code', { description: '打开设置页', code: 'const app = await cua.getApp("设置");\nawait app.activate();' }),
+    /^电脑操作：打开设置页；代码：const app = await cua\.getApp\("设置"\);…（\d+ 字）$/,
+  );
+  assert.match(summarizeToolCall('cua_run_code', { code: 'const app = await cua.getApp("设置");' }), /^代码：/);
   assert.ok(summarizeToolCall('pwsh', { command: 'x'.repeat(1000) }).length <= 320);
 });

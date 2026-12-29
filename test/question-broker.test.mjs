@@ -119,6 +119,88 @@ test('question cards can be answered by administrators or batch triggerers only'
   assert.equal(gateway.cardUpdates.at(-1).card.body.elements.some((element) => element.tag === 'button'), false);
 });
 
+function cuaApprovalQuestion() {
+  return {
+    id: 'cua-app-access',
+    question: 'Allow computer use to launch if needed, read, capture, and control 设置?',
+    detail: 'Once allowed, the agent can view and operate this app.',
+    options: [
+      { label: 'Allow for this session' },
+      { label: 'Deny' },
+      { label: 'Always allow' },
+      { label: 'Always deny' },
+    ],
+    intent: {
+      kind: 'approval',
+      approve: 'Allow for this session',
+      reject: 'Deny',
+      remember: { approve: 'Always allow', reject: 'Always deny' },
+      subject: { name: '设置' },
+      display: {
+        question: { en: 'Allow agent to control this application via computer use?', zh: '允许智能体自动操作此应用吗？' },
+        detail: { en: 'Once allowed...', zh: '允许后，智能体将能够查看并操作此应用。' },
+      },
+    },
+  };
+}
+
+test('CUA approval questions render localized cards and map answers back to canonical labels', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const promise = broker.request(requestArgs({ questions: [cuaApprovalQuestion()] }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const card = gateway.cardReplies[0].card;
+  assert.equal(card.header.subtitle.content, '需要你审批');
+  const text = cardText(card);
+  assert.match(text, /需要审批（批准后才会继续执行）/);
+  assert.match(text, /允许智能体自动操作此应用吗？（设置）/);
+  assert.match(text, /允许后，智能体将能够查看并操作此应用。/);
+  assert.match(text, /始终允许\/始终拒绝/);
+  const buttons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.deepEqual(buttons.map((button) => button.text.content), ['本会话允许', '拒绝', '始终允许', '始终拒绝']);
+  const id = questionId(card);
+  const answered = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 0 }));
+  assert.equal(answered.toast.type, 'success');
+  assert.deepEqual(await promise, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
+  const updated = cardText(gateway.cardUpdates.at(-1).card);
+  assert.match(updated, /已回答/);
+  assert.match(updated, /本会话允许/);
+  assert.equal(updated.includes('Allow for this session'), false);
+
+  const textPromise = broker.request(requestArgs({ questions: [cuaApprovalQuestion()] }));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  const code = questionCode(gateway.cardReplies[1].card);
+  await broker.handleTextCommand(colleague, {
+    messageId: 'om_alice', contentText: `回答 ${code} 本会话允许`, chatId: 'oc_g1', senderId: 'ou_alice',
+  });
+  assert.deepEqual(await textPromise, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
+});
+
+test('CUA first-use notice is localized and acknowledges with the canonical option', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const promise = broker.request(requestArgs({
+    questions: [{
+      id: 'cua-first-use',
+      question: 'New feature: computer use',
+      detail: 'DeepSeek Harness can now operate desktop apps for you. You will be asked to approve any app before the agent accesses it.',
+      options: [{ label: 'Got it' }],
+    }],
+  }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const card = gateway.cardReplies[0].card;
+  assert.equal(card.header.subtitle.content, '电脑操作说明');
+  const text = cardText(card);
+  assert.match(text, /自动电脑操作说明/);
+  assert.match(text, /新功能：自动电脑操作/);
+  assert.match(text, /智能体访问任何应用前，都会先征得你的同意/);
+  const buttons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.deepEqual(buttons.map((button) => button.text.content), ['知道了']);
+  const answered = await broker.decideFromCard('colleague-1', cardEvent({ questionId: questionId(card), optionIndex: 0 }));
+  assert.equal(answered.toast.type, 'success');
+  assert.deepEqual(await promise, { answers: [{ id: 'cua-first-use', selected: ['Got it'] }] });
+});
+
 test('multi-select questions toggle options and require submit', async (t) => {
   const { broker, gateway } = createBroker();
   t.after(() => broker.dispose());
