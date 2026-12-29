@@ -32,6 +32,20 @@ const PROGRESS_HEARTBEAT_MS = 1000;
 const CARDKIT_FULL_INTERVAL_MS = 250;
 const CARDKIT_STREAM_INTERVAL_MS = 150;
 const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
+const RECALL_MAX_TERMS = 18;
+const RECALL_STOP_TERMS = new Set([
+  '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
+  '是否', '就是', '还是', '然后', '但是', '因为', '所以', '如果', '的话', '没有', '不是', '已经',
+  '需要', '应该', '可能', '知道', '时候', '为什么', '怎么样', '能不能', '一个', '一些', '这里',
+  '那里', '这样', '那样', '如何', '有没有', '是不是', '能否', '麻烦', '谢谢', '你好', '您好',
+  '想让', '让你', '我看', '看下',
+]);
+let zhWordSegmenter = null;
+try {
+  zhWordSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+} catch {
+  // 运行环境没有分词数据时退回相邻汉字二元组，仍能召回同聊天旧消息。
+}
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -186,14 +200,71 @@ export function splitReplyText(text, maxChars = MAX_REPLY_CHARS) {
   return chunks;
 }
 
-function buildRecallQuery(messages) {
-  const parts = [];
-  for (const message of messages) {
-    if (typeof message.contentText !== 'string') continue;
-    const text = message.contentText.replace(/@_user_\d+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (text !== '') parts.push(text);
+function addRecallTerm(target, term, maxTerms) {
+  if (target.size >= maxTerms) return;
+  const value = term.trim().toLowerCase();
+  if (value.length < 2 || RECALL_STOP_TERMS.has(value)) return;
+  target.add(value);
+}
+
+function addCjkBigrams(target, run, maxTerms) {
+  const characters = Array.from(run);
+  for (let index = 0; index < characters.length - 1; index += 1) {
+    addRecallTerm(target, `${characters[index]}${characters[index + 1]}`, maxTerms);
+    if (target.size >= maxTerms) return;
   }
-  return parts.join(' ').slice(0, 200);
+}
+
+export function buildRecallTerms(messages, { maxTerms = RECALL_MAX_TERMS } = {}) {
+  const wordTerms = new Set();
+  const fallbackTerms = new Set();
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (typeof message?.contentText !== 'string') continue;
+    const text = message.contentText
+      .replace(/@_user_\d+/g, ' ')
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text === '') continue;
+    if (zhWordSegmenter) {
+      let singleRun = '';
+      const flushSingleRun = () => {
+        if (singleRun.length >= 2) addCjkBigrams(fallbackTerms, singleRun, maxTerms);
+        singleRun = '';
+      };
+      for (const part of zhWordSegmenter.segment(text)) {
+        const segment = part.segment;
+        if (part.isWordLike && /^[\u3400-\u9fff]+$/.test(segment)) {
+          const length = Array.from(segment).length;
+          if (length >= 2) {
+            flushSingleRun();
+            addRecallTerm(wordTerms, segment, maxTerms);
+          } else {
+            singleRun += segment;
+          }
+          continue;
+        }
+        flushSingleRun();
+        if (part.isWordLike && /^[a-z0-9][a-z0-9._-]+$/i.test(segment)) {
+          addRecallTerm(wordTerms, segment, maxTerms);
+        }
+      }
+      flushSingleRun();
+      continue;
+    }
+    for (const match of text.matchAll(/[a-z0-9][a-z0-9._-]+/gi)) {
+      addRecallTerm(wordTerms, match[0], maxTerms);
+    }
+    for (const match of text.matchAll(/[\u3400-\u9fff]{2,}/g)) {
+      addCjkBigrams(fallbackTerms, match[0], maxTerms);
+    }
+  }
+  const terms = [...wordTerms];
+  for (const term of fallbackTerms) {
+    if (terms.length >= maxTerms) break;
+    if (!terms.includes(term)) terms.push(term);
+  }
+  return terms.slice(0, maxTerms);
 }
 
 function toSelfContextMessage(entry) {
@@ -668,7 +739,7 @@ export class ReplyPipeline {
     return typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function';
   }
 
-  #recallMessages(store, chatId, batch, excludeIds) {
+  #recallMessages(store, colleagueId, chatId, batch, excludeIds) {
     const recalled = new Map();
     const add = (message) => {
       if (!message || typeof message.messageId !== 'string') return;
@@ -676,17 +747,22 @@ export class ReplyPipeline {
       if (message.deleted === true || excludeIds.has(message.messageId)) return;
       if (!recalled.has(message.messageId)) recalled.set(message.messageId, message);
     };
-    const query = buildRecallQuery(batch);
-    if (query !== '' && typeof store.searchMessagesInChat === 'function') {
+    const terms = buildRecallTerms(batch);
+    let candidates = 0;
+    if (terms.length > 0 && typeof store.searchMessagesInChat === 'function') {
       try {
-        for (const message of store.searchMessagesInChat(chatId, query, 5)) add(message);
+        const results = store.searchMessagesInChat(chatId, terms, 5);
+        candidates = Array.isArray(results) ? results.length : 0;
+        for (const message of results) add(message);
       } catch (error) {
         this.logger.info?.(`[colleague-agent] 历史消息召回失败（已忽略）：${safeMessage(error)}`);
       }
     }
-    return [...recalled.values()]
+    const messages = [...recalled.values()]
       .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
       .slice(-8);
+    this.logger.info?.(`[colleague-agent] 历史消息召回（${colleagueId} / ${chatId}）：关键词 ${terms.length} 个，候选 ${candidates} 条，命中 ${messages.length} 条`);
+    return messages;
   }
 
   #sentOutboxReplies(store, chatId, limit = 30) {
@@ -1366,7 +1442,7 @@ export class ReplyPipeline {
         ...contextMessages.map((message) => message.messageId),
         ...threadMessages.map((message) => message.messageId),
       ]);
-      const recalledMessages = this.#recallMessages(store, chatId, messages, contextIds);
+      const recalledMessages = this.#recallMessages(store, colleagueId, chatId, messages, contextIds);
       const mentionNames = collectMentionNames([...messages, ...contextMessages, ...threadMessages, ...recalledMessages]);
       if (isDirect) {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。

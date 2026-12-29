@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
-import { ReplyPipeline, buildActionPrompt, splitReplyText } from '../src/host/reply-pipeline.js';
+import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
 
 function cardText(card) {
   const parts = [];
@@ -328,6 +328,39 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   const instructions = result.injectedContext.at(-1);
   assert.equal(instructions.summary, '回复要求 · 飞书群聊');
   assert.match(instructions.text, /直接输出一条要发到这个群里的回复正文/);
+});
+
+test('buildRecallTerms extracts useful words and CJK bigrams from messages', () => {
+  const terms = buildRecallTerms([message({ contentText: '@_user_1 这是一个测试消息，主要想让你排查一下AI同事的插件还有什么能优化的地方吗' })]);
+  for (const expected of ['测试', '消息', 'ai', '同事', '排查', '插件', '优化']) {
+    assert.equal(terms.includes(expected), true, `应包含关键词 ${expected}：${terms.join(',')}`);
+  }
+  assert.equal(terms.includes('什么'), false);
+  assert.equal(terms.includes('一下'), false);
+  assert.ok(terms.length <= 18);
+  const deployment = buildRecallTerms([message({ contentText: '小同，部署现在能用吗？' })]);
+  assert.equal(deployment.includes('小同'), true);
+  assert.equal(deployment.includes('部署'), true);
+  assert.equal(deployment.includes('现在'), false);
+  assert.deepEqual(buildRecallTerms([message({ contentText: '@_user_1   ' })]), []);
+});
+
+test('recall uses keyword terms instead of the whole sentence and logs hit counts', async (t) => {
+  const store = new FakeStore([]);
+  const seen = [];
+  store.searchMessagesInChat = (chatId, query, limit) => {
+    seen.push({ chatId, query, limit });
+    return [message({ messageId: 'om_old', chatId: 'oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 })];
+  };
+  const { pipeline, scheduler, logger, actions, state } = setup(t, { store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，部署现在能用吗？' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.equal(seen.length, 1);
+  assert.equal(Array.isArray(seen[0].query), true);
+  assert.ok(seen[0].query.includes('部署'));
+  assert.equal(seen[0].query.includes('小同，部署现在能用吗？'), false);
+  assert.match(logger.infos.join('\n'), /历史消息召回（colleague-1 \/ oc_g1）：关键词 \d+ 个，候选 1 条，命中 1 条/);
 });
 
 test('buildActionPrompt marks bot senders and adds closing instructions only for bot batches', () => {

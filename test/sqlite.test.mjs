@@ -329,6 +329,23 @@ test('searchMessagesInChat and listThreadMessages stay within one chat and skip 
   assert.deepEqual(store.listThreadMessages('oc_a', { rootId: 'om_root' }), []);
 });
 
+test('searchMessagesInChat accepts recall terms and ranks by matched keywords then recency', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound({ eventId: 'e1', messageId: 'om_exact', chatId: 'oc_a', contentText: '部署窗口定在周四下午', createdAt: 1_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'e2', messageId: 'om_one', chatId: 'oc_a', contentText: '部署脚本已经更新', createdAt: 2_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'e3', messageId: 'om_newer', chatId: 'oc_a', contentText: '部署相关说明', createdAt: 3_000 }));
+  store.recordInboundMessage(inbound({ eventId: 'e4', messageId: 'om_other_chat', chatId: 'oc_b', contentText: '部署窗口定在周四下午', createdAt: 4_000 }));
+  assert.deepEqual(
+    store.searchMessagesInChat('oc_a', ['部署', '窗口', '周四'], 5).map((entry) => entry.messageId),
+    ['om_exact', 'om_newer', 'om_one'],
+  );
+  assert.deepEqual(
+    store.searchMessagesInChat('oc_a', ['部署'], 2).map((entry) => entry.messageId),
+    ['om_newer', 'om_one'],
+  );
+  assert.deepEqual(store.searchMessagesInChat('oc_a', ['   ', ''], 5), []);
+});
+
 test('chat workspace state persists, can be deleted and is scoped per colleague', async (t) => {
   const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_900 });
   assert.equal(store.getChatWorkspace('colleague-1:oc_g1'), null);

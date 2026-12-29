@@ -159,6 +159,18 @@ function escapeLike(query) {
   return query.replace(/[\\%_]/g, (match) => `\\${match}`);
 }
 
+function normalizeSearchTerms(terms, limit = 18) {
+  const normalized = [];
+  for (const value of Array.isArray(terms) ? terms : []) {
+    if (typeof value !== 'string') continue;
+    const term = value.trim().toLowerCase();
+    if (term === '' || normalized.includes(term)) continue;
+    normalized.push(term);
+    if (normalized.length >= limit) break;
+  }
+  return normalized;
+}
+
 function migrate(db, dbPath) {
   const row = db.prepare('PRAGMA user_version').get();
   const version = Number(row?.user_version ?? 0);
@@ -434,6 +446,48 @@ export class ColleagueStore {
   searchMessagesInChat(chatId, query, limit = 5) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
+    if (Array.isArray(query)) {
+      const terms = normalizeSearchTerms(query);
+      if (terms.length === 0) return [];
+      const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 5), 1), 20);
+      const perTermLimit = Math.min(Math.max(bounded * 6, 30), 100);
+      const scores = new Map();
+      for (const term of terms) {
+        const characters = Array.from(term);
+        let rows;
+        if (characters.length >= 3) {
+          rows = this.db.prepare(`
+            SELECT m.* FROM messages_fts f
+            JOIN messages m ON m.message_id = f.message_id
+            WHERE f.content MATCH ? AND m.chat_id = ? AND m.deleted = 0
+            ORDER BY bm25(messages_fts), m.created_at DESC
+            LIMIT ?
+          `).all(exactFtsPhrase(term), id, perTermLimit);
+        } else {
+          rows = this.db.prepare(`
+            SELECT * FROM messages
+            WHERE chat_id = ? AND deleted = 0 AND content_text LIKE ? ESCAPE '\\'
+            ORDER BY created_at DESC
+            LIMIT ?
+          `).all(id, `%${escapeLike(term)}%`, perTermLimit);
+        }
+        const weight = Math.min(characters.length, 8);
+        for (const row of rows) {
+          const message = mapMessage(row);
+          const current = scores.get(message.messageId);
+          if (current) current.score += weight;
+          else scores.set(message.messageId, { message, score: weight });
+        }
+      }
+      return [...scores.values()]
+        .sort((left, right) => (
+          right.score - left.score
+          || (right.message.createdAt ?? 0) - (left.message.createdAt ?? 0)
+          || left.message.messageId.localeCompare(right.message.messageId)
+        ))
+        .slice(0, bounded)
+        .map((entry) => entry.message);
+    }
     if (typeof query !== 'string') return [];
     const text = query.trim();
     if (text === '') return [];
