@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { MEMORY_TOOL_NAMES } from '../src/host/memory-tools.js';
+import { SENSITIVE_SHARE_TOOL_NAME } from '../src/host/outbound-policy.js';
 import {
   ALLOWED_TOOL_NAMES,
   ATTACHMENT_TOOL_NAME,
@@ -26,7 +27,7 @@ test('only the curated tool set is exposed to colleagues', () => {
   assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question', 'skill']);
   assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
   assert.equal(ATTACHMENT_TOOL_NAME, 'colleague_send_attachment');
-  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, SENSITIVE_SHARE_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
 });
 
 test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
@@ -42,13 +43,12 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('ask_user_question', { questions: [{ id: 'q1', question: '继续吗？' }] }), { kind: 'allow' });
   assert.deepEqual(policy('skill', { name: 'coding-standards' }), { kind: 'allow' });
   assert.deepEqual(policy('colleague_send_attachment', { path: 'report.html' }), { kind: 'allow' });
+  assert.deepEqual(policy(SENSITIVE_SHARE_TOOL_NAME, { category: '内部财务数据', purpose: '核对' }), { kind: 'allow' });
   for (const name of MEMORY_TOOL_NAMES) {
     assert.deepEqual(policy(name, {}), { kind: 'allow' });
   }
-  const outsideAttachment = policy('colleague_send_attachment', { path: path.join(dir, 'outside.html') });
-  assert.equal(outsideAttachment.kind, 'ask');
-  assert.match(outsideAttachment.reason, /发送工作区外文件/);
-  assert.equal(policy('colleague_send_attachment', {}).kind, 'deny');
+  // 附件是否可发送由工具执行器统一做路径校验、自动审核与管理员审批，前置策略不重复拦截。
+  assert.deepEqual(policy('colleague_send_attachment', { path: path.join(dir, 'outside.html') }), { kind: 'allow' });
 
   const pwsh = policy('pwsh', { command: 'npm test' });
   assert.equal(pwsh.kind, 'ask');

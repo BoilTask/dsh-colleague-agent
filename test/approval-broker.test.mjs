@@ -357,3 +357,61 @@ test('a card update failure still resolves the approval outcome', async (t) => {
   assert.equal(await promise, 'allowed-once');
   assert.match(logs.warn.join('\n'), /更新审批卡片失败/);
 });
+
+test('adminsOnly approvals exclude triggerers and only whitelisted admins can approve', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const promise = broker.request(requestArgs({
+    triggerers: [{ id: 'ou_trigger', name: '普通成员' }],
+    adminsOnly: true,
+    toolName: 'colleague_send_attachment',
+    argsSummary: '发送文件「report.md」',
+    reason: '自动审核判定可能敏感',
+  }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const card = gateway.cardReplies[0].card;
+  const text = card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /仅管理员可审批/);
+  assert.match(text, /仅管理员可操作/);
+  assert.doesNotMatch(text, /触发消息的发送者/);
+  assert.doesNotMatch(text, /ou_trigger/);
+  const { code, approvalId } = approvalInfo(card);
+
+  assert.equal(await broker.handleTextCommand(colleague, {
+    contentText: `批准 ${code}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_trigger',
+  }), true);
+  assert.match(gateway.textReplies.at(-1).text, /无权限/);
+  const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_trigger', approvalId, decision: 'allow' }));
+  assert.equal(denied.toast.type, 'error');
+  let settled = false;
+  promise.then(() => { settled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+
+  const approved = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_approver', approvalId, decision: 'allow' }));
+  assert.equal(approved.toast.type, 'success');
+  assert.equal(await promise, 'allowed-once');
+});
+
+test('adminsOnly request is rejected without a whitelist admin and shows the strict card type on updates', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const noAdmin = await broker.request(requestArgs({
+    colleague: { ...colleague, approvals: { whitelist: [] } },
+    triggerers: [{ id: 'ou_trigger' }],
+    adminsOnly: true,
+  }));
+  assert.equal(noAdmin, 'rejected');
+  assert.equal(gateway.cardReplies.length, 0);
+
+  const promise = broker.request(requestArgs({ triggerers: [{ id: 'ou_trigger' }], adminsOnly: true }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const { code } = approvalInfo(gateway.cardReplies[0].card);
+  await broker.handleTextCommand(colleague, { contentText: `拒绝 ${code}`, chatId: 'oc_g1', senderId: 'ou_approver' });
+  assert.equal(await promise, 'rejected');
+  const updated = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(updated, /仅管理员可审批/);
+  assert.doesNotMatch(updated, /批准 \w+ 或/);
+});

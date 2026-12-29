@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
+import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
 export const PRESET_TOOL_NAMES = Object.freeze([
@@ -26,6 +27,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   ...PRESET_TOOL_NAMES,
   ...CUA_TOOL_NAMES,
   ATTACHMENT_TOOL_NAME,
+  SENSITIVE_SHARE_TOOL_NAME,
   ...MEMORY_TOOL_NAMES,
 ]);
 
@@ -121,6 +123,12 @@ export function summarizeToolCall(toolName, args) {
     const file = typeof input.path === 'string' ? input.path : safeJson(input);
     return `发送附件：${truncate(file, 240)}`;
   }
+  if (toolName === SENSITIVE_SHARE_TOOL_NAME) {
+    const category = typeof input.category === 'string' ? input.category.trim() : '';
+    const purpose = typeof input.purpose === 'string' ? input.purpose.trim() : '';
+    const detail = [category, purpose ? `用途：${purpose}` : ''].filter(Boolean).join('；') || safeJson(input);
+    return `申请敏感信息分享：${truncate(detail, 160)}`;
+  }
   if (toolName === 'colleague_memory_search') return `检索记忆：${truncate(input.query ?? '', 120)}`;
   if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
   if (toolName === 'colleague_memory_save') return `记录记忆：${truncate(input.content ?? '', 160)}`;
@@ -155,11 +163,6 @@ const CUA_APPROVAL = Object.freeze({
   zh: '操作本机桌面应用需要审批',
 });
 
-const SEND_ATTACHMENT_APPROVAL = Object.freeze({
-  en: 'Send a file outside the workspace to the chat (approval required)',
-  zh: '发送工作区外文件到聊天需要审批',
-});
-
 function resolvePathOptions({ workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
   const rootInputs = (Array.isArray(workspaceRoots) && workspaceRoots.length > 0 ? workspaceRoots : [workspace])
     .filter((root) => typeof root === 'string' && root.trim() !== '');
@@ -184,6 +187,8 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   if (name === 'colleague_switch_workspace') return { kind: 'allow' };
   const pathOptions = { workspace, workspaceRoots, cwd, otherWorkspaces };
   if (MEMORY_TOOL_NAMES.includes(name)) return { kind: 'allow' };
+  if (name === ATTACHMENT_TOOL_NAME) return { kind: 'allow' };
+  if (name === SENSITIVE_SHARE_TOOL_NAME) return { kind: 'allow' };
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };
@@ -200,14 +205,6 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
       reason: '运行命令需要白名单成员批准一次',
       displayReason: { en: 'Run a command (approval required)', zh: '运行命令需要审批' },
     };
-  }
-  if (name === ATTACHMENT_TOOL_NAME) {
-    const file = typeof args.path === 'string' ? args.path.trim() : '';
-    if (file === '') return { kind: 'deny', reason: '缺少要发送的文件路径' };
-    const decision = classifyWorkspacePath(file, pathOptions);
-    if (decision.kind === 'inside') return { kind: 'allow' };
-    if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
-    return { kind: 'ask', reason: `发送工作区外文件到聊天需要审批：${truncate(file, 160)}`, displayReason: SEND_ATTACHMENT_APPROVAL };
   }
   if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit') {
     const file = typeof args.file_path === 'string' ? args.file_path.trim() : '';

@@ -16,13 +16,14 @@ function normalizeTriggerers(triggerers) {
   return list;
 }
 
-export function buildAuthorization(colleague, triggerers = []) {
+export function buildAuthorization(colleague, triggerers = [], { adminsOnly = false } = {}) {
   const admins = Array.isArray(colleague?.approvals?.whitelist)
     ? [...new Set(colleague.approvals.whitelist.map(normalizeId).filter((id) => id !== ''))]
     : [];
-  const triggers = normalizeTriggerers(triggerers);
   const people = new Map();
   for (const id of admins) people.set(id, { id, role: 'admin' });
+  if (adminsOnly) return { adminIds: admins, triggerers: [], ids: new Set(people.keys()), list: [...people.values()] };
+  const triggers = normalizeTriggerers(triggerers);
   for (const triggerer of triggers) {
     const existing = people.get(triggerer.id);
     if (existing) {
@@ -44,6 +45,17 @@ export function isAdminTriggered(colleague, triggerers = []) {
   );
   if (admins.size === 0) return false;
   return normalizeTriggerers(triggerers).some((item) => admins.has(item.id));
+}
+
+export function isAdminBatchTriggered(colleague, triggerers = []) {
+  const admins = new Set(
+    Array.isArray(colleague?.approvals?.whitelist)
+      ? colleague.approvals.whitelist.map(normalizeId).filter((id) => id !== '')
+      : [],
+  );
+  if (admins.size === 0) return false;
+  const humans = normalizeTriggerers(triggerers);
+  return humans.length > 0 && humans.every((item) => admins.has(item.id));
 }
 
 function roleLabel(role) {

@@ -85,6 +85,7 @@ export class ApprovalBroker {
         decidedBy,
         approvalId: entry.id,
         authorizedPeople: entry.authorizedPeople,
+        adminsOnly: entry.adminsOnly === true,
       }));
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
@@ -127,10 +128,12 @@ export class ApprovalBroker {
     argsSummary = '',
     reason = '',
     triggerers = [],
+    adminsOnly = false,
     signal = null,
   }) {
     if (this.#disposed) return 'unavailable';
-    const authorization = buildAuthorization(colleague, triggerers);
+    const strict = adminsOnly === true;
+    const authorization = buildAuthorization(colleague, triggerers, { adminsOnly: strict });
     if (authorization.ids.size === 0) {
       this.logger.info?.(`[colleague-agent] 没有可操作的审批人，已拒绝工具审批：${colleague?.id} / ${toolName}`);
       return 'rejected';
@@ -153,6 +156,7 @@ export class ApprovalBroker {
       toolName,
       argsSummary,
       reason,
+      adminsOnly: strict,
       authorizedIds: authorization.ids,
       authorizedPeople: authorization.list,
       status: 'pending',
@@ -183,6 +187,7 @@ export class ApprovalBroker {
         status: 'pending',
         approvalId: id,
         authorizedPeople: entry.authorizedPeople,
+        adminsOnly: entry.adminsOnly === true,
       }), { replyInThread: entry.replyInThread });
     } catch (error) {
       this.#remove(entry);

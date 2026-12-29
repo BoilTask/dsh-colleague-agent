@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { DshAgentRuntime, buildActionSystemPrompt } from '../src/host/agent-runtime.js';
+import { ApprovalBroker } from '../src/host/approval-broker.js';
+import { ATTACHMENT_TOOL_NAME } from '../src/host/tool-policy.js';
+import { SENSITIVE_SHARE_TOOL_NAME } from '../src/host/outbound-policy.js';
+
+const quietLogger = { info() {}, warn() {}, error() {} };
+const guestTriggerer = [{ id: 'ou_guest', name: '访客' }];
+const adminTriggerer = [{ id: 'ou_admin', name: '管理员' }];
+
+function extractApprovalCode(card) {
+  const text = card.body.elements.map((element) => element.content ?? '').join('\n');
+  return /批准 ([0-9A-Fa-f]{4,10}) 或/.exec(text)?.[1] ?? null;
+}
+
+function cardText(card) {
+  return card.body.elements.map((element) => element.content ?? '').join('\n');
+}
+
+function finish(agent, text) {
+  agent.append('turn/start', { turn: 1 });
+  agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+}
+
+async function createHarness(t, { reviewer, behavior }) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-guard-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  const colleague = {
+    id: 'colleague-1',
+    label: '小同',
+    workspace,
+    approvals: { whitelist: ['ou_admin'] },
+  };
+  const gateway = {
+    cardReplies: [],
+    cardUpdates: [],
+    textReplies: [],
+    onCard: null,
+    async replyCard(colleagueId, replyTo, card, options) {
+      const messageId = `om_card_${gateway.cardReplies.length + 1}`;
+      gateway.cardReplies.push({ colleagueId, replyTo, card, options, messageId });
+      gateway.onCard?.(card, messageId);
+      return { providerMessageId: messageId };
+    },
+    async updateCard(colleagueId, messageId, card) {
+      gateway.cardUpdates.push({ colleagueId, messageId, card });
+      return { messageId };
+    },
+    async replyText(colleagueId, replyTo, text, options) {
+      gateway.textReplies.push({ colleagueId, replyTo, text, options });
+      return { providerMessageId: `om_text_${gateway.textReplies.length}` };
+    },
+  };
+  const broker = new ApprovalBroker({ gateway, logger: quietLogger });
+  t.after(() => broker.dispose());
+
+  const tools = new Map();
+  const listeners = new Map();
+  const events = [];
+  let seq = 0;
+  let followupTask = null;
+  const agent = {
+    id: 'session-1',
+    session: {
+      id: 'session-1',
+      get seq() { return seq; },
+      async readEvents(fromSeq = 0) { return events.filter((event) => event.seq >= fromSeq); },
+    },
+    ctx: {
+      on(name, handler) {
+        let set = listeners.get(name);
+        if (!set) {
+          set = new Set();
+          listeners.set(name, set);
+        }
+        set.add(handler);
+        return () => set.delete(handler);
+      },
+      tools: {
+        register(tool) {
+          tools.set(tool.name, tool);
+          return () => tools.delete(tool.name);
+        },
+      },
+    },
+    append(type, data) {
+      const event = { seq: seq++, type, data };
+      events.push(event);
+      return event;
+    },
+    emitEvent(name, ...args) {
+      for (const handler of [...(listeners.get(name) ?? [])]) handler(...args);
+    },
+    inject() {},
+    followup() {
+      followupTask = (async () => {
+        await behavior({ agent, tools, finish: (text) => finish(agent, text) });
+      })();
+      return followupTask;
+    },
+    async whenIdle() {
+      if (followupTask) await followupTask;
+    },
+    cancel() {},
+  };
+  const setupCtx = {
+    systemPrompt: {
+      getSectionOrder: () => 0,
+      section() { return () => {}; },
+    },
+    tools: { restrict: () => () => {} },
+  };
+  const runtime = new DshAgentRuntime({
+    agents: {
+      async create(request) {
+        await request.setup(setupCtx);
+        return { agent, async dispose() {} };
+      },
+      async resume() { throw new Error('not used'); },
+    },
+    defaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) },
+    approval: { setPolicy() {} },
+    agentPresets: { async mount() { return { id: 'standard' }; } },
+    getColleagues: () => [colleague],
+    ...(reviewer ? { outboundReviewer: reviewer } : {}),
+    logger: quietLogger,
+  });
+  t.after(() => runtime.dispose());
+  const store = {
+    getAgentSession() { return null; },
+    setAgentSession() {},
+    deleteAgentSession() {},
+  };
+  const runAction = (triggerers, requesterName = triggerers[0]?.name ?? '访客', { onProgress = null } = {}) => runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '请发送文件',
+    approvalContext: {
+      approvalBroker: broker,
+      colleague,
+      chatId: 'oc_g1',
+      chatType: 'group',
+      replyToMessageId: 'om_trigger',
+      replyInThread: false,
+      requesterName,
+      triggerers,
+    },
+    ...(onProgress ? { onProgress } : {}),
+  });
+  return { runtime, gateway, broker, colleague, workspace, tools, runAction };
+}
+
+async function cleanupAttachments(result) {
+  for (const item of result.attachments ?? []) {
+    if (item.cleanupDir) await rm(item.cleanupDir, { recursive: true, force: true });
+  }
+}
+
+test('a guest attachment judged non-sensitive by auto review is queued without an approval card', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.95, categories: [], reason: '公开资料' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'report.md' }));
+      finish('已发送');
+    },
+  });
+  const reportPath = path.join(harness.workspace, 'report.md');
+  await writeFile(reportPath, '# 周报\n本周完成了公开的项目说明。');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0].excerpt, /公开的项目说明/);
+  assert.equal(reviews[0].fileName, 'report.md');
+  assert.equal(reviews[0].chatType, 'group');
+  assert.equal(harness.gateway.cardReplies.length, 0);
+  assert.equal(result.attachments.length, 1);
+  assert.notEqual(result.attachments[0].path, reportPath);
+  assert.equal(await readFile(result.attachments[0].path, 'utf8'), '# 周报\n本周完成了公开的项目说明。');
+  await cleanupAttachments(result);
+});
+
+test('auto review asking for approval posts a same-chat admin-only card where only the admin can approve', async (t) => {
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review() {
+        return { decision: 'approve', sensitive: true, confidence: 0.9, categories: ['内部财务'], reason: '自动审核判定可能包含敏感内容（内部财务），需要管理员审批' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'budget.md' }));
+      finish('已发送');
+    },
+  });
+  const cardCodes = [];
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    assert.ok(code);
+    cardCodes.push(code);
+    setImmediate(async () => {
+      await harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_guest',
+      });
+      await harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  await writeFile(path.join(harness.workspace, 'budget.md'), '# 预算\n内部财务明细');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(harness.gateway.cardReplies.length, 1);
+  const text = cardText(harness.gateway.cardReplies[0].card);
+  assert.match(text, /仅管理员可审批/);
+  assert.match(text, /仅管理员可操作/);
+  assert.match(text, /发送文件「budget\.md」/);
+  assert.match(text, /内部财务/);
+  assert.equal(harness.gateway.textReplies.some((entry) => /无权限/.test(entry.text)), true);
+  assert.equal(result.attachments.length, 1);
+  await cleanupAttachments(result);
+});
+
+test('a non-text attachment bypasses semantic review and a denial prevents queueing', async (t) => {
+  const reviews = [];
+  let toolError = null;
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', reason: '不应调用' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      try {
+        await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'photo.png' });
+      } catch (error) {
+        toolError = error;
+      }
+      finish('未发送');
+    },
+  });
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    setImmediate(() => {
+      void harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `拒绝 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  await writeFile(path.join(harness.workspace, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const result = await harness.runAction(guestTriggerer);
+  assert.match(toolError?.message ?? '', /管理员未批准发送该附件/);
+  assert.equal(reviews.length, 0);
+  assert.equal(harness.gateway.cardReplies.length, 1);
+  assert.match(cardText(harness.gateway.cardReplies[0].card), /无法自动审核附件内容/);
+  assert.equal(result.attachments, undefined);
+});
+
+test('admin-triggered attachment sends skip review and approval, but mixed guest batches do not bypass', async (t) => {
+  let reviewCalls = 0;
+  const toolResults = [];
+  const adminOnly = await createHarness(t, {
+    reviewer: { async review() { reviewCalls += 1; throw new Error('管理员触发不应审核'); } },
+    behavior: async ({ tools, finish }) => {
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'photo.png' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(adminOnly.workspace, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const adminResult = await adminOnly.runAction(adminTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviewCalls, 0);
+  assert.equal(adminOnly.gateway.cardReplies.length, 0);
+  await cleanupAttachments(adminResult);
+
+  const mixedResults = [];
+  const mixed = await createHarness(t, {
+    reviewer: { async review() { reviewCalls += 1; return { decision: 'allow', reason: 'ok' }; } },
+    behavior: async ({ tools, finish }) => {
+      mixedResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'photo.png' }));
+      finish('已发送');
+    },
+  });
+  mixed.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    setImmediate(() => {
+      void mixed.broker.handleTextCommand(mixed.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  await writeFile(path.join(mixed.workspace, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const mixedResult = await mixed.runAction([...adminTriggerer, ...guestTriggerer]);
+  assert.equal(mixedResults[0].queued, true);
+  assert.equal(mixed.gateway.cardReplies.length, 1);
+  await cleanupAttachments(mixedResult);
+});
+
+test('credential-like files and secret content are rejected even when the admin triggers', async (t) => {
+  const errors = [];
+  const harness = await createHarness(t, {
+    reviewer: { async review() { return { decision: 'allow', reason: '不应审核到凭据' }; } },
+    behavior: async ({ tools, finish }) => {
+      for (const fileName of ['.env', 'notes.md']) {
+        try {
+          await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: fileName });
+        } catch (error) {
+          errors.push(error.message);
+        }
+      }
+      finish('未发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, '.env'), 'APP_SECRET=abcdef1234567890');
+  await writeFile(path.join(harness.workspace, 'notes.md'), 'key: sk-proj-abcdefghijklmnopqrstuvwxyz123456\n');
+  const result = await harness.runAction(adminTriggerer);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /凭据或密钥类文件/);
+  assert.match(errors[1], /可能包含密钥、令牌或密码等凭据/);
+  assert.equal(harness.gateway.cardReplies.length, 0);
+  assert.equal(result.attachments, undefined);
+});
+
+test('the sensitive share tool asks the same-chat admin approval and returns approval or denial to the agent', async (t) => {
+  const outcomes = [];
+  const harness = await createHarness(t, {
+    behavior: async ({ tools, finish }) => {
+      const tool = tools.get(SENSITIVE_SHARE_TOOL_NAME);
+      assert.ok(tool, '应注册敏感分享工具');
+      outcomes.push(await tool.execute({ category: '内部财务数据', purpose: '核对预算' }));
+      outcomes.push(await tool.execute({ category: '客户名单摘要', purpose: '安排回访' }));
+      finish('处理完成');
+    },
+  });
+  let cardIndex = 0;
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    const approved = cardIndex === 0;
+    cardIndex += 1;
+    setImmediate(() => {
+      void harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `${approved ? '批准' : '拒绝'} ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  await harness.runAction(guestTriggerer);
+  assert.equal(outcomes[0].approved, true);
+  assert.equal(outcomes[1].approved, false);
+  assert.match(outcomes[1].message, /未获管理员批准/);
+  assert.equal(harness.gateway.cardReplies.length, 2);
+  const firstCard = cardText(harness.gateway.cardReplies[0].card);
+  assert.match(firstCard, /仅管理员可审批/);
+  assert.match(firstCard, /分享「内部财务数据」（用途：核对预算）/);
+  assert.equal(firstCard.includes('核对预算'), true);
+});
+
+test('final answer and progress text are scrubbed of credential patterns', async (t) => {
+  const progress = [];
+  const harness = await createHarness(t, {
+    behavior: async ({ agent, finish }) => {
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'chunk', turn: 1, step: 1, chunk: { type: 'text-delta', text: 'key sk-proj-abcdefghijklmnopqrstuvwxyz123456 ' } },
+      });
+      finish('最终令牌 sk-proj-abcdefghijklmnopqrstuvwxyz123456 已完成');
+    },
+  });
+  const result = await harness.runAction(guestTriggerer, '访客', {
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.text.includes('sk-proj-abcdefghijklmnopqrstuvwxyz123456'), false);
+  assert.match(result.text, /\[已脱敏密钥\]/);
+  const delta = progress.find((event) => event.type === 'text-delta');
+  assert.ok(delta, '应收到进度文本事件');
+  assert.equal(delta.delta.includes('sk-proj-abcdefghijklmnopqrstuvwxyz123456'), false);
+  assert.match(delta.delta, /\[已脱敏密钥\]/);
+});
+
+test('system prompt explains sensitive outbound handling and avoids group wording in private chats', () => {
+  const group = buildActionSystemPrompt({ label: '小同', persona: '' }, 'group');
+  assert.match(group, /敏感信息与外发/);
+  assert.match(group, /colleague_request_sensitive_share/);
+  assert.match(group, /不要主动在最终回复/);
+  assert.match(group, /先调用/);
+  assert.match(group, /附件在发送前会自动做敏感检查/);
+  const direct = buildActionSystemPrompt({ label: '小同', persona: '' }, 'p2p');
+  assert.match(direct, /敏感信息与外发/);
+  assert.equal(direct.includes('群里'), false);
+});

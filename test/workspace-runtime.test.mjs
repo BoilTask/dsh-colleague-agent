@@ -472,8 +472,9 @@ test('a stored session for the same chat and workspace resumes with its persiste
 
 test('colleague_send_attachment queues readable files from any workspace and rejects missing paths or directories', async (t) => {
   const toolResults = [];
+  const colleague = { ...baseColleague, approvals: { whitelist: ['ou_admin'] } };
   const harness = await createHarness(t, {
-    colleague: baseColleague,
+    colleague,
     behavior: async ({ agent, tools }) => {
       const tool = tools.get('colleague_send_attachment');
       assert.ok(tool, '应注册 colleague_send_attachment 工具');
@@ -486,7 +487,7 @@ test('colleague_send_attachment queues readable files from any workspace and rej
       await assert.rejects(() => tool.execute({ path: harness.dirs.otherDir }, {}), /不是普通文件/);
       await assert.rejects(
         () => tool.execute({ path: path.join(os.homedir(), 'dsh-colleagues', 'colleague-other', 'secret.txt') }, {}),
-        /不存在或无法访问/,
+        /属于其他同事的工作区，禁止访问/,
       );
       finish(agent, '已生成附件');
     },
@@ -497,10 +498,16 @@ test('colleague_send_attachment queues readable files from any workspace and rej
   await writeFile(path.join(harness.dirs.otherDir, 'outside.txt'), 'outside');
 
   const result = await harness.runtime.runAction({
-    colleague: baseColleague,
+    colleague,
     chatId: 'oc_g1',
     store: harness.store,
     prompt: '把报告、图片和视频发给我',
+    approvalContext: {
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      requesterName: 'Admin',
+      triggerers: [{ id: 'ou_admin', name: 'Admin' }],
+    },
   });
   assert.equal(result.text, '已生成附件');
   assert.deepEqual(result.attachments.map((item) => [item.name, item.kind, item.fileType]), [

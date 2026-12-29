@@ -1400,6 +1400,7 @@ export class FeishuColleagueService {
 export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
   const workspaceResolver = new WorkspaceResolver({ registry: ctx.workspaceRegistry, logger });
+  const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
   const agentRuntime = new DshAgentRuntime({
     rootCtx: ctx,
     agents: ctx.agents,
@@ -1411,6 +1412,7 @@ export function apply(ctx) {
     sessionTitle: ctx.sessionTitle,
     getColleagues: () => service.configStore.snapshot().colleagues,
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
+    llm,
     logger,
   });
   const dataDir = resolveDataDir();
@@ -1430,7 +1432,6 @@ export function apply(ctx) {
   const questionBroker = new QuestionBroker({ gateway: service.gateway, logger });
   service.setQuestionBroker(questionBroker);
   agentRuntime.setQuestionBroker(questionBroker);
-  const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
   const gate = new Gate({ llm, logger });
   const interruptDetector = new InterruptDetector({ llm, logger });
   const memory = new MemoryService({ llm, logger });

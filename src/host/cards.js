@@ -1,4 +1,5 @@
 import { formatPerson } from './interaction-auth.js';
+import { redactSensitiveText } from './outbound-policy.js';
 
 export const THINKING_TEXT = '正在处理…';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
@@ -42,6 +43,7 @@ const TOOL_ACTIONS = Object.freeze({
   skill: '加载技能',
   colleague_switch_workspace: '切换工作区',
   colleague_send_attachment: '发送附件',
+  colleague_request_sensitive_share: '申请敏感信息分享',
   colleague_memory_search: '检索记忆',
   colleague_history_search: '检索历史消息',
   colleague_memory_save: '记录记忆',
@@ -786,15 +788,17 @@ export function buildApprovalCard({
   decidedBy = null,
   approvalId = '',
   authorizedPeople = [],
+  adminsOnly = false,
 }) {
   const colleagueLabel = safeInline(label || 'AI 同事', 60);
   const lines = [
     `**同事**：${colleagueLabel}`,
     `**请求人**：${safeInline(requester || '未知', 80)}`,
     `**工具**：\`${safeInline(toolName || '未知工具', 60)}\``,
-    `**操作**：${safeInline(summary || '（无参数摘要）', 320)}`,
+    `**操作**：${safeInline(redactSensitiveText(summary || '（无参数摘要）').text, 320)}`,
   ];
-  if (reason) lines.push(`**原因**：${safeInline(reason, 200)}`);
+  if (adminsOnly) lines.push('**审批类型**：敏感外发（仅管理员可审批）');
+  if (reason) lines.push(`**原因**：${safeInline(redactSensitiveText(reason).text, 200)}`);
   if (status === 'pending' && Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
     lines.push(`**可操作人**：${safeInline(authorizedPeople.map(formatPerson).join('、'), 400)}`);
   }
@@ -818,7 +822,9 @@ export function buildApprovalCard({
       },
       {
         tag: 'markdown',
-        content: `仅管理员和本次触发消息的发送者可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
+        content: adminsOnly
+          ? `仅管理员可操作，其他成员无权限。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`
+          : `仅管理员和本次触发消息的发送者可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
       },
     );
   } else {

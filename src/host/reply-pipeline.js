@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FeishuGatewayError } from './feishu-gateway.js';
@@ -2193,6 +2194,7 @@ export class ReplyPipeline {
     let progress = { mode: 'none' };
     let stream = null;
     let activityId = null;
+    const attachmentCleanupDirs = new Set();
     try {
       activityId = `${key}:${last.messageId}:${this.now()}`;
       this.#activeReplies.set(activityId, {
@@ -2442,6 +2444,7 @@ export class ReplyPipeline {
             approvalBroker: this.approvalBroker,
             colleague,
             chatId,
+            chatType,
             sourceMessageIds: messages.map((item) => item.messageId),
             replyToMessageId: replyTarget.messageId,
             replyInThread,
@@ -2502,7 +2505,11 @@ export class ReplyPipeline {
           path: item.path,
           name: item.name,
           kind: item.kind === 'image' || item.kind === 'video' ? item.kind : 'file',
+          ...(typeof item.cleanupDir === 'string' && item.cleanupDir !== '' ? { cleanupDir: item.cleanupDir } : {}),
         }));
+      for (const item of attachments) {
+        if (typeof item.cleanupDir === 'string' && item.cleanupDir !== '') attachmentCleanupDirs.add(item.cleanupDir);
+      }
       if (text === '' && attachments.length === 0) {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
         await stream?.close();
@@ -2636,6 +2643,7 @@ export class ReplyPipeline {
         this.#activeReplies.delete(activityId);
         this.#notifyActivity();
       }
+      await Promise.allSettled([...attachmentCleanupDirs].map((dir) => rm(dir, { recursive: true, force: true })));
     }
   }
 
