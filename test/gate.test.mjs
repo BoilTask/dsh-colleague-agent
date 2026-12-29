@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Gate, buildGateUserPrompt, formatMessageForPrompt, parseGateDecision } from '../src/host/gate.js';
+import { Gate, buildGateUserPrompt, formatMessageForPrompt, hasActionableDirectMention, parseGateDecision } from '../src/host/gate.js';
 import { DirectLlm, LlmError } from '../src/host/llm-client.js';
 
 const colleague = { id: 'xiaotong', label: '小同', persona: '项目协作同事' };
@@ -11,6 +11,7 @@ function message(overrides = {}) {
     chatId: 'oc_g1',
     senderId: 'ou_alice',
     senderName: 'Alice',
+    senderType: 'user',
     msgType: 'text',
     contentText: '小同，测试环境现在能用吗？',
     mentionedAccount: false,
@@ -153,7 +154,7 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   assert.equal(go.reply, true);
   assert.equal(calls.length, 1);
   assert.match(calls[0].system, /只输出一个 JSON/);
-  assert.equal(calls[0].maxTokens, 2048);
+  assert.equal(calls[0].maxTokens, 256);
   assert.equal(calls[0].lightweight, true);
 
   llm.nextText = '{"reply":true,"confidence":0.88,"reason":"对方开启了新话题","closeBotThread":false}';
@@ -208,6 +209,57 @@ test('Gate returns model decisions, defaults low-confidence or invalid output to
   assert.equal(failed.reply, false);
   assert.equal(failed.closeBotThread, false);
   assert.equal(failed.reason, 'gate_error');
+});
+
+test('direct human mentions with non-empty text skip the Gate model, while empty or bot mentions still judge', async () => {
+  const calls = [];
+  const llm = {
+    async complete(request) {
+      calls.push(request);
+      return '{"reply":true,"confidence":0.88,"reason":"模型判断"}';
+    },
+  };
+  const gate = new Gate({ llm, logger: { warn() {} } });
+  const direct = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({ mentionedAccount: true, contentText: '@_user_1 帮我看下部署' })],
+  });
+  assert.equal(direct.reply, true);
+  assert.equal(direct.confidence, 1);
+  assert.equal(direct.fastPath, true);
+  assert.match(direct.reason, /直接 @ 且正文非空/);
+  assert.equal(calls.length, 0);
+
+  const placeholderOnly = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({ mentionedAccount: true, contentText: '@_user_1   ' })],
+  });
+  assert.equal(placeholderOnly.reply, true);
+  assert.equal(calls.length, 1);
+
+  const botMention = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [message({ senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' })],
+  });
+  assert.equal(botMention.reply, true);
+  assert.equal(calls.length, 2);
+
+  const mixed = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [
+      message({ messageId: 'om_human', mentionedAccount: true, contentText: '小同帮我看下' }),
+      message({ messageId: 'om_bot', senderType: 'app', contentText: '补充一条机器人消息' }),
+    ],
+  });
+  assert.equal(mixed.reply, true);
+  assert.equal(calls.length, 3);
+
+  assert.equal(hasActionableDirectMention([message({ mentionedAccount: true, contentText: '@_user_1  ' })]), false);
+  assert.equal(hasActionableDirectMention([message({ senderType: 'app', mentionedAccount: true, contentText: '在吗' })]), false);
 });
 
 test('DirectLlm streams text through the configured default model and rejects failed finishes', async () => {

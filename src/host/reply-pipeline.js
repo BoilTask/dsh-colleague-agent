@@ -1,5 +1,5 @@
 import { FeishuGatewayError } from './feishu-gateway.js';
-import { formatMessageForPrompt } from './gate.js';
+import { formatMessageForPrompt, isActionableDirectMention } from './gate.js';
 import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
 import {
   THINKING_TEXT,
@@ -25,6 +25,7 @@ const DEFAULT_GUARD = Object.freeze({
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
 const DIRECT_DEBOUNCE_MS = 1500;
+const DIRECT_MENTION_DEBOUNCE_MS = 250;
 const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
 const PROCESSING_REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
@@ -641,7 +642,9 @@ export class ReplyPipeline {
     pending.messages.push(message);
     if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
     const configuredDelay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
-    const delay = isDirect ? Math.min(configuredDelay, DIRECT_DEBOUNCE_MS) : configuredDelay;
+    const delay = isDirect
+      ? Math.min(configuredDelay, DIRECT_DEBOUNCE_MS)
+      : (isActionableDirectMention(message) ? Math.min(configuredDelay, DIRECT_MENTION_DEBOUNCE_MS) : configuredDelay);
     pending.timer = this.setTimeoutFn(() => {
       if (this.#pending.get(pendingKey) !== pending) return;
       this.#pending.delete(pendingKey);

@@ -330,6 +330,16 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   assert.match(instructions.text, /直接输出一条要发到这个群里的回复正文/);
 });
 
+test('actionable direct @ mentions use a short debounce while empty mentions keep the normal window', (t) => {
+  const { pipeline, scheduler, state } = setup(t);
+  pipeline.accept(state.colleague, message({ messageId: 'om_direct', mentionedAccount: true, contentText: '@_user_1 帮我看下部署' }), null);
+  assert.equal(scheduler.timers.at(-1).delay, 250);
+  pipeline.accept(state.colleague, message({ messageId: 'om_empty', mentionedAccount: true, contentText: '@_user_1   ' }), null);
+  assert.equal(scheduler.timers.at(-1).delay, 5000);
+  pipeline.accept(state.colleague, message({ messageId: 'om_bot', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
+  assert.equal(scheduler.timers.at(-1).delay, 5000);
+});
+
 test('buildRecallTerms extracts useful words and CJK bigrams from messages', () => {
   const terms = buildRecallTerms([message({ contentText: '@_user_1 这是一个测试消息，主要想让你排查一下AI同事的插件还有什么能优化的地方吗' })]);
   for (const expected of ['测试', '消息', 'ai', '同事', '排查', '插件', '优化']) {

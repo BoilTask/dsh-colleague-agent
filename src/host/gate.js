@@ -7,6 +7,7 @@ const GATE_SYSTEM_PROMPT = [
   'JSON 格式：{"reply": true 或 false, "confidence": 0 到 1 的数字, "reason": "不超过 80 字的简短理由", "closeBotThread": true 或 false}。',
   'closeBotThread 只用于新消息来自机器人的情况：true 表示这段机器人对话在兜圈子或已无推进核心需求的意向，本轮最多做一次收尾确认，之后默认不再继续旧话题（后续机器人 @ 仍会重新分析，只有明确开启新话题或带来新的核心需求才恢复回应）；真人消息或正常推进时填 false。',
 ].join('\n');
+const GATE_MAX_TOKENS = 256;
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -27,6 +28,27 @@ function formatTime(ms) {
 
 function batchHasDirectMention(batch) {
   return Array.isArray(batch) && batch.some((message) => message?.mentionedAccount === true);
+}
+
+function directMentionText(message) {
+  if (typeof message?.contentText !== 'string') return '';
+  return message.contentText
+    .replace(/@_user_\d+/g, ' ')
+    .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isActionableDirectMention(message) {
+  return message?.senderType === 'user'
+    && message?.mentionedAccount === true
+    && directMentionText(message) !== '';
+}
+
+export function hasActionableDirectMention(batch) {
+  if (!Array.isArray(batch) || batch.length === 0) return false;
+  if (!batch.every((message) => message?.senderType === 'user')) return false;
+  return batch.some(isActionableDirectMention);
 }
 
 export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {}) {
@@ -119,13 +141,22 @@ export class Gate {
   }
 
   async judge({ colleague, chatId, batch, contextMessages = [], signal, now = Date.now(), chatName = '', isTopic = false, botThreadClosed = false }) {
+    if (hasActionableDirectMention(batch)) {
+      return {
+        reply: true,
+        confidence: 1,
+        reason: '直接 @ 且正文非空，快速通道',
+        closeBotThread: false,
+        fastPath: true,
+      };
+    }
     let raw;
     try {
       raw = await this.llm.complete({
         system: GATE_SYSTEM_PROMPT,
         prompt: buildGateUserPrompt({ colleague, chatId, batch, contextMessages, now, chatName, isTopic, botThreadClosed }),
         signal,
-        maxTokens: 2048,
+        maxTokens: GATE_MAX_TOKENS,
         lightweight: true,
       });
     } catch (error) {
