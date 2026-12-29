@@ -1639,3 +1639,90 @@ test('recall clears the body, invalidates memories and summaries and resets the 
   assert.equal(agentRuntime.resets[0].chatId, 'oc_g1');
   assert.equal(agentRuntime.resets[0].store, store);
 });
+
+test('admin memory management confirms candidates, promotes and clears chat memories, and maintains shared knowledge', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-admin-memory-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const agentRuntime = {
+    resets: [],
+    async resetChatSessions(colleagueId, chatId, options) {
+      this.resets.push({ colleagueId, chatId, store: options?.store });
+      return { deferred: false, reset: 1 };
+    },
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    agentRuntime,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_admin_mem' },
+    appSecret: 'secret-value',
+  });
+  const id = (await service.getState()).colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  const createdResult = await service.saveMemory({ id, chatId: 'oc_g1', content: '管理员记录的本群记忆', kind: 'decision' });
+  const adminMemory = createdResult.memory;
+  assert.equal(adminMemory.scope, 'chat');
+  assert.equal(adminMemory.createdBy, 'admin');
+  await service.saveMemory({ id, memoryId: adminMemory.id, content: '管理员更新后的内容', kind: 'fact' });
+  assert.equal(store.getMemory(adminMemory.id).content, '管理员更新后的内容');
+  assert.equal(store.getMemory(adminMemory.id).kind, 'fact');
+
+  const candidate = store.createMemory({ id: 'mem_candidate', chatId: 'oc_g1', content: 'Agent 提名的共享候选', shareStatus: 'candidate' });
+  assert.equal((await service.promoteMemory({ id, memoryId: candidate.id })).memory.scope, 'global');
+  assert.equal(store.searchMemories({ chatId: 'oc_g2', terms: ['共享候选'] }).some((entry) => entry.id === candidate.id), true);
+  assert.equal((await service.demoteMemory({ id, memoryId: candidate.id })).memory.scope, 'chat');
+  const candidate2 = store.createMemory({ id: 'mem_candidate_2', chatId: 'oc_g1', content: '将被驳回的候选', shareStatus: 'candidate' });
+  assert.equal((await service.rejectMemoryCandidate({ id, memoryId: candidate2.id })).memory.shareStatus, 'none');
+  assert.equal((await service.promoteMemory({ id, memoryId: candidate2.id })).memory.scope, 'global');
+
+  store.saveChatSummary({ chatId: 'oc_g1', summary: '本群摘要', coveredUntilMessageId: 'om_1', coveredUntilCreatedAt: 1_000, coveredCount: 1 });
+  store.createMemory({ id: 'mem_keep_global', chatId: 'oc_g1', content: '保持在全局的记忆', scope: 'global' });
+  const overview = await service.getMemoryOverview();
+  const mine = overview.colleagues.find((entry) => entry.id === id);
+  assert.ok(mine.summaries.some((entry) => entry.chatId === 'oc_g1'));
+  assert.ok(mine.memories.some((entry) => entry.id === 'mem_candidate_2'));
+  const cleared = await service.clearChatMemory({ id, chatId: 'oc_g1' });
+  assert.equal(cleared.memories, 2);
+  assert.equal(cleared.summaries, 1);
+  assert.ok(store.getMemory('mem_candidate_2'));
+  assert.ok(store.getMemory('mem_keep_global'));
+  assert.equal(store.getChatSummary('oc_g1'), null);
+  assert.equal(agentRuntime.resets.at(-1).chatId, 'oc_g1');
+
+  store.saveChatSummary({ chatId: 'oc_g1', summary: '稍后删除的摘要' });
+  assert.equal((await service.removeSummary({ id, chatId: 'oc_g1' })).removed, true);
+  await assert.rejects(() => service.removeSummary({ id, chatId: 'oc_g1' }), /找不到对应的摘要/);
+  assert.equal((await service.removeMemory({ id, memoryId: 'mem_keep_global' })).removed, true);
+
+  const payload = { id: 'kb_flow', title: '发布流程', content: '发布前完成回归测试并通知测试群。' };
+  const savedKnowledge = await service.saveSharedKnowledge(payload);
+  assert.equal(savedKnowledge.entry.id, 'kb_flow');
+  assert.equal(savedKnowledge.entry.updatedAt > 0, true);
+  const state = await service.getState();
+  assert.equal(state.sharedKnowledge.length, 1);
+  assert.equal(state.sharedKnowledge[0].title, '发布流程');
+  const removedKnowledge = await service.removeSharedKnowledge({ id: 'kb_flow' });
+  assert.equal(removedKnowledge.removed, true);
+  assert.deepEqual(removedKnowledge.sharedKnowledge, []);
+  await assert.rejects(() => service.removeSharedKnowledge({ id: 'kb_flow' }), /找不到团队公共资料/);
+  await assert.rejects(() => service.saveSharedKnowledge({ title: '', content: '缺少标题' }), /sharedKnowledge\[0\]\.title/);
+  await assert.rejects(() => service.saveMemory({ id, memoryId: 'mem_missing', content: '不存在' }), /找不到记忆/);
+});

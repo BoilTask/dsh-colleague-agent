@@ -3,6 +3,7 @@ export const MAX_COLLEAGUES = 50;
 export const MAX_GROUPS_PER_COLLEAGUE = 200;
 export const MAX_APPROVERS_PER_COLLEAGUE = 200;
 export const MAX_SWITCHABLE_WORKSPACES = 50;
+export const MAX_SHARED_KNOWLEDGE = 100;
 
 export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
@@ -10,6 +11,7 @@ export const GROUP_ID_PATTERN = /^oc_[A-Za-z0-9_-]{1,124}$/;
 export const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,124}$/;
 export const WORKSPACE_PATTERN = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
 export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export const KNOWLEDGE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export const DEFAULT_REPLY_GUARD = Object.freeze({
   debounceMs: 5000,
@@ -133,6 +135,44 @@ export function generateColleagueId(existingIds = []) {
     if (!taken.has(id)) return id;
   }
   throw new ConfigValidationError('id', '无法生成唯一同事 ID，请稍后重试');
+}
+
+export function generateKnowledgeId(existingIds = []) {
+  const taken = new Set(existingIds);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const bytes = new Uint8Array(4);
+    globalThis.crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes, (byte) => byte.toString(36).padStart(2, '0')).join('').slice(0, 6);
+    const id = `kb_${suffix}`;
+    if (!taken.has(id)) return id;
+  }
+  throw new ConfigValidationError('sharedKnowledge.id', '无法生成唯一资料 ID，请稍后重试');
+}
+
+export function normalizeSharedKnowledge(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new ConfigValidationError('sharedKnowledge', '应为数组');
+  if (raw.length > MAX_SHARED_KNOWLEDGE) {
+    throw new ConfigValidationError('sharedKnowledge', `最多 ${MAX_SHARED_KNOWLEDGE} 条`);
+  }
+  const seen = new Set();
+  const result = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const field = `sharedKnowledge[${index}]`;
+    const item = raw[index];
+    if (!isRecord(item)) throw new ConfigValidationError(field, '应为对象');
+    let id = optionalString(item.id, `${field}.id`, { max: 64, pattern: KNOWLEDGE_ID_PATTERN });
+    if (id === '') id = generateKnowledgeId([...seen]);
+    if (seen.has(id)) throw new ConfigValidationError(`${field}.id`, `资料 ID 重复：${id}`);
+    seen.add(id);
+    const title = requiredString(item.title, `${field}.title`, { max: 100 });
+    const content = requiredString(item.content, `${field}.content`, { max: 4000 });
+    const updatedAt = Number.isFinite(Number(item.updatedAt)) && Number(item.updatedAt) > 0
+      ? Math.trunc(Number(item.updatedAt))
+      : Date.now();
+    result.push({ id, title, content, updatedAt });
+  }
+  return result;
 }
 
 export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
@@ -287,5 +327,8 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
     seen.add(normalized.id);
     return normalized;
   });
-  return { version: CONFIG_VERSION, colleagues };
+  const sharedKnowledge = normalizeSharedKnowledge(raw.sharedKnowledge);
+  const config = { version: CONFIG_VERSION, colleagues };
+  if (sharedKnowledge.length > 0) config.sharedKnowledge = sharedKnowledge;
+  return config;
 }

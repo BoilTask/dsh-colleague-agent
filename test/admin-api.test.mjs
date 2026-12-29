@@ -36,6 +36,20 @@ function createService() {
       calls.push(['rebuildSummary', body]);
       return { updated: true, colleagueId: body.id, chatId: body.chatId, threadKey: body.threadKey ?? '' };
     },
+    async getMemoryOverview() {
+      calls.push(['getMemoryOverview']);
+      return { colleagues: [], sharedKnowledge: [] };
+    },
+    async saveMemory(body) { calls.push(['saveMemory', body]); return { memory: { id: body.memoryId ?? 'mem_new' } }; },
+    async removeMemory(body) { calls.push(['removeMemory', body]); return { removed: true }; },
+    async promoteMemory(body) { calls.push(['promoteMemory', body]); return { memory: { id: body.memoryId, scope: 'global' } }; },
+    async rejectMemoryCandidate(body) { calls.push(['rejectMemoryCandidate', body]); return { memory: { id: body.memoryId, shareStatus: 'none' } }; },
+    async demoteMemory(body) { calls.push(['demoteMemory', body]); return { memory: { id: body.memoryId, scope: 'chat' } }; },
+    async clearChatMemory(body) { calls.push(['clearChatMemory', body]); return { memories: 1, summaries: 1, chatId: body.chatId, reset: { deferred: false, reset: 1 } }; },
+    async removeSummary(body) { calls.push(['removeSummary', body]); return { removed: true }; },
+    async verifyMemory(body) { calls.push(['verifyMemory', body]); return { memory: { id: body.memoryId }, results: {} }; },
+    async saveSharedKnowledge(body) { calls.push(['saveSharedKnowledge', body]); return { entry: { id: body.id ?? 'kb_1' }, sharedKnowledge: [] }; },
+    async removeSharedKnowledge(body) { calls.push(['removeSharedKnowledge', body]); return { removed: true, sharedKnowledge: [] }; },
     async startRegistration(body) {
       calls.push(['startRegistration', body]);
       return { attemptId: 'qr-1', state: 'starting', brand: body?.brand ?? 'feishu', qrSvg: null };
@@ -68,7 +82,18 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/colleague/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/colleague/test`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/groups/allow`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/list`, 'GET', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/save`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/remove`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/promote`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/reject`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/demote`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/clear`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/memory/summary/rebuild`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/summary/remove`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/memory/verify`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/shared-knowledge/save`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/shared-knowledge/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],

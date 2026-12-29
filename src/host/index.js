@@ -353,6 +353,170 @@ export class FeishuColleagueService {
     return { ...result, colleagueId: colleague.id, chatId, threadKey };
   }
 
+  #memoryContext(input) {
+    const colleague = this.#requireColleague(input?.id);
+    const store = this.#tryStore(colleague.id);
+    if (!store) throw new ApiError(500, '同事的本地数据库不可用');
+    return { colleague, store };
+  }
+
+  async getMemoryOverview() {
+    const config = this.configStore.snapshot();
+    const colleagues = [];
+    for (const colleague of config.colleagues) {
+      const store = this.#tryStore(colleague.id);
+      colleagues.push({
+        id: colleague.id,
+        label: colleague.label,
+        summaries: store ? store.listChatSummaries(null, 100) : [],
+        memories: store ? store.listMemories({ limit: 200 }) : [],
+      });
+    }
+    return { colleagues, sharedKnowledge: config.sharedKnowledge ?? [] };
+  }
+
+  async saveMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    const kind = input.kind ?? 'fact';
+    if (memoryId !== '') {
+      const existing = store.getMemory(memoryId);
+      if (!existing) throw new ApiError(404, `找不到记忆：${memoryId}`);
+      const updated = store.updateMemory(memoryId, {
+        content: input.content,
+        kind,
+        status: input.status === 'stale' ? 'stale' : 'active',
+      });
+      this.logger.info?.(`[colleague-agent] 后台更新记忆：${colleague.id} / ${memoryId}`);
+      return { memory: updated };
+    }
+    const scope = input.scope === 'global' ? 'global' : 'chat';
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (scope === 'chat' && chatId === '') throw new ConfigValidationError('chatId', '本群记忆需要填写 chatId');
+    const created = store.createMemory({
+      chatId: scope === 'global' ? (chatId || 'global') : chatId,
+      scope,
+      kind,
+      content: input.content,
+      sourceMessageIds: Array.isArray(input.sourceMessageIds) ? input.sourceMessageIds : [],
+      createdBy: 'admin',
+      status: input.status === 'stale' ? 'stale' : 'active',
+    });
+    this.logger.info?.(`[colleague-agent] 后台新建记忆：${colleague.id} / ${created.id} / ${scope}`);
+    return { memory: created };
+  }
+
+  async removeMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    if (memoryId === '') throw new ConfigValidationError('memoryId', '不能为空');
+    if (!store.deleteMemory(memoryId)) throw new ApiError(404, `找不到记忆：${memoryId}`);
+    this.logger.info?.(`[colleague-agent] 后台删除记忆：${colleague.id} / ${memoryId}`);
+    return { removed: true, memoryId };
+  }
+
+  async promoteMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    if (memoryId === '') throw new ConfigValidationError('memoryId', '不能为空');
+    const memory = store.promoteMemory(memoryId);
+    if (!memory) throw new ApiError(404, `找不到记忆：${memoryId}`);
+    this.logger.info?.(`[colleague-agent] 后台提升为全局共享记忆：${colleague.id} / ${memoryId}`);
+    return { memory };
+  }
+
+  async rejectMemoryCandidate(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    if (memoryId === '') throw new ConfigValidationError('memoryId', '不能为空');
+    const memory = store.rejectMemoryCandidate(memoryId);
+    if (!memory) throw new ApiError(404, '找不到待确认的共享候选');
+    this.logger.info?.(`[colleague-agent] 后台驳回共享候选：${colleague.id} / ${memoryId}`);
+    return { memory };
+  }
+
+  async demoteMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    if (memoryId === '') throw new ConfigValidationError('memoryId', '不能为空');
+    const memory = store.demoteMemory(memoryId);
+    if (!memory) throw new ApiError(404, `找不到记忆：${memoryId}`);
+    this.logger.info?.(`[colleague-agent] 后台取消全局共享：${colleague.id} / ${memoryId}`);
+    return { memory };
+  }
+
+  async clearChatMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (chatId === '') throw new ConfigValidationError('chatId', '不能为空');
+    const removed = store.clearChatMemory(chatId);
+    let reset = { deferred: false, reset: 0 };
+    try {
+      reset = await this.resetConversation(colleague.id, chatId, store);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清空记忆后重置会话失败（${colleague.id} / ${chatId}）：${safeLogMessage(error)}`);
+    }
+    this.logger.info?.(`[colleague-agent] 后台清空群记忆：${colleague.id} / ${chatId} / 摘要 ${removed.summaries} 条、本群记忆 ${removed.memories} 条`);
+    return { ...removed, chatId, reset };
+  }
+
+  async removeSummary(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('summary', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (chatId === '') throw new ConfigValidationError('chatId', '不能为空');
+    const threadKey = typeof input.threadKey === 'string' ? input.threadKey.trim() : '';
+    if (!store.deleteChatSummary(chatId, threadKey)) throw new ApiError(404, '找不到对应的摘要');
+    this.logger.info?.(`[colleague-agent] 后台删除会话摘要：${colleague.id} / ${chatId}${threadKey ? ` / ${threadKey}` : ''}`);
+    return { removed: true, chatId, threadKey };
+  }
+
+  async verifyMemory(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('memory', '应为对象');
+    const { colleague, store } = this.#memoryContext(input);
+    const memoryId = typeof input.memoryId === 'string' ? input.memoryId.trim() : '';
+    if (memoryId === '') throw new ConfigValidationError('memoryId', '不能为空');
+    const existing = store.getMemory(memoryId);
+    if (!existing) throw new ApiError(404, `找不到记忆：${memoryId}`);
+    if (!this.memory) throw new ApiError(503, '记忆服务不可用');
+    const results = await this.memory.verifyMessageSources({
+      store,
+      colleagueId: colleague.id,
+      messageIds: existing.sourceMessageIds,
+    });
+    return {
+      memory: store.getMemory(memoryId),
+      results: Object.fromEntries(results),
+    };
+  }
+
+  async saveSharedKnowledge(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('sharedKnowledge', '应为对象');
+    const entry = await this.configStore.upsertSharedKnowledge({
+      id: typeof input.id === 'string' ? input.id : undefined,
+      title: input.title,
+      content: input.content,
+    });
+    this.logger.info?.(`[colleague-agent] 保存团队公共资料：${entry.id} / ${entry.title}`);
+    return { entry, sharedKnowledge: this.configStore.snapshot().sharedKnowledge ?? [] };
+  }
+
+  async removeSharedKnowledge(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('sharedKnowledge', '应为对象');
+    const id = typeof input.id === 'string' ? input.id.trim() : '';
+    if (id === '') throw new ConfigValidationError('id', '不能为空');
+    const removed = await this.configStore.removeSharedKnowledge(id);
+    if (!removed) throw new ApiError(404, `找不到团队公共资料：${id}`);
+    this.logger.info?.(`[colleague-agent] 删除团队公共资料：${id}`);
+    return { removed: true, id, sharedKnowledge: this.configStore.snapshot().sharedKnowledge ?? [] };
+  }
+
   #tryStore(colleagueId) {
     try {
       return this.#store(colleagueId);
@@ -607,6 +771,7 @@ export class FeishuColleagueService {
       loadError: this.configStore.loadError,
       activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
+      sharedKnowledge: config.sharedKnowledge ?? [],
       colleagues,
     };
   }

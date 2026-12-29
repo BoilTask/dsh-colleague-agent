@@ -4,8 +4,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   CONFIG_VERSION,
+  ConfigValidationError,
+  generateKnowledgeId,
   normalizeColleague,
   normalizeConfig,
+  normalizeSharedKnowledge,
 } from '../shared/config.js';
 
 export class ConfigStoreError extends Error {
@@ -99,7 +102,7 @@ export class ConfigStore {
       const index = colleagues.findIndex((entry) => entry.id === normalized.id);
       if (index === -1) colleagues.push(normalized);
       else colleagues[index] = normalized;
-      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues }, {
+      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge }, {
         defaultWorkspace: this.defaultWorkspace,
       });
       await this.#writeConfig(next);
@@ -112,9 +115,56 @@ export class ConfigStore {
     return this.#enqueue(async () => {
       const colleagues = this.#config.colleagues.filter((entry) => entry.id !== id);
       if (colleagues.length === this.#config.colleagues.length) return false;
-      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues }, {
+      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge }, {
         defaultWorkspace: this.defaultWorkspace,
       });
+      await this.#writeConfig(next);
+      this.#config = next;
+      return true;
+    });
+  }
+
+  async upsertSharedKnowledge(entry) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ConfigValidationError('sharedKnowledge', '应为对象');
+    }
+    return this.#enqueue(async () => {
+      const current = Array.isArray(this.#config.sharedKnowledge) ? [...this.#config.sharedKnowledge] : [];
+      const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+      const id = rawId !== '' ? rawId : generateKnowledgeId(current.map((item) => item.id));
+      const updatedAt = Date.now();
+      const candidate = normalizeSharedKnowledge([{
+        id,
+        title: entry.title,
+        content: entry.content,
+        updatedAt,
+      }])[0];
+      const index = current.findIndex((item) => item.id === id);
+      if (index === -1) current.push(candidate);
+      else current[index] = candidate;
+      const next = normalizeConfig({
+        version: CONFIG_VERSION,
+        colleagues: this.#config.colleagues,
+        sharedKnowledge: current,
+      }, { defaultWorkspace: this.defaultWorkspace });
+      await this.#writeConfig(next);
+      this.#config = next;
+      return structuredClone(candidate);
+    });
+  }
+
+  async removeSharedKnowledge(id) {
+    const target = typeof id === 'string' ? id.trim() : '';
+    if (target === '') throw new ConfigValidationError('id', '不能为空');
+    return this.#enqueue(async () => {
+      const current = Array.isArray(this.#config.sharedKnowledge) ? this.#config.sharedKnowledge : [];
+      const remaining = current.filter((item) => item.id !== target);
+      if (remaining.length === current.length) return false;
+      const next = normalizeConfig({
+        version: CONFIG_VERSION,
+        colleagues: this.#config.colleagues,
+        sharedKnowledge: remaining,
+      }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
       return true;

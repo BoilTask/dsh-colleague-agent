@@ -1456,4 +1456,14 @@ export class ColleagueStore {
     `).run(this.now(), memoryId);
     return this.getMemory(memoryId);
   }
+
+  clearChatMemory(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    return this.#transaction(() => {
+      const memories = this.db.prepare("DELETE FROM memories WHERE chat_id = ? AND scope = 'chat'").run(id).changes;
+      const summaries = this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
+      return { memories, summaries };
+    });
+  }
 }

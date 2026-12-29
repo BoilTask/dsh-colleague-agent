@@ -107,18 +107,18 @@
 
 ## 数据表与迁移
 
-Schema 升到 v8，旧库启动时在迁移事务中自动建表与加列：
+Schema 升到 v9，旧库启动时在迁移事务中自动建表与加列：
 
 - `chat_summaries`：`PRIMARY KEY (chat_id, thread_key)`。
 - `memories`：`id TEXT PRIMARY KEY`，索引 `(chat_id, scope, status)` 与 `(scope, share_status)`。
-- `messages` 新增 `purged_at INTEGER`（可空）。
+- `messages` 新增 `purged_at INTEGER` 与 `update_time INTEGER`（可空；`update_time` 用于回源发现编辑）。
 - FTS 仍只索引 `messages.content_text`；原文清理时同步删除对应索引。
 
 ## 后台界面与接口
 
 - 同事卡片/详情增加“记忆与共享资料”：查看某聊天的摘要（版本、覆盖到哪、状态、更新时间）、重建/清除；查看本群记忆、全局共享记忆、待确认候选；编辑、删除、确认/驳回候选、提升/取消共享；新建本群或全局记忆；破坏性操作前端二次确认。
 - 团队公共资料区：新增、编辑、删除条目（所有同事只读）。
-- 后台接口沿用 `/api/colleague-agent` 前缀，详见实现记录；状态接口按同事返回摘要与记忆摘要，避免每次把全文都塞进 `/state`。
+- 后台接口沿用 `/api/colleague-agent` 前缀：`GET /memory/list` 返回各同事摘要与记忆供记忆面板按需读取；`POST /memory/save|remove|promote|reject|demote|clear|verify`、`/memory/summary/rebuild|remove`、`/shared-knowledge/save|remove` 处理对应操作。`/state` 只附带团队公共资料列表，不塞入全部聊天记忆。
 
 ## 实现切片
 
@@ -127,4 +127,4 @@ Schema 升到 v8，旧库启动时在迁移事务中自动建表与加列：
 3. **清理与失效**：30 天原文清理（启动 + 定时 + 配置）；撤回清理正文并失效关联记忆与重置会话；读取前回源校验（`im.v1.message.get`）。
 4. **后台管理与共享**：共享候选、后台确认/提升/取消、团队公共资料配置、后台接口与设置页界面。
 
-每个切片独立提交并通过 `npm test`；文档、测试与实现同步更新。
+已按切片分别提交并通过 `npm test`（存储、摘要、检索工具与注入、原文清理与回源失效、后台管理与共享），文档、测试与实现同步更新。

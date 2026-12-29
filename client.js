@@ -40,6 +40,82 @@ window.__ModuleLoader__.load({
         durationMinutes: '{minutes} 分 {seconds} 秒',
         durationHours: '{hours} 小时 {minutes} 分',
       },
+      memory: {
+        open: '记忆与共享资料',
+        title: '记忆与共享资料',
+        hint: '摘要与记忆默认只在本群生效；共享候选需在后台确认后，才会在同一同事的其他群生效。',
+        close: '收起',
+        loading: '正在读取记忆…',
+        refresh: '刷新记忆',
+        summaries: '会话摘要（{count}）',
+        summariesEmpty: '还没有会话摘要；一次成功回复后会自动生成。',
+        summaryMeta: '{chat} · {stream} · 版本 {version} · {status} · 更新 {time}',
+        mainStream: '主聊天流',
+        threadStream: '话题 {key}',
+        summaryStatus: { active: '有效', stale: '已失效', pending_rebuild: '待重建' },
+        rebuild: '重建摘要',
+        rebuilding: '重建中…',
+        removeSummary: '删除摘要',
+        confirmRemoveSummary: '确认删除这条摘要？',
+        candidates: '待确认共享（{count}）',
+        chatMemories: '本群记忆（{count}）',
+        globalMemories: '全局共享记忆（{count}）',
+        memoriesEmpty: '还没有记忆条目。',
+        kindLabel: { fact: '事实', preference: '偏好', decision: '决定', todo: '待办', other: '其他' },
+        scopeChat: '本群',
+        scopeGlobal: '全局共享',
+        shareCandidate: '待确认共享',
+        shareNone: '不共享',
+        memoryMeta: '{id} · {kind} · {scope} · {share} · {status} · 来自 {chat} · 更新 {time}',
+        statusActive: '有效',
+        statusStale: '已失效（来源被修改或撤回）',
+        sources: '来源消息：{sources}',
+        noSources: '没有来源消息',
+        edit: '编辑',
+        save: '保存',
+        cancel: '取消',
+        remove: '删除',
+        confirmRemove: '确认删除',
+        promote: '提升为共享',
+        demote: '取消共享',
+        confirmDemote: '确认取消共享？',
+        reject: '驳回候选',
+        approve: '确认共享',
+        verify: '校验来源',
+        verifying: '校验中…',
+        verifyDone: '来源校验完成：{summary}',
+        verifyUnavailable: '来源暂时无法校验',
+        verifyState: { ok: '正常', cached: '已校验', edited: '已编辑并失效', deleted: '已撤回并失效', unavailable: '无法校验', missing: '找不到' },
+        newMemory: '管理员新建记忆',
+        newContent: '内容',
+        newContentPlaceholder: '要长期保留的事实、偏好、决定或待办…',
+        newChatId: '所属群 chatId（全局记忆可留空）',
+        newScope: '范围',
+        newKind: '类型',
+        newSave: '保存记忆',
+        clearTitle: '按群清空',
+        clearHint: '清空该群的本群记忆与会话摘要，并重置对应聊天会话；全局共享记忆保留。',
+        clearChatId: '群 chatId（oc_…）',
+        clearButton: '清空本群记忆',
+        confirmClear: '确认清空这个群的本群记忆与摘要？',
+        clearDone: '已清空：摘要 {summaries} 条、本群记忆 {memories} 条。',
+        saved: '已保存。',
+        removed: '已删除。',
+        sharingUpdated: '共享范围已更新。',
+        sharedTitle: '团队公共资料（所有同事只读）',
+        sharedHint: '由管理员维护，所有同事都能检索和引用；不属于任何单个同事的聊天记忆。',
+        sharedEmpty: '还没有团队公共资料。',
+        sharedTitleField: '标题',
+        sharedContent: '内容',
+        sharedSave: '保存公共资料',
+        sharedEdit: '编辑资料',
+        sharedDelete: '删除资料',
+        confirmDeleteShared: '确认删除这条团队公共资料？',
+        sharedAdded: '已保存团队公共资料。',
+        sharedRemoved: '已删除团队公共资料。',
+        loadFailed: '读取记忆失败：{error}',
+        actionFailed: '操作失败：{error}',
+      },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
         newTitle: '添加同事',
@@ -80,6 +156,8 @@ window.__ModuleLoader__.load({
         debounceHint: '同一聊天的新消息在窗口内合并成一批再判断；私聊最多 1.5 秒（1500 毫秒）。',
         minInterval: '同聊天最小间隔（毫秒）',
         minIntervalHint: '同一群或同一私聊两次回复之间的最短间隔。',
+        retentionDays: '原文保留天数',
+        retentionDaysHint: '本地聊天原文保留天数（1–365，默认 30）；到期清理正文与索引，保留来源元数据，读取旧来源前会回源校验。',
       approvers: '管理员 / 审批人 open_id（可选）',
       approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；管理员触发回复时免审批，并可与本次触发消息的发送者一起审批或在飞书回答提问。其他人操作会收到无权限提示。可从“最近入站消息”里复制发送者的 open_id。',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -90,6 +168,7 @@ window.__ModuleLoader__.load({
         secret: '首次保存需要填写 App Secret。',
         debounce: '合并窗口应为 0 到 60000 的整数毫秒。',
         minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
+        retentionDays: '原文保留天数应为 1 到 365 的整数。',
         approvers: '审批人 open_id 应以 ou_ 开头，多个用换行或逗号分隔。',
         workspaces: '工作区绑定无效：请选择可用的 DSH 工作区。',
         unknown: '操作失败，请重试。',
@@ -183,6 +262,82 @@ window.__ModuleLoader__.load({
         durationMinutes: '{minutes}m {seconds}s',
         durationHours: '{hours}h {minutes}m',
       },
+      memory: {
+        open: 'Memory & shared knowledge',
+        title: 'Memory & shared knowledge',
+        hint: 'Summaries and memories apply to this group by default. A share candidate becomes visible to this colleague’s other groups only after an admin confirms it here.',
+        close: 'Collapse',
+        loading: 'Loading memory…',
+        refresh: 'Refresh memory',
+        summaries: 'Conversation summaries ({count})',
+        summariesEmpty: 'No summaries yet; one is generated after a successful reply.',
+        summaryMeta: '{chat} · {stream} · v{version} · {status} · updated {time}',
+        mainStream: 'main chat',
+        threadStream: 'topic {key}',
+        summaryStatus: { active: 'active', stale: 'invalidated', pending_rebuild: 'pending rebuild' },
+        rebuild: 'Rebuild summary',
+        rebuilding: 'Rebuilding…',
+        removeSummary: 'Delete summary',
+        confirmRemoveSummary: 'Delete this summary?',
+        candidates: 'Pending share confirmation ({count})',
+        chatMemories: 'Group memories ({count})',
+        globalMemories: 'Globally shared memories ({count})',
+        memoriesEmpty: 'No memories yet.',
+        kindLabel: { fact: 'fact', preference: 'preference', decision: 'decision', todo: 'todo', other: 'other' },
+        scopeChat: 'this group',
+        scopeGlobal: 'globally shared',
+        shareCandidate: 'pending share',
+        shareNone: 'not shared',
+        memoryMeta: '{id} · {kind} · {scope} · {share} · {status} · from {chat} · updated {time}',
+        statusActive: 'active',
+        statusStale: 'invalidated (source edited or recalled)',
+        sources: 'Source messages: {sources}',
+        noSources: 'No source messages',
+        edit: 'Edit',
+        save: 'Save',
+        cancel: 'Cancel',
+        remove: 'Delete',
+        confirmRemove: 'Confirm delete',
+        promote: 'Promote to shared',
+        demote: 'Stop sharing',
+        confirmDemote: 'Stop sharing this memory?',
+        reject: 'Reject candidate',
+        approve: 'Confirm sharing',
+        verify: 'Verify sources',
+        verifying: 'Verifying…',
+        verifyDone: 'Source verification finished: {summary}',
+        verifyUnavailable: 'Sources cannot be verified right now',
+        verifyState: { ok: 'ok', cached: 'cached', edited: 'edited and invalidated', deleted: 'recalled and invalidated', unavailable: 'unavailable', missing: 'missing' },
+        newMemory: 'New memory (admin)',
+        newContent: 'Content',
+        newContentPlaceholder: 'A fact, preference, decision or todo worth keeping long-term…',
+        newChatId: 'Group chatId (optional for global memories)',
+        newScope: 'Scope',
+        newKind: 'Kind',
+        newSave: 'Save memory',
+        clearTitle: 'Clear by group',
+        clearHint: 'Clear this group’s chat memories and summaries and reset its chat session; globally shared memories stay.',
+        clearChatId: 'Group chatId (oc_…)',
+        clearButton: 'Clear group memory',
+        confirmClear: 'Clear this group’s chat memories and summaries?',
+        clearDone: 'Cleared: {summaries} summaries and {memories} group memories.',
+        saved: 'Saved.',
+        removed: 'Deleted.',
+        sharingUpdated: 'Sharing scope updated.',
+        sharedTitle: 'Team shared knowledge (read-only for all colleagues)',
+        sharedHint: 'Maintained by an admin; every colleague can search and cite it. It is not part of any colleague’s chat memory.',
+        sharedEmpty: 'No team shared knowledge yet.',
+        sharedTitleField: 'Title',
+        sharedContent: 'Content',
+        sharedSave: 'Save shared knowledge',
+        sharedEdit: 'Edit',
+        sharedDelete: 'Delete',
+        confirmDeleteShared: 'Delete this team shared knowledge entry?',
+        sharedAdded: 'Team shared knowledge saved.',
+        sharedRemoved: 'Team shared knowledge deleted.',
+        loadFailed: 'Failed to load memory: {error}',
+        actionFailed: 'Action failed: {error}',
+      },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
       form: {
         newTitle: 'Add colleague',
@@ -223,6 +378,8 @@ window.__ModuleLoader__.load({
         debounceHint: 'New messages in the same chat are merged into one batch within this window; private chats are capped at 1500 ms.',
         minInterval: 'Minimum interval per chat (ms)',
         minIntervalHint: 'Shortest gap between two replies in the same group or private chat.',
+        retentionDays: 'Original message retention (days)',
+        retentionDaysHint: 'Days to keep original chat messages locally (1–365, default 30). Expired bodies and search index entries are removed while source metadata stays; old sources are re-checked against Feishu when read.',
       approvers: 'Administrator / approver open_ids (optional)',
       approversHint: 'One open_id starting with ou_ per line or comma-separated. Administrators bypass approval when they trigger a reply, and together with the senders of the triggering messages they can approve or answer questions in Feishu. Anyone else gets a no-permission notice. Copy sender open_ids from “Recent inbound messages”.',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -233,6 +390,7 @@ window.__ModuleLoader__.load({
         secret: 'Enter an App Secret for the first save.',
         debounce: 'Merge window must be an integer between 0 and 60000 ms.',
         minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
+        retentionDays: 'Original message retention must be an integer between 1 and 365 days.',
         approvers: 'Approver open_ids must start with ou_; separate multiple ids with new lines or commas.',
         workspaces: 'Invalid workspace binding: choose an available DSH workspace.',
         unknown: 'Operation failed. Try again.',
@@ -376,6 +534,7 @@ window.__ModuleLoader__.load({
       const [requireAddedByToEnable, setRequireAddedByToEnable] = useState(editing?.groups?.requireAddedByToEnable ?? true);
       const [debounceMs, setDebounceMs] = useState(String(editing?.replyGuard?.debounceMs ?? 5000));
       const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
+      const [retentionDays, setRetentionDays] = useState(String(editing?.context?.originalRetentionDays ?? 30));
       const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
       const [formError, setFormError] = useState('');
       const formRef = useRef(null);
@@ -403,6 +562,8 @@ window.__ModuleLoader__.load({
         };
         if (!Number.isInteger(replyGuard.debounceMs) || replyGuard.debounceMs < 0 || replyGuard.debounceMs > 60000) { setFormError(t('errors.debounce')); return; }
         if (!Number.isInteger(replyGuard.minIntervalMs) || replyGuard.minIntervalMs < 0 || replyGuard.minIntervalMs > 3600000) { setFormError(t('errors.minInterval')); return; }
+        const originalRetentionDays = parseNumber(retentionDays);
+        if (!Number.isInteger(originalRetentionDays) || originalRetentionDays < 1 || originalRetentionDays > 365) { setFormError(t('errors.retentionDays')); return; }
         const whitelist = [...new Set(approvers.split(/[\s,，]+/).map((value) => value.trim()).filter((value) => value !== ''))];
         if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
         const workspaceList = Array.isArray(workspaces) ? workspaces : [];
@@ -436,6 +597,7 @@ window.__ModuleLoader__.load({
           enabled,
           diagnosticEcho,
           replyGuard,
+          context: { originalRetentionDays },
           approvals: { whitelist },
         };
         if (appSecret.trim() !== '') payload.appSecret = appSecret.trim();
@@ -527,6 +689,8 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-debounce', className: 'fcol-input', type: 'number', min: 0, max: 60000, step: 500, value: debounceMs, onChange: (e) => setDebounceMs(e.target.value) })),
           h(Field, { id: 'fcol-mininterval', label: t('form.minInterval'), hint: t('form.minIntervalHint') },
             h('input', { id: 'fcol-mininterval', className: 'fcol-input', type: 'number', min: 0, max: 3600000, step: 1000, value: minIntervalMs, onChange: (e) => setMinIntervalMs(e.target.value) })),
+          h(Field, { id: 'fcol-retention', label: t('form.retentionDays'), hint: t('form.retentionDaysHint') },
+            h('input', { id: 'fcol-retention', className: 'fcol-input', type: 'number', min: 1, max: 365, step: 1, value: retentionDays, onChange: (e) => setRetentionDays(e.target.value) })),
           h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
             h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
         ),
@@ -550,6 +714,431 @@ window.__ModuleLoader__.load({
           h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy }, t(busy ? 'btn.saving' : 'btn.save'))));
     }
 
+    function MemoryPanel({ t, colleague, onClose }) {
+      const [overview, setOverview] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [busy, setBusy] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const [armed, setArmed] = useState('');
+      const [editingId, setEditingId] = useState('');
+      const [editContent, setEditContent] = useState('');
+      const [editKind, setEditKind] = useState('fact');
+      const [newScope, setNewScope] = useState('chat');
+      const [newChatId, setNewChatId] = useState(colleague.groups?.allow?.[0] ?? '');
+      const [newKind, setNewKind] = useState('fact');
+      const [newContent, setNewContent] = useState('');
+      const [clearChatId, setClearChatId] = useState(colleague.groups?.allow?.[0] ?? '');
+      const [clearArmed, setClearArmed] = useState(false);
+
+      const load = useCallback(async () => {
+        setLoading(true);
+        try {
+          const payload = await apiRequest('/memory/list');
+          setOverview(payload);
+          setError('');
+        } catch (err) {
+          setError(interpolate(t('memory.loadFailed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setLoading(false);
+        }
+      }, [t]);
+
+      useEffect(() => {
+        void load();
+      }, [load]);
+
+      const mine = (overview?.colleagues ?? []).find((entry) => entry.id === colleague.id) ?? { summaries: [], memories: [] };
+      const summaries = Array.isArray(mine.summaries) ? mine.summaries : [];
+      const memories = Array.isArray(mine.memories) ? mine.memories : [];
+      const candidates = memories.filter((memory) => memory.shareStatus === 'candidate');
+      const chatMemories = memories.filter((memory) => memory.scope === 'chat' && memory.shareStatus !== 'candidate');
+      const globalMemories = memories.filter((memory) => memory.scope === 'global');
+
+      const run = async (key, operation, successMessage) => {
+        setBusy(key);
+        setError('');
+        setNotice('');
+        try {
+          await operation();
+          if (successMessage) setNotice(successMessage);
+          await load();
+          return true;
+        } catch (err) {
+          setError(interpolate(t('memory.actionFailed'), { error: err instanceof Error ? err.message : String(err) }));
+          return false;
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const rebuildSummary = (summary) => {
+        const key = `${summary.chatId}::${summary.threadKey}`;
+        void run(`rebuild:${key}`, () => apiRequest('/memory/summary/rebuild', {
+          method: 'POST',
+          body: { id: colleague.id, chatId: summary.chatId, threadKey: summary.threadKey },
+        }), t('memory.saved'));
+      };
+
+      const removeSummary = (summary) => {
+        const key = `summary:${summary.chatId}::${summary.threadKey}`;
+        if (armed !== key) {
+          setArmed(key);
+          return;
+        }
+        setArmed('');
+        void run(`removeSummary:${key}`, () => apiRequest('/memory/summary/remove', {
+          method: 'POST',
+          body: { id: colleague.id, chatId: summary.chatId, threadKey: summary.threadKey },
+        }), t('memory.removed'));
+      };
+
+      const memoryAction = (action, path, memory, successKey) => {
+        void run(`${action}:${memory.id}`, () => apiRequest(path, {
+          method: 'POST',
+          body: { id: colleague.id, memoryId: memory.id },
+        }), t(successKey));
+      };
+
+      const saveEdit = async (memory) => {
+        const ok = await run(`edit:${memory.id}`, () => apiRequest('/memory/save', {
+          method: 'POST',
+          body: { id: colleague.id, memoryId: memory.id, content: editContent, kind: editKind },
+        }), t('memory.saved'));
+        if (ok) setEditingId('');
+      };
+
+      const verifyMemory = async (memory) => {
+        setBusy(`verify:${memory.id}`);
+        setError('');
+        setNotice('');
+        try {
+          const result = await apiRequest('/memory/verify', {
+            method: 'POST',
+            body: { id: colleague.id, memoryId: memory.id },
+          });
+          const values = Object.values(result?.results ?? {});
+          const summary = values.length === 0
+            ? t('memory.noSources')
+            : values.map((value) => t(`memory.verifyState.${value}`)).join('、');
+          setNotice(interpolate(t('memory.verifyDone'), { summary }));
+          await load();
+        } catch (err) {
+          setError(interpolate(t('memory.actionFailed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const createMemory = async (event) => {
+        event.preventDefault();
+        const ok = await run('new', () => apiRequest('/memory/save', {
+          method: 'POST',
+          body: {
+            id: colleague.id,
+            scope: newScope,
+            chatId: newChatId.trim(),
+            kind: newKind,
+            content: newContent,
+          },
+        }), t('memory.saved'));
+        if (ok) setNewContent('');
+      };
+
+      const clearChatMemory = async () => {
+        if (!clearArmed) {
+          setClearArmed(true);
+          return;
+        }
+        setClearArmed(false);
+        setBusy('clear');
+        setError('');
+        setNotice('');
+        try {
+          const result = await apiRequest('/memory/clear', {
+            method: 'POST',
+            body: { id: colleague.id, chatId: clearChatId.trim() },
+          });
+          setNotice(interpolate(t('memory.clearDone'), {
+            summaries: result?.summaries ?? 0,
+            memories: result?.memories ?? 0,
+          }));
+          await load();
+        } catch (err) {
+          setError(interpolate(t('memory.actionFailed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const renderSummary = (summary) => {
+        const key = `summary:${summary.chatId}::${summary.threadKey}`;
+        return h('div', { key, className: 'fcol-message-row' },
+          h('div', { className: 'fcol-message-meta' },
+            h('span', { className: 'fcol-mono fcol-break' }, interpolate(t('memory.summaryMeta'), {
+              chat: summary.chatId,
+              stream: summary.threadKey
+                ? interpolate(t('memory.threadStream'), { key: summary.threadKey })
+                : t('memory.mainStream'),
+              version: summary.version,
+              status: t(`memory.summaryStatus.${summary.status}`),
+              time: formatTime(summary.updatedAt),
+            }))),
+          h('div', { className: 'fcol-memory-text' }, summary.summary),
+          h('div', { className: 'fcol-actions', style: { marginTop: '6px' } },
+            h('button', {
+              type: 'button',
+              className: 'fcol-btn',
+              disabled: busy !== '',
+              onClick: () => rebuildSummary(summary),
+            }, t(busy === `rebuild:${summary.chatId}::${summary.threadKey}` ? 'memory.rebuilding' : 'memory.rebuild')),
+            h('button', {
+              type: 'button',
+              className: `fcol-btn ${armed === key ? 'fcol-btn-danger' : ''}`,
+              disabled: busy !== '',
+              onClick: () => removeSummary(summary),
+            }, t(armed === key ? 'memory.confirmRemoveSummary' : 'memory.removeSummary'))));
+      };
+
+      const renderMemoryCard = (memory) => {
+        const editing = editingId === memory.id;
+        const key = `memory:${memory.id}`;
+        const sources = Array.isArray(memory.sourceMessageIds) ? memory.sourceMessageIds : [];
+        return h('div', { key: memory.id, className: 'fcol-message-row' },
+          h('div', { className: 'fcol-message-meta' },
+            h('span', { className: 'fcol-break' }, interpolate(t('memory.memoryMeta'), {
+              id: memory.id,
+              kind: t(`memory.kindLabel.${memory.kind}`),
+              scope: t(memory.scope === 'global' ? 'memory.scopeGlobal' : 'memory.scopeChat'),
+              share: t(memory.shareStatus === 'candidate' ? 'memory.shareCandidate' : 'memory.shareNone'),
+              status: t(memory.status === 'stale' ? 'memory.statusStale' : 'memory.statusActive'),
+              chat: memory.chatId || '—',
+              time: formatTime(memory.updatedAt),
+            })),
+            h('span', { className: 'fcol-break' }, sources.length
+              ? interpolate(t('memory.sources'), { sources: sources.join(', ') })
+              : t('memory.noSources'))),
+          editing
+            ? h('div', { className: 'fcol-field', style: { marginTop: '6px' } },
+              h('select', { className: 'fcol-input', value: editKind, onChange: (e) => setEditKind(e.target.value) },
+                ...['fact', 'preference', 'decision', 'todo', 'other'].map((kind) => h('option', { key: kind, value: kind }, t(`memory.kindLabel.${kind}`)))),
+              h('textarea', { className: 'fcol-input fcol-textarea', rows: 3, value: editContent, onChange: (e) => setEditContent(e.target.value) }))
+            : h('div', { className: 'fcol-memory-text' }, memory.content),
+          h('div', { className: 'fcol-actions', style: { marginTop: '6px' } },
+            editing ? [
+              h('button', { key: 'save', type: 'button', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '', onClick: () => void saveEdit(memory) }, t('memory.save')),
+              h('button', { key: 'cancel', type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: () => setEditingId('') }, t('memory.cancel')),
+            ] : [
+              h('button', {
+                key: 'edit',
+                type: 'button',
+                className: 'fcol-btn',
+                disabled: busy !== '',
+                onClick: () => { setEditingId(memory.id); setEditContent(memory.content); setEditKind(memory.kind); },
+              }, t('memory.edit')),
+              ...(sources.length > 0 ? [
+                h('button', {
+                  key: 'verify',
+                  type: 'button',
+                  className: 'fcol-btn',
+                  disabled: busy !== '',
+                  onClick: () => void verifyMemory(memory),
+                }, t(busy === `verify:${memory.id}` ? 'memory.verifying' : 'memory.verify')),
+              ] : []),
+              ...(memory.shareStatus === 'candidate' ? [
+                h('button', { key: 'approve', type: 'button', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '', onClick: () => memoryAction('promote', '/memory/promote', memory, 'memory.sharingUpdated') }, t('memory.approve')),
+                h('button', { key: 'reject', type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: () => memoryAction('reject', '/memory/reject', memory, 'memory.sharingUpdated') }, t('memory.reject')),
+              ] : memory.scope === 'global' ? [
+                h('button', {
+                  key: 'demote',
+                  type: 'button',
+                  className: `fcol-btn ${armed === key ? 'fcol-btn-danger' : ''}`,
+                  disabled: busy !== '',
+                  onClick: () => {
+                    if (armed === key) {
+                      setArmed('');
+                      memoryAction('demote', '/memory/demote', memory, 'memory.sharingUpdated');
+                    } else {
+                      setArmed(key);
+                    }
+                  },
+                }, t(armed === key ? 'memory.confirmDemote' : 'memory.demote')),
+              ] : [
+                h('button', { key: 'promote', type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: () => memoryAction('promote', '/memory/promote', memory, 'memory.sharingUpdated') }, t('memory.promote')),
+              ]),
+              h('button', {
+                key: 'remove',
+                type: 'button',
+                className: `fcol-btn ${armed === key ? 'fcol-btn-danger' : ''}`,
+                disabled: busy !== '',
+                onClick: () => {
+                  if (armed === key) {
+                    setArmed('');
+                    void run(`remove:${memory.id}`, () => apiRequest('/memory/remove', {
+                      method: 'POST',
+                      body: { id: colleague.id, memoryId: memory.id },
+                    }), t('memory.removed'));
+                  } else {
+                    setArmed(key);
+                  }
+                },
+              }, t(armed === key ? 'memory.confirmRemove' : 'memory.remove')),
+            ]));
+      };
+
+      return h('section', { className: 'fcol-section' },
+        h('div', { className: 'fcol-card-head' },
+          h('h4', { className: 'fcol-section-title' }, t('memory.title')),
+          h('div', { className: 'fcol-actions' },
+            h('button', { type: 'button', className: 'fcol-btn', disabled: busy !== '' || loading, onClick: () => void load() }, t('memory.refresh')),
+            h('button', { type: 'button', className: 'fcol-btn', onClick: onClose }, t('memory.close')))),
+        h('p', { className: 'fcol-hint' }, t('memory.hint')),
+        error ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, error) : null,
+        notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        loading && overview === null ? h('div', { className: 'fcol-hint' }, t('memory.loading')) : null,
+        overview !== null ? [
+          h('div', { key: 'summaries', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.summaries'), { count: summaries.length })),
+            summaries.length === 0
+              ? h('p', { className: 'fcol-hint' }, t('memory.summariesEmpty'))
+              : h('div', { className: 'fcol-message-list' }, summaries.map(renderSummary))),
+          candidates.length > 0 ? h('div', { key: 'candidates', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.candidates'), { count: candidates.length })),
+            h('div', { className: 'fcol-message-list' }, candidates.map(renderMemoryCard))) : null,
+          h('div', { key: 'chat', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.chatMemories'), { count: chatMemories.length })),
+            chatMemories.length === 0
+              ? h('p', { className: 'fcol-hint' }, t('memory.memoriesEmpty'))
+              : h('div', { className: 'fcol-message-list' }, chatMemories.map(renderMemoryCard))),
+          h('div', { key: 'global', className: 'fcol-section' },
+            h('h4', { className: 'fcol-section-title' }, interpolate(t('memory.globalMemories'), { count: globalMemories.length })),
+            globalMemories.length === 0
+              ? h('p', { className: 'fcol-hint' }, t('memory.memoriesEmpty'))
+              : h('div', { className: 'fcol-message-list' }, globalMemories.map(renderMemoryCard))),
+          h('details', { key: 'new', className: 'fcol-section fcol-details' },
+            h('summary', { className: 'fcol-section-title' }, t('memory.newMemory')),
+            h('form', { className: 'fcol-field', onSubmit: createMemory },
+              h('label', { className: 'fcol-field-label' }, t('memory.newScope')),
+              h('select', { className: 'fcol-input', value: newScope, onChange: (e) => setNewScope(e.target.value) },
+                h('option', { value: 'chat' }, t('memory.scopeChat')),
+                h('option', { value: 'global' }, t('memory.scopeGlobal'))),
+              h('label', { className: 'fcol-field-label' }, t('memory.newChatId')),
+              h('input', { className: 'fcol-input fcol-mono', value: newChatId, onChange: (e) => setNewChatId(e.target.value), placeholder: 'oc_…' }),
+              h('label', { className: 'fcol-field-label' }, t('memory.newKind')),
+              h('select', { className: 'fcol-input', value: newKind, onChange: (e) => setNewKind(e.target.value) },
+                ...['fact', 'preference', 'decision', 'todo', 'other'].map((kind) => h('option', { key: kind, value: kind }, t(`memory.kindLabel.${kind}`)))),
+              h('label', { className: 'fcol-field-label' }, t('memory.newContent')),
+              h('textarea', { className: 'fcol-input fcol-textarea', rows: 3, value: newContent, onChange: (e) => setNewContent(e.target.value), placeholder: t('memory.newContentPlaceholder'), maxLength: 2000 }),
+              h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t('memory.newSave')))),
+          h('details', { key: 'clear', className: 'fcol-section fcol-details' },
+            h('summary', { className: 'fcol-section-title' }, t('memory.clearTitle')),
+            h('p', { className: 'fcol-hint' }, t('memory.clearHint')),
+            h('div', { className: 'fcol-field' },
+              h('label', { className: 'fcol-field-label' }, t('memory.clearChatId')),
+              h('input', { className: 'fcol-input fcol-mono', value: clearChatId, onChange: (e) => setClearChatId(e.target.value), placeholder: 'oc_…' })),
+            h('div', { className: 'fcol-actions' },
+              h('button', {
+                type: 'button',
+                className: `fcol-btn ${clearArmed ? 'fcol-btn-danger' : ''}`,
+                disabled: busy !== '',
+                onClick: () => void clearChatMemory(),
+              }, t(clearArmed ? 'memory.confirmClear' : 'memory.clearButton')))),
+        ] : null);
+    }
+
+    function SharedKnowledgePanel({ t, entries, reload }) {
+      const [busy, setBusy] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const [editingId, setEditingId] = useState('');
+      const [title, setTitle] = useState('');
+      const [content, setContent] = useState('');
+      const [armed, setArmed] = useState('');
+      const list = Array.isArray(entries) ? entries : [];
+      const resetForm = () => {
+        setEditingId('');
+        setTitle('');
+        setContent('');
+      };
+
+      const save = async (event) => {
+        event.preventDefault();
+        setBusy('save');
+        setError('');
+        setNotice('');
+        try {
+          await apiRequest('/shared-knowledge/save', {
+            method: 'POST',
+            body: { ...(editingId ? { id: editingId } : {}), title, content },
+          });
+          setNotice(t('memory.sharedAdded'));
+          resetForm();
+          await reload();
+        } catch (err) {
+          setError(interpolate(t('memory.actionFailed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      const remove = async (entry) => {
+        if (armed !== entry.id) {
+          setArmed(entry.id);
+          return;
+        }
+        setArmed('');
+        setBusy(`remove:${entry.id}`);
+        setError('');
+        setNotice('');
+        try {
+          await apiRequest('/shared-knowledge/remove', {
+            method: 'POST',
+            body: { id: entry.id },
+          });
+          setNotice(t('memory.sharedRemoved'));
+          await reload();
+        } catch (err) {
+          setError(interpolate(t('memory.actionFailed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      return h('section', { className: 'fcol-card' },
+        h('h3', { className: 'fcol-card-title' }, t('memory.sharedTitle')),
+        h('p', { className: 'fcol-hint' }, t('memory.sharedHint')),
+        error ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, error) : null,
+        notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        list.length === 0
+          ? h('p', { className: 'fcol-hint' }, t('memory.sharedEmpty'))
+          : h('div', { className: 'fcol-message-list' }, list.map((entry) => h('div', { key: entry.id, className: 'fcol-message-row' },
+            h('div', { className: 'fcol-message-meta' },
+              h('span', { className: 'fcol-mono' }, entry.id),
+              h('span', null, formatTime(entry.updatedAt))),
+            h('div', { className: 'fcol-memory-text' }, `${entry.title}：${entry.content}`),
+            h('div', { className: 'fcol-actions', style: { marginTop: '6px' } },
+              h('button', {
+                type: 'button',
+                className: 'fcol-btn',
+                disabled: busy !== '',
+                onClick: () => { setEditingId(entry.id); setTitle(entry.title); setContent(entry.content); },
+              }, t('memory.sharedEdit')),
+              h('button', {
+                type: 'button',
+                className: `fcol-btn ${armed === entry.id ? 'fcol-btn-danger' : ''}`,
+                disabled: busy !== '',
+                onClick: () => void remove(entry),
+              }, t(armed === entry.id ? 'memory.confirmDeleteShared' : 'memory.sharedDelete')))))),
+        h('form', { className: 'fcol-field', onSubmit: save, style: { marginTop: '8px' } },
+          h('label', { className: 'fcol-field-label', htmlFor: 'fcol-kb-title' }, t('memory.sharedTitleField')),
+          h('input', { id: 'fcol-kb-title', className: 'fcol-input', value: title, onChange: (e) => setTitle(e.target.value), maxLength: 100 }),
+          h('label', { className: 'fcol-field-label', htmlFor: 'fcol-kb-content' }, t('memory.sharedContent')),
+          h('textarea', { id: 'fcol-kb-content', className: 'fcol-input fcol-textarea', value: content, onChange: (e) => setContent(e.target.value), rows: 3, maxLength: 4000 }),
+          h('div', { className: 'fcol-actions' },
+            h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t('memory.sharedSave')),
+            editingId ? h('button', { type: 'button', className: 'fcol-btn', disabled: busy !== '', onClick: resetForm }, t('memory.cancel')) : null)));
+    }
+
     function FeishuColleagueSettings({ t }) {
       const [state, setState] = useState(null);
       const [loading, setLoading] = useState(true);
@@ -565,6 +1154,7 @@ window.__ModuleLoader__.load({
       const [registration, setRegistration] = useState(null);
       const [qrBusy, setQrBusy] = useState(false);
       const [qrError, setQrError] = useState('');
+      const [memoryOpenId, setMemoryOpenId] = useState('');
       const loadedRef = useRef(false);
       const tRef = useRef(t);
       tRef.current = t;
@@ -934,6 +1524,7 @@ window.__ModuleLoader__.load({
         renderActivity(),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        h(SharedKnowledgePanel, { t, entries: state?.sharedKnowledge ?? [], reload }),
         state?.loadError ? h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' },
           h('strong', null, t('loadErrorTitle')),
           h('div', null, state.loadError.message),
@@ -981,6 +1572,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void toggleColleague(colleague) }, t(colleague.enabled ? 'btn.disable' : 'btn.enable')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void testColleague(colleague) }, t(busyKey === `test:${colleague.id}` ? 'btn.testing' : 'btn.test')),
+                h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => setMemoryOpenId((current) => (current === colleague.id ? '' : colleague.id)) }, t('memory.open')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openEditForm(colleague) }, t('btn.edit')),
                 h('button', { type: 'button', className: `fcol-btn ${removeArmed === colleague.id ? 'fcol-btn-danger' : ''}`, disabled: working, onClick: () => removeColleague(colleague) }, t(removeArmed === colleague.id ? 'btn.confirm' : 'btn.remove')))),
             h('div', { className: 'fcol-meta' },
@@ -1002,6 +1594,12 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'fcol-mono fcol-break' }, group.chatId),
                 h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', disabled: working, onClick: () => void allowGroup(colleague.id, group.chatId) }, t('btn.allow'))))) : null,
             renderRecent(colleague),
+            memoryOpenId === colleague.id ? h(MemoryPanel, {
+              key: `memory:${colleague.id}`,
+              t,
+              colleague,
+              onClose: () => setMemoryOpenId(''),
+            }) : null,
           );
         }) : null);
     }
@@ -1047,6 +1645,7 @@ window.__ModuleLoader__.load({
       '.fcol-message-row { padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }',
       '.fcol-message-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.5; }',
       '.fcol-message-text { margin-top: 4px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }',
+      '.fcol-memory-text { margin-top: 4px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }',
       '.fcol-inline-error { color: var(--dsw-alias-state-error-primary); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }',
       '.fcol-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--dsw-alias-state-warn-primary); border-radius: 8px; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.6; }',
       '.fcol-banner { padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }',

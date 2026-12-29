@@ -202,3 +202,45 @@ test('CredentialStore stores, describes and removes secrets without exposing the
   await assert.rejects(() => credentials.save(ref, '   '), /App Secret 不能为空/);
   assert.throws(() => new CredentialStore({}), /DSH 凭据服务缺少方法/);
 });
+
+test('sharedKnowledge entries are normalized and survive colleague updates', async (t) => {
+  const normalized = normalizeConfig({
+    version: 1,
+    colleagues: [],
+    sharedKnowledge: [{ id: 'kb_1', title: '发布流程', content: '发布前完成回归测试。', updatedAt: 1000 }],
+  });
+  assert.deepEqual(normalized.sharedKnowledge, [
+    { id: 'kb_1', title: '发布流程', content: '发布前完成回归测试。', updatedAt: 1000 },
+  ]);
+  assert.throws(() => normalizeConfig({
+    version: 1,
+    colleagues: [],
+    sharedKnowledge: [{ id: 'kb_1', title: '', content: 'x' }],
+  }), /sharedKnowledge\[0\]\.title/);
+  assert.throws(() => normalizeConfig({
+    version: 1,
+    colleagues: [],
+    sharedKnowledge: [
+      { id: 'kb_1', title: 'a', content: 'x' },
+      { id: 'kb_1', title: 'b', content: 'y' },
+    ],
+  }), /共享|重复/);
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-shared-knowledge-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir: dir, defaultWorkspace: (id) => path.join(dir, id) });
+  await store.load();
+  const entry = await store.upsertSharedKnowledge({ title: '发布流程', content: '发布前完成回归测试。' });
+  assert.match(entry.id, /^kb_/);
+  assert.equal(entry.title, '发布流程');
+  const updated = await store.upsertSharedKnowledge({ id: entry.id, title: '发布流程 v2', content: '发布前完成回归并通知测试群。' });
+  assert.equal(updated.id, entry.id);
+  assert.equal(updated.title, '发布流程 v2');
+  await store.upsertColleague({ id: 'xiaotong', label: '小同', feishu: { brand: 'feishu', appId: 'cli_shared' } });
+  assert.equal(store.snapshot().sharedKnowledge.length, 1);
+  assert.equal(store.findColleague('xiaotong').label, '小同');
+  await store.upsertColleague({ ...store.findColleague('xiaotong'), label: '小同改' });
+  assert.equal(store.snapshot().sharedKnowledge.length, 1);
+  assert.equal(await store.removeSharedKnowledge(entry.id), true);
+  assert.equal(await store.removeSharedKnowledge(entry.id), false);
+  assert.deepEqual(store.snapshot().sharedKnowledge ?? [], []);
+});
