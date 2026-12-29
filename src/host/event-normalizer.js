@@ -1,3 +1,5 @@
+import { parseFeishuContent } from './feishu-content.js';
+
 export class EventNormalizationError extends Error {
   constructor(message) {
     super(message);
@@ -58,14 +60,17 @@ function parseMentions(rawMentions) {
 
 function parseTextContent(messageType, rawContent) {
   if (typeof rawContent !== 'string' || rawContent === '') return null;
-  if (messageType !== 'text') return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(rawContent);
-  } catch {
-    throw new EventNormalizationError('text 消息的 content 不是合法 JSON');
+  if (messageType === 'text') {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawContent);
+    } catch {
+      throw new EventNormalizationError('text 消息的 content 不是合法 JSON');
+    }
+    return typeof parsed?.text === 'string' && parsed.text.trim() !== '' ? parsed.text : null;
   }
-  return typeof parsed?.text === 'string' && parsed.text.trim() !== '' ? parsed.text : null;
+  const parsed = parseFeishuContent(messageType, rawContent);
+  return parsed.text.trim() !== '' ? parsed.text : null;
 }
 
 export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {

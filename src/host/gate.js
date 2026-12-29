@@ -1,4 +1,5 @@
 import { isBotSenderType } from './event-normalizer.js';
+import { describeFeishuMessage, isSupportedMessageType } from './feishu-content.js';
 
 const GATE_SYSTEM_PROMPT = [
   '你是一个飞书群聊中的 AI 同事的发言判断器。',
@@ -31,8 +32,8 @@ function batchHasDirectMention(batch) {
 }
 
 function directMentionText(message) {
-  if (typeof message?.contentText !== 'string') return '';
-  return message.contentText
+  if (!isSupportedMessageType(message?.msgType ?? 'text')) return '';
+  return describeFeishuMessage(message)
     .replace(/@_user_\d+/g, ' ')
     .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, ' ')
     .replace(/\s+/g, ' ')
@@ -57,9 +58,7 @@ export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {})
     ? '[这位同事自己此前的发言]'
     : isBotSenderType(message.senderType) ? `[机器人] ${rawSender}` : rawSender;
   const mention = message.mentionedAccount ? ' [直接@了这位同事]' : '';
-  let content = typeof message.contentText === 'string' && message.contentText.trim() !== ''
-    ? message.contentText.trim()
-    : `[${message.msgType ?? '未知类型'} 消息，内容未展开]`;
+  let content = describeFeishuMessage(message);
   if (content.length > maxContentChars) content = `${content.slice(0, maxContentChars)}…（内容已截断）`;
   return `- [${message.messageId}] ${formatTime(message.createdAt)} ${sender}${mention}: ${content}`;
 }

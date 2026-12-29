@@ -106,9 +106,45 @@ test('normalizeMessageEvent accepts an event envelope and handles non-text messa
     },
   });
   assert.equal(image.msgType, 'image');
-  assert.equal(image.contentText, null);
+  assert.equal(image.contentText, '[图片]');
   assert.equal(image.rawContent, JSON.stringify({ image_key: 'img_abc' }));
   assert.deepEqual(image.mentions, []);
+});
+
+test('normalizeMessageEvent describes file, media and rich-text messages for prompts', () => {
+  const base = flatMessage();
+  const normalize = (message) => normalizeMessageEvent({
+    event_id: `evt_${message.message_id}`,
+    sender: base.sender,
+    message: { ...base.message, mentions: undefined, ...message },
+  });
+  const file = normalize({
+    message_id: 'om_file',
+    message_type: 'file',
+    content: JSON.stringify({ file_key: 'file_html', file_name: '报告.html' }),
+  });
+  assert.equal(file.contentText, '[文件：报告.html]');
+  const media = normalize({
+    message_id: 'om_media',
+    message_type: 'media',
+    content: JSON.stringify({ file_key: 'file_video', image_key: 'img_cover', file_name: '演示.mp4', duration: 8000 }),
+  });
+  assert.equal(media.contentText, '[视频：演示.mp4]');
+  const post = normalize({
+    message_id: 'om_post',
+    message_type: 'post',
+    content: JSON.stringify({
+      zh_cn: {
+        title: '发布说明',
+        content: [[
+          { tag: 'text', text: '看下 ' },
+          { tag: 'a', text: '文档', href: 'https://example.com/doc' },
+          { tag: 'img', image_key: 'img_inline' },
+        ]],
+      },
+    }),
+  });
+  assert.equal(post.contentText, '发布说明\n看下 文档 (https://example.com/doc)[图片]');
 });
 
 test('normalizeMessageEvent rejects malformed payloads without echoing secrets', () => {

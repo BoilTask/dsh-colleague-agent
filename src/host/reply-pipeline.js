@@ -1,6 +1,7 @@
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { formatMessageForPrompt, isActionableDirectMention } from './gate.js';
 import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
+import { describeFeishuMessage } from './feishu-content.js';
 import { messageThreadKey } from './topic.js';
 import {
   THINKING_TEXT,
@@ -355,7 +356,7 @@ function formatMentionsForText(text, names = new Map()) {
 }
 
 function cleanUserMessageText(message) {
-  const fallback = `[${message?.msgType ?? '未知类型'} 消息，内容未展开]`;
+  const fallback = describeFeishuMessage(message);
   const raw = typeof message?.contentText === 'string' ? message.contentText.trim() : '';
   if (raw === '') return fallback;
   const mentionNames = new Map(
@@ -407,9 +408,8 @@ function summarizeMessageForBudget(message, maxChars) {
   const sender = message?.senderType === 'self'
     ? '自己'
     : isBotSenderType(message?.senderType) ? `[机器人] ${rawSender}` : rawSender;
-  const content = typeof message?.contentText === 'string' && message.contentText.trim() !== ''
-    ? message.contentText.replace(/\s+/g, ' ').trim()
-    : `[${message?.msgType ?? '未知类型'} 消息，内容未展开]`;
+  const described = describeFeishuMessage(message);
+  const content = described.replace(/\s+/g, ' ').trim();
   const chars = Array.from(content);
   return `- ${sender}: ${chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : content}`;
 }

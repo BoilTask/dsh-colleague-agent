@@ -24,7 +24,7 @@ test('message formatting and gate prompt include mention markers and separate co
   const mention = formatMessageForPrompt(message({ mentionedAccount: true }));
   assert.match(mention, /\[直接@了这位同事\]/);
   assert.match(mention, /om_1/);
-  assert.match(formatMessageForPrompt(message({ contentText: null, msgType: 'image' })), /image 消息/);
+  assert.match(formatMessageForPrompt(message({ contentText: null, msgType: 'image' })), /\[图片\]/);
   const long = formatMessageForPrompt(message({ contentText: '长'.repeat(2000) }));
   assert.equal(long.includes('长'.repeat(1500) + '…（内容已截断）'), true);
   assert.equal(long.includes('长'.repeat(1501)), false);
