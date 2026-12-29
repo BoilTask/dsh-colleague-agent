@@ -224,3 +224,10 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 - 释放顺序（`FeishuColleagueService.dispose()`）：先等待 `pipeline.dispose()` 完成宽限期收尾（期间审批/提问应答器与飞书长连接保持可用，卡片仍能更新），再释放审批/提问机器人、注册管理器、Agent 会话运行时与飞书长连接。`service.disposed` 在释放开始时置真，重载期间的新入站事件不再处理。
 - 未开始执行的待合并/排队批次会被丢弃，不会在重载后自动恢复；飞书事件不保证重放。宽限期内完成的是当前正在执行的回复；长任务超过宽限期仍会被中断，只是会得到明确的“服务重启中断”提示而非误导性的“已取消”。
 - 自动化测试：`test/reply-pipeline.test.mjs` 覆盖宽限期内正常完成、超时后橙色中断卡片与 `INTERRUPTED_TEXT`、主动取消仍为灰色 `CANCELLED_TEXT`；`test/cards.test.mjs` 覆盖 `buildInterruptedCard` 与文案区分。
+
+### 未完成回复状态与重载前选择说明（2026-12-29）
+
+- 活动状态（`ReplyPipeline`）：新增 `#activeReplies`（`#processBatch` 进入时登记，`finally` 移除）与 `#activityListener`；`getActivity(now)` 返回 `{ idle, activeReplies: [{ id, colleagueId, colleagueLabel, chatId, chatName, chatType, triggerMessageId, startedAt, elapsedMs }], queuedBatches, pendingMessages }`。`idle` 仅在无进行中回复、无排队批次、无待合并消息时为真。`accept`、入队、出队、批次开始/结束、`stopColleague`、`dispose` 都会通知监听器刷新状态。
+- 状态文件与接口（`FeishuColleagueService`）：通过构造后的 `pipeline.setActivityListener(() => service.publishActivity())` 订阅变化；`publishActivity` 串行原子写入 `<dataDir>/activity.json`（先写 `.tmp` 再 rename，附加 `updatedAt`、`disposed`），服务启动和释放结束时各写一次；`getState()` 顶层增加实时 `activity`，后台接口 `/api/colleague-agent/state` 直接返回。设置页已有 3.5 秒轮询，`activity.idle === false` 时在顶部显示橙色「未完成的回复」横幅（同事、会话、已用时长、排队/待合并数量及重载提示），空闲时隐藏。
+- 重载前选择流程：DSH 卸载/重载插件时只有 `dispose()`、没有交互界面，因此选择发生在重载之前；由执行重载的人/Agent 读取 `activity.json`：若 `idle === true` 直接重载；否则把摘要给用户并让其明确选择「等待完成后再重启」（轮询 `activity.json` 直到 `idle === true` 再重载，期间新消息会继续增大等待）或「继续重启」（按现有约 10 秒宽限期收尾，超时则中断并标为服务中断）。未开始执行的待合并/排队批次仍不会在重载后自动恢复。
+- 自动化测试：`test/reply-pipeline.test.mjs` 新增 activity 用例，覆盖待合并、排队与进行中回复的上报及完成后回到空闲；`test/service.test.mjs` 新增服务用例，覆盖 `getState().activity` 与 `activity.json` 写入内容一致。
