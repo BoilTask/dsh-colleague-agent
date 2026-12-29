@@ -32,7 +32,7 @@
 - 流程（2026-12-29 已实现）：`POST /open-apis/cardkit/v1/cards` 创建开启 `streaming_mode` 的卡片实体 → 通过消息回复引用 `{"type":"card","data":{"card_id":"..."}}` 发送卡片 → 正文用 `PUT /open-apis/cardkit/v1/cards/:card_id/elements/answer/content` 传**全量文本**并带严格递增 `sequence`（约 150ms 合并，飞书客户端按 `print_frequency_ms=70`、`print_step=1`、`print_strategy=fast` 做原生打字机效果）；状态行/过程面板/标题用卡片实体全量更新（约 250ms 合并），全部操作共用同一递增 `sequence` → 结束后更新最终卡片并调用 `PATCH /open-apis/cardkit/v1/cards/:card_id/settings` 将 `streaming_mode` 置为 `false`。
 - 权限：`cardkit:card:write`（创建与更新卡片），已加入 `REGISTRATION_SCOPES`；已有应用需通过“补齐权限”扫码并完成发布/审批后生效。
 - 特点：飞书原生打字机效果、增量渲染更平滑；`sequence` 必须严格递增（同一张卡片的所有 OpenAPI 操作共用）；卡片实体 14 天有效且只能发送一次；流式模式下卡片不能转发，结束必须关闭流式模式；卡片客户端需 7.20 及以上。
-- 回退：创建卡片实体失败时回退 PATCH 卡片并暂停尝试 CardKit 5 分钟；CardKit 发送被明确拒绝时回退 PATCH 卡片；发送结果未知时不重发，最终答案以文本兜底；CardKit 进度更新失败后由最终更新重试，最终更新失败仍回退文本。
+- 回退：创建卡片实体失败时回退 PATCH 卡片并暂停尝试 CardKit 5 分钟；CardKit 发送被明确拒绝时回退 PATCH 卡片；发送结果未知时不重发，最终答案以文本兜底；流式模式在创建约 10 分钟后自动关闭（200850/300309），进度流在约 9 分 30 秒时主动关闭 `streaming_mode` 改为非流式全量更新，流式接口超时/关闭或元素更新失败时同样降级，全量更新瞬时失败按 1–5 秒退避重试；最终更新仍失败时回退文本。
 - 结论：实现“CardKit 优先、PATCH 回退、文本兜底”的三层方案；没有 CardKit 权限不会阻塞回复。
 
 ### 3. 卡片按钮回调（审批卡片前置）
@@ -96,7 +96,7 @@
 ### 4. 分阶段实施建议
 
 - **阶段 1（已实现，无新权限）**：用现有 `im:message:patch` 做节流“伪流式”+ 卡片头折叠过程区 + 等待审批状态；`onProgress` 回调由 `DshAgentRuntime` 订阅 `agent/assistant-stream` 与 `agent/paused`/`resumed`，把归一化事件交给 `ReplyPipeline` 的卡片展示器。审批卡片与白名单已另行实现。PATCH 路径在 2026-12-29 改为单飞行合并 + 1 秒心跳刷新 + 收尾只等待当前在途请求，避免更新队列积压。
-- **阶段 2（已实现，2026-12-29）**：申请并加入 `cardkit:card:write`，默认使用 CardKit 流式卡片实体（`answer` 元素流式文本 + 卡片实体全量更新的状态/过程/标题 + 结束时关闭 `streaming_mode`），CardKit 不可用或创建/发送失败时自动回退到 PATCH 卡片，最终失败回退文本。
+- **阶段 2（已实现，2026-12-29）**：申请并加入 `cardkit:card:write`，默认使用 CardKit 流式卡片实体（`answer` 元素流式文本 + 卡片实体全量更新的状态/过程/标题 + 结束时关闭 `streaming_mode`），流式到期前或流式更新失败后降级为非流式全量更新并继续刷新进度，CardKit 不可用或创建/发送失败时自动回退到 PATCH 卡片，最终失败回退文本。
 - **状态区布局（2026-12-29）**：状态区拆成两行——第一行当前动作 + 固定三个点且只移动加粗位置 + 目标细节（仅在工具执行且有目标时显示命令/搜索词/文件名等细节）；第二行显示已完成步数与已用时（如“已完成 3 步 · 已用时 12 秒”）。动画不改变行宽，命令目标位置稳定。CardKit 卡片只在存在可见回答文本时才包含 `answer` 元素，避免空白正文占位造成大片空白。
 
 ## 待确认

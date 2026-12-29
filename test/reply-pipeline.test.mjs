@@ -2833,6 +2833,181 @@ test('CardKit progress streams answer text through element content updates with 
   assert.equal(ctx.store.entries()[0].text, '你好！');
 });
 
+test('CardKit progress switches to plain full-card updates before the streaming window expires', async (t) => {
+  const gateway = createCardKitGateway();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '第一段完成', sessionId: 'session-ck-long' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_long' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+  const flush = async (advance) => {
+    ctx.state.now += advance;
+    await ctx.scheduler.runPending();
+    await settle();
+  };
+
+  onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+  onProgress({ type: 'text-delta', delta: '第一段' });
+  await flush(300);
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, true);
+
+  onProgress({ type: 'text-delta', delta: '，继续' });
+  ctx.state.now += 9 * 60 * 1000 + 30 * 1000;
+  await ctx.scheduler.runIntervals();
+  await settle();
+  const switched = gateway.entityUpdates.at(-1);
+  assert.equal(switched.card.config.streaming_mode, false);
+  assert.match(JSON.stringify(switched.card), /第一段，继续/);
+  assert.match(ctx.logger.infos.join('\n'), /CardKit 流式模式即将到期，改为非流式全量更新/);
+  const elementUpdatesAfterSwitch = gateway.elementUpdates.length;
+
+  onProgress({ type: 'text-delta', delta: '，再继续' });
+  await flush(1200);
+  assert.equal(gateway.elementUpdates.length, elementUpdatesAfterSwitch);
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /第一段，继续，再继续/);
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.settingsUpdates.length, 0);
+  const final = gateway.entityUpdates.at(-1);
+  assert.equal(final.card.config.streaming_mode, false);
+  assert.equal(final.card.body.elements.at(-1).content, '第一段完成');
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
+  assert.equal(ctx.store.entries()[0].text, '第一段完成');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+});
+
+test('CardKit streaming timeout errors fall back to plain full-card updates without stopping refresh', async (t) => {
+  let contentFailure = true;
+  const gateway = createCardKitGateway({
+    onUpdateContent: () => {
+      if (!contentFailure) return;
+      contentFailure = false;
+      throw new FeishuGatewayError('流式更新卡片文本失败（code 200850）：Card streaming timeout', {
+        outcome: 'failed',
+        code: 200850,
+      });
+    },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '最终回答', sessionId: 'session-ck-stream-err' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_stream_err' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+
+  onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+  onProgress({ type: 'text-delta', delta: '你好' });
+  ctx.state.now += 300;
+  await ctx.scheduler.runPending();
+  await settle();
+  assert.equal(gateway.elementUpdates.length, 0);
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /你好/);
+
+  onProgress({ type: 'text-delta', delta: '！' });
+  ctx.state.now += 300;
+  await ctx.scheduler.runPending();
+  await settle();
+  assert.equal(gateway.elementUpdates.length, 1);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 流式正文更新失败，改为非流式全量更新/);
+
+  ctx.state.now += 1200;
+  await ctx.scheduler.runPending();
+  await settle();
+  const fallback = gateway.entityUpdates.at(-1);
+  assert.equal(fallback.card.config.streaming_mode, false);
+  assert.match(JSON.stringify(fallback.card), /你好！/);
+
+  onProgress({ type: 'text-delta', delta: '继续' });
+  ctx.state.now += 1200;
+  await ctx.scheduler.runPending();
+  await settle();
+  assert.equal(gateway.elementUpdates.length, 1);
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /你好！继续/);
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.settingsUpdates.length, 0);
+  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(ctx.store.entries()[0].text, '最终回答');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+});
+
+test('CardKit progress retries transient full-card update failures instead of stopping', async (t) => {
+  const gateway = createCardKitGateway({
+    onUpdateEntity: ({ sequence }) => {
+      if (sequence !== 1) return;
+      throw new FeishuGatewayError('更新卡片实体失败：Request failed with status code 500', { outcome: 'unknown' });
+    },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '最终回答', sessionId: 'session-ck-retry' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_retry' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+
+  onProgress({ type: 'session-title', title: '长任务' });
+  await settle();
+  assert.equal(gateway.entityUpdates.length, 1);
+  assert.match(ctx.logger.warnings.join('\n'), /CardKit 进度卡片更新失败（第 1 次，1000ms 后重试）/);
+
+  ctx.state.now += 1200;
+  await ctx.scheduler.runPending();
+  await settle();
+  assert.equal(gateway.entityUpdates.length, 2);
+  assert.equal(gateway.entityUpdates.at(-1).sequence, 2);
+  assert.equal(gateway.entityUpdates.at(-1).card.header.title.content, '长任务');
+
+  onProgress({ type: 'text-delta', delta: '进行中' });
+  ctx.state.now += 300;
+  await ctx.scheduler.runPending();
+  await settle();
+  assert.match(JSON.stringify(gateway.entityUpdates.at(-1).card), /进行中/);
+
+  onProgress({ type: 'text-delta', delta: '，继续' });
+  ctx.state.now += 300;
+  await ctx.scheduler.runPending();
+  await settle();
+  const latest = gateway.elementUpdates.length > 0
+    ? gateway.elementUpdates.at(-1).content
+    : JSON.stringify(gateway.entityUpdates.at(-1).card);
+  assert.match(latest, /进行中，继续/);
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(gateway.settingsUpdates.length, 1);
+  assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
+  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, false);
+  const operations = gateway.cardkitOps.map((op) => op.sequence);
+  assert.deepEqual(operations, operations.map((_, index) => index + 1));
+  assert.equal(ctx.store.entries()[0].text, '最终回答');
+  assert.equal(ctx.store.entries()[0].status, 'sent');
+});
+
 test('CardKit entity creation failure falls back to the PATCH card and backs off', async (t) => {
   let attempts = 0;
   const gateway = createCardKitGateway({

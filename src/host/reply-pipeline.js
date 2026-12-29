@@ -43,6 +43,12 @@ const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
 const CARDKIT_FULL_INTERVAL_MS = 250;
 const CARDKIT_STREAM_INTERVAL_MS = 150;
+// 飞书卡片流式模式在创建约 10 分钟后自动关闭（200850/300309），到期前改为关闭流式的全量更新。
+const CARDKIT_STREAMING_TTL_MS = 10 * 60 * 1000;
+const CARDKIT_STREAMING_SWITCH_MS = CARDKIT_STREAMING_TTL_MS - 30 * 1000;
+const CARDKIT_PLAIN_FULL_INTERVAL_MS = 1000;
+const CARDKIT_RETRY_BASE_MS = 1000;
+const CARDKIT_RETRY_MAX_MS = 5000;
 const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
 const CARD_SPLIT_TIMEOUT_MS = 60000;
 const RECALL_MAX_TERMS = 18;
@@ -1415,7 +1421,7 @@ export class ReplyPipeline {
         mode: 'card',
         intentId: intent.entry.id,
         messageId: result.providerMessageId,
-        cardkit: { cardId, sequence: 0 },
+        cardkit: { cardId, sequence: 0, createdAt: this.now() },
       };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
@@ -1520,11 +1526,12 @@ export class ReplyPipeline {
 
   async #updateCardKitCard(colleague, progress, card, { closeStreaming = false } = {}) {
     const cardkit = progress.cardkit;
-    const payload = closeStreaming
+    const disableStreaming = closeStreaming || cardkit.streamingClosed === true;
+    const payload = disableStreaming
       ? { ...card, config: { ...(card.config ?? {}), update_multi: true, streaming_mode: false } }
       : card;
     await this.gateway.updateCardEntity(colleague.id, cardkit.cardId, payload, this.#nextCardKitSequence(progress));
-    if (closeStreaming && typeof this.gateway.updateCardSettings === 'function') {
+    if (closeStreaming && cardkit.streamingClosed !== true && typeof this.gateway.updateCardSettings === 'function') {
       try {
         await this.gateway.updateCardSettings(
           colleague.id,
@@ -1598,8 +1605,9 @@ export class ReplyPipeline {
   #createCardKitProgressStream({ colleague, progress }) {
     const state = new ProgressState({ label: colleague.label, now: this.now });
     const cardkit = progress.cardkit;
+    const streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
     let closed = false;
-    let failed = false;
+    let fullOnly = cardkit.streamingClosed === true;
     let inFlight = null;
     let inFlightKind = null;
     let inFlightSignature = null;
@@ -1609,6 +1617,8 @@ export class ReplyPipeline {
     let lastAnswerText = null;
     let pendingFull = null;
     let pendingAnswer = null;
+    let retryAt = -Infinity;
+    let consecutiveFailures = 0;
 
     const snapshot = () => {
       const card = buildCardKitProgressCard({
@@ -1623,7 +1633,7 @@ export class ReplyPipeline {
         hasAnswer: answerText !== null,
         elements: card.body.elements.filter((element) => element.element_id !== CARDKIT_ELEMENT_IDS.answer),
       });
-      return { card, answerText, signature };
+      return { card, answerText, signature, fullSignature: JSON.stringify(card) };
     };
     const clearTimer = () => {
       if (timer === null) return;
@@ -1631,49 +1641,84 @@ export class ReplyPipeline {
       timer = null;
     };
     const schedule = (delay) => {
-      if (closed || failed || timer !== null) return;
+      if (closed || timer !== null) return;
       timer = this.setTimeoutFn(() => {
         timer = null;
-        if (!closed && !failed) pump();
+        if (!closed) pump();
       }, Math.max(0, delay));
       timer?.unref?.();
     };
+    const switchToFullOnly = () => {
+      if (fullOnly) return false;
+      fullOnly = true;
+      cardkit.streamingClosed = true;
+      lastFullSignature = null;
+      lastAnswerText = null;
+      pendingFull = null;
+      pendingAnswer = null;
+      retryAt = -Infinity;
+      consecutiveFailures = 0;
+      clearTimer();
+      return true;
+    };
+    const enforceStreamingWindow = () => {
+      if (fullOnly) return;
+      if (this.now() - streamingStartedAt < CARDKIT_STREAMING_SWITCH_MS) return;
+      if (!switchToFullOnly()) return;
+      pendingFull = snapshot();
+      pendingAnswer = null;
+      this.logger.info?.(`[colleague-agent] CardKit 流式模式即将到期，改为非流式全量更新：${colleague.id} / ${cardkit.cardId}`);
+    };
+    const isStreamingUnavailable = (error) => (
+      error?.code === 200850
+      || error?.code === 300309
+      || /streaming (?:timeout|closed)/i.test(String(error?.message ?? ''))
+    );
     const finishOperation = () => {
       inFlight = null;
       inFlightKind = null;
       inFlightSignature = null;
-      if (!closed && !failed) pump();
+      if (!closed) pump();
     };
     const refresh = () => {
-      if (closed || failed) return;
+      if (closed) return;
+      enforceStreamingWindow();
       const next = snapshot();
       const baseline = pendingFull !== null
-        ? pendingFull.signature
+        ? (fullOnly ? pendingFull.fullSignature : pendingFull.signature)
         : (inFlightKind === 'card' ? inFlightSignature : lastFullSignature);
-      if (next.signature !== baseline) {
+      const currentSignature = fullOnly ? next.fullSignature : next.signature;
+      if (currentSignature !== baseline) {
         pendingFull = next;
         pendingAnswer = null;
       } else if (pendingFull !== null) {
         pendingFull = next;
-      } else if (next.answerText !== null && next.answerText !== lastAnswerText) {
+      } else if (!fullOnly && next.answerText !== null && next.answerText !== lastAnswerText) {
         pendingAnswer = next.answerText;
       }
       pump();
     };
     const pump = () => {
-      if (closed || failed || inFlight) return;
+      if (closed || inFlight) return;
+      enforceStreamingWindow();
+      if (this.now() < retryAt) {
+        schedule(retryAt - this.now());
+        return;
+      }
       let kind = null;
       let value = null;
       if (pendingFull !== null) {
         kind = 'card';
         value = pendingFull;
-      } else if (pendingAnswer !== null && pendingAnswer !== lastAnswerText) {
+      } else if (!fullOnly && pendingAnswer !== null && pendingAnswer !== lastAnswerText) {
         kind = 'answer';
         value = pendingAnswer;
       } else {
         return;
       }
-      const minInterval = kind === 'card' ? CARDKIT_FULL_INTERVAL_MS : CARDKIT_STREAM_INTERVAL_MS;
+      const minInterval = kind === 'card'
+        ? (fullOnly ? CARDKIT_PLAIN_FULL_INTERVAL_MS : CARDKIT_FULL_INTERVAL_MS)
+        : CARDKIT_STREAM_INTERVAL_MS;
       const elapsed = this.now() - lastSentAt;
       if (elapsed < minInterval) {
         schedule(minInterval - elapsed);
@@ -1685,16 +1730,28 @@ export class ReplyPipeline {
         pendingFull = null;
         pendingAnswer = null;
         inFlightKind = 'card';
-        inFlightSignature = value.signature;
+        inFlightSignature = fullOnly ? value.fullSignature : value.signature;
         inFlight = Promise.resolve()
           .then(() => this.#updateCardKitCard(colleague, progress, value.card))
           .then(() => {
-            lastFullSignature = value.signature;
+            consecutiveFailures = 0;
+            retryAt = -Infinity;
+            lastFullSignature = fullOnly ? value.fullSignature : value.signature;
             lastAnswerText = value.answerText;
           })
           .catch((error) => {
-            failed = true;
-            this.logger.warn?.(`[colleague-agent] CardKit 进度卡片更新失败，完成时将重试最终更新：${safeMessage(error)}`);
+            if (!fullOnly && isStreamingUnavailable(error)) {
+              switchToFullOnly();
+              pendingFull = snapshot();
+              pendingAnswer = null;
+              this.logger.warn?.(`[colleague-agent] CardKit 流式模式不可用，改为非流式全量更新：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
+              return;
+            }
+            consecutiveFailures += 1;
+            const delay = Math.min(CARDKIT_RETRY_MAX_MS, CARDKIT_RETRY_BASE_MS * 2 ** (consecutiveFailures - 1));
+            retryAt = this.now() + delay;
+            if (pendingFull === null) pendingFull = value;
+            this.logger.warn?.(`[colleague-agent] CardKit 进度卡片更新失败（第 ${consecutiveFailures} 次，${delay}ms 后重试）：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
           })
           .finally(finishOperation);
       } else {
@@ -1709,11 +1766,15 @@ export class ReplyPipeline {
             this.#nextCardKitSequence(progress),
           ))
           .then(() => {
+            consecutiveFailures = 0;
+            retryAt = -Infinity;
             lastAnswerText = value;
           })
           .catch((error) => {
-            failed = true;
-            this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败，完成时将重试最终更新：${safeMessage(error)}`);
+            switchToFullOnly();
+            pendingFull = snapshot();
+            pendingAnswer = null;
+            this.logger.warn?.(`[colleague-agent] CardKit 流式正文更新失败，改为非流式全量更新：${colleague.id} / ${cardkit.cardId} / ${safeMessage(error)}`);
           })
           .finally(finishOperation);
       }
