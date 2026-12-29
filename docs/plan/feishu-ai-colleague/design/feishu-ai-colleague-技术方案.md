@@ -216,3 +216,11 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 - 机器人收尾静默：机器人批次（全为机器人消息）的 `botThreadClosed` 仍按进入时的会话键判断；若主聊天机器人 @ 被分流到新话题，关闭/重开静默同时记录到原会话键与新话题会话键，保证后续主聊天或新话题内的机器人消息都能继承静默状态，真人消息仍通过现有 `#noteHumanMessage` 清除。
 - 停止/撤回文字指令本轮不做；紧急停止沿用 DSH 设置中的暂停/停用同事。
 - 自动化测试：`test/gate.test.mjs` 覆盖 `replyToMessageId` 解析、批内选择与回退；`test/reply-pipeline.test.mjs` 覆盖无 @ 主动回复进话题（含目标消息、卡片、审批上下文）、后续话题追问复用会话、真人明确 @ 留主流、机器人 @ 进话题、超过 6 条仍正常回复（旧 `maxAutoPerHour` 被忽略）、最小间隔延后与持久化；`test/config.test.mjs` 覆盖移除每小时上限及忽略旧配置字段。
+
+### 插件重载与中断处理说明（2026-12-29）
+
+- 宽限期（`ReplyPipeline.dispose()`）：先置 `disposed` 拒绝新批次、停止标题监听、清理待合并计时器并清空待处理队列，再等待当前已开始的回复任务最多 `shutdownGraceMs`（默认 `10000ms`，可用构造参数调整）自然完成。若在宽限期内完成，正常发送最终卡片/文本并返回，不产生取消或中断卡片。
+- 超时中断：宽限期满仍有未结束任务时，将 `#shutdownInterrupted` 置真，中止当前 controller 并等待任务收尾；进行中的回合按 `AbortError` 走中断分支，进度卡片更新为橙色 `buildInterruptedCard` 与 `INTERRUPTED_TEXT`「插件正在重载或服务重启，这次回复被中断；请稍后重新发送。」，同时把 outbox 文本更新为该提示。主动暂停/停用/改配置触发的 `stopColleague` 不设置该标记，仍使用灰色 `buildCancelledCard` / `CANCELLED_TEXT`「已取消这次回复。」；最小间隔等待阶段被中断时也会把已有进度卡片更新为对应终态。
+- 释放顺序（`FeishuColleagueService.dispose()`）：先等待 `pipeline.dispose()` 完成宽限期收尾（期间审批/提问应答器与飞书长连接保持可用，卡片仍能更新），再释放审批/提问机器人、注册管理器、Agent 会话运行时与飞书长连接。`service.disposed` 在释放开始时置真，重载期间的新入站事件不再处理。
+- 未开始执行的待合并/排队批次会被丢弃，不会在重载后自动恢复；飞书事件不保证重放。宽限期内完成的是当前正在执行的回复；长任务超过宽限期仍会被中断，只是会得到明确的“服务重启中断”提示而非误导性的“已取消”。
+- 自动化测试：`test/reply-pipeline.test.mjs` 覆盖宽限期内正常完成、超时后橙色中断卡片与 `INTERRUPTED_TEXT`、主动取消仍为灰色 `CANCELLED_TEXT`；`test/cards.test.mjs` 覆盖 `buildInterruptedCard` 与文案区分。
