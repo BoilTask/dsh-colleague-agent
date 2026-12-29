@@ -23,11 +23,12 @@ window.__ModuleLoader__.load({
       secretConfigured: 'App Secret 已保存',
       secretMissing: 'App Secret 未配置',
       diagBadge: '诊断回声已开启',
+      autoEnableBadge: '新群自动启用',
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
       meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（仅本次触发消息的发送者可操作）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
-      pending: { title: '待启用群', hint: '这些群里的消息还没有被处理。允许后，新消息才会写入该同事的本地记录。' },
+      pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
@@ -62,6 +63,8 @@ window.__ModuleLoader__.load({
         enabled: '保存后启用连接',
         diagnostic: '开启诊断回声（仅用于测试）',
         diagnosticHint: '开启后只回复 @ 它的文本消息，用于验证收发链路；关闭时启用正式 AI 判断与回复。',
+        requireAddedByToEnable: '新群需由拉入者发消息启用',
+        requireAddedByToEnableHint: '开启时，机器人被拉进新群后，要等拉它进群的同学在群里发消息才会启用（首条 @ 消息会直接正常处理）。关闭后，机器人入群即自动启用并开始处理消息。',
         debounce: '合并窗口（毫秒）',
         debounceHint: '同一聊天的新消息在窗口内合并成一批再判断；私聊最多 1.5 秒（1500 毫秒）。',
         minInterval: '同聊天最小间隔（毫秒）',
@@ -154,11 +157,12 @@ window.__ModuleLoader__.load({
       secretConfigured: 'App Secret saved',
       secretMissing: 'App Secret missing',
       diagBadge: 'Diagnostic echo on',
+      autoEnableBadge: 'New groups auto-enabled',
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
       meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (only the senders of this batch can act)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
-      pending: { title: 'Groups awaiting approval', hint: 'Messages in these groups are not processed yet. Allow a group to start storing that colleague’s local records for new messages.' },
+      pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
       form: {
@@ -193,6 +197,8 @@ window.__ModuleLoader__.load({
         enabled: 'Enable connection after saving',
         diagnostic: 'Enable diagnostic echo (testing only)',
         diagnosticHint: 'Replies only to text messages that mention it, for verifying the round trip. Turn it off to enable normal AI judgement and replies.',
+        requireAddedByToEnable: 'Require the person who added the bot to send a message',
+        requireAddedByToEnableHint: 'When on, a new group is enabled after the person who added the bot sends a message there (their first @ message is processed normally). When off, new groups are enabled as soon as the bot joins.',
         debounce: 'Merge window (ms)',
         debounceHint: 'New messages in the same chat are merged into one batch within this window; private chats are capped at 1500 ms.',
         minInterval: 'Minimum interval per chat (ms)',
@@ -349,6 +355,7 @@ window.__ModuleLoader__.load({
       const [workspace, setWorkspace] = useState(editing?.workspace ?? '');
       const [enabled, setEnabled] = useState(editing?.enabled ?? true);
       const [diagnosticEcho, setDiagnosticEcho] = useState(editing?.diagnosticEcho ?? false);
+      const [requireAddedByToEnable, setRequireAddedByToEnable] = useState(editing?.groups?.requireAddedByToEnable ?? true);
       const [debounceMs, setDebounceMs] = useState(String(editing?.replyGuard?.debounceMs ?? 5000));
       const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
       const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
@@ -401,6 +408,7 @@ window.__ModuleLoader__.load({
           groups: {
             allow: allowedGroups,
             workspaceOverrides: cleanOverrides,
+            requireAddedByToEnable,
           },
           enabled,
           diagnosticEcho,
@@ -507,7 +515,12 @@ window.__ModuleLoader__.load({
             h('label', { className: 'fcol-check' },
               h('input', { type: 'checkbox', checked: diagnosticEcho, onChange: (e) => setDiagnosticEcho(e.target.checked) }),
               h('span', null, t('form.diagnostic'))),
-            h('div', { className: 'fcol-hint' }, t('form.diagnosticHint')))),
+            h('div', { className: 'fcol-hint' }, t('form.diagnosticHint'))),
+          h('div', null,
+            h('label', { className: 'fcol-check' },
+              h('input', { type: 'checkbox', checked: requireAddedByToEnable, onChange: (e) => setRequireAddedByToEnable(e.target.checked) }),
+              h('span', null, t('form.requireAddedByToEnable'))),
+            h('div', { className: 'fcol-hint' }, t('form.requireAddedByToEnableHint')))),
         formError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, formError) : null,
         h('div', { className: 'fcol-actions fcol-actions-end' },
           h('button', { type: 'button', className: 'fcol-btn', onClick: onCancel, disabled: busy }, t('btn.cancel')),
@@ -874,6 +887,7 @@ window.__ModuleLoader__.load({
                 h(StatusBadge, { status, t }),
                 !colleague.enabled ? h('span', { className: 'fcol-badge fcol-tone-idle' }, t('pausedBadge')) : null,
                 colleague.diagnosticEcho ? h('span', { className: 'fcol-badge fcol-tone-warn' }, t('diagBadge')) : null,
+                colleague.groups?.requireAddedByToEnable === false ? h('span', { className: 'fcol-badge fcol-tone-success' }, t('autoEnableBadge')) : null,
                 !colleague.secretConfigured ? h('span', { className: 'fcol-badge fcol-tone-error' }, t('secretMissing')) : null),
               h('div', { className: 'fcol-actions' },
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),

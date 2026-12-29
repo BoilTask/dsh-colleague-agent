@@ -14,6 +14,7 @@ import { CredentialStore } from './credentials.js';
 import {
   EventNormalizationError,
   normalizeBotMembershipEvent,
+  normalizeChatUpdatedEvent,
   normalizeMessageEvent,
   normalizeRecallEvent,
 } from './event-normalizer.js';
@@ -32,6 +33,9 @@ export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'app
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
+const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
+const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
+const CHAT_INFO_CACHE_LIMIT = 500;
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -120,6 +124,9 @@ function normalizeHistoryMessage(item, chatId) {
 export class FeishuColleagueService {
   #tasks = new Set();
   #backfilling = new Set();
+  #chatInfoCache = new Map();
+  #chatInfoInflight = new Map();
+  #chatInfoFailures = new Map();
 
   constructor({
     dataDir,
@@ -151,6 +158,7 @@ export class FeishuColleagueService {
       onRecall: (colleagueId, payload) => this.handleRecallEvent(colleagueId, payload),
       onBotAdded: (colleagueId, payload) => this.handleBotAddedEvent(colleagueId, payload),
       onBotRemoved: (colleagueId, payload) => this.handleBotRemovedEvent(colleagueId, payload),
+      onChatUpdated: (colleagueId, payload) => this.handleChatUpdatedEvent(colleagueId, payload),
       onCardAction: (colleagueId, payload) => this.handleCardAction(colleagueId, payload),
     });
     const registrationOptions = {
@@ -211,6 +219,9 @@ export class FeishuColleagueService {
       }
     }
     this.stores.clear();
+    this.#chatInfoCache.clear();
+    this.#chatInfoInflight.clear();
+    this.#chatInfoFailures.clear();
   }
 
   #track(promise, label) {
@@ -282,8 +293,141 @@ export class FeishuColleagueService {
       this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
       return;
     }
-    for (const chatId of colleague.groups?.allow ?? []) {
-      this.#track(this.#backfillGroupHistory(colleague.id, chatId), `backfill:${colleague.id}:${chatId}`);
+    await this.#autoEnablePendingGroups(colleague.id);
+    const latest = this.configStore.findColleague(colleague.id) ?? colleague;
+    for (const chatId of latest.groups?.allow ?? []) {
+      this.#track(this.#backfillGroupHistory(latest.id, chatId), `backfill:${latest.id}:${chatId}`);
+    }
+  }
+
+  #setChatInfoCache(key, value) {
+    this.#chatInfoCache.delete(key);
+    this.#chatInfoCache.set(key, value);
+    while (this.#chatInfoCache.size > CHAT_INFO_CACHE_LIMIT) {
+      const oldest = this.#chatInfoCache.keys().next().value;
+      this.#chatInfoCache.delete(oldest);
+    }
+  }
+
+  getCachedChatInfo(colleagueId, chatId) {
+    const entry = this.#chatInfoCache.get(`${colleagueId}:${chatId}`);
+    if (!entry || entry.expiresAt <= Date.now()) return null;
+    return { name: entry.name, chatMode: entry.chatMode };
+  }
+
+  async resolveChatInfo(colleagueId, chatId, { chatType = 'group', peerOpenId = '' } = {}) {
+    const key = `${colleagueId}:${chatId}`;
+    const now = Date.now();
+    const cached = this.#chatInfoCache.get(key);
+    if (cached && cached.expiresAt > now) return { name: cached.name, chatMode: cached.chatMode };
+    const failure = this.#chatInfoFailures.get(key);
+    if (failure && failure.until > now) {
+      return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+    }
+    if (typeof this.gateway.getChatInfo !== 'function') {
+      return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+    }
+    let inflight = this.#chatInfoInflight.get(key);
+    if (!inflight) {
+      const colleague = this.configStore.findColleague(colleagueId);
+      if (!colleague || !colleague.enabled) {
+        return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+      }
+      let pending;
+      pending = (async () => {
+        try {
+          const result = await this.gateway.getChatInfo(colleagueId, chatId, {
+            ...(chatType === 'p2p' && typeof peerOpenId === 'string' && peerOpenId !== '' ? { peerOpenId } : {}),
+          });
+          const info = {
+            name: typeof result?.name === 'string' ? result.name.trim() : '',
+            chatMode: typeof result?.chatMode === 'string' ? result.chatMode : '',
+            expiresAt: Date.now() + CHAT_INFO_TTL_MS,
+          };
+          this.#setChatInfoCache(key, info);
+          this.#chatInfoFailures.delete(key);
+          return { name: info.name, chatMode: info.chatMode };
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 读取会话信息失败，降级为仅 chatId（${colleagueId} / ${chatId}）：${safeLogMessage(error)}`);
+          this.#chatInfoFailures.delete(key);
+          this.#chatInfoFailures.set(key, { until: Date.now() + CHAT_INFO_FAILURE_TTL_MS });
+          while (this.#chatInfoFailures.size > CHAT_INFO_CACHE_LIMIT) {
+            const oldest = this.#chatInfoFailures.keys().next().value;
+            this.#chatInfoFailures.delete(oldest);
+          }
+          const stale = this.#chatInfoCache.get(key);
+          return stale ? { name: stale.name, chatMode: stale.chatMode } : { name: '', chatMode: '' };
+        } finally {
+          if (this.#chatInfoInflight.get(key) === pending) this.#chatInfoInflight.delete(key);
+        }
+      })();
+      this.#chatInfoInflight.set(key, pending);
+      inflight = pending;
+    }
+    return await inflight;
+  }
+
+  async handleChatUpdatedEvent(colleagueId, payload) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return;
+    let update;
+    try {
+      update = normalizeChatUpdatedEvent(payload);
+    } catch (error) {
+      if (error instanceof EventNormalizationError) {
+        this.logger.warn?.(`[colleague-agent] 忽略无法解析的群信息更新事件（${colleagueId}）：${error.message}`);
+        return;
+      }
+      throw error;
+    }
+    const key = `${colleagueId}:${update.chatId}`;
+    const existing = this.#chatInfoCache.get(key);
+    if (update.name === '') {
+      this.#chatInfoCache.delete(key);
+      this.#chatInfoFailures.delete(key);
+      this.logger.info?.(`[colleague-agent] 群信息已变更，名称将在下次读取时刷新：${colleagueId} / ${update.chatId}`);
+      return;
+    }
+    this.#setChatInfoCache(key, {
+      name: update.name,
+      chatMode: existing?.chatMode ?? '',
+      expiresAt: Date.now() + CHAT_INFO_TTL_MS,
+    });
+    this.#chatInfoFailures.delete(key);
+    this.logger.info?.(`[colleague-agent] 群名称已更新：${colleagueId} / ${update.chatId} / ${update.name}`);
+  }
+
+  async #autoEnablePendingGroups(colleagueId) {
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled || colleague.groups?.requireAddedByToEnable !== false) return;
+    const store = this.#tryStore(colleagueId);
+    if (!store) return;
+    for (const group of store.listPendingGroups()) {
+      if (this.disposed) return;
+      const latest = this.configStore.findColleague(colleagueId);
+      if (!latest) return;
+      if (latest.groups?.allow?.includes(group.chatId)) {
+        store.deletePendingGroup(group.chatId);
+        continue;
+      }
+      try {
+        await this.setGroupAllowed({ id: colleagueId, chatId: group.chatId, allowed: true });
+        this.logger.info?.(`[colleague-agent] 配置关闭启用限制，自动启用待启用群：${colleagueId} / ${group.chatId}`);
+        const updated = this.configStore.findColleague(colleagueId);
+        if (updated) {
+          this.#queueTextReply({
+            colleague: updated,
+            store,
+            dedupeKey: `auto-enable:${group.chatId}`,
+            chatId: group.chatId,
+            text: '本群已启用，现在可以 @我 或直接提问了。',
+            logLabel: '自动启用通知',
+          });
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 自动启用待启用群失败（${colleagueId} / ${group.chatId}）：${safeLogMessage(error)}`);
+      }
     }
   }
 
@@ -674,7 +818,7 @@ export class FeishuColleagueService {
 
   async handleMessageEvent(colleagueId, payload) {
     if (this.disposed) return;
-    const colleague = this.configStore.findColleague(colleagueId);
+    let colleague = this.configStore.findColleague(colleagueId);
     if (!colleague || !colleague.enabled) return;
     const botOpenId = this.gateway.getStatus(colleagueId).botOpenId;
     let message;
@@ -695,26 +839,37 @@ export class FeishuColleagueService {
     if (!isDirect && !colleague.groups.allow.includes(message.chatId)) {
       const pending = store.getPendingGroup?.(message.chatId) ?? null;
       const addedBy = pending?.addedBy ?? null;
-      if (addedBy && message.senderId === addedBy) {
-        // 添加机器人的人在本群发消息：自动启用本群，并继续处理这条消息。
+      const requireAddedBy = colleague.groups?.requireAddedByToEnable !== false;
+      const canEnable = requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true;
+      if (canEnable) {
         try {
           await this.setGroupAllowed({ id: colleagueId, chatId: message.chatId, allowed: true });
-          this.logger.info?.(`[colleague-agent] 添加人在群内发消息，自动启用本群：${colleagueId} / ${message.chatId}`);
+          this.logger.info?.(`[colleague-agent] ${requireAddedBy ? '添加人在群内发消息，自动启用本群' : '新群启用限制已关闭，消息触发自动启用本群'}：${colleagueId} / ${message.chatId}`);
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 自动启用本群失败（${colleagueId} / ${message.chatId}）：${safeLogMessage(error)}`);
           store.recordPendingGroup(message.chatId, { addedBy });
           return;
         }
-        this.#enqueueEnableConfirm(colleague, message, store);
         const command = (message.contentText ?? '').replace(/@_user_\d+/g, '').trim();
-        if (message.msgType === 'text' && /^启用(本群)?$/.test(command)) return;
+        if (message.msgType === 'text' && /^启用(本群)?$/.test(command)) {
+          this.#enqueueEnableConfirm(colleague, message, store);
+          return;
+        }
+        const refreshed = this.configStore.findColleague(colleagueId);
+        if (refreshed) colleague = refreshed;
       } else {
         store.recordPendingGroup(message.chatId, { addedBy });
         this.logger.info?.(`[colleague-agent] 未允许的群消息，等待添加人启用：${colleagueId} / ${message.chatId}`);
         return;
       }
     }
-    const result = store.recordInboundMessage({ ...message, source: 'event' });
+    const cachedChatInfo = this.#chatInfoCache.get(`${colleagueId}:${message.chatId}`);
+    const enrichedMessage = {
+      ...message,
+      ...(cachedChatInfo?.name ? { chatName: cachedChatInfo.name } : {}),
+      ...(cachedChatInfo?.chatMode ? { chatMode: cachedChatInfo.chatMode } : {}),
+    };
+    const result = store.recordInboundMessage({ ...enrichedMessage, source: 'event' });
     if (!result.inserted) {
       this.logger.info?.(`[colleague-agent] 忽略重复消息：${colleagueId} / ${message.messageId}`);
       return;
@@ -730,13 +885,13 @@ export class FeishuColleagueService {
     }
     if (isDirect) {
       // 私聊直接发给这位同事，不走群白名单与诊断回声（回声只用于群聊链路测试）。
-      this.pipeline?.accept(colleague, message, store);
+      this.pipeline?.accept(colleague, enrichedMessage, store);
     } else if (colleague.diagnosticEcho) {
-      if (message.msgType === 'text' && message.contentText && message.mentionedAccount) {
-        this.#enqueueDiagnosticEcho(colleague, message, store);
+      if (enrichedMessage.msgType === 'text' && enrichedMessage.contentText && enrichedMessage.mentionedAccount) {
+        this.#enqueueDiagnosticEcho(colleague, enrichedMessage, store);
       }
     } else if (this.pipeline) {
-      this.pipeline.accept(colleague, message, store);
+      this.pipeline.accept(colleague, enrichedMessage, store);
     }
   }
 
@@ -788,7 +943,7 @@ export class FeishuColleagueService {
 
   #enqueueOnboarding(colleague, chatId, operatorId, eventId, store) {
     const hint = operatorId
-      ? '请把我拉进群的同学在群里发一条消息（例如 @我 你好，或发送「启用本群」），我就会启用本群并开始工作。'
+      ? '请把我拉进群的同学直接 @我 说明问题或需求，我会在启用本群的同时开始处理；只发送「启用本群」也可以。'
       : '请管理员在 DSH 设置 → AI 同事 中允许本群后，我再开始工作。';
     this.#queueTextReply({
       colleague,
@@ -797,6 +952,17 @@ export class FeishuColleagueService {
       chatId,
       text: `大家好，我是「${colleague.label}」。本群还没有启用：${hint}`,
       logLabel: '入群指引',
+    });
+  }
+
+  #enqueueAutoEnabledWelcome(colleague, chatId, eventId, store) {
+    this.#queueTextReply({
+      colleague,
+      store,
+      dedupeKey: `onboarding-auto:${eventId}`,
+      chatId,
+      text: `大家好，我是「${colleague.label}」。本群已自动启用，直接 @我 或提问即可。`,
+      logLabel: '自动启用欢迎',
     });
   }
 
@@ -861,11 +1027,23 @@ export class FeishuColleagueService {
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_added' })) return;
     if (!colleague.groups.allow.includes(membership.chatId)) {
-      const existing = store.getPendingGroup?.(membership.chatId) ?? null;
-      store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null });
-      this.logger.info?.(`[colleague-agent] 机器人加入新群，等待启用：${colleagueId} / ${membership.chatId}`);
-      if (!existing) {
-        this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
+      if (colleague.groups?.requireAddedByToEnable === false) {
+        try {
+          await this.setGroupAllowed({ id: colleagueId, chatId: membership.chatId, allowed: true });
+          this.logger.info?.(`[colleague-agent] 新群自动启用：${colleagueId} / ${membership.chatId}`);
+          this.#enqueueAutoEnabledWelcome(colleague, membership.chatId, membership.eventId, store);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 新群自动启用失败（${colleagueId} / ${membership.chatId}）：${safeLogMessage(error)}`);
+          store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null });
+          this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
+        }
+      } else {
+        const existing = store.getPendingGroup?.(membership.chatId) ?? null;
+        store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null });
+        this.logger.info?.(`[colleague-agent] 机器人加入新群，等待启用：${colleagueId} / ${membership.chatId}`);
+        if (!existing) {
+          this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
+        }
       }
     } else {
       this.#track(this.#backfillGroupHistory(colleagueId, membership.chatId), `backfill:${colleagueId}:${membership.chatId}`);
@@ -941,6 +1119,7 @@ export function apply(ctx) {
   const pipeline = new ReplyPipeline({
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,
+    resolveChatInfo: (colleague, chatId, options) => service.resolveChatInfo(colleague.id, chatId, options),
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,

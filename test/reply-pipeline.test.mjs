@@ -229,6 +229,7 @@ function setup(t, overrides = {}) {
     storeFor: () => store,
     gate,
     actions,
+    ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
     approvalBroker: overrides.approvalBroker ?? null,
     logger,
     now: () => state.now,
@@ -321,7 +322,7 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
     message({ messageId: 'om_old', contentText: '更早的上下文' }),
     message({ messageId: 'om_1', contentText: '第一条' }),
     message({ messageId: 'om_2', contentText: '第二条' }),
-    message({ messageId: 'om_3', contentText: '第三条', threadId: 'omt_thread' }),
+    message({ messageId: 'om_3', contentText: '第三条' }),
   ];
   const store = new FakeStore(recent);
   const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store });
@@ -348,7 +349,7 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
     colleagueId: 'colleague-1',
     replyTo: 'om_3',
     text: '可以，部署环境现在正常。',
-    options: { replyInThread: true },
+    options: { replyInThread: false },
   });
   const entries = store.entries();
   assert.equal(entries.length, 1);
@@ -1073,4 +1074,92 @@ test('pipeline passes the approval context to the agent runtime when a broker is
   assert.equal(context.replyInThread, false);
   assert.deepEqual(context.triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
   assert.deepEqual(context.otherWorkspaces, ['C:\\colleagues\\other']);
+});
+
+test('messages in different topics batch separately, carry topic context and reply in thread', async (t) => {
+  const recent = [
+    message({ messageId: 'om_root_a', chatId: 'oc_g1', contentText: '话题A的根消息', createdAt: 1_000 }),
+    message({ messageId: 'om_a1', chatId: 'oc_g1', rootId: 'om_root_a', threadId: 'omt_a', contentText: '话题A补充', createdAt: 1_100 }),
+  ];
+  const store = new FakeStore(recent);
+  store.listThreadMessages = (chatId, { rootId, threadId }) => {
+    if (chatId !== 'oc_g1') return [];
+    if ((rootId || threadId) === 'om_root_a') return recent;
+    return [];
+  };
+  store.getMessage = (messageId) => recent.find((item) => item.messageId === messageId) ?? null;
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store, colleague });
+  const topicA = message({ messageId: 'om_a2', rootId: 'om_root_a', threadId: 'omt_a', contentText: 'A问题', createdAt: 2_000 });
+  const topicB = message({ messageId: 'om_b1', rootId: 'om_root_b', contentText: 'B问题', createdAt: 2_100 });
+  pipeline.accept(state.colleague, topicA, store);
+  pipeline.accept(state.colleague, topicB, store);
+  assert.equal(scheduler.pending.length, 2);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 2);
+  assert.equal(actions.calls.length, 2);
+  const callA = actions.calls.find((call) => call.prompt.includes('[om_a2]'));
+  const callB = actions.calls.find((call) => call.prompt.includes('[om_b1]'));
+  assert.equal(callA.threadKey, 'om_root_a');
+  assert.equal(callA.isTopic, true);
+  assert.match(callA.prompt, /本话题上下文/);
+  assert.match(callA.prompt, /\[om_root_a\].*话题A的根消息/);
+  assert.equal(callA.prompt.includes('[om_b1]'), false);
+  assert.equal(callB.threadKey, 'om_root_b');
+  assert.equal(callB.isTopic, true);
+  assert.equal(callB.prompt.includes('[om_root_a]'), false);
+  const replyB = gateway.calls.find((call) => call.replyTo === 'om_b1');
+  assert.equal(replyB.options.replyInThread, true);
+  const gateB = gate.calls.find((call) => call.batch.some((item) => item.messageId === 'om_b1'));
+  assert.equal(gateB.isTopic, true);
+  assert.equal(gateB.contextMessages.some((item) => item.messageId === 'om_root_a'), false);
+});
+
+test('a topic-mode root message uses its messageId as the topic key and shares it with replies', async (t) => {
+  const store = new FakeStore([]);
+  store.listThreadMessages = () => [];
+  store.getMessage = () => null;
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, actions, state } = setup(t, {
+    store,
+    colleague,
+    resolveChatInfo: async () => ({ name: '研发群', chatMode: 'topic' }),
+  });
+  const root = message({ messageId: 'om_root', threadId: null, rootId: null, contentText: '新话题', createdAt: 1_000 });
+  pipeline.accept(state.colleague, root, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.equal(actions.calls[0].threadKey, 'om_root');
+  assert.equal(actions.calls[0].isTopic, true);
+  assert.equal(actions.calls[0].chatName, '研发群');
+  assert.match(actions.calls[0].prompt, /飞书群「研发群」/);
+  const reply = message({ messageId: 'om_reply', threadId: null, rootId: 'om_root', contentText: '追问', createdAt: 2_000 });
+  pipeline.accept(state.colleague, reply, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2);
+  assert.equal(actions.calls[1].threadKey, 'om_root');
+  assert.equal(actions.calls[1].isTopic, true);
+});
+
+test('buildActionUserPrompt renders chat name and topic context', () => {
+  const prompt = buildActionUserPrompt({
+    chatId: 'oc_g1',
+    chatName: '研发群',
+    isTopic: true,
+    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
+    threadMessages: [message({ messageId: 'om_root', contentText: '话题根消息', createdAt: 1_000 })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(prompt, /飞书群「研发群」：oc_g1/);
+  assert.match(prompt, /本话题上下文（按时间从旧到新）/);
+  assert.match(prompt, /\[om_root\].*话题根消息/);
+  assert.equal(prompt.includes('最近的群聊上下文'), false);
+  const direct = buildActionUserPrompt({
+    chatId: 'oc_dm',
+    chatName: '张三',
+    chatType: 'p2p',
+    batch: [message({ messageId: 'om_dm', chatType: 'p2p', contentText: '你好' })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(direct, /飞书私聊「张三」：oc_dm/);
 });

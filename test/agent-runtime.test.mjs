@@ -143,6 +143,14 @@ test('buildActionSystemPrompt includes label, persona and a neutral default', ()
   assert.equal(direct.includes('群里'), false);
 });
 
+test('buildActionSystemPrompt includes chat names and topic guidance', () => {
+  const group = buildActionSystemPrompt({ label: '小同', persona: '' }, 'group', { chatName: '研发群', isTopic: true });
+  assert.match(group, /飞书群「研发群」/);
+  assert.match(group, /当前会话对应飞书群里的一个话题/);
+  const direct = buildActionSystemPrompt({ label: '小同', persona: '' }, 'p2p', { chatName: '张三' });
+  assert.match(direct, /与「张三」一对一交流/);
+});
+
 test('runAction uses a direct-chat system prompt and separate session for private chats', async (t) => {
   const { colleague } = await withWorkspace(t);
   const { runtime, agents, records } = createHarness();
@@ -212,6 +220,37 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(handles[1].disposed, 1);
   await runtime.dispose();
   assert.equal(handles[0].disposed, 1);
+});
+
+test('runAction isolates topic sessions and reuses the session of the same topic', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, agents, records } = createHarness();
+  const store = createStore();
+  const first = await runtime.runAction({
+    colleague, chatId: 'oc_g1', store, prompt: '话题A', threadKey: 'om_root_a', isTopic: true, chatName: '研发群',
+  });
+  const followUp = await runtime.runAction({
+    colleague, chatId: 'oc_g1', store, prompt: '话题A追问', threadKey: 'om_root_a', isTopic: true, chatName: '研发群',
+  });
+  const otherTopic = await runtime.runAction({
+    colleague, chatId: 'oc_g1', store, prompt: '话题B', threadKey: 'om_root_b', isTopic: true, chatName: '研发群',
+  });
+  const main = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '主群', chatName: '研发群' });
+  assert.equal(first.sessionId, followUp.sessionId);
+  assert.notEqual(first.sessionId, otherTopic.sessionId);
+  assert.notEqual(first.sessionId, main.sessionId);
+  assert.equal(agents.creates.length, 3);
+  assert.deepEqual(store.setCalls.map(([key]) => key), [
+    'colleague-1:oc_g1:thread:om_root_a',
+    'colleague-1:oc_g1:thread:om_root_b',
+    'colleague-1:oc_g1',
+  ]);
+  const personas = records.sections.filter((section) => section.name === 'colleague:persona');
+  assert.match(personas[0].text, /飞书群「研发群」/);
+  assert.match(personas[0].text, /当前会话对应飞书群里的一个话题/);
+  assert.match(personas.at(-1).text, /飞书群「研发群」/);
+  assert.equal(personas.at(-1).text.includes('当前会话对应飞书群里的一个话题'), false);
+  await runtime.dispose();
 });
 
 test('runAction resumes a stored session, applies setup again and ignores older events', async (t) => {

@@ -34,6 +34,8 @@ export const REGISTRATION_SCOPES = Object.freeze([
   'im:message.reactions:write_only',
   'im:message:readonly',
   'im:message:send_as_bot',
+  'im:chat:readonly',
+  'contact:user.base:readonly',
   'im:resource',
 ]);
 
@@ -42,6 +44,7 @@ export const REGISTRATION_EVENTS = Object.freeze([
   'im.message.recalled_v1',
   'im.chat.member.bot.added_v1',
   'im.chat.member.bot.deleted_v1',
+  'im.chat.updated_v1',
 ]);
 
 export const REGISTRATION_CALLBACKS = Object.freeze(['card.action.trigger']);

@@ -89,20 +89,52 @@ export function buildTaskTitleLead(batch, chatType = 'group') {
   return `任务： ${selected.join(' ')}`;
 }
 
-export function buildActionUserPrompt({ chatId, batch, contextMessages = [], recalledMessages = [], now = Date.now(), chatType = 'group' }) {
+function messageThreadKey(message) {
+  const rootId = typeof message?.rootId === 'string' ? message.rootId.trim() : '';
+  if (rootId !== '') return rootId;
+  const threadId = typeof message?.threadId === 'string' ? message.threadId.trim() : '';
+  if (threadId !== '') return threadId;
+  if (message?.chatMode === 'topic' && typeof message?.messageId === 'string') {
+    return message.messageId.trim();
+  }
+  return '';
+}
+
+export function buildActionUserPrompt({
+  chatId,
+  batch,
+  contextMessages = [],
+  threadMessages = [],
+  recalledMessages = [],
+  now = Date.now(),
+  chatType = 'group',
+  chatName = '',
+  isTopic = false,
+}) {
   const direct = chatType === 'p2p';
   const context = contextMessages.length > 0
     ? contextMessages.map(formatMessageForPrompt).join('\n')
     : '（没有更早的本地记录）';
+  const threadContext = threadMessages.length > 0
+    ? threadMessages.map(formatMessageForPrompt).join('\n')
+    : '（这是本话题的第一条消息，没有更早的本话题记录）';
   const pending = batch.map(formatMessageForPrompt).join('\n');
+  const label = direct ? '私聊' : '群';
+  const sessionTitle = chatName ? `飞书${label}「${chatName}」` : `飞书${label}`;
   const parts = [
     buildTaskTitleLead(batch, chatType),
-    `飞书${direct ? '私聊' : '群'}：${chatId}；当前时间：${new Date(now).toISOString()}`,
-    '',
-    direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
-    context,
+    `${sessionTitle}：${chatId}；当前时间：${new Date(now).toISOString()}`,
     '',
   ];
+  if (isTopic || threadMessages.length > 0) {
+    parts.push('本话题上下文（按时间从旧到新）：', threadContext, '');
+  } else {
+    parts.push(
+      direct ? '最近的私聊上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
+      context,
+      '',
+    );
+  }
   if (recalledMessages.length > 0) {
     parts.push(
       direct
@@ -141,6 +173,7 @@ export class ReplyPipeline {
     storeFor,
     gate,
     actions,
+    resolveChatInfo = null,
     approvalBroker = null,
     logger = console,
     now = Date.now,
@@ -161,6 +194,7 @@ export class ReplyPipeline {
     this.storeFor = storeFor;
     this.gate = gate;
     this.actions = actions;
+    this.resolveChatInfo = resolveChatInfo;
     this.approvalBroker = approvalBroker;
     this.logger = logger;
     this.now = now;
@@ -189,38 +223,49 @@ export class ReplyPipeline {
     if (!isDirect && message.chatType !== 'group') return;
     if (!isDirect && !colleague.groups?.allow?.includes(message.chatId)) return;
     const key = this.#chatKey(colleague.id, message.chatId);
-    let pending = this.#pending.get(key);
+    const threadKey = messageThreadKey(message);
+    const pendingKey = threadKey ? `${key}:thread:${threadKey}` : key;
+    let pending = this.#pending.get(pendingKey);
     if (!pending) {
       pending = {
         colleagueId: colleague.id,
         chatId: message.chatId,
         chatType: message.chatType,
+        threadKey,
         messages: [],
         timer: null,
       };
-      this.#pending.set(key, pending);
+      this.#pending.set(pendingKey, pending);
     }
     pending.messages.push(message);
     if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
     const configuredDelay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
     const delay = isDirect ? Math.min(configuredDelay, DIRECT_DEBOUNCE_MS) : configuredDelay;
     pending.timer = this.setTimeoutFn(() => {
-      if (this.#pending.get(key) !== pending) return;
-      this.#pending.delete(key);
+      if (this.#pending.get(pendingKey) !== pending) return;
+      this.#pending.delete(pendingKey);
       if (this.#disposed) return;
-      this.#enqueue(key, pending.colleagueId, pending.chatId, pending.chatType, pending.messages);
+      this.#enqueue({
+        key,
+        colleagueId: pending.colleagueId,
+        chatId: pending.chatId,
+        chatType: pending.chatType,
+        threadKey: pending.threadKey,
+        messages: pending.messages,
+      });
     }, delay);
     pending.timer?.unref?.();
   }
 
-  #enqueue(key, colleagueId, chatId, chatType, messages) {
+  #enqueue(item) {
+    const { key, colleagueId, chatId, messages } = item;
     if (this.#disposed || messages.length === 0) return;
     let queue = this.#queues.get(key);
     if (!queue) {
       queue = [];
       this.#queues.set(key, queue);
     }
-    queue.push({ key, colleagueId, chatId, chatType, messages });
+    queue.push(item);
     if (this.#running.has(key)) return;
     this.#running.add(key);
     const task = this.#drain(key)
@@ -326,22 +371,44 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] 历史消息召回失败（已忽略）：${safeMessage(error)}`);
       }
     }
-    if (typeof store.listThreadMessages === 'function') {
-      for (const message of batch) {
-        if (!message.threadId && !message.rootId) continue;
-        try {
-          for (const item of store.listThreadMessages(chatId, { threadId: message.threadId, rootId: message.rootId, limit: 10 })) add(item);
-        } catch (error) {
-          this.logger.info?.(`[colleague-agent] 话题上下文读取失败（已忽略）：${safeMessage(error)}`);
-        }
-      }
-    }
     return [...recalled.values()]
       .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
       .slice(-8);
   }
 
-  async #beginProgressReply(colleague, message, store) {
+  #threadContextMessages(store, chatId, batch, { threadKey, threadIds, rootIds }, limit = 30) {
+    if (!threadKey) return [];
+    const batchIds = new Set(batch.map((message) => message.messageId));
+    const collected = new Map();
+    const add = (message) => {
+      if (!message || typeof message.messageId !== 'string') return;
+      if (message.chatId !== chatId || message.deleted === true || batchIds.has(message.messageId)) return;
+      if (!collected.has(message.messageId)) collected.set(message.messageId, message);
+    };
+    if (typeof store.listThreadMessages === 'function') {
+      try {
+        for (const item of store.listThreadMessages(chatId, {
+          threadId: threadIds[0] ?? null,
+          rootId: rootIds[0] ?? threadKey,
+          limit,
+        })) add(item);
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 话题上下文读取失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
+    if (typeof store.getMessage === 'function') {
+      try {
+        add(store.getMessage(rootIds[0] ?? threadKey));
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 话题根消息读取失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
+    return [...collected.values()]
+      .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+      .slice(-limit);
+  }
+
+  async #beginProgressReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
     let intent;
@@ -364,7 +431,7 @@ export class ReplyPipeline {
     try {
       store.updateOutboxStatus(intent.entry.id, 'sending');
       const result = await this.gateway.replyCard(colleague.id, message.messageId, buildThinkingCard({ label: colleague.label }), {
-        replyInThread: Boolean(message.threadId),
+        replyInThread,
       });
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
       this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
@@ -516,7 +583,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #processBatch({ key, colleagueId, chatId, chatType = 'group', messages }) {
+  async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages }) {
     const isDirect = chatType === 'p2p';
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
     if (!colleague) {
@@ -533,6 +600,36 @@ export class ReplyPipeline {
     const controller = new AbortController();
     this.#controllers.set(key, controller);
     const last = messages[messages.length - 1];
+    const threadIds = [...new Set(messages
+      .map((message) => (typeof message?.threadId === 'string' ? message.threadId.trim() : ''))
+      .filter((value) => value !== ''))];
+    const rootIds = [...new Set(messages
+      .map((message) => (typeof message?.rootId === 'string' ? message.rootId.trim() : ''))
+      .filter((value) => value !== ''))];
+    const chatInfo = {
+      name: typeof last.chatName === 'string' ? last.chatName.trim() : '',
+      chatMode: typeof last.chatMode === 'string' ? last.chatMode : '',
+    };
+    if (typeof this.resolveChatInfo === 'function') {
+      try {
+        const resolved = await this.resolveChatInfo(colleague, chatId, {
+          chatType,
+          peerOpenId: isDirect && typeof last.senderId === 'string' ? last.senderId : '',
+        });
+        if (resolved && typeof resolved === 'object') {
+          if (typeof resolved.name === 'string' && resolved.name.trim() !== '') chatInfo.name = resolved.name.trim();
+          if (typeof resolved.chatMode === 'string' && resolved.chatMode !== '') chatInfo.chatMode = resolved.chatMode;
+        }
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 读取会话名称失败（已忽略）：${safeMessage(error)}`);
+      }
+    }
+    const effectiveThreadKey = threadKey
+      || rootIds[0]
+      || threadIds[0]
+      || (chatInfo.chatMode === 'topic' ? last.messageId : '');
+    const isTopic = effectiveThreadKey !== '';
+    const replyInThread = isTopic;
     const triggerers = [];
     const seenTriggerers = new Set();
     for (const item of messages) {
@@ -547,12 +644,23 @@ export class ReplyPipeline {
     let stream = null;
     try {
       reaction = await this.#addReaction(colleague, last);
-      const recent = typeof store.listRecentChatMessages === 'function'
+      const recent = !isTopic && typeof store.listRecentChatMessages === 'function'
         ? store.listRecentChatMessages(chatId, 20)
         : [];
       const batchIds = new Set(messages.map((message) => message.messageId));
       const contextMessages = recent.filter((message) => !batchIds.has(message.messageId));
-      const contextIds = new Set([...batchIds, ...contextMessages.map((message) => message.messageId)]);
+      const threadMessages = isTopic
+        ? this.#threadContextMessages(store, chatId, messages, {
+          threadKey: effectiveThreadKey,
+          threadIds,
+          rootIds,
+        })
+        : [];
+      const contextIds = new Set([
+        ...batchIds,
+        ...contextMessages.map((message) => message.messageId),
+        ...threadMessages.map((message) => message.messageId),
+      ]);
       const recalledMessages = this.#recallMessages(store, chatId, messages, contextIds);
       if (isDirect) {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
@@ -562,7 +670,9 @@ export class ReplyPipeline {
           colleague,
           chatId,
           batch: messages,
-          contextMessages,
+          contextMessages: isTopic ? threadMessages : contextMessages,
+          chatName: chatInfo.name,
+          isTopic,
           signal: controller.signal,
           now: this.now(),
         });
@@ -581,7 +691,17 @@ export class ReplyPipeline {
         return;
       }
 
-      const actionPrompt = buildActionUserPrompt({ chatId, batch: messages, contextMessages, recalledMessages, now: this.now(), chatType });
+      const actionPrompt = buildActionUserPrompt({
+        chatId,
+        batch: messages,
+        contextMessages,
+        threadMessages,
+        recalledMessages,
+        now: this.now(),
+        chatType,
+        chatName: chatInfo.name,
+        isTopic,
+      });
       let otherWorkspaces = [];
       if (typeof this.getColleagues === 'function') {
         try {
@@ -595,7 +715,7 @@ export class ReplyPipeline {
           // 读取同事列表失败时仍按工作区与 DSH 目录规则判断，不阻断回复。
         }
       }
-      progress = await this.#beginProgressReply(colleague, last, store);
+      progress = await this.#beginProgressReply(colleague, last, store, { replyInThread });
       if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
       let action;
       try {
@@ -606,13 +726,16 @@ export class ReplyPipeline {
           prompt: actionPrompt,
           signal: controller.signal,
           chatType,
+          chatName: chatInfo.name,
+          threadKey: effectiveThreadKey,
+          isTopic,
           ...(stream ? { onProgress: (event) => stream.onEvent(event) } : {}),
           approvalContext: {
             approvalBroker: this.approvalBroker,
             colleague,
             chatId,
             replyToMessageId: last.messageId,
-            replyInThread: Boolean(last.threadId),
+            replyInThread,
             requesterName: last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'),
             triggerers,
             otherWorkspaces,
@@ -701,8 +824,9 @@ export class ReplyPipeline {
           progress,
           state: stream?.state ?? null,
           sessionId: typeof action?.sessionId === 'string' ? action.sessionId : '',
+          replyInThread,
         })
-        : await this.#sendReply(colleague, last, text, store);
+        : await this.#sendReply(colleague, last, text, store, { replyInThread });
       if (sent) this.#recordSent(key, this.now());
     } finally {
       if (stream) await stream.close();
@@ -711,7 +835,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '' }) {
+  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = Boolean(message.threadId || message.rootId) }) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
     const initialTitle = state?.sessionTitle || '';
@@ -740,13 +864,13 @@ export class ReplyPipeline {
         sessionId,
       });
       if (chunks.length > 1) {
-        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1);
+        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1, { replyInThread });
         if (rest) sentAny = true;
       }
     } else {
       // 卡片更新失败：回退为文本回复，确保答案能送达。
       this.logger.warn?.(`[colleague-agent] 卡片更新失败，改用文本回复：${colleague.id} / ${message.messageId}`);
-      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0);
+      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread });
     }
     if (sentAny) {
       this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
@@ -754,17 +878,17 @@ export class ReplyPipeline {
     return sentAny;
   }
 
-  async #sendReply(colleague, message, text, store) {
+  async #sendReply(colleague, message, text, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
-    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0);
+    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread });
     if (sentAny) {
       this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
     }
     return sentAny;
   }
 
-  async #sendTextChunks(colleague, message, chunks, store, startIndex) {
+  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
     let sentAny = false;
     for (let index = startIndex; index < chunks.length; index += 1) {
       const chunk = chunks[index];
@@ -784,7 +908,7 @@ export class ReplyPipeline {
       try {
         store.updateOutboxStatus(intent.entry.id, 'sending');
         const result = await this.gateway.replyText(colleague.id, message.messageId, chunk, {
-          replyInThread: Boolean(message.threadId),
+          replyInThread,
         });
         store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
         sentAny = true;

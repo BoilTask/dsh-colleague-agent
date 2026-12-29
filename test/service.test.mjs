@@ -21,6 +21,8 @@ class FakeGateway {
     this.reactionsRemoved = [];
     this.listChatCalls = [];
     this.listChatHandler = null;
+    this.chatInfoCalls = [];
+    this.chatInfoHandler = null;
   }
   getStatus(id) {
     return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
@@ -83,6 +85,11 @@ class FakeGateway {
     this.listChatCalls.push({ colleagueId, chatId, options });
     if (typeof this.listChatHandler === 'function') return this.listChatHandler(colleagueId, chatId, options);
     return [];
+  }
+  async getChatInfo(colleagueId, chatId, options) {
+    this.chatInfoCalls.push({ colleagueId, chatId, options });
+    if (typeof this.chatInfoHandler === 'function') return this.chatInfoHandler(colleagueId, chatId, options);
+    return { name: '', chatMode: '' };
   }
 }
 
@@ -344,7 +351,12 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   const flags = { pipelineDisposed: false, runtimeDisposed: false };
   const pipeline = {
     accept(colleague, message, store) {
-      accepted.push({ colleagueId: colleague.id, message, hasStore: typeof store?.recordInboundMessage === 'function' });
+      accepted.push({
+        colleagueId: colleague.id,
+        message,
+        hasStore: typeof store?.recordInboundMessage === 'function',
+        allowed: [...(colleague.groups?.allow ?? [])],
+      });
     },
     stopColleague(id) { stopped.push(id); },
     async dispose() { flags.pipelineDisposed = true; },
@@ -636,7 +648,12 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   const accepted = [];
   const pipeline = {
     accept(colleague, message, store) {
-      accepted.push({ colleagueId: colleague.id, message, hasStore: typeof store?.recordInboundMessage === 'function' });
+      accepted.push({
+        colleagueId: colleague.id,
+        message,
+        hasStore: typeof store?.recordInboundMessage === 'function',
+        allowed: [...(colleague.groups?.allow ?? [])],
+      });
     },
     stopColleague() {},
     async dispose() {},
@@ -672,6 +689,7 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   assert.equal(gateway.sendCalls[0].chatId, 'oc_new_1');
   assert.match(gateway.sendCalls[0].text, /小同/);
   assert.match(gateway.sendCalls[0].text, /启用本群/);
+  assert.match(gateway.sendCalls[0].text, /直接 @我/);
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
   assert.equal(state.colleagues[0].pendingGroups[0].addedBy, 'ou_adder');
@@ -715,13 +733,182 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_q', messageId: 'om_q', chatId: 'oc_new_2', senderOpenId: 'ou_adder', text: '@_user_1 帮我看下部署', mentions: true,
   }));
-  await waitFor(() => gateway.replyCalls.length === 2);
-  assert.match(gateway.replyCalls[1].text, /本群已启用/);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(accepted.length, 2);
   assert.equal(accepted[1].message.messageId, 'om_q');
+  assert.equal(accepted[1].allowed.includes('oc_new_2'), true);
+  assert.equal(gateway.replyCalls.length, 1);
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1', 'oc_new_2']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
+});
+
+test('disabling requireAddedByToEnable auto-enables new and pending groups', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-auto-enable-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const accepted = [];
+  const pipeline = {
+    accept(colleague, message, store) {
+      accepted.push({
+        colleagueId: colleague.id,
+        message,
+        allowed: [...(colleague.groups?.allow ?? [])],
+        hasStore: typeof store?.recordInboundMessage === 'function',
+      });
+    },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: [], requireAddedByToEnable: false },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  await service.handleBotAddedEvent(id, {
+    event_id: 'evt_auto_added',
+    chat_id: 'oc_auto_1',
+    operator_id: { open_id: 'ou_adder' },
+  });
+  await waitFor(() => gateway.sendCalls.length === 1);
+  assert.equal(gateway.sendCalls[0].chatId, 'oc_auto_1');
+  assert.match(gateway.sendCalls[0].text, /本群已自动启用/);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_auto_1']);
+  assert.deepEqual(state.colleagues[0].pendingGroups, []);
+
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_auto_msg', messageId: 'om_auto_msg', chatId: 'oc_auto_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
+  }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].allowed.includes('oc_auto_1'), true);
+
+  await service.saveColleague({ id, groups: { requireAddedByToEnable: true } });
+  await service.handleBotAddedEvent(id, {
+    event_id: 'evt_pending_added',
+    chat_id: 'oc_pending_1',
+    operator_id: { open_id: 'ou_adder' },
+  });
+  await waitFor(() => gateway.sendCalls.length === 2);
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_pending_1']);
+
+  await service.saveColleague({ id, groups: { requireAddedByToEnable: false } });
+  await waitFor(() => gateway.sendCalls.length === 3);
+  assert.equal(gateway.sendCalls[2].chatId, 'oc_pending_1');
+  assert.match(gateway.sendCalls[2].text, /本群已启用/);
+  await waitFor(() => service.configStore.findColleague(id).groups.allow.includes('oc_pending_1'));
+  state = await service.getState();
+  assert.deepEqual(state.colleagues[0].pendingGroups, []);
+});
+
+test('chat names are cached, injected into messages and refreshed by update events', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-chat-info-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  gateway.chatInfoHandler = (colleagueId, chatId) => {
+    if (chatId === 'oc_group1') return { name: '研发群', chatMode: 'group' };
+    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p' };
+    return { name: '', chatMode: '' };
+  };
+  const accepted = [];
+  const pipeline = {
+    accept(colleague, message) {
+      accepted.push({ colleagueId: colleague.id, message });
+    },
+    stopColleague() {},
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = state.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1', { chatType: 'group' }), { name: '研发群', chatMode: 'group' });
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_name_1', messageId: 'om_name_1', chatId: 'oc_group1',
+  }));
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].message.chatName, '研发群');
+  assert.equal(accepted[0].message.chatMode, 'group');
+  assert.equal(gateway.chatInfoCalls.length, 1);
+
+  await service.handleChatUpdatedEvent(id, {
+    event_id: 'evt_chat_updated',
+    chat_id: 'oc_group1',
+    after_change: { name: '新研发群' },
+  });
+  await service.handleMessageEvent(id, messagePayload({
+    eventId: 'evt_name_2', messageId: 'om_name_2', chatId: 'oc_group1',
+  }));
+  assert.equal(accepted[1].message.chatName, '新研发群');
+  assert.equal(gateway.chatInfoCalls.length, 1);
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), { name: '新研发群', chatMode: 'group' });
+
+  gateway.chatInfoHandler = (colleagueId, chatId) => {
+    if (chatId === 'oc_group1') return { name: '再改一次', chatMode: 'group' };
+    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p' };
+    return { name: '', chatMode: '' };
+  };
+  await service.handleChatUpdatedEvent(id, {
+    event_id: 'evt_chat_updated_2',
+    chat_id: 'oc_group1',
+    after_change: { description: '只改了描述' },
+  });
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), { name: '再改一次', chatMode: 'group' });
+  assert.equal(gateway.chatInfoCalls.length, 2);
+
+  assert.deepEqual(
+    await service.resolveChatInfo(id, 'oc_dm1', { chatType: 'p2p', peerOpenId: 'ou_alice' }),
+    { name: '', chatMode: 'p2p' },
+  );
+  assert.equal(gateway.chatInfoCalls.at(-1).options.peerOpenId, 'ou_alice');
 });
 
 test('enabled groups backfill visible history once and handle invisible history', async (t) => {

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   EventNormalizationError,
   normalizeBotMembershipEvent,
+  normalizeChatUpdatedEvent,
   normalizeMessageEvent,
   normalizeRecallEvent,
 } from '../src/host/event-normalizer.js';
@@ -129,6 +130,30 @@ test('normalizeRecallEvent accepts flat and envelope payloads and derives a fall
     header: { event_type: 'im.message.receive_v1', event_id: 'evt_x' },
     event: { message_id: 'om_1' },
   }), /不是撤回消息事件/);
+});
+
+test('normalizeChatUpdatedEvent extracts the renamed chat and accepts envelopes', () => {
+  const flat = normalizeChatUpdatedEvent({
+    event_id: 'evt_chat',
+    chat_id: 'oc_group1',
+    after_change: { name: '  新群名  ' },
+    before_change: { name: '旧群名' },
+  });
+  assert.deepEqual(flat, {
+    kind: 'chat_updated',
+    eventId: 'evt_chat',
+    eventType: 'im.chat.updated_v1',
+    chatId: 'oc_group1',
+    name: '新群名',
+  });
+  const envelope = normalizeChatUpdatedEvent({
+    header: { event_id: 'evt_chat_2', event_type: 'im.chat.updated_v1' },
+    event: { chat_id: 'oc_group2', after_change: { name: '另一个群' } },
+  });
+  assert.equal(envelope.chatId, 'oc_group2');
+  assert.equal(envelope.name, '另一个群');
+  assert.throws(() => normalizeChatUpdatedEvent({ event_id: 'e', event_type: 'im.message.receive_v1', chat_id: 'oc_1' }), /不是预期的群信息更新事件/);
+  assert.throws(() => normalizeChatUpdatedEvent({ event_id: 'e', event_type: 'im.chat.updated_v1' }), /缺少 chat_id/);
 });
 
 test('normalizeBotMembershipEvent normalizes added and removed events', () => {

@@ -32,16 +32,16 @@ export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {})
   return `- [${message.messageId}] ${formatTime(message.createdAt)} ${sender}${mention}: ${content}`;
 }
 
-export function buildGateUserPrompt({ colleague, chatId, batch, contextMessages = [], now = Date.now() }) {
+export function buildGateUserPrompt({ colleague, chatId, batch, contextMessages = [], now = Date.now(), chatName = '', isTopic = false }) {
   const context = contextMessages.length > 0
     ? contextMessages.map(formatMessageForPrompt).join('\n')
-    : '（没有更早的本地记录）';
+    : (isTopic ? '（没有更早的本话题记录）' : '（没有更早的本地记录）');
   const pending = batch.map(formatMessageForPrompt).join('\n');
   return [
     `你是群里的 AI 同事「${colleague.label}」。`,
-    `群：${chatId}；当前时间：${formatTime(now)}`,
+    `群${chatName ? `「${chatName}」` : ''}：${chatId}；当前时间：${formatTime(now)}`,
     '',
-    '最近的群聊上下文（按时间从旧到新）：',
+    isTopic ? '本话题上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
     context,
     '',
     '当前需要判断的新消息（按时间从旧到新）：',
@@ -86,12 +86,12 @@ export class Gate {
     this.logger = logger;
   }
 
-  async judge({ colleague, chatId, batch, contextMessages = [], signal, now = Date.now() }) {
+  async judge({ colleague, chatId, batch, contextMessages = [], signal, now = Date.now(), chatName = '', isTopic = false }) {
     let raw;
     try {
       raw = await this.llm.complete({
         system: GATE_SYSTEM_PROMPT,
-        prompt: buildGateUserPrompt({ colleague, chatId, batch, contextMessages, now }),
+        prompt: buildGateUserPrompt({ colleague, chatId, batch, contextMessages, now, chatName, isTopic }),
         signal,
         maxTokens: 2048,
         lightweight: true,

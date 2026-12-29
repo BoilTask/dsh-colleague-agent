@@ -43,6 +43,20 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand' });
   assert.equal(colleague.diagnosticEcho, true);
   assert.equal(colleague.persona, '');
+  assert.equal(colleague.groups.requireAddedByToEnable, true);
+});
+
+test('normalizeColleague keeps requireAddedByToEnable off and rejects non-boolean values', () => {
+  const disabled = normalizeColleague(baseColleague({
+    groups: { allow: ['oc_group1'], requireAddedByToEnable: false },
+  }));
+  assert.equal(disabled.groups.requireAddedByToEnable, false);
+  assert.throws(
+    () => normalizeColleague(baseColleague({ groups: { allow: ['oc_group1'], requireAddedByToEnable: 'no' } })),
+    /groups\.requireAddedByToEnable/,
+  );
+  const merged = mergeColleaguePatch(disabled, { groups: { allow: ['oc_group1', 'oc_group2'] } });
+  assert.equal(normalizeColleague(merged).groups.requireAddedByToEnable, false);
 });
 
 test('normalizeColleague applies the default workspace and never trusts a supplied secret ref', () => {

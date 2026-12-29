@@ -199,6 +199,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     groups: {
       allow,
       workspaceOverrides,
+      requireAddedByToEnable: booleanValue(groups.requireAddedByToEnable, 'groups.requireAddedByToEnable', true),
     },
     approvals: {
       whitelist: normalizedIdList(approvals.whitelist, 'approvals.whitelist', {

@@ -143,3 +143,20 @@ export function normalizeBotMembershipEvent(payload, { kind }) {
     operatorId: identifier(body.operator_id?.open_id) ?? identifier(body.operator_id),
   };
 }
+
+export function normalizeChatUpdatedEvent(payload) {
+  const { body, eventType, eventId } = unwrap(payload);
+  if (eventType && eventType !== 'im.chat.updated_v1') {
+    throw new EventNormalizationError(`不是预期的群信息更新事件：${eventType}`);
+  }
+  const chatId = identifier(body.chat_id);
+  if (!chatId) throw new EventNormalizationError('群信息更新事件缺少 chat_id');
+  const after = body.after_change !== null && typeof body.after_change === 'object' ? body.after_change : {};
+  return {
+    kind: 'chat_updated',
+    eventId: eventId ?? null,
+    eventType: eventType ?? 'im.chat.updated_v1',
+    chatId,
+    name: identifier(after.name) ?? '',
+  };
+}

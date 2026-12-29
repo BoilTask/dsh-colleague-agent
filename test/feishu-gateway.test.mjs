@@ -49,6 +49,13 @@ function createFakeSdk({ failHttp = null } = {}) {
       state.clients.push(this);
       this.im = {
         v1: {
+          chat: {
+            get: async (payload) => {
+              this.calls.push(['chatGet', payload]);
+              if (state.chatResponder) return state.chatResponder(payload);
+              return { code: 0, data: { name: '研发群', chat_mode: 'group' } };
+            },
+          },
           message: {
             reply: async (payload) => {
               this.calls.push(['reply', payload]);
@@ -76,6 +83,17 @@ function createFakeSdk({ failHttp = null } = {}) {
             delete: async (payload) => {
               this.calls.push(['reactionDelete', payload]);
               return { code: 0, data: {} };
+            },
+          },
+        },
+      };
+      this.contact = {
+        v3: {
+          user: {
+            get: async (payload) => {
+              this.calls.push(['userGet', payload]);
+              if (state.userResponder) return state.userResponder(payload);
+              return { code: 0, data: { user: { name: '张三' } } };
             },
           },
         },
@@ -119,12 +137,14 @@ test('connect verifies credentials, opens the WS client, and routes events', asy
   const { sdk, state } = createFakeSdk();
   const received = [];
   const recalls = [];
+  const chatUpdates = [];
   const gateway = new FeishuGateway({
     sdk,
     logger: silentLogger,
     connectTimeoutMs: 1000,
     onMessage: async (colleagueId, payload) => received.push({ colleagueId, payload }),
     onRecall: async (colleagueId, payload) => recalls.push({ colleagueId, payload }),
+    onChatUpdated: async (colleagueId, payload) => chatUpdates.push({ colleagueId, payload }),
   });
   t.after(() => gateway.stopAll());
   const colleague = testColleague();
@@ -144,10 +164,13 @@ test('connect verifies credentials, opens the WS client, and routes events', asy
 
   await state.websockets[0].emit('im.message.receive_v1', { event_id: 'evt_1', message: { message_id: 'om_1' } });
   await state.websockets[0].emit('im.message.recalled_v1', { event_id: 'evt_recall', message_id: 'om_1' });
+  await state.websockets[0].emit('im.chat.updated_v1', { event_id: 'evt_chat', chat_id: 'oc_1', after_change: { name: '新群名' } });
   assert.equal(received.length, 1);
   assert.equal(received[0].colleagueId, 'xiaotong');
   assert.equal(received[0].payload.message.message_id, 'om_1');
   assert.equal(recalls.length, 1);
+  assert.equal(chatUpdates.length, 1);
+  assert.equal(chatUpdates[0].payload.after_change.name, '新群名');
 });
 
 test('replyText and sendText call the expected SDK methods with JSON text content', async (t) => {
@@ -280,6 +303,36 @@ test('listChatMessages pages through chat history and maps errors with the Feish
     return true;
   });
   await assert.rejects(() => gateway.listChatMessages('xiaotong', ''), /chat_id 为空/);
+});
+
+test('getChatInfo reads group names and falls back to the peer user name for private chats', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+
+  const group = await gateway.getChatInfo('xiaotong', 'oc_group1');
+  assert.deepEqual(group, { name: '研发群', chatMode: 'group' });
+  assert.deepEqual(client.calls[0], ['chatGet', { path: { chat_id: 'oc_group1' } }]);
+
+  state.chatResponder = () => ({ code: 0, data: { name: '', chat_mode: 'p2p' } });
+  const direct = await gateway.getChatInfo('xiaotong', 'oc_dm1', { peerOpenId: 'ou_alice' });
+  assert.deepEqual(direct, { name: '张三', chatMode: 'p2p' });
+  const userCall = client.calls.find((call) => call[0] === 'userGet');
+  assert.deepEqual(userCall[1], {
+    path: { user_id: 'ou_alice' },
+    params: { user_id_type: 'open_id' },
+  });
+
+  state.chatResponder = () => ({ code: 99991672, msg: 'permission denied' });
+  await assert.rejects(() => gateway.getChatInfo('xiaotong', 'oc_group1'), (error) => {
+    assert.ok(error instanceof FeishuGatewayError);
+    assert.equal(error.code, 99991672);
+    assert.match(error.message, /读取会话信息失败/);
+    return true;
+  });
+  await assert.rejects(() => gateway.getChatInfo('xiaotong', ''), /chat_id 为空/);
 });
 
 test('card action callbacks are routed to onCardAction and return its toast response', async (t) => {

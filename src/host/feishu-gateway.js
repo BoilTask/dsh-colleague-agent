@@ -138,6 +138,7 @@ export class FeishuGateway {
     onRecall = () => {},
     onBotAdded = () => {},
     onBotRemoved = () => {},
+    onChatUpdated = () => {},
     onCardAction = () => ({ toast: { type: 'info', content: '暂不支持该操作' } }),
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -151,6 +152,7 @@ export class FeishuGateway {
     this.onRecall = onRecall;
     this.onBotAdded = onBotAdded;
     this.onBotRemoved = onBotRemoved;
+    this.onChatUpdated = onChatUpdated;
     this.onCardAction = onCardAction;
     this.connectTimeoutMs = connectTimeoutMs;
     this.requestTimeoutMs = requestTimeoutMs;
@@ -307,6 +309,7 @@ export class FeishuGateway {
         'im.message.recalled_v1': (payload) => dispatch(() => this.onRecall(colleague.id, payload)),
         'im.chat.member.bot.added_v1': (payload) => dispatch(() => this.onBotAdded(colleague.id, payload)),
         'im.chat.member.bot.deleted_v1': (payload) => dispatch(() => this.onBotRemoved(colleague.id, payload)),
+        'im.chat.updated_v1': (payload) => dispatch(() => this.onChatUpdated(colleague.id, payload)),
         'card.action.trigger': async (payload) => {
           try {
             return await this.onCardAction(colleague.id, payload);
@@ -657,5 +660,49 @@ export class FeishuGateway {
       pageToken = nextToken;
     }
     return collected.slice(0, bounded);
+  }
+
+  async getChatInfo(colleagueId, chatId, { peerOpenId = '' } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      throw new FeishuGatewayError('目标会话 chat_id 为空', { outcome: 'failed' });
+    }
+    let response;
+    try {
+      response = await entry.client.im.v1.chat.get({ path: { chat_id: chatId } });
+    } catch (error) {
+      throw new FeishuGatewayError(`读取会话信息失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+    if (!response || (response.code !== undefined && response.code !== 0)) {
+      const code = response?.code ?? 'unknown';
+      throw new FeishuGatewayError(`读取会话信息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+        outcome: 'failed',
+        code: typeof code === 'number' ? code : null,
+      });
+    }
+    const data = response.data ?? {};
+    const chatMode = typeof data.chat_mode === 'string' ? data.chat_mode : '';
+    let name = typeof data.name === 'string' ? data.name.trim() : '';
+    if (name === '' && chatMode === 'p2p' && typeof peerOpenId === 'string' && peerOpenId.trim() !== '') {
+      try {
+        const userResponse = await entry.client.contact.v3.user.get({
+          path: { user_id: peerOpenId.trim() },
+          params: { user_id_type: 'open_id' },
+        });
+        if (userResponse && (userResponse.code === undefined || userResponse.code === 0)) {
+          const user = userResponse.data?.user ?? {};
+          const displayName = typeof user.name === 'string' && user.name.trim() !== ''
+            ? user.name.trim()
+            : (typeof user.nickname === 'string' ? user.nickname.trim() : '');
+          if (displayName !== '') name = displayName;
+        }
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 读取私聊对象名称失败（已忽略）：${sanitizeText(error, entry.appSecret)}`);
+      }
+    }
+    return { name, chatMode };
   }
 }
