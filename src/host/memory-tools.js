@@ -44,8 +44,8 @@ function senderLabel(message) {
   return isBotSenderType(message?.senderType) ? `[机器人] ${raw}` : raw;
 }
 
-function formatHistoryLine(message) {
-  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}`;
+function formatHistoryLine(message, suffix = '') {
+  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}${suffix}`;
 }
 
 function summaryMatches(summary, terms) {
@@ -82,7 +82,7 @@ function textOutput(fallbackLabel) {
   };
 }
 
-export function registerMemoryTools(agent, { getContext, getSharedKnowledge = () => [], logger = console } = {}) {
+export function registerMemoryTools(agent, { getContext, getSharedKnowledge = () => [], memory = null, logger = console } = {}) {
   const tools = agent?.ctx?.tools;
   if (!tools || typeof tools.register !== 'function') {
     logger.warn?.('[colleague-agent] Agent 缺少工具注册能力，无法提供记忆工具');
@@ -128,9 +128,22 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const terms = built.length > 0 ? built : [query.toLowerCase()];
       const store = context.store;
       const chatId = context.chatId;
-      const memories = typeof store.searchMemories === 'function'
+      let memories = typeof store.searchMemories === 'function'
         ? store.searchMemories({ chatId, terms, limit, includeGlobal: true })
         : [];
+      if (memory && typeof memory.verifyMemorySources === 'function' && context.colleague?.id) {
+        try {
+          const verified = await memory.verifyMemorySources({
+            store,
+            colleagueId: context.colleague.id,
+            memories,
+          });
+          if (Array.isArray(verified?.memories)) memories = verified.memories;
+        } catch (error) {
+          logger.warn?.(`[colleague-agent] 校验记忆来源失败（已跳过相关记忆）：${error instanceof Error ? error.message : String(error)}`);
+          memories = [];
+        }
+      }
       const summaries = (typeof store.listChatSummaries === 'function' ? store.listChatSummaries(chatId, 20) : [])
         .filter((summary) => summary.status === 'active' && summary.summary.trim() !== '' && summaryMatches(summary.summary, terms))
         .slice(0, 3);
@@ -212,12 +225,40 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
           ? store.listChatMessages(chatId, { before: input.before ?? null, after: input.after ?? null, limit })
           : [];
       }
+      let statuses = null;
+      if (memory && typeof memory.verifyMessageSources === 'function' && context.colleague?.id
+        && Array.isArray(messages) && messages.length > 0) {
+        const candidateIds = messages.map((message) => message.messageId);
+        statuses = await memory.verifyMessageSources({
+          store,
+          colleagueId: context.colleague.id,
+          messageIds: candidateIds,
+        });
+        const refetched = typeof store.getMessagesByIds === 'function'
+          ? store.getMessagesByIds(candidateIds, chatId)
+          : [];
+        messages = refetched
+          .filter((message) => message.deleted !== true)
+          .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+          .slice(0, limit);
+        if (ids.length > 0) {
+          const missing = ids.length - messages.length;
+          note = missing > 0 ? `（另有 ${missing} 条消息已撤回、不可用或不在当前聊天）` : '';
+        }
+      }
       if (!Array.isArray(messages) || messages.length === 0) {
         return { count: 0, message: `没有找到符合条件的历史消息。${note}` };
       }
       return {
         count: messages.length,
-        message: [`当前聊天历史消息（${messages.length} 条，按时间从旧到新）：`, ...messages.map(formatHistoryLine), ...(note ? [note] : [])].join('\n'),
+        message: [
+          `当前聊天历史消息（${messages.length} 条，按时间从旧到新）：`,
+          ...messages.map((message) => formatHistoryLine(
+            message,
+            statuses && ['unavailable', 'missing'].includes(statuses.get(message.messageId)) ? '（来源暂无法校验）' : '',
+          )),
+          ...(note ? [note] : []),
+        ].join('\n'),
       };
     },
   };

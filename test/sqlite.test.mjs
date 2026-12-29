@@ -623,7 +623,9 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 8);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 9);
+    const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    assert.ok(updatedColumns.includes('update_time'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
     store.saveChatSummary({ chatId: 'oc_migrated', summary: '迁移后可以写入摘要' });
     assert.equal(store.listMemories({ chatId: 'oc_migrated' }).length, 1);

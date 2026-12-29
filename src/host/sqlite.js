@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
 const MEMORY_SCOPES = new Set(['chat', 'global']);
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS messages (
   msg_type TEXT NOT NULL,
   content_text TEXT,
   raw_content TEXT,
+  update_time INTEGER,
   mentions_json TEXT,
   created_at INTEGER NOT NULL,
   received_at INTEGER NOT NULL,
@@ -193,6 +194,7 @@ function mapMessage(row) {
     rawContent: row.raw_content ?? null,
     mentionsJson: row.mentions_json ?? null,
     createdAt: row.created_at,
+    updateTime: row.update_time ?? null,
     receivedAt: row.received_at,
     deleted: row.deleted === 1,
     source: row.source,
@@ -350,6 +352,9 @@ function migrate(db, dbPath) {
     if (!messageColumns.includes('purged_at')) {
       db.exec('ALTER TABLE messages ADD COLUMN purged_at INTEGER');
     }
+    if (!messageColumns.includes('update_time')) {
+      db.exec('ALTER TABLE messages ADD COLUMN update_time INTEGER');
+    }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {
@@ -451,12 +456,15 @@ export class ColleagueStore {
       const contentText = typeof message.contentText === 'string' && message.contentText !== ''
         ? message.contentText
         : null;
+      const updateTime = Number.isFinite(Number(message?.updateTime)) && Number(message?.updateTime) > 0
+        ? Math.trunc(Number(message.updateTime))
+        : Math.trunc(createdAt);
       this.db.prepare(`
         INSERT INTO messages(
           message_id, chat_id, chat_type, thread_id, root_id, parent_id,
-          sender_id, sender_type, sender_name, msg_type, content_text, raw_content,
+          sender_id, sender_type, sender_name, msg_type, content_text, raw_content, update_time,
           mentions_json, created_at, received_at, deleted, source
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(
         messageId,
         chatId,
@@ -470,6 +478,7 @@ export class ColleagueStore {
         msgType,
         contentText,
         optionalString(message.rawContent),
+        updateTime,
         Array.isArray(message.mentions) ? JSON.stringify(message.mentions) : null,
         Math.trunc(createdAt),
         receivedAt,
@@ -833,6 +842,16 @@ export class ColleagueStore {
     return this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
   }
 
+  deleteAgentSessionsForChat(colleagueId, chatId) {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const chat = requireNonEmptyString(chatId, 'chatId');
+    const base = `${colleague}:${chat}`;
+    return this.db.prepare(`
+      DELETE FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
+    `).run(base, `${escapeLike(base)}:%`).changes;
+  }
+
   getChatWorkspace(chatKey) {
     this.#assertOpen();
     const key = requireNonEmptyString(chatKey, 'chatKey');
@@ -1046,19 +1065,20 @@ export class ColleagueStore {
       .map(mapMessage);
   }
 
-  updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false } = {}) {
+  updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false, updateTime = null } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(messageId, 'messageId');
     const text = typeof contentText === 'string' && contentText !== '' ? contentText : null;
     const raw = typeof rawContent === 'string' && rawContent !== '' ? rawContent : null;
+    const nextUpdateTime = Number.isFinite(Number(updateTime)) && Number(updateTime) > 0 ? Math.trunc(Number(updateTime)) : null;
     return this.#transaction(() => {
       const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
       if (!existing) return null;
       this.db.prepare(`
         UPDATE messages
-        SET content_text = ?, raw_content = ?, deleted = ?, purged_at = ?
+        SET content_text = ?, raw_content = ?, deleted = ?, purged_at = ?, update_time = COALESCE(?, update_time)
         WHERE message_id = ?
-      `).run(text, raw, deleted ? 1 : 0, text === null && raw === null ? this.now() : null, id);
+      `).run(text, raw, deleted ? 1 : 0, text === null && raw === null ? this.now() : null, nextUpdateTime, id);
       this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
       if (!deleted && text !== null) {
         this.db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)').run(id, text);

@@ -1,9 +1,12 @@
 import { describeFeishuMessage } from './feishu-content.js';
+import { normalizeHistoryMessage } from './feishu-history.js';
 
 const SUMMARY_MAX_CHARS = 800;
 const SUMMARY_MESSAGE_MAX_CHARS = 600;
 const SUMMARY_TIMEOUT_MS = 30000;
 const SUMMARY_MAX_MESSAGES = 300;
+const SOURCE_VERIFY_TTL_MS = 60 * 60 * 1000;
+const SOURCE_VERIFY_CACHE_LIMIT = 5000;
 const MEMORY_TERM_MAX_TERMS = 18;
 const MEMORY_STOP_TERMS = new Set([
   '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
@@ -83,6 +86,7 @@ export class MemoryService {
   #tasks = new Set();
   #controllers = new Set();
   #queues = new Map();
+  #verifiedAt = new Map();
   #disposed = false;
 
   constructor({
@@ -91,12 +95,160 @@ export class MemoryService {
     now = Date.now,
     timeoutMs = SUMMARY_TIMEOUT_MS,
     maxMessages = SUMMARY_MAX_MESSAGES,
+    gateway = null,
+    onConversationInvalidated = null,
   }) {
     this.llm = llm && typeof llm.complete === 'function' ? llm : null;
     this.logger = logger;
     this.now = now;
     this.timeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : SUMMARY_TIMEOUT_MS;
     this.maxMessages = Number.isFinite(maxMessages) && maxMessages > 0 ? Math.trunc(maxMessages) : SUMMARY_MAX_MESSAGES;
+    this.gateway = gateway && typeof gateway.getMessage === 'function' ? gateway : null;
+    this.onConversationInvalidated = typeof onConversationInvalidated === 'function' ? onConversationInvalidated : null;
+    this.sourceVerifyTtlMs = SOURCE_VERIFY_TTL_MS;
+  }
+
+  setConversationInvalidatedHandler(handler) {
+    this.onConversationInvalidated = typeof handler === 'function' ? handler : null;
+  }
+
+  setGateway(gateway) {
+    this.gateway = gateway && typeof gateway.getMessage === 'function' ? gateway : null;
+  }
+
+  #verifiedKey(colleagueId, messageId) {
+    return `${colleagueId}:${messageId}`;
+  }
+
+  #markVerified(colleagueId, messageId, now) {
+    const key = this.#verifiedKey(colleagueId, messageId);
+    this.#verifiedAt.delete(key);
+    this.#verifiedAt.set(key, now);
+    if (this.#verifiedAt.size > SOURCE_VERIFY_CACHE_LIMIT) {
+      const cutoff = now - this.sourceVerifyTtlMs;
+      for (const [entryKey, verifiedAt] of this.#verifiedAt) {
+        if (verifiedAt <= cutoff || this.#verifiedAt.size > SOURCE_VERIFY_CACHE_LIMIT) this.#verifiedAt.delete(entryKey);
+        else break;
+      }
+    }
+  }
+
+  async #notifyInvalidated({ colleagueId, chatId, store }) {
+    if (typeof this.onConversationInvalidated !== 'function') return;
+    try {
+      await this.onConversationInvalidated({ colleagueId, chatId, store });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 重置失效来源对应会话失败（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
+    }
+  }
+
+  async verifyMessageSource({ store, colleagueId, messageId, now = this.now() }) {
+    if (!this.gateway) return { verified: false, status: 'unavailable' };
+    if (typeof store?.getMessage !== 'function' || typeof messageId !== 'string' || messageId === '') {
+      return { verified: false, status: 'missing' };
+    }
+    const existing = store.getMessage(messageId);
+    if (!existing) return { verified: false, status: 'missing' };
+    const cacheKey = this.#verifiedKey(colleagueId, messageId);
+    const lastVerified = this.#verifiedAt.get(cacheKey);
+    if (Number.isFinite(lastVerified) && now - lastVerified < this.sourceVerifyTtlMs) {
+      return { verified: true, status: 'cached', chatId: existing.chatId, changed: false };
+    }
+    let fetched;
+    try {
+      fetched = await this.gateway.getMessage(colleagueId, messageId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 回源校验消息失败（${colleagueId} / ${messageId}）：${safeMessage(error)}`);
+      return { verified: false, status: 'unavailable', error: safeMessage(error) };
+    }
+    this.#markVerified(colleagueId, messageId, now);
+    const item = fetched?.item && typeof fetched.item === 'object' ? fetched.item : null;
+    if (fetched?.found === false || fetched?.deleted === true || !item) {
+      store.markMessageDeleted(messageId);
+      store.markMemoriesStaleBySource?.(messageId);
+      store.markChatSummaryStale?.(existing.chatId);
+      await this.#notifyInvalidated({ colleagueId, chatId: existing.chatId, store });
+      this.logger.info?.(`[colleague-agent] 回源发现消息已删除或不可见：${colleagueId} / ${messageId} / ${existing.chatId}`);
+      return { verified: true, status: 'deleted', chatId: existing.chatId, changed: true };
+    }
+    const normalized = normalizeHistoryMessage(item, existing.chatId);
+    if (!normalized) return { verified: false, status: 'unavailable' };
+    const wasPurged = existing.purgedAt !== null || existing.contentText === null;
+    const fetchedUpdateTime = Number.isFinite(Number(normalized.updateTime)) && Number(normalized.updateTime) > 0
+      ? Math.trunc(Number(normalized.updateTime))
+      : null;
+    const existingUpdateTime = Number.isFinite(Number(existing.updateTime)) && Number(existing.updateTime) > 0
+      ? Math.trunc(Number(existing.updateTime))
+      : null;
+    const edited = existingUpdateTime !== null && fetchedUpdateTime !== null
+      ? fetchedUpdateTime !== existingUpdateTime
+      : (!wasPurged && (normalized.contentText !== existing.contentText || normalized.rawContent !== existing.rawContent));
+    if (edited) {
+      store.updateMessageContent(messageId, {
+        contentText: normalized.contentText,
+        rawContent: normalized.rawContent,
+        deleted: false,
+        updateTime: fetchedUpdateTime,
+      });
+      store.markMemoriesStaleBySource?.(messageId);
+      store.markChatSummaryStale?.(existing.chatId);
+      await this.#notifyInvalidated({ colleagueId, chatId: existing.chatId, store });
+      this.logger.info?.(`[colleague-agent] 回源发现消息已编辑：${colleagueId} / ${messageId} / ${existing.chatId}`);
+      return { verified: true, status: 'edited', chatId: existing.chatId, changed: true };
+    }
+    if (wasPurged) {
+      store.updateMessageContent(messageId, {
+        contentText: normalized.contentText,
+        rawContent: normalized.rawContent,
+        deleted: false,
+        updateTime: fetchedUpdateTime,
+      });
+    }
+    return { verified: true, status: 'ok', chatId: existing.chatId, changed: false };
+  }
+
+  async verifyMessageSources({ store, colleagueId, messageIds, max = 20, now = this.now() }) {
+    const results = new Map();
+    const unique = [];
+    for (const id of Array.isArray(messageIds) ? messageIds : []) {
+      if (typeof id === 'string' && id !== '' && !unique.includes(id)) unique.push(id);
+    }
+    if (!this.gateway) {
+      for (const id of unique) results.set(id, 'unavailable');
+      return results;
+    }
+    for (const messageId of unique.slice(0, Math.max(1, Math.trunc(Number(max) || 20)))) {
+      const result = await this.verifyMessageSource({ store, colleagueId, messageId, now });
+      results.set(messageId, result.status);
+    }
+    return results;
+  }
+
+  async verifyMemorySources({ store, colleagueId, memories, max = 8, now = this.now() }) {
+    const list = Array.isArray(memories) ? memories.filter(Boolean) : [];
+    if (!this.gateway || list.length === 0) return { memories: list, verified: false };
+    const sourceIds = [];
+    for (const memory of list) {
+      for (const id of Array.isArray(memory.sourceMessageIds) ? memory.sourceMessageIds : []) {
+        if (typeof id === 'string' && id !== '' && !sourceIds.includes(id)) sourceIds.push(id);
+      }
+    }
+    if (sourceIds.length === 0) return { memories: list, verified: true };
+    const results = await this.verifyMessageSources({ store, colleagueId, messageIds: sourceIds, max, now });
+    const kept = [];
+    for (const memory of list) {
+      const sources = Array.isArray(memory.sourceMessageIds) ? memory.sourceMessageIds : [];
+      if (sources.length === 0) {
+        kept.push(memory);
+        continue;
+      }
+      const statuses = sources.map((id) => results.get(id));
+      if (statuses.some((status) => status === undefined || status === 'unavailable' || status === 'missing' || status === 'deleted' || status === 'edited')) {
+        continue;
+      }
+      kept.push(memory);
+    }
+    return { memories: kept, verified: true };
   }
 
   enqueueSummary({ store, chatId, threadKey = '', colleague = null }) {

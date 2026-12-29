@@ -22,6 +22,7 @@ import {
   normalizeRecallEvent,
 } from './event-normalizer.js';
 import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
+import { normalizeHistoryMessage } from './feishu-history.js';
 import { ApprovalBroker } from './approval-broker.js';
 import { QuestionBroker } from './question-broker.js';
 import { DshAgentRuntime } from './agent-runtime.js';
@@ -39,6 +40,8 @@ export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'app
 
 const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const MEMORY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
 const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
 const CHAT_INFO_CACHE_LIMIT = 500;
@@ -88,53 +91,6 @@ function chatInfoResult(entry) {
   };
 }
 
-function normalizeHistoryMessage(item, chatId) {
-  if (!item || typeof item !== 'object') return null;
-  const messageId = typeof item.message_id === 'string' && item.message_id.trim() !== '' ? item.message_id.trim() : null;
-  if (!messageId) return null;
-  const msgType = typeof item.msg_type === 'string' && item.msg_type !== '' ? item.msg_type : 'unknown';
-  const rawContent = typeof item.body?.content === 'string' ? item.body.content : null;
-  let contentText = null;
-  if (msgType === 'text' && rawContent) {
-    try {
-      const parsed = JSON.parse(rawContent);
-      if (typeof parsed?.text === 'string' && parsed.text.trim() !== '') contentText = parsed.text;
-    } catch {
-      // 历史里损坏的文本内容按非文本占位处理。
-    }
-  }
-  const senderId = item.sender?.id?.open_id ?? item.sender?.id?.user_id ?? item.sender?.id?.union_id ?? item.sender?.id ?? null;
-  const createdAt = Number(item.create_time);
-  const mentions = Array.isArray(item.mentions)
-    ? item.mentions.map((mention) => ({
-      id: mention?.id?.open_id ?? mention?.id?.user_id ?? mention?.id?.union_id ?? null,
-      key: typeof mention?.key === 'string' ? mention.key : null,
-      ...(typeof mention?.name === 'string' ? { name: mention.name } : {}),
-    })).filter((mention) => typeof mention.id === 'string' && mention.id !== '')
-    : [];
-  return {
-    kind: 'message',
-    eventId: `history:${messageId}`,
-    eventType: 'history',
-    appId: null,
-    messageId,
-    chatId: typeof item.chat_id === 'string' && item.chat_id !== '' ? item.chat_id : chatId,
-    chatType: 'group',
-    threadId: typeof item.thread_id === 'string' ? item.thread_id : null,
-    rootId: typeof item.root_id === 'string' ? item.root_id : null,
-    parentId: typeof item.parent_id === 'string' ? item.parent_id : null,
-    senderId: typeof senderId === 'string' && senderId !== '' ? senderId : 'unknown',
-    senderType: typeof item.sender?.sender_type === 'string' && item.sender.sender_type !== '' ? item.sender.sender_type : 'user',
-    senderName: null,
-    msgType,
-    contentText,
-    rawContent,
-    mentions,
-    mentionedAccount: false,
-    createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.trunc(createdAt) : Date.now(),
-  };
-}
-
 export class FeishuColleagueService {
   #tasks = new Set();
   #backfilling = new Set();
@@ -142,6 +98,7 @@ export class FeishuColleagueService {
   #chatInfoInflight = new Map();
   #chatInfoFailures = new Map();
   #activityWrite = Promise.resolve();
+  #memorySweepTimer = null;
 
   constructor({
     dataDir,
@@ -161,11 +118,16 @@ export class FeishuColleagueService {
     now,
     setTimeoutFn,
     clearTimeoutFn,
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
   }) {
     if (typeof dataDir !== 'string' || dataDir === '') throw new TypeError('dataDir 不能为空');
     this.dataDir = dataDir;
     this.activityFile = path.join(dataDir, 'activity.json');
     this.logger = logger;
+    this.now = typeof now === 'function' ? now : Date.now;
+    this.setIntervalFn = setIntervalFn;
+    this.clearIntervalFn = clearIntervalFn;
     this.defaultWorkspace = defaultWorkspace;
     this.configStore = new ConfigStore({ dataDir, defaultWorkspace });
     this.credentials = new CredentialStore(credentials);
@@ -204,6 +166,19 @@ export class FeishuColleagueService {
     this.started = true;
     await this.configStore.load();
     void this.publishActivity();
+    try {
+      this.purgeExpiredOriginals();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理到期原文失败（已忽略）：${safeLogMessage(error)}`);
+    }
+    this.#memorySweepTimer = this.setIntervalFn(() => {
+      try {
+        this.purgeExpiredOriginals();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 定期清理到期原文失败（已忽略）：${safeLogMessage(error)}`);
+      }
+    }, MEMORY_SWEEP_INTERVAL_MS);
+    this.#memorySweepTimer?.unref?.();
     const config = this.configStore.snapshot();
     for (const colleague of config.colleagues) {
       if (colleague.enabled) this.#scheduleConnection(colleague);
@@ -242,6 +217,14 @@ export class FeishuColleagueService {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.#memorySweepTimer !== null) {
+      try {
+        this.clearIntervalFn(this.#memorySweepTimer);
+      } catch {
+        // 清理定时器失败不阻塞停止流程。
+      }
+      this.#memorySweepTimer = null;
+    }
     // 先让回复管道在宽限期内自然收尾在途任务；此时审批/提问与长连接仍可用。
     await this.pipeline?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
@@ -318,6 +301,34 @@ export class FeishuColleagueService {
 
   setMemory(memory) {
     this.memory = memory;
+  }
+
+  purgeExpiredOriginals({ colleagueId = null } = {}) {
+    const config = this.configStore.snapshot();
+    const now = this.now();
+    let total = 0;
+    for (const colleague of config.colleagues ?? []) {
+      if (colleagueId !== null && colleague.id !== colleagueId) continue;
+      const store = this.#tryStore(colleague.id);
+      if (!store) continue;
+      const days = Math.min(Math.max(Math.trunc(Number(colleague.context?.originalRetentionDays) || 30), 1), 365);
+      const cutoff = now - days * ONE_DAY_MS;
+      try {
+        const purged = store.purgeExpiredMessages(cutoff);
+        total += purged;
+        if (purged > 0) {
+          this.logger.info?.(`[colleague-agent] 已清理到期原文：${colleague.id} / ${purged} 条（保留 ${days} 天）`);
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理到期原文失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+    }
+    return { purged: total };
+  }
+
+  async resetConversation(colleagueId, chatId, store = null) {
+    if (typeof this.agentRuntime?.resetChatSessions !== 'function') return { deferred: false, reset: 0 };
+    return this.agentRuntime.resetChatSessions(colleagueId, chatId, { store });
   }
 
   async rebuildSummary(input) {
@@ -1119,13 +1130,28 @@ export class FeishuColleagueService {
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: recall.eventId, kind: 'recall', messageId: recall.messageId })) return;
+    const existing = store.getMessage(recall.messageId);
     const found = store.markMessageDeleted(recall.messageId);
+    let invalidatedMemories = 0;
+    try {
+      invalidatedMemories = store.markMemoriesStaleBySource(recall.messageId);
+      if (existing) store.markChatSummaryStale(existing.chatId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 失效撤回消息关联的记忆失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
+    }
     try {
       await this.pipeline?.handleMessageRecalled?.(colleagueId, recall.messageId);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 清理撤回消息的待处理批次失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
     }
-    this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已标记删除' : '不在缓存中'}`);
+    if (existing) {
+      try {
+        await this.resetConversation(colleagueId, existing.chatId, store);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 重置撤回消息对应会话失败（${colleagueId} / ${existing.chatId}）：${safeLogMessage(error)}`);
+      }
+    }
+    this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已删除正文并标记撤回' : '不在缓存中'}${invalidatedMemories > 0 ? ` / 失效记忆 ${invalidatedMemories} 条` : ''}`);
   }
 
   async handleBotAddedEvent(colleagueId, payload) {
@@ -1241,6 +1267,11 @@ export function apply(ctx) {
   const gate = new Gate({ llm, logger });
   const interruptDetector = new InterruptDetector({ llm, logger });
   const memory = new MemoryService({ llm, logger });
+  memory.setGateway(service.gateway);
+  memory.setConversationInvalidatedHandler(({ colleagueId, chatId, store }) => (
+    service.resetConversation(colleagueId, chatId, store)
+  ));
+  agentRuntime.setMemory(memory);
   const pipeline = new ReplyPipeline({
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,

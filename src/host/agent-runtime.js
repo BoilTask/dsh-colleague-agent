@@ -186,6 +186,7 @@ async function findToolCall(agent, callId) {
 export class DshAgentRuntime {
   #handles = new Map();
   #runContexts = new Map();
+  #pendingChatResets = new Map();
   #answererBound = new WeakSet();
   #switchToolAgents = new WeakSet();
   #rootDisposers = [];
@@ -203,6 +204,7 @@ export class DshAgentRuntime {
     questionBroker = null,
     getColleagues = null,
     getSharedKnowledge = null,
+    memory = null,
     unrestrictedAccess = true,
     logger = console,
   }) {
@@ -219,6 +221,7 @@ export class DshAgentRuntime {
     this.questionBroker = questionBroker;
     this.getColleagues = getColleagues;
     this.getSharedKnowledge = getSharedKnowledge;
+    this.memory = memory;
     this.unrestrictedAccess = unrestrictedAccess !== false;
     this.logger = logger;
     this.rootCtx = rootCtx;
@@ -229,6 +232,10 @@ export class DshAgentRuntime {
 
   setQuestionBroker(broker) {
     this.questionBroker = broker;
+  }
+
+  setMemory(memory) {
+    this.memory = memory;
   }
 
   #registerRootAnswerers(rootCtx) {
@@ -434,6 +441,7 @@ export class DshAgentRuntime {
     registerMemoryTools(agent, {
       getContext: (instance) => this.#runContexts.get(instance.id),
       getSharedKnowledge: () => (typeof this.getSharedKnowledge === 'function' ? this.getSharedKnowledge() : []),
+      memory: this.memory,
       logger: this.logger,
     });
   }
@@ -1208,6 +1216,50 @@ export class DshAgentRuntime {
     };
   }
 
+  #hasActiveChatRun(colleagueId, chatId) {
+    return [...this.#runContexts.values()].some((context) => (
+      context?.colleague?.id === colleagueId && context?.chatId === chatId
+    ));
+  }
+
+  async resetChatSessions(colleagueId, chatId, { store = null, deferIfActive = true } = {}) {
+    if (typeof colleagueId !== 'string' || colleagueId === '' || typeof chatId !== 'string' || chatId === '') {
+      throw new TypeError('resetChatSessions 需要 colleagueId 与 chatId');
+    }
+    const base = `${colleagueId}:${chatId}`;
+    if (deferIfActive && this.#hasActiveChatRun(colleagueId, chatId)) {
+      this.#pendingChatResets.set(base, { store });
+      return { deferred: true, reset: 0 };
+    }
+    this.#pendingChatResets.delete(base);
+    let reset = 0;
+    for (const [sessionKey, entry] of [...this.#handles.entries()]) {
+      if (sessionKey !== base && !sessionKey.startsWith(`${base}:`)) continue;
+      this.#handles.delete(sessionKey);
+      reset += 1;
+      try {
+        await entry.handle.dispose();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 释放待重置会话失败（${sessionKey}）：${safeMessage(error)}`);
+      }
+    }
+    try {
+      store?.deleteAgentSessionsForChat?.(colleagueId, chatId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清除失效会话映射失败（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
+    }
+    this.logger.info?.(`[colleague-agent] 已重置聊天会话：${colleagueId} / ${chatId} / 释放 ${reset} 个`);
+    return { deferred: false, reset };
+  }
+
+  async flushPendingChatReset(colleagueId, chatId) {
+    const base = `${colleagueId}:${chatId}`;
+    const pending = this.#pendingChatResets.get(base);
+    if (!pending) return { deferred: false, reset: 0 };
+    if (this.#hasActiveChatRun(colleagueId, chatId)) return { deferred: true, reset: 0 };
+    return this.resetChatSessions(colleagueId, chatId, { store: pending.store, deferIfActive: false });
+  }
+
   async dispose() {
     for (const dispose of this.#rootDisposers.splice(0)) {
       try {
@@ -1230,6 +1282,9 @@ export class DshAgentRuntime {
 
   async releaseColleague(colleagueId) {
     const prefix = `${colleagueId}:`;
+    for (const key of [...this.#pendingChatResets.keys()]) {
+      if (key.startsWith(prefix)) this.#pendingChatResets.delete(key);
+    }
     const entries = [...this.#handles.entries()].filter(([key]) => key.startsWith(prefix));
     for (const [key] of entries) this.#handles.delete(key);
     await Promise.allSettled(entries.map(async ([key, entry]) => {

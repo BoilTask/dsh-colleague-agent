@@ -992,6 +992,36 @@ export class FeishuGateway {
     return collected.slice(0, bounded);
   }
 
+  async getMessage(colleagueId, messageId) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof messageId !== 'string' || messageId.trim() === '') {
+      throw new FeishuGatewayError('目标消息 message_id 为空', { outcome: 'failed' });
+    }
+    let response;
+    try {
+      response = await entry.client.im.v1.message.get({ path: { message_id: messageId.trim() } });
+    } catch (error) {
+      throw new FeishuGatewayError(`回源消息失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+    if (!response || (response.code !== undefined && response.code !== 0)) {
+      const code = response?.code ?? 'unknown';
+      throw new FeishuGatewayError(`回源消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+        outcome: 'failed',
+        code: typeof code === 'number' ? code : null,
+      });
+    }
+    const items = Array.isArray(response.data?.items)
+      ? response.data.items
+      : (response.data?.message ? [response.data.message] : []);
+    const item = items[0] ?? null;
+    if (!item) return { found: false, deleted: true, item: null };
+    const deleted = item.deleted === true || item.msg_type === 'deleted';
+    return { found: true, deleted, item };
+  }
+
   async getChatInfo(colleagueId, chatId, { peerOpenId = '' } = {}) {
     const entry = this.#requireEntry(colleagueId);
     if (typeof chatId !== 'string' || chatId.trim() === '') {

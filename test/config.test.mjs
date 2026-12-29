@@ -40,7 +40,7 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.deepEqual(colleague.groups.allow, ['oc_group1', 'oc_group2']);
   assert.deepEqual(colleague.approvals.whitelist, ['ou_user1']);
   assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000 });
-  assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand' });
+  assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand', originalRetentionDays: 30 });
   assert.equal(colleague.diagnosticEcho, true);
   assert.equal(colleague.persona, '');
   assert.equal(colleague.groups.requireAddedByToEnable, true);
@@ -80,6 +80,9 @@ test('normalizeColleague rejects malformed values with a field-specific error', 
   assert.throws(() => normalizeColleague(baseColleague({ workspace: 'relative/path' })), /workspace/);
   assert.throws(() => normalizeColleague(baseColleague({ context: { initialBackfill: 101 } })), /context\.initialBackfill/);
   assert.throws(() => normalizeColleague(baseColleague({ context: { historyMode: 'time-window' } })), /context\.historyMode/);
+  assert.equal(normalizeColleague(baseColleague({ context: { originalRetentionDays: 7 } })).context.originalRetentionDays, 7);
+  assert.throws(() => normalizeColleague(baseColleague({ context: { originalRetentionDays: 0 } })), /context\.originalRetentionDays/);
+  assert.throws(() => normalizeColleague(baseColleague({ context: { originalRetentionDays: 366 } })), /context\.originalRetentionDays/);
   assert.throws(() => normalizeColleague(baseColleague({ replyGuard: { minIntervalMs: -1 } })), /replyGuard\.minIntervalMs/);
   assert.throws(() => normalizeColleague(baseColleague({ diagnosticEcho: 'yes' })), /diagnosticEcho/);
 });

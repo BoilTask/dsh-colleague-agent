@@ -1523,3 +1523,119 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
   assert.equal(released.includes(id), true);
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 });
+
+test('service purges expired original messages per colleague retention and schedules a cleanup interval', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-retention-service-'));
+  const fixedNow = 1_700_000_000_000;
+  const intervals = [];
+  const cleared = [];
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => fixedNow,
+    setIntervalFn: (fn, delay) => {
+      const timer = { fn, delay, unref() {} };
+      intervals.push(timer);
+      return timer;
+    },
+    clearIntervalFn: (timer) => cleared.push(timer),
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  assert.equal(intervals.length, 1);
+  assert.equal(intervals[0].delay, 6 * 60 * 60 * 1000);
+  await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_retention' },
+    appSecret: 'secret-value',
+    context: { originalRetentionDays: 7 },
+  });
+  const id = (await service.getState()).colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  const base = {
+    chatId: 'oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user', senderName: 'A',
+    msgType: 'text', rawContent: '{}', mentions: [],
+  };
+  store.recordInboundMessage({ ...base, eventId: 'e_old', messageId: 'om_old', contentText: '很久以前的正文', createdAt: fixedNow - 8 * 24 * 60 * 60 * 1000 });
+  store.recordInboundMessage({ ...base, eventId: 'e_new', messageId: 'om_new', contentText: '较新的正文', createdAt: fixedNow - 6 * 24 * 60 * 60 * 1000 });
+  assert.equal(service.purgeExpiredOriginals({ colleagueId: id }).purged, 1);
+  assert.equal(store.getMessage('om_old').contentText, null);
+  assert.equal(store.getMessage('om_old').purgedAt !== null, true);
+  assert.equal(store.getMessage('om_new').contentText, '较新的正文');
+  intervals[0].fn();
+  assert.equal(service.purgeExpiredOriginals({ colleagueId: id }).purged, 0);
+  await service.dispose();
+  assert.ok(cleared.includes(intervals[0]));
+});
+
+test('recall clears the body, invalidates memories and summaries and resets the chat session', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-recall-memory-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const agentRuntime = {
+    resets: [],
+    async resetChatSessions(colleagueId, chatId, options) {
+      this.resets.push({ colleagueId, chatId, store: options?.store });
+      return { deferred: false, reset: 1 };
+    },
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    agentRuntime,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_recall' },
+    appSecret: 'secret-value',
+  });
+  const id = (await service.getState()).colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  store.recordInboundMessage({
+    eventId: 'e1', messageId: 'om_1', chatId: 'oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user',
+    senderName: 'A', msgType: 'text', contentText: '会被撤回的内容', rawContent: '{}', mentions: [], createdAt: 1_700_000_000_000,
+  });
+  const memory = store.createMemory({ chatId: 'oc_g1', content: '基于撤回内容的记忆', sourceMessageIds: ['om_1'] });
+  store.saveChatSummary({ chatId: 'oc_g1', summary: '包含撤回内容的摘要' });
+  await service.handleRecallEvent(id, {
+    event_id: 'evt_recall_x',
+    message_id: 'om_1',
+    chat_id: 'oc_g1',
+    operator_id: { open_id: 'ou_alice' },
+  });
+  assert.equal(store.getMessage('om_1').deleted, true);
+  assert.equal(store.getMessage('om_1').contentText, null);
+  assert.equal(store.getMemory(memory.id).status, 'stale');
+  assert.equal(store.getChatSummary('oc_g1').status, 'stale');
+  assert.equal(agentRuntime.resets.length, 1);
+  assert.equal(agentRuntime.resets[0].colleagueId, id);
+  assert.equal(agentRuntime.resets[0].chatId, 'oc_g1');
+  assert.equal(agentRuntime.resets[0].store, store);
+});

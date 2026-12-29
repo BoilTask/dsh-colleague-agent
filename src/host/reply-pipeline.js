@@ -2109,7 +2109,20 @@ export class ReplyPipeline {
       if (isDirect || !isBotSenderType(replyTarget.senderType)) processingIds.add(replyTarget.messageId);
       await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
 
-      const memoryEntries = this.#recallMemoryEntries(store, chatId, messages);
+      let memoryEntries = this.#recallMemoryEntries(store, chatId, messages);
+      if (memoryEntries.length > 0 && this.memory && typeof this.memory.verifyMemorySources === 'function') {
+        try {
+          const verified = await this.memory.verifyMemorySources({
+            store,
+            colleagueId,
+            memories: memoryEntries,
+          });
+          if (Array.isArray(verified?.memories)) memoryEntries = verified.memories;
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 校验记忆来源失败，本轮跳过相关记忆（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
+          memoryEntries = [];
+        }
+      }
       const memorySummary = this.#memorySummaryFor(store, chatId, effectiveThreadKey);
       const sharedKnowledge = this.#sharedKnowledgeEntries();
       this.logger.info?.(`[colleague-agent] 记忆注入（${colleagueId} / ${chatId}）：摘要${memorySummary ? '有' : '无'}，本群/共享记忆 ${memoryEntries.length} 条，团队公共资料 ${sharedKnowledge.length} 条`);
@@ -2358,6 +2371,11 @@ export class ReplyPipeline {
     } finally {
       if (stream) await stream.close();
       await clearBatchReactions();
+      try {
+        await this.actions?.flushPendingChatReset?.(colleagueId, chatId);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 重置失效会话失败（已忽略）：${safeMessage(error)}`);
+      }
       for (const messageId of interruptMessageIds) this.#interruptRequests.delete(messageId);
       for (const check of [...run.checks]) {
         check.controller.abort();

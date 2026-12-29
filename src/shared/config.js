@@ -19,6 +19,7 @@ export const DEFAULT_REPLY_GUARD = Object.freeze({
 export const DEFAULT_CONTEXT = Object.freeze({
   initialBackfill: 100,
   historyMode: 'on-demand',
+  originalRetentionDays: 30,
 });
 
 export const DEFAULT_APPROVALS = Object.freeze({
@@ -214,6 +215,13 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     context: {
       initialBackfill: integerInRange(context.initialBackfill, 'context.initialBackfill', DEFAULT_CONTEXT.initialBackfill, 0, 100),
       historyMode,
+      originalRetentionDays: integerInRange(
+        context.originalRetentionDays,
+        'context.originalRetentionDays',
+        DEFAULT_CONTEXT.originalRetentionDays,
+        1,
+        365,
+      ),
     },
     diagnosticEcho: booleanValue(input.diagnosticEcho, 'diagnosticEcho', false),
   };

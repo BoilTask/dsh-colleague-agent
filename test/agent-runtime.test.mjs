@@ -1163,3 +1163,54 @@ test('root answerers are prepended ahead of DSH built-in answerers and let other
   assert.deepEqual(builtin.questions, ['other-session']);
   await runtime.dispose();
 });
+
+test('resetChatSessions disposes a chat handle and clears its persisted mapping', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { runtime, agents, handles } = createHarness();
+  const store = createStore();
+  store.deleteAgentSessionsForChat = (colleagueId, chatId) => {
+    store.deletedForChat = [colleagueId, chatId];
+    return store.sessions.delete('colleague-1:oc_g1') ? 1 : 0;
+  };
+  const first = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第一问' });
+  assert.equal(first.sessionId, 'session-1');
+  const reset = await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+  assert.deepEqual(reset, { deferred: false, reset: 1 });
+  assert.equal(handles[0].disposed, 1);
+  assert.deepEqual(store.deletedForChat, ['colleague-1', 'oc_g1']);
+  const second = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二问' });
+  assert.notEqual(second.sessionId, first.sessionId);
+  assert.equal(agents.creates.length, 2);
+  assert.equal(agents.resumes.length, 0);
+  await runtime.dispose();
+});
+
+test('resetChatSessions defers while the chat is busy and flushes after the turn', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const store = createStore();
+  store.deleteAgentSessionsForChat = () => (store.sessions.delete('colleague-1:oc_g1') ? 1 : 0);
+  let runtime = null;
+  let deferredResult = null;
+  const harness = createHarness({
+    onFollowup: async ({ agent }) => {
+      deferredResult = await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '好的' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  runtime = harness.runtime;
+  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '请回复' });
+  assert.equal(result.text, '好的');
+  assert.deepEqual(deferredResult, { deferred: true, reset: 0 });
+  assert.equal(harness.handles[0].disposed, 0);
+  const flushed = await runtime.flushPendingChatReset('colleague-1', 'oc_g1');
+  assert.deepEqual(flushed, { deferred: false, reset: 1 });
+  assert.equal(harness.handles[0].disposed, 1);
+  assert.equal(store.sessions.size, 0);
+  await runtime.dispose();
+});
