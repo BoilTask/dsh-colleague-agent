@@ -39,6 +39,7 @@ const TOOL_ACTIONS = Object.freeze({
   glob: '查找文件',
   grep: '搜索内容',
   pwsh: '运行命令',
+  bash: '运行命令',
   web_search: '联网搜索',
   skill: '加载技能',
   colleague_switch_workspace: '切换工作区',
@@ -69,7 +70,9 @@ const TOOL_TARGET_FIELDS = Object.freeze({
   edit: ['file_path', 'path'],
   glob: ['pattern', 'path'],
   grep: ['pattern', 'query'],
-  pwsh: ['command'],
+  // 命令参数通常很长且会被截断，优先展示模型生成的简述说明。
+  pwsh: ['description', 'command'],
+  bash: ['description', 'command'],
   web_search: ['query'],
   skill: ['name'],
   colleague_switch_workspace: ['workspace', 'subdir'],

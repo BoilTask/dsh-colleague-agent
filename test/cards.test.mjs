@@ -473,6 +473,61 @@ test('tool steps use human action names with short, sanitized targets', () => {
   assert.equal(state.steps.find((step) => step.callId === 'd').known, false);
 });
 
+test('command tool steps prefer the generated description and fall back to the raw command', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({
+    type: 'tool-call',
+    callId: 'a',
+    name: 'pwsh',
+    arguments: JSON.stringify({
+      description: '检查当前目录文件',
+      command: 'Get-ChildItem -LiteralPath C:\\work\\very-long-project-name -Recurse',
+    }),
+  });
+  state.apply({ type: 'tool-result', callId: 'a', isError: false });
+  state.apply({
+    type: 'tool-call',
+    callId: 'b',
+    name: 'pwsh',
+    arguments: JSON.stringify({ description: '   ', command: 'npm test' }),
+  });
+  state.apply({
+    type: 'tool-call',
+    callId: 'c',
+    name: 'bash',
+    arguments: JSON.stringify({ description: '列出当前目录', command: 'ls -la' }),
+  });
+  state.apply({
+    type: 'tool-call',
+    callId: 'd',
+    name: 'pwsh',
+    arguments: JSON.stringify({ description: '第一行说明\n第二行说明', command: 'echo hi' }),
+  });
+  assert.deepEqual(state.steps.map((step) => step.action), ['运行命令', '运行命令', '运行命令', '运行命令']);
+  assert.deepEqual(
+    state.steps.map((step) => step.target),
+    ['检查当前目录文件', 'npm test', '列出当前目录', '第一行说明'],
+  );
+  assert.equal(state.steps[0].target.includes('Get-ChildItem'), false);
+
+  const running = buildProgressCard({ label: '小同', state });
+  const status = running.body.elements
+    .find((element) => element.tag === 'markdown' && element.content.includes('正在运行命令')).content;
+  assert.match(status, /正在运行命令/);
+  assert.match(status, /`第一行说明`/);
+  assert.equal(status.includes('echo hi'), false);
+  clock += 2000;
+  state.apply({ type: 'tool-result', callId: 'd', isError: false });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const finalPanel = processPanel(buildFinalCard({ label: '小同', state, text: '完成' }));
+  const finalText = finalPanel.elements[0].content;
+  assert.match(finalText, /运行命令 `检查当前目录文件` · <font color='grey'>完成<\/font>/);
+  assert.match(finalText, /运行命令 `npm test` · \*\*进行中\*\*/);
+  assert.match(finalText, /运行命令 `列出当前目录` · \*\*进行中\*\*/);
+});
+
 test('failure and cancellation cards use distinct styles and keep collapsed process details', () => {
   const state = new ProgressState({ label: '小同' });
   state.apply({ type: 'tool-call', callId: 'c1', name: 'read', arguments: '{"file_path":"src/a.js"}' });
