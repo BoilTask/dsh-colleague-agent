@@ -98,14 +98,14 @@ function createFakeSdk({ failHttp = null } = {}) {
             create: async (payload) => {
               this.calls.push(['imageCreate', payload]);
               if (state.imageResponder) return state.imageResponder(payload);
-              return { code: 0, msg: 'success', data: { image_key: 'img_uploaded' } };
+              return { image_key: 'img_uploaded' };
             },
           },
           file: {
             create: async (payload) => {
               this.calls.push(['fileCreate', payload]);
               if (state.fileResponder) return state.fileResponder(payload);
-              return { code: 0, msg: 'success', data: { file_key: 'file_uploaded' } };
+              return { file_key: 'file_uploaded' };
             },
           },
         },
@@ -330,6 +330,21 @@ test('uploadImage, uploadFile and replyMedia call the expected SDK methods', asy
   await assert.rejects(
     () => gateway.uploadImage('xiaotong', filePath),
     (error) => error instanceof FeishuGatewayError && error.outcome === 'failed' && /上传图片失败/.test(error.message),
+  );
+  state.imageResponder = () => ({ code: 0, msg: 'success', data: { image_key: 'img_wrapped' } });
+  assert.deepEqual(await gateway.uploadImage('xiaotong', filePath), { imageKey: 'img_wrapped' });
+  state.fileResponder = () => ({ code: 0, msg: 'success', data: { file_key: 'file_wrapped' } });
+  assert.deepEqual(
+    await gateway.uploadFile('xiaotong', filePath, { fileName: 'a.txt' }),
+    { fileKey: 'file_wrapped' },
+  );
+  state.fileResponder = () => ({ code: 234006, msg: 'file size exceed' });
+  await assert.rejects(
+    () => gateway.uploadFile('xiaotong', filePath, { fileName: 'a.txt' }),
+    (error) => error instanceof FeishuGatewayError
+      && error.outcome === 'failed'
+      && error.code === 234006
+      && /上传文件失败（code 234006）：file size exceed/.test(error.message),
   );
   state.fileResponder = () => ({ code: 0, data: {} });
   await assert.rejects(() => gateway.uploadFile('xiaotong', filePath, { fileName: 'a.txt' }), /未返回文件 Key/);

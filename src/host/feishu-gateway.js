@@ -53,6 +53,15 @@ function checkTokenBody(body, operation) {
   return body;
 }
 
+function normalizeUploadResponse(response) {
+  // SDK 1.78 的 im.v1.image.create / im.v1.file.create 会先取出响应体的 data 再返回（如 { file_key }），
+  // 其他接口仍返回完整响应体 { code, msg, data }。这里统一成 { code, msg, data } 以兼容两种返回形状。
+  const data = response?.data && typeof response.data === 'object' && !Array.isArray(response.data)
+    ? response.data
+    : response;
+  return { code: response?.code, msg: response?.msg, data };
+}
+
 export async function verifyFeishuCredentials({
   sdk = defaultSdk,
   appId,
@@ -798,14 +807,15 @@ export class FeishuGateway {
       const response = await image.create({
         data: { image_type: 'message', image: createReadStream(imagePath) },
       });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`上传图片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+      const result = normalizeUploadResponse(response);
+      if (!response || (result.code !== undefined && result.code !== 0)) {
+        const code = result.code ?? 'unknown';
+        throw new FeishuGatewayError(`上传图片失败（code ${code}）：${result.msg ?? '飞书未返回说明'}`, {
           outcome: 'failed',
           code: typeof code === 'number' ? code : null,
         });
       }
-      const imageKey = response.data?.image_key;
+      const imageKey = result.data?.image_key;
       if (!imageKey) throw new FeishuGatewayError('飞书已响应，但未返回图片 Key', { outcome: 'failed' });
       return { imageKey: String(imageKey) };
     } catch (error) {
@@ -838,14 +848,15 @@ export class FeishuGateway {
           file: createReadStream(filePath),
         },
       });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`上传文件失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+      const result = normalizeUploadResponse(response);
+      if (!response || (result.code !== undefined && result.code !== 0)) {
+        const code = result.code ?? 'unknown';
+        throw new FeishuGatewayError(`上传文件失败（code ${code}）：${result.msg ?? '飞书未返回说明'}`, {
           outcome: 'failed',
           code: typeof code === 'number' ? code : null,
         });
       }
-      const fileKey = response.data?.file_key;
+      const fileKey = result.data?.file_key;
       if (!fileKey) throw new FeishuGatewayError('飞书已响应，但未返回文件 Key', { outcome: 'failed' });
       return { fileKey: String(fileKey) };
     } catch (error) {
