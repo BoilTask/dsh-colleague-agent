@@ -24,7 +24,6 @@ import {
 const DEFAULT_GUARD = Object.freeze({
   debounceMs: 5000,
   minIntervalMs: 30000,
-  maxAutoPerHour: 6,
 });
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_REPLY_CHARS = 3800;
@@ -809,10 +808,8 @@ export class ReplyPipeline {
 
   #limitReason(key, colleague, now, store = null) {
     const guard = colleague.replyGuard ?? DEFAULT_GUARD;
-    const maxPerHour = Number.isInteger(guard.maxAutoPerHour) ? guard.maxAutoPerHour : DEFAULT_GUARD.maxAutoPerHour;
     const minInterval = Number.isFinite(guard.minIntervalMs) ? guard.minIntervalMs : DEFAULT_GUARD.minIntervalMs;
     const times = this.#sentTimesFor(key, colleague, now, store);
-    if (times.length >= maxPerHour) return 'hourly_limit';
     const last = times.at(-1);
     if (last !== undefined && now - last < minInterval) return 'min_interval';
     return null;
@@ -896,47 +893,6 @@ export class ReplyPipeline {
       if (signal?.aborted) throw abortError();
       current = this.#activeColleague(colleagueId, chatId, chatType);
       if (!current) return { colleague: null, limited: 'inactive' };
-    }
-  }
-
-  async #notifyHourlyLimit(colleague, { chatId, chatType, messages, store }) {
-    const human = [...messages].reverse().find((message) => message?.senderType === 'user');
-    if (!human) return;
-    const guard = colleague.replyGuard ?? DEFAULT_GUARD;
-    const maxPerHour = Number.isInteger(guard.maxAutoPerHour) ? guard.maxAutoPerHour : DEFAULT_GUARD.maxAutoPerHour;
-    const hourBucket = Math.floor(this.now() / HOUR_MS);
-    const dedupeKey = `guard-notice:${colleague.id}:${chatId}:${hourBucket}`;
-    const label = chatType === 'p2p' ? '本对话' : '本群';
-    const text = `${label}本小时的回复次数已达上限（${maxPerHour} 条），这条消息先不处理；请稍后再发，或让管理员在 DSH 设置里调高「每小时最多回复条数」。`;
-    let intent;
-    try {
-      intent = store.createOutboxIntent({
-        dedupeKey,
-        chatId,
-        replyToMessageId: human.messageId,
-        text,
-      });
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 记录每小时上限提示失败：${safeMessage(error)}`);
-      return;
-    }
-    if (!intent.created) return;
-    try {
-      store.updateOutboxStatus(intent.entry.id, 'sending');
-      const result = await this.gateway.replyText(colleague.id, human.messageId, text, {
-        replyInThread: messageThreadKey(human) !== '',
-      });
-      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-      this.logger.info?.(`[colleague-agent] 已发送每小时上限提示：${colleague.id} / ${chatId}`);
-    } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
-      const status = outcome === 'failed' ? 'failed' : 'unknown';
-      try {
-        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
-      } catch (statusError) {
-        this.logger.warn?.(`[colleague-agent] 更新每小时上限提示状态失败：${safeMessage(statusError)}`);
-      }
-      this.logger.warn?.(`[colleague-agent] 发送每小时上限提示失败（${status}）：${colleague.id} / ${chatId} / ${safeMessage(error)}`);
     }
   }
 
@@ -1589,15 +1545,6 @@ export class ReplyPipeline {
       await clearBatchReactions();
       return;
     }
-    const limitedBefore = this.#limitReason(key, colleague, this.now(), store);
-    if (limitedBefore === 'hourly_limit') {
-      early?.controller?.abort();
-      this.#recordGuardEvent(store, colleague, chatId, messages, 'hourly_limit', 'suppressed');
-      this.logger.info?.(`[colleague-agent] 回复被护栏抑制（hourly_limit）：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
-      await this.#notifyHourlyLimit(colleague, { chatId, chatType, messages, store });
-      await clearBatchReactions();
-      return;
-    }
     const controller = new AbortController();
     this.#controllers.set(key, controller);
     const last = messages[messages.length - 1];
@@ -1627,18 +1574,22 @@ export class ReplyPipeline {
         this.logger.info?.(`[colleague-agent] 读取会话名称失败（已忽略）：${safeMessage(error)}`);
       }
     }
-    const effectiveThreadKey = threadKey || messageThreadKey({
+    let effectiveThreadKey = threadKey || messageThreadKey({
       ...last,
       chatMode: chatInfo.chatMode || last.chatMode,
       groupMessageType: chatInfo.groupMessageType || last.groupMessageType,
     });
-    const isTopic = effectiveThreadKey !== '';
-    const replyInThread = isTopic;
+    let isTopic = effectiveThreadKey !== '';
+    let replyInThread = isTopic;
     const isBotBatch = messages.every((item) => isBotSenderType(item?.senderType));
-    const conversationKey = this.#conversationKey(key, effectiveThreadKey);
-    const delivery = this.#deliveryState(conversationKey);
+    const hasHumanDirectMention = messages.some((item) => item.senderType === 'user' && item.mentionedAccount === true);
+    let conversationKey = this.#conversationKey(key, effectiveThreadKey);
+    const botStateKey = conversationKey;
+    let delivery = this.#deliveryState(conversationKey);
     const humanEpoch = this.#humanEpoch.get(key) ?? 0;
     const botThreadClosed = isBotBatch && this.#botClosed.has(conversationKey);
+    let replyTarget = last;
+    let switchedToThread = false;
     let closeBotThread = false;
     let closeBotThreadReason = '';
     let reopenBotThread = false;
@@ -1689,12 +1640,6 @@ export class ReplyPipeline {
         chatId,
         messages,
         new Set([...contextIds, ...delivery.deliveredIds]),
-      );
-      for (const [id, label] of buildMentionDirectory([...messages, ...contextMessages, ...threadMessages, ...recalledMessages])) {
-        if (!delivery.mentions.has(id)) delivery.mentions.set(id, label);
-      }
-      const mentionNames = new Map(
-        [...delivery.mentions.entries()].map(([id, label]) => [id, label.replace(/^\[机器人\]\s*/, '')]),
       );
       if (isDirect) {
         // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
@@ -1763,7 +1708,26 @@ export class ReplyPipeline {
         } else if (botThreadClosed) {
           reopenBotThread = true;
         }
+        if (!isTopic && !hasHumanDirectMention) {
+          const chosen = typeof decision.replyToMessageId === 'string'
+            ? messages.find((item) => item.messageId === decision.replyToMessageId)
+            : null;
+          replyTarget = chosen ?? last;
+          effectiveThreadKey = replyTarget.messageId;
+          isTopic = true;
+          replyInThread = true;
+          conversationKey = this.#conversationKey(key, effectiveThreadKey);
+          delivery = this.#deliveryState(conversationKey);
+          switchedToThread = true;
+          this.logger.info?.(`[colleague-agent] 无真人明确 @，以话题形式回复到消息 ${replyTarget.messageId}：${colleagueId} / ${chatId}`);
+        }
       }
+      for (const [id, label] of buildMentionDirectory([...messages, ...contextMessages, ...threadMessages, ...recalledMessages])) {
+        if (!delivery.mentions.has(id)) delivery.mentions.set(id, label);
+      }
+      const mentionNames = new Map(
+        [...delivery.mentions.entries()].map(([id, label]) => [id, label.replace(/^\[机器人\]\s*/, '')]),
+      );
       if (controller.signal.aborted) throw abortError();
       colleague = this.#activeColleague(colleagueId, chatId, chatType);
       if (!colleague) {
@@ -1785,18 +1749,12 @@ export class ReplyPipeline {
         return;
       }
       colleague = startGuard.colleague;
-      if (startGuard.limited === 'hourly_limit') {
-        this.#recordGuardEvent(store, colleague, chatId, messages, 'hourly_limit', 'suppressed');
-        this.logger.info?.(`[colleague-agent] 回复生成前被护栏抑制（hourly_limit）：${colleagueId} / ${chatId}`);
-        await this.#notifyHourlyLimit(colleague, { chatId, chatType, messages, store });
-        return;
-      }
       const processingIds = new Set(
         messages
           .filter((item) => isDirect || (item.mentionedAccount === true && !isBotSenderType(item.senderType)))
           .map((item) => item.messageId),
       );
-      if (isDirect || !isBotSenderType(last.senderType)) processingIds.add(last.messageId);
+      if (isDirect || !isBotSenderType(replyTarget.senderType)) processingIds.add(replyTarget.messageId);
       await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
 
       const actionInput = buildActionPrompt({
@@ -1810,7 +1768,7 @@ export class ReplyPipeline {
         now: this.now(),
         chatType,
         chatName: chatInfo.name,
-        isTopic,
+        isTopic: isTopic && !switchedToThread,
         closingBotThread: closeBotThread,
       });
       let otherWorkspaces = [];
@@ -1826,11 +1784,11 @@ export class ReplyPipeline {
           // 读取同事列表失败时仍按工作区与 DSH 目录规则判断，不阻断回复。
         }
       }
-      progress = await this.#beginProgressReply(colleague, last, store, { replyInThread });
+      progress = await this.#beginProgressReply(colleague, replyTarget, store, { replyInThread });
       if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
-      const requesterName = isBotSenderType(last.senderType)
-        ? `机器人 ${last.senderName || last.senderId || ''}`.trim()
-        : (last.senderName || last.senderId || (chatType === 'p2p' ? '对方' : '群成员'));
+      const requesterName = isBotSenderType(replyTarget.senderType)
+        ? `机器人 ${replyTarget.senderName || replyTarget.senderId || ''}`.trim()
+        : (replyTarget.senderName || replyTarget.senderId || (chatType === 'p2p' ? '对方' : '群成员'));
       let action;
       try {
         const inboundAttachments = await this.#prepareInboundAttachments({
@@ -1863,7 +1821,7 @@ export class ReplyPipeline {
             approvalBroker: this.approvalBroker,
             colleague,
             chatId,
-            replyToMessageId: last.messageId,
+            replyToMessageId: replyTarget.messageId,
             replyInThread,
             requesterName,
             triggerers,
@@ -1964,21 +1922,15 @@ export class ReplyPipeline {
         store,
         signal: controller.signal,
       });
-      if (!sendGuard.colleague || sendGuard.limited === 'hourly_limit') {
-        if (sendGuard.colleague) {
-          this.#recordGuardEvent(store, sendGuard.colleague, chatId, messages, 'hourly_limit', 'suppressed');
-          this.logger.info?.(`[colleague-agent] 回复发送前被护栏抑制（hourly_limit）：${colleagueId} / ${chatId}`);
-          await this.#notifyHourlyLimit(sendGuard.colleague, { chatId, chatType, messages, store });
-        } else {
-          this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
-        }
+      if (!sendGuard.colleague) {
+        this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         await stream?.close();
         if (progress.mode === 'card') {
           await this.#finishProgressCard({
             progress,
-            colleague: sendGuard.colleague ?? colleague,
+            colleague,
             store,
-            card: this.#outcomeCard('cancelled', sendGuard.colleague ?? colleague, stream?.state ?? null),
+            card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
           });
         }
@@ -1989,7 +1941,7 @@ export class ReplyPipeline {
       const sent = progress.mode === 'card'
         ? await this.#finishCardReply({
           colleague,
-          message: last,
+          message: replyTarget,
           text: replyText,
           store,
           progress,
@@ -1998,21 +1950,24 @@ export class ReplyPipeline {
           replyInThread,
           mentionNames,
         })
-        : await this.#sendReply(colleague, last, replyText, store, { replyInThread, mentionNames });
+        : await this.#sendReply(colleague, replyTarget, replyText, store, { replyInThread, mentionNames });
       let delivered = sent;
       if (sent && attachments.length > 0) {
-        const attachmentResult = await this.#sendAttachments(colleague, last, attachments, store, { replyInThread });
+        const attachmentResult = await this.#sendAttachments(colleague, replyTarget, attachments, store, { replyInThread });
         if (attachmentResult.sentAny) delivered = true;
       }
       if (delivered) {
         this.#recordSent(key, colleague, this.now(), store);
         if (closeBotThread) {
-          const silenced = this.#closeBotConversation(conversationKey, closeBotThreadReason, key, humanEpoch);
+          let silenced = false;
+          for (const closedKey of new Set([botStateKey, conversationKey])) {
+            if (this.#closeBotConversation(closedKey, closeBotThreadReason, key, humanEpoch)) silenced = true;
+          }
           if (silenced) {
             this.logger.info?.(`[colleague-agent] 机器人对话已收尾确认并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
           }
         } else if (reopenBotThread) {
-          this.#botClosed.delete(conversationKey);
+          for (const closedKey of new Set([botStateKey, conversationKey])) this.#botClosed.delete(closedKey);
           this.logger.info?.(`[colleague-agent] 机器人对话重新开启：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
         }
       }

@@ -407,7 +407,7 @@ test('buildActionPrompt filters delivered context, keeps accumulated mentions an
 
 test('later turns only inject context messages not yet delivered to the same session', async (t) => {
   const old = message({ messageId: 'om_old', contentText: '更早的背景', createdAt: 1_000 });
-  const firstMessage = message({ messageId: 'om_first', contentText: '第一问', createdAt: 2_000 });
+  const firstMessage = message({ messageId: 'om_first', contentText: '@_user_1 第一问', mentionedAccount: true, createdAt: 2_000 });
   const store = new FakeStore([old, firstMessage]);
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const actions = createActions((request) => ({
@@ -421,7 +421,7 @@ test('later turns only inject context messages not yet delivered to the same ses
   assert.match(actions.calls[0].injectedContext.map((item) => item.text).join('\n'), /\[om_old\]/);
 
   const between = message({ messageId: 'om_between', contentText: '中间没有回复的消息', createdAt: 3_000 });
-  const secondMessage = message({ messageId: 'om_second', contentText: '第二问', createdAt: 4_000 });
+  const secondMessage = message({ messageId: 'om_second', contentText: '@_user_1 第二问', mentionedAccount: true, createdAt: 4_000 });
   store.recent.push(between, secondMessage);
   pipeline.accept(state.colleague, secondMessage, store);
   await scheduler.runPending();
@@ -433,7 +433,7 @@ test('later turns only inject context messages not yet delivered to the same ses
   assert.equal(actions.calls[1].prompt, 'Alice：第二问');
   assert.match(actions.calls[1].runtimeContext.chat, /飞书群：oc_g1/);
 
-  const thirdMessage = message({ messageId: 'om_third', contentText: '第三问', createdAt: 5_000 });
+  const thirdMessage = message({ messageId: 'om_third', contentText: '@_user_1 第三问', mentionedAccount: true, createdAt: 5_000 });
   store.recent.push(thirdMessage);
   pipeline.accept(state.colleague, thirdMessage, store);
   await scheduler.runPending();
@@ -615,6 +615,10 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
+  assert.equal(actions.calls[0].threadKey, 'om_bot_1');
+  assert.equal(actions.calls[0].isTopic, true);
+  assert.equal(gateway.calls[0].replyTo, 'om_bot_1');
+  assert.equal(gateway.calls[0].options.replyInThread, true);
   assert.equal(reactions.length, 0);
   assert.deepEqual(store.gateDecisions, [{
     chatId: 'oc_g1',
@@ -929,8 +933,10 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
     colleagueId: 'colleague-1',
     replyTo: 'om_3',
     text: '可以，部署环境现在正常。',
-    options: { replyInThread: false },
+    options: { replyInThread: true },
   });
+  assert.equal(actions.calls[0].threadKey, 'om_3');
+  assert.equal(actions.calls[0].isTopic, true);
   const entries = store.entries();
   assert.equal(entries.length, 1);
   assert.equal(entries[0].status, 'sent');
@@ -1114,7 +1120,7 @@ test('silence and failed judgement never call the Agent or send a message', asyn
   assert.equal(second.gateway.calls.length, 0);
 });
 
-test('rate guard defers replies inside the minimum interval and caps replies per hour', async (t) => {
+test('rate guard defers replies inside the minimum interval and no longer caps replies per hour', async (t) => {
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 2 } };
   const { pipeline, scheduler, gate, gateway, logger, store, state } = setup(t, { now: 1_000_000, colleague });
   const run = async (overrides) => {
@@ -1145,45 +1151,123 @@ test('rate guard defers replies inside the minimum interval and caps replies per
   assert.equal(gate.calls.length, 2);
   assert.equal(gateway.calls[1].replyTo, 'om_2');
 
-  state.now = 1_045_000;
+  state.now = 1_061_000;
   await run({ messageId: 'om_3' });
-  await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
-  assert.equal(gate.calls.length, 2);
-  // 2 条真实回复 + 1 条每小时上限提示。
-  assert.equal(gateway.calls.length, 3);
-  assert.match(gateway.calls[2].text, /回复次数已达上限/);
-  assert.equal(store.guardEvents.at(-1).reason, 'hourly_limit');
-  assert.equal(store.guardEvents.at(-1).action, 'suppressed');
-
-  state.now = 1_050_000;
-  await run({ messageId: 'om_4' });
-  await waitFor(() => store.guardEvents.filter((event) => event.reason === 'hourly_limit').length === 2);
-  // 同一聊天同一小时只提示一次。
-  assert.equal(gateway.calls.length, 3);
-
-  // 另一个群有自己的配额，不受 oc_g1 影响。
-  await run({ messageId: 'om_5', chatId: 'oc_g2' });
-  await waitFor(() => gateway.calls.length === 4);
+  await waitFor(() => gateway.calls.length === 3);
   assert.equal(gate.calls.length, 3);
-  assert.equal(gateway.calls[3].replyTo, 'om_5');
+  assert.equal(gateway.calls[2].replyTo, 'om_3');
+  assert.equal(logger.infos.some((line) => line.includes('hourly_limit') || line.includes('上限')), false);
+  assert.equal(store.guardEvents.some((event) => event.reason === 'hourly_limit'), false);
+
+  state.now = 1_092_000;
+  await run({ messageId: 'om_4' });
+  await waitFor(() => gateway.calls.length === 4);
+  assert.equal(gate.calls.length, 4);
+  assert.equal(gateway.calls[3].replyTo, 'om_4');
+  assert.equal(store.guardEvents.some((event) => event.reason === 'hourly_limit'), false);
 });
 
-test('hourly cap blocks after the configured number of replies even when intervals are short', async (t) => {
+test('no hourly cap is enforced for many replies in the same chat even with legacy config', async (t) => {
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 1 } };
   const { pipeline, scheduler, gate, gateway, logger, store, state } = setup(t, { colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  for (let index = 1; index <= 8; index += 1) {
+    state.now += 1000;
+    pipeline.accept(state.colleague, message({ messageId: `om_many_${index}`, contentText: `小同，第 ${index} 个问题` }), store);
+    await scheduler.runPending();
+    await waitFor(() => gateway.calls.length === index);
+  }
+  assert.equal(gate.calls.length, 8);
+  assert.equal(gateway.calls.length, 8);
+  assert.equal(gateway.calls.some((call) => /上限/.test(call.text)), false);
+  assert.equal(logger.infos.some((line) => line.includes('hourly_limit')), false);
+  assert.equal(store.guardEvents.some((event) => event.reason === 'hourly_limit'), false);
+  assert.equal(gateway.calls.every((call) => call.options.replyInThread === true), true);
+});
+
+test('unmentioned replies are posted as topics under the Gate-selected message', async (t) => {
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应第一条', closeBotThread: false, replyToMessageId: 'om_first' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, actions, state } = setup(t, { gate, gateway, store, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '部署窗口是不是周四？', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '另外顺便问下回滚步骤', createdAt: 2_000 }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
-  state.now += 60_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), store);
+  assert.equal(actions.calls[0].threadKey, 'om_first');
+  assert.equal(actions.calls[0].isTopic, true);
+  assert.equal(gateway.calls[0].replyTo, 'om_first');
+  assert.equal(gateway.calls[0].options.replyInThread, true);
+  assert.equal(actions.calls[0].approvalContext.replyToMessageId, 'om_first');
+  assert.equal(actions.calls[0].approvalContext.replyInThread, true);
+
+  // 后续用户在话题里的追问沿用同一话题会话。
+  state.now += 31_000;
+  const followUp = message({
+    messageId: 'om_thread_reply',
+    rootId: 'om_first',
+    threadId: 'omt_1',
+    contentText: '收到，那就周四',
+    createdAt: 3_000,
+  });
+  store.recent.push(followUp);
+  store.listThreadMessages = (chatId, { rootId }) => (chatId === 'oc_g1' && rootId === 'om_first' ? [followUp] : []);
+  store.getMessage = (messageId) => store.recent.find((entry) => entry.messageId === messageId) ?? null;
+  pipeline.accept(state.colleague, followUp, store);
   await scheduler.runPending();
-  await waitFor(() => logger.infos.some((line) => line.includes('hourly_limit')));
-  assert.equal(gate.calls.length, 1);
-  assert.equal(gateway.calls.length, 2);
-  assert.match(gateway.calls[1].text, /回复次数已达上限/);
-  assert.match(logger.infos.find((line) => line.includes('hourly_limit')), /om_2/);
-  assert.equal(store.guardEvents.at(-1).reason, 'hourly_limit');
-  assert.equal(store.guardEvents.at(-1).action, 'suppressed');
+  await waitFor(() => actions.calls.length === 2);
+  assert.equal(actions.calls[1].threadKey, 'om_first');
+  assert.equal(actions.calls[1].isTopic, true);
+  assert.equal(gateway.calls[1].replyTo, 'om_thread_reply');
+  assert.equal(gateway.calls[1].options.replyInThread, true);
+});
+
+test('an explicit human @ mention stays in the main chat without opening a topic', async (t) => {
+  const gateway = createGateway();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, colleague });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_direct',
+    contentText: '@_user_1 帮我查下部署',
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(actions.calls[0].threadKey, '');
+  assert.equal(actions.calls[0].isTopic, false);
+  assert.equal(gateway.calls[0].replyTo, 'om_direct');
+  assert.equal(gateway.calls[0].options.replyInThread, false);
+});
+
+test('topic progress cards for unmentioned replies are sent to the selected root message in thread', async (t) => {
+  const gateway = createCardGateway();
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应较早那条', closeBotThread: false, replyToMessageId: 'om_root_choice' });
+  const store = new FakeStore();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_root_choice', contentText: '这个部署问题怎么解？', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_later', contentText: '补充一句', createdAt: 2_000 }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.updates.length > 0);
+  assert.equal(actions.calls[0].threadKey, 'om_root_choice');
+  assert.equal(actions.calls[0].isTopic, true);
+  assert.equal(gateway.cardCalls[0].replyTo, 'om_root_choice');
+  assert.equal(gateway.cardCalls[0].options.replyInThread, true);
+});
+
+test('Gate replyToMessageId outside the batch falls back to the last message as the topic root', async (t) => {
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应', closeBotThread: false, replyToMessageId: 'om_missing' });
+  const gateway = createGateway();
+  const store = new FakeStore();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, actions, state } = setup(t, { gate, gateway, store, colleague });
+  pipeline.accept(state.colleague, message({ messageId: 'om_a', contentText: '第一句', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'om_b', contentText: '第二句', createdAt: 2_000 }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  assert.equal(actions.calls[0].threadKey, 'om_b');
+  assert.equal(gateway.calls[0].replyTo, 'om_b');
+  assert.equal(gateway.calls[0].options.replyInThread, true);
 });
 
 test('persisted reply counts keep rate limits after the pipeline is reloaded', async (t) => {
@@ -2428,7 +2512,7 @@ test('pipeline passes the approval context to the agent runtime when a broker is
   assert.equal(context.chatId, 'oc_g1');
   assert.equal(context.replyToMessageId, 'om_1');
   assert.equal(context.requesterName, 'Alice');
-  assert.equal(context.replyInThread, false);
+  assert.equal(context.replyInThread, true);
   assert.deepEqual(context.triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
   assert.deepEqual(context.otherWorkspaces, ['C:\\colleagues\\other']);
 });

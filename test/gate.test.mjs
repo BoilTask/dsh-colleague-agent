@@ -123,14 +123,16 @@ test('message formatting and gate prompt include mention markers and separate co
 
 test('parseGateDecision accepts plain and fenced JSON, clamps confidence and rejects malformed output', () => {
   assert.deepEqual(parseGateDecision('{"reply":true,"confidence":0.9,"reason":"在问我"}'), {
-    reply: true, confidence: 0.9, reason: '在问我', closeBotThread: false,
+    reply: true, confidence: 0.9, reason: '在问我', closeBotThread: false, replyToMessageId: null,
   });
   assert.deepEqual(parseGateDecision('```json\n{"reply":false,"confidence":3,"reason":"  别人在聊天  "}\n```'), {
-    reply: false, confidence: 1, reason: '别人在聊天', closeBotThread: false,
+    reply: false, confidence: 1, reason: '别人在聊天', closeBotThread: false, replyToMessageId: null,
   });
   assert.deepEqual(parseGateDecision('{"reply":true,"confidence":0.8,"reason":"收尾","closeBotThread":true}'), {
-    reply: true, confidence: 0.8, reason: '收尾', closeBotThread: true,
+    reply: true, confidence: 0.8, reason: '收尾', closeBotThread: true, replyToMessageId: null,
   });
+  assert.equal(parseGateDecision('{"reply":true,"replyToMessageId":" om_2 "}').replyToMessageId, 'om_2');
+  assert.equal(parseGateDecision('{"reply":false,"replyToMessageId":"om_2"}').replyToMessageId, null);
   assert.equal(parseGateDecision('{"reply":false,"closeBotThread":"yes"}').closeBotThread, false);
   assert.equal(parseGateDecision('not json'), null);
   assert.equal(parseGateDecision('{"reply":"true"}'), null);
@@ -260,6 +262,41 @@ test('direct human mentions with non-empty text skip the Gate model, while empty
 
   assert.equal(hasActionableDirectMention([message({ mentionedAccount: true, contentText: '@_user_1  ' })]), false);
   assert.equal(hasActionableDirectMention([message({ senderType: 'app', mentionedAccount: true, contentText: '在吗' })]), false);
+});
+
+test('Gate resolves replyToMessageId from the batch and falls back to the last message', async () => {
+  const llm = {
+    async complete() {
+      return '{"reply":true,"confidence":0.9,"reason":"回第一条","replyToMessageId":"om_1"}';
+    },
+  };
+  const gate = new Gate({ llm, logger: { warn() {} } });
+  const batch = [message({ messageId: 'om_1' }), message({ messageId: 'om_2' })];
+  const picked = await gate.judge({ colleague, chatId: 'oc_g1', batch });
+  assert.equal(picked.replyToMessageId, 'om_1');
+
+  llm.complete = async () => '{"reply":true,"confidence":0.9,"reason":"瞎编的 ID","replyToMessageId":"om_missing"}';
+  const fallback = await gate.judge({ colleague, chatId: 'oc_g1', batch });
+  assert.equal(fallback.replyToMessageId, 'om_2');
+
+  llm.complete = async () => '{"reply":true,"confidence":0.9,"reason":"没给 ID"}';
+  const missing = await gate.judge({ colleague, chatId: 'oc_g1', batch });
+  assert.equal(missing.replyToMessageId, 'om_2');
+
+  llm.complete = async () => '{"reply":true,"confidence":0.9,"reason":"不在本批","replyToMessageId":"om_1"}';
+  const single = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ messageId: 'om_only' })] });
+  assert.equal(single.replyToMessageId, 'om_only');
+
+  const direct = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [
+      message({ messageId: 'om_h1', mentionedAccount: true, contentText: '@小同 这个呢' }),
+      message({ messageId: 'om_h2', mentionedAccount: true, contentText: '@小同 再看这个' }),
+    ],
+  });
+  assert.equal(direct.fastPath, true);
+  assert.equal(direct.replyToMessageId, 'om_h2');
 });
 
 test('DirectLlm streams text through the configured default model and rejects failed finishes', async () => {

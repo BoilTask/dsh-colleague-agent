@@ -70,8 +70,6 @@ window.__ModuleLoader__.load({
         debounceHint: '同一聊天的新消息在窗口内合并成一批再判断；私聊最多 1.5 秒（1500 毫秒）。',
         minInterval: '同聊天最小间隔（毫秒）',
         minIntervalHint: '同一群或同一私聊两次回复之间的最短间隔。',
-        maxPerHour: '每小时最多回复条数',
-        maxPerHourHint: '按群或私聊分别计数；重启 DSH 后计数重置。',
       approvers: '管理员 / 审批人 open_id（可选）',
       approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；管理员触发回复时免审批，并可与本次触发消息的发送者一起审批或在飞书回答提问。其他人操作会收到无权限提示。可从“最近入站消息”里复制发送者的 open_id。',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -82,7 +80,6 @@ window.__ModuleLoader__.load({
         secret: '首次保存需要填写 App Secret。',
         debounce: '合并窗口应为 0 到 60000 的整数毫秒。',
         minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
-        maxPerHour: '每小时上限应为 1 到 120 的整数。',
         approvers: '审批人 open_id 应以 ou_ 开头，多个用换行或逗号分隔。',
         workspaces: '工作区绑定无效：请选择可用的 DSH 工作区。',
         unknown: '操作失败，请重试。',
@@ -206,8 +203,6 @@ window.__ModuleLoader__.load({
         debounceHint: 'New messages in the same chat are merged into one batch within this window; private chats are capped at 1500 ms.',
         minInterval: 'Minimum interval per chat (ms)',
         minIntervalHint: 'Shortest gap between two replies in the same group or private chat.',
-        maxPerHour: 'Maximum replies per hour',
-        maxPerHourHint: 'Counted separately per group or private chat; the counter resets when DSH restarts.',
       approvers: 'Administrator / approver open_ids (optional)',
       approversHint: 'One open_id starting with ou_ per line or comma-separated. Administrators bypass approval when they trigger a reply, and together with the senders of the triggering messages they can approve or answer questions in Feishu. Anyone else gets a no-permission notice. Copy sender open_ids from “Recent inbound messages”.',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -218,7 +213,6 @@ window.__ModuleLoader__.load({
         secret: 'Enter an App Secret for the first save.',
         debounce: 'Merge window must be an integer between 0 and 60000 ms.',
         minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
-        maxPerHour: 'Hourly cap must be an integer between 1 and 120.',
         approvers: 'Approver open_ids must start with ou_; separate multiple ids with new lines or commas.',
         workspaces: 'Invalid workspace binding: choose an available DSH workspace.',
         unknown: 'Operation failed. Try again.',
@@ -362,7 +356,6 @@ window.__ModuleLoader__.load({
       const [requireAddedByToEnable, setRequireAddedByToEnable] = useState(editing?.groups?.requireAddedByToEnable ?? true);
       const [debounceMs, setDebounceMs] = useState(String(editing?.replyGuard?.debounceMs ?? 5000));
       const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
-      const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
       const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
       const [formError, setFormError] = useState('');
       const formRef = useRef(null);
@@ -387,11 +380,9 @@ window.__ModuleLoader__.load({
         const replyGuard = {
           debounceMs: parseNumber(debounceMs),
           minIntervalMs: parseNumber(minIntervalMs),
-          maxAutoPerHour: parseNumber(maxAutoPerHour),
         };
         if (!Number.isInteger(replyGuard.debounceMs) || replyGuard.debounceMs < 0 || replyGuard.debounceMs > 60000) { setFormError(t('errors.debounce')); return; }
         if (!Number.isInteger(replyGuard.minIntervalMs) || replyGuard.minIntervalMs < 0 || replyGuard.minIntervalMs > 3600000) { setFormError(t('errors.minInterval')); return; }
-        if (!Number.isInteger(replyGuard.maxAutoPerHour) || replyGuard.maxAutoPerHour < 1 || replyGuard.maxAutoPerHour > 120) { setFormError(t('errors.maxPerHour')); return; }
         const whitelist = [...new Set(approvers.split(/[\s,，]+/).map((value) => value.trim()).filter((value) => value !== ''))];
         if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
         const workspaceList = Array.isArray(workspaces) ? workspaces : [];
@@ -516,8 +507,6 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-debounce', className: 'fcol-input', type: 'number', min: 0, max: 60000, step: 500, value: debounceMs, onChange: (e) => setDebounceMs(e.target.value) })),
           h(Field, { id: 'fcol-mininterval', label: t('form.minInterval'), hint: t('form.minIntervalHint') },
             h('input', { id: 'fcol-mininterval', className: 'fcol-input', type: 'number', min: 0, max: 3600000, step: 1000, value: minIntervalMs, onChange: (e) => setMinIntervalMs(e.target.value) })),
-          h(Field, { id: 'fcol-maxhour', label: t('form.maxPerHour'), hint: t('form.maxPerHourHint') },
-            h('input', { id: 'fcol-maxhour', className: 'fcol-input', type: 'number', min: 1, max: 120, step: 1, value: maxAutoPerHour, onChange: (e) => setMaxAutoPerHour(e.target.value) })),
           h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
             h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
         ),

@@ -5,7 +5,8 @@ const GATE_SYSTEM_PROMPT = [
   '你是一个飞书群聊中的 AI 同事的发言判断器。',
   '你只判断此刻是否应该由这位 AI 同事在群里发言、以及是否需要结束与其他机器人的无效对话，不负责起草具体回复。',
   '严格只输出一个 JSON 对象，不要 Markdown 代码块、不要额外解释。',
-  'JSON 格式：{"reply": true 或 false, "confidence": 0 到 1 的数字, "reason": "不超过 80 字的简短理由", "closeBotThread": true 或 false}。',
+  'JSON 格式：{"reply": true 或 false, "confidence": 0 到 1 的数字, "reason": "不超过 80 字的简短理由", "closeBotThread": true 或 false, "replyToMessageId": "本批消息 ID 或 null"}。',
+  'replyToMessageId 只在 reply=true 时必填：从当前需要判断的新消息中选出最应该回应的那条消息的 ID（必须原样来自本批消息的方括号 ID）；reply=false 时填 null。',
   'closeBotThread 只用于新消息来自机器人的情况：true 表示这段机器人对话在兜圈子或已无推进核心需求的意向，本轮最多做一次收尾确认，之后默认不再继续旧话题（后续机器人 @ 仍会重新分析，只有明确开启新话题或带来新的核心需求才恢复回应）；真人消息或正常推进时填 false。',
 ].join('\n');
 const GATE_MAX_TOKENS = 256;
@@ -99,7 +100,8 @@ export function buildGateUserPrompt({ colleague, chatId, batch, contextMessages 
     '- 若提示这段机器人对话此前已收尾静默：仍在延续旧话题、重复、客套、确认收到或没有推进核心需求时，reply=false、closeBotThread=true，保持静默且不要再次发送收尾确认；只有明确开启新话题、带来新的具体问题/请求或新的核心需求时，才 reply=true、closeBotThread=false 恢复沟通。',
     '- 新消息全是真人消息时，closeBotThread 必须为 false；机器人消息只是在正常推进时也填 false。',
     '- 不确定时默认不回复；confidence 表示你对判断的把握，拿不准时 reply=false、closeBotThread=false。',
-    '- 输出必须是一个合法 JSON 对象：{"reply": boolean, "confidence": number, "reason": "简短理由", "closeBotThread": boolean}。',
+    '- 如果 reply=true，必须同时给出 replyToMessageId：从上面「当前需要判断的新消息」里选一条最应该回应的消息，填写它的方括号 ID（例如 om_xxx）；没有把握时填本批最后一条消息的 ID。reply=false 时 replyToMessageId 填 null。',
+    '- 输出必须是一个合法 JSON 对象：{"reply": boolean, "confidence": number, "reason": "简短理由", "closeBotThread": boolean, "replyToMessageId": string|null}。',
   ].join('\n');
 }
 
@@ -129,7 +131,24 @@ export function parseGateDecision(text) {
     confidence,
     reason: reason || '未提供理由',
     closeBotThread: parsed.closeBotThread === true,
+    replyToMessageId: parsed.reply === true
+      && typeof parsed.replyToMessageId === 'string'
+      && parsed.replyToMessageId.trim() !== ''
+      ? parsed.replyToMessageId.trim()
+      : null,
   };
+}
+
+function batchMessageIds(batch) {
+  return (Array.isArray(batch) ? batch : [])
+    .map((message) => (typeof message?.messageId === 'string' ? message.messageId : ''))
+    .filter((id) => id !== '');
+}
+
+function resolveReplyTarget(decision, batch) {
+  const ids = batchMessageIds(batch);
+  if (decision.reply !== true || ids.length === 0) return null;
+  return ids.includes(decision.replyToMessageId) ? decision.replyToMessageId : ids[ids.length - 1];
 }
 
 export class Gate {
@@ -141,11 +160,13 @@ export class Gate {
 
   async judge({ colleague, chatId, batch, contextMessages = [], signal, now = Date.now(), chatName = '', isTopic = false, botThreadClosed = false }) {
     if (hasActionableDirectMention(batch)) {
+      const ids = batchMessageIds(batch);
       return {
         reply: true,
         confidence: 1,
         reason: '直接 @ 且正文非空，快速通道',
         closeBotThread: false,
+        replyToMessageId: ids[ids.length - 1] ?? null,
         fastPath: true,
       };
     }
@@ -161,12 +182,12 @@ export class Gate {
     } catch (error) {
       if (signal?.aborted) throw error;
       this.logger.warn?.(`[colleague-agent] Gate 模型调用失败（${colleague.id} / ${chatId}）：${safeMessage(error)}`);
-      return { reply: false, confidence: 0, reason: 'gate_error', degraded: true, closeBotThread: false };
+      return { reply: false, confidence: 0, reason: 'gate_error', degraded: true, closeBotThread: false, replyToMessageId: null };
     }
     const decision = parseGateDecision(raw);
     if (!decision) {
       this.logger.warn?.(`[colleague-agent] Gate 输出不是合法判断 JSON（${colleague.id} / ${chatId}），按不回复处理`);
-      return { reply: false, confidence: 0, reason: 'gate_invalid_output', degraded: true, closeBotThread: false };
+      return { reply: false, confidence: 0, reason: 'gate_invalid_output', degraded: true, closeBotThread: false, replyToMessageId: null };
     }
     const hasDirectMention = batchHasDirectMention(batch);
     const minReplyConfidence = hasDirectMention ? 0.5 : 0.7;
@@ -183,9 +204,10 @@ export class Gate {
         ...decision,
         reply: false,
         closeBotThread: false,
+        replyToMessageId: null,
         reason: `${confidenceNote}，${effects.join('、')}；${decision.reason}`.slice(0, 200),
       };
     }
-    return decision;
+    return { ...decision, replyToMessageId: resolveReplyTarget(decision, batch) };
   }
 }

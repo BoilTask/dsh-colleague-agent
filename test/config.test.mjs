@@ -39,7 +39,7 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.equal(colleague.feishu.appSecretRef, 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET');
   assert.deepEqual(colleague.groups.allow, ['oc_group1', 'oc_group2']);
   assert.deepEqual(colleague.approvals.whitelist, ['ou_user1']);
-  assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000, maxAutoPerHour: 6 });
+  assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000 });
   assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand' });
   assert.equal(colleague.diagnosticEcho, true);
   assert.equal(colleague.persona, '');
@@ -80,7 +80,7 @@ test('normalizeColleague rejects malformed values with a field-specific error', 
   assert.throws(() => normalizeColleague(baseColleague({ workspace: 'relative/path' })), /workspace/);
   assert.throws(() => normalizeColleague(baseColleague({ context: { initialBackfill: 101 } })), /context\.initialBackfill/);
   assert.throws(() => normalizeColleague(baseColleague({ context: { historyMode: 'time-window' } })), /context\.historyMode/);
-  assert.throws(() => normalizeColleague(baseColleague({ replyGuard: { maxAutoPerHour: 0 } })), /replyGuard\.maxAutoPerHour/);
+  assert.throws(() => normalizeColleague(baseColleague({ replyGuard: { minIntervalMs: -1 } })), /replyGuard\.minIntervalMs/);
   assert.throws(() => normalizeColleague(baseColleague({ diagnosticEcho: 'yes' })), /diagnosticEcho/);
 });
 
@@ -124,11 +124,13 @@ test('makeAppSecretRef and generateColleagueId produce usable identifiers', () =
 
 test('mergeColleaguePatch preserves identity and nested settings while allowing partial updates', () => {
   const current = normalizeColleague(baseColleague({ replyGuard: { debounceMs: 3000 } }));
-  const merged = mergeColleaguePatch(current, { id: 'ignored', enabled: false, replyGuard: { maxAutoPerHour: 8 } });
+  const merged = mergeColleaguePatch(current, { id: 'ignored', enabled: false, replyGuard: { minIntervalMs: 45000 } });
   const next = normalizeColleague(merged);
   assert.equal(next.id, 'xiaotong');
   assert.equal(next.enabled, false);
-  assert.deepEqual(next.replyGuard, { debounceMs: 3000, minIntervalMs: 30000, maxAutoPerHour: 8 });
+  assert.deepEqual(next.replyGuard, { debounceMs: 3000, minIntervalMs: 45000 });
+  const legacy = normalizeColleague(baseColleague({ replyGuard: { debounceMs: 2000, maxAutoPerHour: 6 } }));
+  assert.deepEqual(legacy.replyGuard, { debounceMs: 2000, minIntervalMs: 30000 });
   assert.deepEqual(next.groups.allow, ['oc_group1']);
 });
 

@@ -14,7 +14,6 @@ export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const DEFAULT_REPLY_GUARD = Object.freeze({
   debounceMs: 5000,
   minIntervalMs: 30000,
-  maxAutoPerHour: 6,
 });
 
 export const DEFAULT_CONTEXT = Object.freeze({
@@ -211,7 +210,6 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     replyGuard: {
       debounceMs: integerInRange(guard.debounceMs, 'replyGuard.debounceMs', DEFAULT_REPLY_GUARD.debounceMs, 0, 60000),
       minIntervalMs: integerInRange(guard.minIntervalMs, 'replyGuard.minIntervalMs', DEFAULT_REPLY_GUARD.minIntervalMs, 0, 3600000),
-      maxAutoPerHour: integerInRange(guard.maxAutoPerHour, 'replyGuard.maxAutoPerHour', DEFAULT_REPLY_GUARD.maxAutoPerHour, 1, 120),
     },
     context: {
       initialBackfill: integerInRange(context.initialBackfill, 'context.initialBackfill', DEFAULT_CONTEXT.initialBackfill, 0, 100),
