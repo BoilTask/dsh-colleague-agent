@@ -45,7 +45,7 @@ function baseOptions(overrides = {}) {
   };
 }
 
-test('start requests a Feishu-only app with prefilled scopes and shows a QR only after rendering', async (t) => {
+test('start lets the scan page choose an existing app or create a new one with prefilled scopes', async (t) => {
   const env = baseOptions();
   const manager = new RegistrationManager(env.options);
   t.after(() => manager.dispose());
@@ -56,7 +56,7 @@ test('start requests a Feishu-only app with prefilled scopes and shows a QR only
   assert.equal(starting.mode, 'create');
   assert.equal(starting.qrSvg, null);
   const captured = env.options.captured;
-  assert.equal(captured.createOnly, true);
+  assert.equal('createOnly' in captured, false);
   assert.equal(captured.domain, 'accounts.feishu.cn');
   assert.equal(captured.larkDomain, 'accounts.larksuite.com');
   assert.equal(captured.source, 'dsh-colleague-agent');
@@ -206,6 +206,30 @@ test('SDK denial, corruption, expiry error and save failures map to safe error s
   assert.equal(failed.appId, 'cli_saved123');
   assert.equal(JSON.stringify(failed).includes('secret-created-value'), false);
   assert.equal(JSON.stringify(failed).includes('disk full'), false);
+});
+
+test('create mode reports an already-added app separately from save failures', async (t) => {
+  const env = baseOptions({
+    onCompleted: async () => {
+      throw Object.assign(new Error('应用 cli_existing123 已在同事列表中（小同）'), { code: 'app_exists' });
+    },
+  });
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  manager.start({ brand: 'feishu' });
+  env.options.captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/existing', expireIn: 300 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  env.resolve({
+    client_id: 'cli_existing123',
+    client_secret: 'secret-existing-value',
+    user_info: { tenant_brand: 'feishu' },
+  });
+  await waitFor(() => manager.status().state === 'error');
+  const failed = manager.status();
+  assert.equal(failed.error.code, 'app_exists');
+  assert.match(failed.error.message, /补齐权限/);
+  assert.equal(failed.appId, 'cli_existing123');
+  assert.equal(JSON.stringify(failed).includes('secret-existing-value'), false);
 });
 
 test('start validates brand and replaces an active attempt', async (t) => {

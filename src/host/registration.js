@@ -57,6 +57,7 @@ const CREATE_ERROR_MESSAGES = Object.freeze({
   qr_render_failed: '二维码生成失败，请重试。',
   network_failed: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
   save_failed: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
+  app_exists: '该应用已在同事列表中，请在对应同事卡片上点击“补齐权限”，无需重复添加。',
   registration_failed: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
 });
 const UPDATE_ERROR_MESSAGES = Object.freeze({
@@ -283,7 +284,7 @@ export class RegistrationManager {
       // 更新已有应用：不传 createOnly，飞书确认页只展示 addons 带来的增量 diff。
       options.appId = run.appId;
     } else {
-      options.createOnly = true;
+      // 不传 createOnly：飞书落地页可选择已有应用或新建应用，addons 对新旧应用都会生效。
       options.appPreset = {
         name: '{user} 的 AI 同事',
         desc: '由 DeepSeek Harness 创建，用来在群聊里协助团队的 AI 同事。',
@@ -411,9 +412,11 @@ export class RegistrationManager {
         appSecret,
         brand,
       });
-    } catch {
+    } catch (error) {
       if (!this.#isCurrent(run) || run.settled) return;
-      this.#finish(run, 'error', { error: errorInfo('save_failed', run.mode) });
+      const code = run.mode === 'create' && error?.code === 'app_exists' ? 'app_exists' : 'save_failed';
+      this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码添加应用'}后处理失败（${code}）：${safeErrorDetail(error)}`);
+      this.#finish(run, 'error', { error: errorInfo(code, run.mode) });
       return;
     }
     if (!this.#isCurrent(run) || run.settled) return;

@@ -765,6 +765,12 @@ export class FeishuColleagueService {
     if (mode === 'update') {
       return this.#completePermissionUpdate({ colleagueId: targetColleagueId, appId, appSecret });
     }
+    const existingColleague = this.configStore.snapshot().colleagues
+      .find((entry) => entry.feishu.appId === appId);
+    if (existingColleague) {
+      this.logger.info?.(`[colleague-agent] 拒绝重复扫码添加：${appId} 已是同事 ${existingColleague.id} / ${existingColleague.label}`);
+      throw Object.assign(new Error(`应用 ${appId} 已在同事列表中（${existingColleague.label}）`), { code: 'app_exists' });
+    }
     let label = 'AI 同事';
     try {
       const verified = await this.gateway.verifyCredentials({ appId, appSecret, brand });

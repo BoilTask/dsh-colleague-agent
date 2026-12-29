@@ -59,8 +59,10 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredLocales[0].dicts.zh.nav, 'AI 同事');
   assert.equal(registeredLocales[0].dicts.en.nav, 'AI colleagues');
   assert.equal(registeredLocales[0].dicts.zh['status.connected'], '已连接');
-  assert.equal(registeredLocales[0].dicts.zh['qr.open'], '扫码创建机器人');
-  assert.equal(registeredLocales[0].dicts.en['qr.open'], 'Create with QR code');
+  assert.equal(registeredLocales[0].dicts.zh['qr.open'], '扫码添加应用');
+  assert.equal(registeredLocales[0].dicts.en['qr.open'], 'Add app with QR code');
+  assert.match(registeredLocales[0].dicts.zh['qr.intro'], /已有应用或新建应用/);
+  assert.match(registeredLocales[0].dicts.zh['qr.errorExists'], /补齐权限/);
   assert.equal(registeredLocales[0].dicts.zh['qr.updateOpen'], '补齐权限');
   assert.equal(registeredLocales[0].dicts.en['qr.updateOpen'], 'Add permissions');
   assert.match(registeredLocales[0].dicts.zh['qr.updateNote'], /不能删除已有权限/);
