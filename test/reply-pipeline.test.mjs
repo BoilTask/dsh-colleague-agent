@@ -849,6 +849,7 @@ test('closed bot thread state is scoped to the topic thread and human messages r
     contentText: '@_user_1 在话题里确认',
     mentionedAccount: true,
     rootId: 'om_root_1',
+    threadId: 'omt_topic_1',
     ...overrides,
   });
   pipeline.accept(state.colleague, botMessage('om_bot_t1'), store);
@@ -863,7 +864,7 @@ test('closed bot thread state is scoped to the topic thread and human messages r
   assert.equal(gateway.calls.length, 1);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_main', { rootId: null }), store);
+  pipeline.accept(state.colleague, botMessage('om_bot_main', { rootId: null, threadId: null }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 3);
@@ -2325,7 +2326,7 @@ test('messages in different topics batch separately, carry topic context and rep
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store, colleague });
   const topicA = message({ messageId: 'om_a2', rootId: 'om_root_a', threadId: 'omt_a', contentText: 'A问题', createdAt: 2_000 });
-  const topicB = message({ messageId: 'om_b1', rootId: 'om_root_b', contentText: 'B问题', createdAt: 2_100 });
+  const topicB = message({ messageId: 'om_b1', rootId: 'om_root_b', threadId: 'omt_b', contentText: 'B问题', createdAt: 2_100 });
   pipeline.accept(state.colleague, topicA, store);
   pipeline.accept(state.colleague, topicB, store);
   assert.equal(scheduler.pending.length, 2);
@@ -2377,6 +2378,76 @@ test('a topic-mode root message uses its messageId as the topic key and shares i
   await waitFor(() => actions.calls.length === 2);
   assert.equal(actions.calls[1].threadKey, 'om_root');
   assert.equal(actions.calls[1].isTopic, true);
+});
+
+test('a quote reply to a bot message in a plain group stays in the main chat without opening a topic', async (t) => {
+  const gateway = createCardGateway();
+  const store = new FakeStore([]);
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, actions, state } = setup(t, { gateway, store, colleague });
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_question_1',
+    mentionedAccount: true,
+    contentText: '@小同 第一问',
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1 && gateway.reactionsRemoved.length === 2);
+  assert.equal(actions.calls[0].threadKey, '');
+  assert.equal(actions.calls[0].isTopic, false);
+  assert.equal(gateway.cardCalls[0].options.replyInThread, false);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_question_2',
+    rootId: 'om_question_1',
+    parentId: 'om_question_1',
+    mentionedAccount: true,
+    contentText: '@小同 回复卡片并追问',
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2 && gateway.reactionsRemoved.length === 4);
+  assert.equal(actions.calls[1].threadKey, '');
+  assert.equal(actions.calls[1].isTopic, false);
+  assert.equal(gateway.cardCalls[1].options.replyInThread, false);
+  assert.equal(gateway.updates.at(-1).messageId, 'om_card_2');
+});
+
+test('a topic-format group treats root and replies as one topic even before thread ids appear', async (t) => {
+  const gateway = createCardGateway();
+  const store = new FakeStore([]);
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, actions, state } = setup(t, {
+    gateway,
+    store,
+    colleague,
+    resolveChatInfo: async () => ({ name: '话题群', chatMode: 'group', groupMessageType: 'thread' }),
+  });
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_root',
+    mentionedAccount: true,
+    contentText: '@小同 话题根消息',
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1 && gateway.reactionsRemoved.length === 2);
+  assert.equal(actions.calls[0].threadKey, 'om_topic_root');
+  assert.equal(actions.calls[0].isTopic, true);
+  assert.equal(gateway.cardCalls[0].options.replyInThread, true);
+
+  state.now += 31_000;
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_reply',
+    rootId: 'om_topic_root',
+    mentionedAccount: true,
+    contentText: '@小同 话题追问',
+    createdAt: 1_700_000_001_000,
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 2 && gateway.reactionsRemoved.length === 4);
+  assert.equal(actions.calls[1].threadKey, 'om_topic_root');
+  assert.equal(actions.calls[1].isTopic, true);
+  assert.equal(gateway.cardCalls[1].options.replyInThread, true);
 });
 
 test('buildActionPrompt renders chat name and topic context', () => {

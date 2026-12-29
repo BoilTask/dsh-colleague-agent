@@ -854,6 +854,7 @@ export class FeishuGateway {
     }
     const data = response.data ?? {};
     const chatMode = typeof data.chat_mode === 'string' ? data.chat_mode : '';
+    const groupMessageType = typeof data.group_message_type === 'string' ? data.group_message_type : '';
     let name = typeof data.name === 'string' ? data.name.trim() : '';
     if (name === '' && chatMode === 'p2p' && typeof peerOpenId === 'string' && peerOpenId.trim() !== '') {
       try {
@@ -872,6 +873,6 @@ export class FeishuGateway {
         this.logger.info?.(`[colleague-agent] 读取私聊对象名称失败（已忽略）：${sanitizeText(error, entry.appSecret)}`);
       }
     }
-    return { name, chatMode };
+    return { name, chatMode, groupMessageType };
   }
 }

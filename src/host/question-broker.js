@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { buildQuestionCard } from './cards.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
+import { messageThreadKey } from './topic.js';
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -272,7 +273,7 @@ export class QuestionBroker {
   async #replyNotice(entry, message, text) {
     try {
       await this.gateway.replyText?.(entry.colleagueId, message.messageId, text, {
-        replyInThread: Boolean(message.threadId),
+        replyInThread: messageThreadKey(message) !== '',
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 发送提问提示失败：${entry.colleagueId} / ${message.messageId} / ${safeMessage(error)}`);

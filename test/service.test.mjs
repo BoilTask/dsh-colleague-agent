@@ -89,7 +89,7 @@ class FakeGateway {
   async getChatInfo(colleagueId, chatId, options) {
     this.chatInfoCalls.push({ colleagueId, chatId, options });
     if (typeof this.chatInfoHandler === 'function') return this.chatInfoHandler(colleagueId, chatId, options);
-    return { name: '', chatMode: '' };
+    return { name: '', chatMode: '', groupMessageType: '' };
   }
 }
 
@@ -1047,9 +1047,9 @@ test('chat names are cached, injected into messages and refreshed by update even
   };
   const gateway = new FakeGateway();
   gateway.chatInfoHandler = (colleagueId, chatId) => {
-    if (chatId === 'oc_group1') return { name: '研发群', chatMode: 'group' };
-    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p' };
-    return { name: '', chatMode: '' };
+    if (chatId === 'oc_group1') return { name: '研发群', chatMode: 'group', groupMessageType: 'chat' };
+    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
+    return { name: '', chatMode: '', groupMessageType: '' };
   };
   const accepted = [];
   const pipeline = {
@@ -1081,13 +1081,16 @@ test('chat names are cached, injected into messages and refreshed by update even
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1', { chatType: 'group' }), { name: '研发群', chatMode: 'group' });
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1', { chatType: 'group' }), {
+    name: '研发群', chatMode: 'group', groupMessageType: 'chat',
+  });
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_name_1', messageId: 'om_name_1', chatId: 'oc_group1',
   }));
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0].message.chatName, '研发群');
   assert.equal(accepted[0].message.chatMode, 'group');
+  assert.equal(accepted[0].message.groupMessageType, 'chat');
   assert.equal(gateway.chatInfoCalls.length, 1);
 
   await service.handleChatUpdatedEvent(id, {
@@ -1100,24 +1103,28 @@ test('chat names are cached, injected into messages and refreshed by update even
   }));
   assert.equal(accepted[1].message.chatName, '新研发群');
   assert.equal(gateway.chatInfoCalls.length, 1);
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), { name: '新研发群', chatMode: 'group' });
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), {
+    name: '新研发群', chatMode: 'group', groupMessageType: 'chat',
+  });
 
   gateway.chatInfoHandler = (colleagueId, chatId) => {
-    if (chatId === 'oc_group1') return { name: '再改一次', chatMode: 'group' };
-    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p' };
-    return { name: '', chatMode: '' };
+    if (chatId === 'oc_group1') return { name: '再改一次', chatMode: 'group', groupMessageType: 'thread' };
+    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
+    return { name: '', chatMode: '', groupMessageType: '' };
   };
   await service.handleChatUpdatedEvent(id, {
     event_id: 'evt_chat_updated_2',
     chat_id: 'oc_group1',
     after_change: { description: '只改了描述' },
   });
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), { name: '再改一次', chatMode: 'group' });
+  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), {
+    name: '再改一次', chatMode: 'group', groupMessageType: 'thread',
+  });
   assert.equal(gateway.chatInfoCalls.length, 2);
 
   assert.deepEqual(
     await service.resolveChatInfo(id, 'oc_dm1', { chatType: 'p2p', peerOpenId: 'ou_alice' }),
-    { name: '', chatMode: 'p2p' },
+    { name: '', chatMode: 'p2p', groupMessageType: '' },
   );
   assert.equal(gateway.chatInfoCalls.at(-1).options.peerOpenId, 'ou_alice');
 });

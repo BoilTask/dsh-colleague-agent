@@ -1,6 +1,7 @@
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { formatMessageForPrompt, isActionableDirectMention } from './gate.js';
 import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
+import { messageThreadKey } from './topic.js';
 import {
   THINKING_TEXT,
   FAILURE_TEXT,
@@ -299,17 +300,6 @@ function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
   return [...merged.values()]
     .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
     .slice(-limit);
-}
-
-function messageThreadKey(message) {
-  const rootId = typeof message?.rootId === 'string' ? message.rootId.trim() : '';
-  if (rootId !== '') return rootId;
-  const threadId = typeof message?.threadId === 'string' ? message.threadId.trim() : '';
-  if (threadId !== '') return threadId;
-  if (message?.chatMode === 'topic' && typeof message?.messageId === 'string') {
-    return message.messageId.trim();
-  }
-  return '';
 }
 
 function isMentionableId(id) {
@@ -911,7 +901,7 @@ export class ReplyPipeline {
     if (messages.length === 0) return;
     if (messages.some((message) => isBotSenderType(message?.senderType))) return;
     if (pending.threadKey) return;
-    if (messages.some((message) => message?.rootId || message?.threadId || message?.chatMode === 'topic')) return;
+    if (messages.some((message) => messageThreadKey(message) !== '')) return;
     pending.earlyAttempted = true;
     const controller = new AbortController();
     const early = {
@@ -1014,7 +1004,7 @@ export class ReplyPipeline {
     return await this.#beginPatchProgressReply(colleague, message, store, options);
   }
 
-  async #beginCardKitReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+  async #beginCardKitReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '' } = {}) {
     let cardId;
     try {
       ({ cardId } = await this.gateway.createCardEntity(colleague.id, buildCardKitThinkingCard({ label: colleague.label })));
@@ -1087,7 +1077,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #beginPatchProgressReply(colleague, message, store, { replyInThread = Boolean(message.threadId || message.rootId) } = {}) {
+  async #beginPatchProgressReply(colleague, message, store, { replyInThread = messageThreadKey(message) !== '' } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
     let intent;
@@ -1477,6 +1467,7 @@ export class ReplyPipeline {
     const chatInfo = {
       name: typeof last.chatName === 'string' ? last.chatName.trim() : '',
       chatMode: typeof last.chatMode === 'string' ? last.chatMode : '',
+      groupMessageType: typeof last.groupMessageType === 'string' ? last.groupMessageType : '',
     };
     if (typeof this.resolveChatInfo === 'function') {
       try {
@@ -1487,15 +1478,17 @@ export class ReplyPipeline {
         if (resolved && typeof resolved === 'object') {
           if (typeof resolved.name === 'string' && resolved.name.trim() !== '') chatInfo.name = resolved.name.trim();
           if (typeof resolved.chatMode === 'string' && resolved.chatMode !== '') chatInfo.chatMode = resolved.chatMode;
+          if (typeof resolved.groupMessageType === 'string' && resolved.groupMessageType !== '') chatInfo.groupMessageType = resolved.groupMessageType;
         }
       } catch (error) {
         this.logger.info?.(`[colleague-agent] 读取会话名称失败（已忽略）：${safeMessage(error)}`);
       }
     }
-    const effectiveThreadKey = threadKey
-      || rootIds[0]
-      || threadIds[0]
-      || (chatInfo.chatMode === 'topic' ? last.messageId : '');
+    const effectiveThreadKey = threadKey || messageThreadKey({
+      ...last,
+      chatMode: chatInfo.chatMode || last.chatMode,
+      groupMessageType: chatInfo.groupMessageType || last.groupMessageType,
+    });
     const isTopic = effectiveThreadKey !== '';
     const replyInThread = isTopic;
     const isBotBatch = messages.every((item) => isBotSenderType(item?.senderType));
@@ -1825,7 +1818,7 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() }) {
+  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() }) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
     const initialTitle = state?.sessionTitle || '';
@@ -1871,7 +1864,7 @@ export class ReplyPipeline {
     return sentAny;
   }
 
-  async #sendReply(colleague, message, text, store, { replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() } = {}) {
+  async #sendReply(colleague, message, text, store, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() } = {}) {
     const chunks = splitReplyText(text);
     if (chunks.length === 0) return false;
     const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread, mentionNames });
@@ -1881,7 +1874,7 @@ export class ReplyPipeline {
     return sentAny;
   }
 
-  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = Boolean(message.threadId || message.rootId), mentionNames = new Map() } = {}) {
+  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() } = {}) {
     let sentAny = false;
     for (let index = startIndex; index < chunks.length; index += 1) {
       const chunk = formatMentionsForText(chunks[index], mentionNames);

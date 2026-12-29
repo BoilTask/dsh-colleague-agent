@@ -29,6 +29,7 @@ import { DirectLlm } from './llm-client.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
+import { messageThreadKey } from './topic.js';
 import { WorkspaceResolver } from './workspace-resolver.js';
 
 export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
@@ -73,6 +74,14 @@ function previewMessage(message) {
     senderId: message.senderId,
     threadId: message.threadId,
     createdAt: message.createdAt,
+  };
+}
+
+function chatInfoResult(entry) {
+  return {
+    name: typeof entry?.name === 'string' ? entry.name : '',
+    chatMode: typeof entry?.chatMode === 'string' ? entry.chatMode : '',
+    groupMessageType: typeof entry?.groupMessageType === 'string' ? entry.groupMessageType : '',
   };
 }
 
@@ -319,26 +328,26 @@ export class FeishuColleagueService {
   getCachedChatInfo(colleagueId, chatId) {
     const entry = this.#chatInfoCache.get(`${colleagueId}:${chatId}`);
     if (!entry || entry.expiresAt <= Date.now()) return null;
-    return { name: entry.name, chatMode: entry.chatMode };
+    return chatInfoResult(entry);
   }
 
   async resolveChatInfo(colleagueId, chatId, { chatType = 'group', peerOpenId = '' } = {}) {
     const key = `${colleagueId}:${chatId}`;
     const now = Date.now();
     const cached = this.#chatInfoCache.get(key);
-    if (cached && cached.expiresAt > now) return { name: cached.name, chatMode: cached.chatMode };
+    if (cached && cached.expiresAt > now) return chatInfoResult(cached);
     const failure = this.#chatInfoFailures.get(key);
     if (failure && failure.until > now) {
-      return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+      return chatInfoResult(cached);
     }
     if (typeof this.gateway.getChatInfo !== 'function') {
-      return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+      return chatInfoResult(cached);
     }
     let inflight = this.#chatInfoInflight.get(key);
     if (!inflight) {
       const colleague = this.configStore.findColleague(colleagueId);
       if (!colleague || !colleague.enabled) {
-        return cached ? { name: cached.name, chatMode: cached.chatMode } : { name: '', chatMode: '' };
+        return chatInfoResult(cached);
       }
       let pending;
       pending = (async () => {
@@ -349,11 +358,12 @@ export class FeishuColleagueService {
           const info = {
             name: typeof result?.name === 'string' ? result.name.trim() : '',
             chatMode: typeof result?.chatMode === 'string' ? result.chatMode : '',
+            groupMessageType: typeof result?.groupMessageType === 'string' ? result.groupMessageType : '',
             expiresAt: Date.now() + CHAT_INFO_TTL_MS,
           };
           this.#setChatInfoCache(key, info);
           this.#chatInfoFailures.delete(key);
-          return { name: info.name, chatMode: info.chatMode };
+          return chatInfoResult(info);
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 读取会话信息失败，降级为仅 chatId（${colleagueId} / ${chatId}）：${safeLogMessage(error)}`);
           this.#chatInfoFailures.delete(key);
@@ -363,7 +373,7 @@ export class FeishuColleagueService {
             this.#chatInfoFailures.delete(oldest);
           }
           const stale = this.#chatInfoCache.get(key);
-          return stale ? { name: stale.name, chatMode: stale.chatMode } : { name: '', chatMode: '' };
+          return chatInfoResult(stale);
         } finally {
           if (this.#chatInfoInflight.get(key) === pending) this.#chatInfoInflight.delete(key);
         }
@@ -399,6 +409,7 @@ export class FeishuColleagueService {
     this.#setChatInfoCache(key, {
       name: update.name,
       chatMode: existing?.chatMode ?? '',
+      groupMessageType: existing?.groupMessageType ?? '',
       expiresAt: Date.now() + CHAT_INFO_TTL_MS,
     });
     this.#chatInfoFailures.delete(key);
@@ -889,6 +900,7 @@ export class FeishuColleagueService {
       ...message,
       ...(cachedChatInfo?.name ? { chatName: cachedChatInfo.name } : {}),
       ...(cachedChatInfo?.chatMode ? { chatMode: cachedChatInfo.chatMode } : {}),
+      ...(cachedChatInfo?.groupMessageType ? { groupMessageType: cachedChatInfo.groupMessageType } : {}),
     };
     const result = store.recordInboundMessage({ ...enrichedMessage, source: 'event' });
     if (!result.inserted) {
@@ -908,11 +920,11 @@ export class FeishuColleagueService {
       this.pipeline?.accept(colleague, enrichedMessage, store);
       return;
     }
-    if (this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, message)) {
+    if (this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, enrichedMessage)) {
       this.logger.info?.(`[colleague-agent] 已处理审批指令：${colleagueId} / ${message.messageId}`);
       return;
     }
-    if (this.questionBroker && await this.questionBroker.handleTextCommand(colleague, message)) {
+    if (this.questionBroker && await this.questionBroker.handleTextCommand(colleague, enrichedMessage)) {
       this.logger.info?.(`[colleague-agent] 已处理提问回答：${colleagueId} / ${message.messageId}`);
       return;
     }
@@ -956,7 +968,7 @@ export class FeishuColleagueService {
       chatId: message.chatId,
       replyToMessageId: message.messageId,
       text: `诊断回声：${colleague.label} 已收到这条群消息，飞书收发链路正常。`,
-      replyInThread: Boolean(message.threadId),
+      replyInThread: messageThreadKey(message) !== '',
       logLabel: '诊断回声',
     });
   }
@@ -969,7 +981,7 @@ export class FeishuColleagueService {
       chatId: message.chatId,
       replyToMessageId: message.messageId,
       text: '本群已启用，现在可以 @我 或直接提问了。',
-      replyInThread: Boolean(message.threadId),
+      replyInThread: messageThreadKey(message) !== '',
       logLabel: '启用确认',
     });
   }

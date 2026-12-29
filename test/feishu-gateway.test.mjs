@@ -341,12 +341,16 @@ test('getChatInfo reads group names and falls back to the peer user name for pri
   const client = state.clients[0];
 
   const group = await gateway.getChatInfo('xiaotong', 'oc_group1');
-  assert.deepEqual(group, { name: '研发群', chatMode: 'group' });
+  assert.deepEqual(group, { name: '研发群', chatMode: 'group', groupMessageType: '' });
   assert.deepEqual(client.calls[0], ['chatGet', { path: { chat_id: 'oc_group1' } }]);
 
   state.chatResponder = () => ({ code: 0, data: { name: '', chat_mode: 'p2p' } });
   const direct = await gateway.getChatInfo('xiaotong', 'oc_dm1', { peerOpenId: 'ou_alice' });
-  assert.deepEqual(direct, { name: '张三', chatMode: 'p2p' });
+  assert.deepEqual(direct, { name: '张三', chatMode: 'p2p', groupMessageType: '' });
+
+  state.chatResponder = () => ({ code: 0, data: { name: '话题群', chat_mode: 'group', group_message_type: 'thread' } });
+  const topicChat = await gateway.getChatInfo('xiaotong', 'oc_topic1');
+  assert.deepEqual(topicChat, { name: '话题群', chatMode: 'group', groupMessageType: 'thread' });
   const userCall = client.calls.find((call) => call[0] === 'userGet');
   assert.deepEqual(userCall[1], {
     path: { user_id: 'ou_alice' },
