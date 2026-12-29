@@ -218,6 +218,7 @@ async function findToolCall(agent, callId) {
 export class DshAgentRuntime {
   #handles = new Map();
   #runContexts = new Map();
+  #provenanceSessions = new Map();
   #pendingChatResets = new Map();
   #answererBound = new WeakSet();
   #switchToolAgents = new WeakSet();
@@ -742,6 +743,56 @@ export class DshAgentRuntime {
     }
   }
 
+  async #beginSessionProvenance(agent, prompt, runContext, knownSecrets) {
+    let ledger = this.#provenanceSessions.get(agent.id);
+    if (!ledger) {
+      ledger = {
+        startedAt: Date.now(),
+        requestText: '',
+        previousRequests: [],
+        steps: [],
+        writtenPaths: new Set(),
+        suspiciousSource: false,
+        turnHasFileChangingStep: false,
+        turnWindows: [],
+      };
+      if (agent?.session && typeof agent.session.readEvents === 'function') {
+        try {
+          const end = Number.isInteger(agent.session.seq) ? agent.session.seq : 0;
+          const events = await agent.session.readEvents(Math.max(0, end - 1000));
+          for (const event of Array.isArray(events) ? events : []) {
+            if (event?.type === 'tool/call') {
+              this.#recordToolProvenance(ledger, event.data?.name, event.data?.arguments, runContext, knownSecrets);
+            }
+          }
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 读取会话历史来源失败：${safeMessage(error)}`);
+        }
+        ledger.turnHasFileChangingStep = false;
+      }
+      this.#provenanceSessions.set(agent.id, ledger);
+    }
+    if (typeof ledger.requestText === 'string' && ledger.requestText.trim() !== '') {
+      ledger.previousRequests.push(ledger.requestText.trim().slice(0, 400));
+      if (ledger.previousRequests.length > 3) ledger.previousRequests = ledger.previousRequests.slice(-3);
+    }
+    ledger.requestText = typeof prompt === 'string' ? prompt.slice(0, PROVENANCE_REQUEST_MAX_CHARS) : '';
+    ledger.startedAt = Date.now();
+    ledger.turnHasFileChangingStep = false;
+    return ledger;
+  }
+
+  #finishSessionProvenance(ledger) {
+    if (!ledger || typeof ledger !== 'object' || !Number.isFinite(ledger.startedAt)) return;
+    if (!Array.isArray(ledger.turnWindows)) ledger.turnWindows = [];
+    ledger.turnWindows.push({
+      startedAt: ledger.startedAt,
+      endedAt: Date.now(),
+      hasFileChangingStep: ledger.turnHasFileChangingStep === true,
+    });
+    if (ledger.turnWindows.length > 8) ledger.turnWindows = ledger.turnWindows.slice(-8);
+  }
+
   #recordToolProvenance(provenance, nameRaw, argsRaw, runContext, knownSecrets) {
     if (!provenance || typeof provenance !== 'object') return;
     const name = typeof nameRaw === 'string' ? nameRaw : '';
@@ -794,11 +845,15 @@ export class DshAgentRuntime {
     }
     if (writtenPaths.length > 0) {
       provenance.hasFileChangingStep = true;
+      provenance.turnHasFileChangingStep = true;
       for (const target of writtenPaths) {
         provenance.writtenPaths.add(normalizeProvenancePath(path.resolve(cwd, target)));
       }
     }
-    if (name !== '' && !READ_ONLY_TOOL_NAMES.has(name)) provenance.hasFileChangingStep = true;
+    if (name !== '' && !READ_ONLY_TOOL_NAMES.has(name)) {
+      provenance.hasFileChangingStep = true;
+      provenance.turnHasFileChangingStep = true;
+    }
     const summary = redactSensitiveText(summarizeToolCall(name, args), knownSecrets).text.trim().slice(0, 160);
     if (summary !== '') {
       provenance.steps.push(summary);
@@ -869,24 +924,36 @@ export class DshAgentRuntime {
       const provenance = context.provenance ?? null;
       const writtenByKnownTool = provenance?.writtenPaths instanceof Set
         && provenance.writtenPaths.has(normalizeProvenancePath(realPath));
-      const modifiedDuringTurn = Boolean(
+      const currentWindowGenerated = Boolean(
         provenance
         && Number.isFinite(provenance.startedAt)
+        && provenance.turnHasFileChangingStep === true
         && Number.isFinite(info.mtimeMs)
         && info.mtimeMs >= provenance.startedAt - 2000,
       );
-      const generatedInTurn = classification.kind === 'inside'
+      const windowGenerated = Array.isArray(provenance?.turnWindows)
+        && provenance.turnWindows.some((window) => (
+          window?.hasFileChangingStep === true
+          && Number.isFinite(window.startedAt)
+          && Number.isFinite(window.endedAt)
+          && Number.isFinite(info.mtimeMs)
+          && info.mtimeMs >= window.startedAt - 2000
+          && info.mtimeMs <= window.endedAt + 5000
+        ));
+      const generatedByAgent = classification.kind === 'inside'
         && Boolean(provenance)
-        && provenance.hasFileChangingStep === true
-        && (writtenByKnownTool || modifiedDuringTurn);
+        && (writtenByKnownTool || currentWindowGenerated || windowGenerated);
       const suspiciousSource = provenance?.suspiciousSource === true;
       const provenanceForReview = {
         requestText: redactSensitiveText(typeof provenance?.requestText === 'string' ? provenance.requestText : '', knownSecrets)
           .text.slice(0, PROVENANCE_REQUEST_MAX_CHARS),
+        previousRequests: Array.isArray(provenance?.previousRequests)
+          ? provenance.previousRequests.map((request) => redactSensitiveText(String(request), knownSecrets).text.slice(0, 400)).slice(-3)
+          : [],
         toolSteps: Array.isArray(provenance?.steps)
           ? provenance.steps.map((step) => redactSensitiveText(String(step), knownSecrets).text.slice(0, 160)).slice(-PROVENANCE_MAX_STEPS)
           : [],
-        generatedInTurn,
+        generatedByAgent,
         writtenByKnownTool,
         suspiciousSource,
       };
@@ -897,7 +964,7 @@ export class DshAgentRuntime {
         } else if (suspiciousSource) {
           approvalReason = '本轮工具步骤涉及工作区外或敏感来源，需要管理员确认是否发送';
         } else if (!content.extractable) {
-          if (!generatedInTurn) {
+          if (!generatedByAgent) {
             approvalReason = `无法自动审核附件内容（${content.reason || '非文本内容'}），且文件不是本轮生成或来源未知，需要管理员确认是否发送`;
           } else {
             const review = await this.#runAttachmentReview({
@@ -917,7 +984,7 @@ export class DshAgentRuntime {
             excerpt: content.excerpt,
             truncated: content.truncated,
             provenance: provenanceForReview,
-            minConfidence: generatedInTurn ? 0.7 : 0.8,
+            minConfidence: generatedByAgent ? 0.7 : 0.8,
           });
           if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
         }
@@ -1253,14 +1320,8 @@ export class DshAgentRuntime {
     let forcedCwd = null;
     let note = '';
     const pendingAttachments = [];
-    const runProvenance = {
-      startedAt: Date.now(),
-      requestText: typeof prompt === 'string' ? prompt.slice(0, PROVENANCE_REQUEST_MAX_CHARS) : '',
-      steps: [],
-      writtenPaths: new Set(),
-      suspiciousSource: false,
-      hasFileChangingStep: false,
-    };
+    let runProvenance = null;
+    let provenancePrepared = false;
     let returned = false;
     try {
       for (;;) {
@@ -1306,6 +1367,11 @@ export class DshAgentRuntime {
       const disposers = [];
       let emit = null;
       const knownSecrets = loadKnownSecretValues();
+      if (!provenancePrepared) {
+        provenancePrepared = true;
+        runProvenance = await this.#beginSessionProvenance(agent, prompt, runContext, knownSecrets);
+        runContext.provenance = runProvenance;
+      }
       if (typeof agent.ctx?.on === 'function') {
         try {
           const disposeProvenance = agent.ctx.on('session/event', (session, event) => {
@@ -1518,6 +1584,7 @@ export class DshAgentRuntime {
         return result;
       }
     } finally {
+      if (runProvenance) this.#finishSessionProvenance(runProvenance);
       if (!returned) {
         await Promise.allSettled(pendingAttachments.map((item) => (
           item?.cleanupDir ? rm(item.cleanupDir, { recursive: true, force: true }) : Promise.resolve()
@@ -1589,6 +1656,7 @@ export class DshAgentRuntime {
     for (const [sessionKey, entry] of [...this.#handles.entries()]) {
       if (sessionKey !== base && !sessionKey.startsWith(`${base}:`)) continue;
       this.#handles.delete(sessionKey);
+      this.#provenanceSessions.delete(entry.agent.id);
       reset += 1;
       try {
         await entry.handle.dispose();
@@ -1624,6 +1692,7 @@ export class DshAgentRuntime {
     this.#rootAnswerers = { approval: false, questions: false };
     const entries = [...this.#handles.values()];
     this.#handles.clear();
+    this.#provenanceSessions.clear();
     await Promise.allSettled(entries.map(async (entry) => {
       try {
         await entry.handle.dispose();
@@ -1639,7 +1708,10 @@ export class DshAgentRuntime {
       if (key.startsWith(prefix)) this.#pendingChatResets.delete(key);
     }
     const entries = [...this.#handles.entries()].filter(([key]) => key.startsWith(prefix));
-    for (const [key] of entries) this.#handles.delete(key);
+    for (const [key, entry] of entries) {
+      this.#handles.delete(key);
+      this.#provenanceSessions.delete(entry.agent.id);
+    }
     await Promise.allSettled(entries.map(async ([key, entry]) => {
       try {
         await entry.handle.dispose();

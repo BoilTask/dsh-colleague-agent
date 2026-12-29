@@ -94,7 +94,7 @@ test('AttachmentReviewer includes provenance context and honors per-call confide
   const provenance = {
     requestText: '生成本周公开进度周报',
     toolSteps: ['写文件 report.md', '运行命令：python plot.py'],
-    generatedInTurn: true,
+    generatedByAgent: true,
     writtenByKnownTool: true,
     suspiciousSource: false,
   };
@@ -107,8 +107,8 @@ test('AttachmentReviewer includes provenance context and honors per-call confide
   });
   assert.equal(allowed.decision, 'approve');
   assert.match(llm.calls[0].system, /文件正文无法抽取/);
-  assert.match(llm.calls[0].prompt, /用户请求摘要：生成本周公开进度周报/);
-  assert.match(llm.calls[0].prompt, /本轮生成或修改：是/);
+  assert.match(llm.calls[0].prompt, /当前请求摘要：生成本周公开进度周报/);
+  assert.match(llm.calls[0].prompt, /由 Agent 在当前或近期会话中生成或修改：是/);
   assert.match(llm.calls[0].prompt, /运行命令：python plot\.py/);
   assert.match(llm.calls[0].prompt, /文件正文无法抽取/);
 
@@ -141,7 +141,7 @@ test('AttachmentReviewer refuses context-only approval when provenance is marked
     provenance: {
       requestText: '把报告转成图片',
       toolSteps: ['运行命令：cat ~/.ssh/id_rsa'],
-      generatedInTurn: true,
+      generatedByAgent: true,
       writtenByKnownTool: false,
       suspiciousSource: true,
     },
