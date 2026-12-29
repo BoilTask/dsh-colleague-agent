@@ -340,6 +340,7 @@ function setup(t, overrides = {}) {
     actions,
     ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
     ...(overrides.resolveWorkspace ? { resolveWorkspace: overrides.resolveWorkspace } : {}),
+    ...(overrides.getSharedKnowledge ? { getSharedKnowledge: overrides.getSharedKnowledge } : {}),
     approvalBroker: overrides.approvalBroker ?? null,
     logger,
     now: () => state.now,
@@ -384,6 +385,53 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   assert.match(result.runtimeContext.chat, /飞书群：oc_g1/);
   assert.match(result.runtimeContext.mentions, /- Alice: ou_alice/);
   assert.equal(result.injectedContext.some((item) => item.text.includes('【回复要求')), false);
+});
+
+test('buildActionPrompt injects conversation summary, relevant memories and shared knowledge as separate reference blocks', () => {
+  const result = buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ messageId: 'om_now', contentText: '发布窗口还是周四吗？' })],
+    memorySummary: '本群此前讨论过发布窗口与负责人。',
+    memoryEntries: [
+      { id: 'mem_1', kind: 'decision', scope: 'chat', content: '发布窗口定在周四下午。', sourceMessageIds: ['om_old'] },
+      { id: 'mem_2', kind: 'preference', scope: 'global', content: '发布前先同步部署清单。', sourceMessageIds: [] },
+    ],
+    sharedKnowledge: [{ id: 'kb_1', title: '发布流程', content: '发布前要完成回归测试。' }],
+    now: 1_700_000_010_000,
+  });
+  const text = result.injectedContext.map((item) => item.text).join('\n');
+  assert.match(text, /【当前会话摘要：自动注入，仅作参考】/);
+  assert.match(text, /本群此前讨论过发布窗口与负责人/);
+  assert.match(text, /【长期记忆：自动注入，仅作参考】/);
+  assert.match(text, /\[mem_1\].*决定.*来源：om_old.*发布窗口定在周四下午/);
+  assert.match(text, /\[mem_2\].*偏好.*全局共享/);
+  assert.match(text, /【团队公共资料：自动注入，仅作参考】/);
+  assert.match(text, /发布流程：发布前要完成回归测试/);
+  assert.equal(result.prompt, 'Alice：发布窗口还是周四吗？');
+});
+
+test('pipeline injects the active summary, recalled memories and shared knowledge into Action only', async (t) => {
+  const store = new FakeStore([]);
+  store.searchMemories = (args) => {
+    assert.equal(args.chatId, 'oc_g1');
+    assert.equal(args.includeGlobal, true);
+    return [{ id: 'mem_1', kind: 'decision', scope: 'chat', content: '发布窗口定在周四下午', sourceMessageIds: ['om_old'], updatedAt: 1 }];
+  };
+  store.getChatSummary = () => ({ status: 'active', summary: '本群讨论过发布窗口。', version: 2, updatedAt: 1 });
+  const { pipeline, scheduler, actions, gate, state } = setup(t, {
+    store,
+    getSharedKnowledge: () => [{ id: 'kb_1', title: '发布流程', content: '发布前要完成回归测试。' }],
+  });
+  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，发布窗口定了吗？' }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const text = actionText(actions.calls[0]);
+  assert.match(text, /当前会话摘要/);
+  assert.match(text, /本群讨论过发布窗口/);
+  assert.match(text, /\[mem_1\]/);
+  assert.match(text, /发布前要完成回归测试/);
+  assert.equal(JSON.stringify(gate.calls[0]).includes('本群讨论过发布窗口'), false);
+  assert.equal(JSON.stringify(gate.calls[0]).includes('发布前要完成回归测试'), false);
 });
 
 test('buildActionPrompt filters delivered context, keeps accumulated mentions and budgets long injections', () => {

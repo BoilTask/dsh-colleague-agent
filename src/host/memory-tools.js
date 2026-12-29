@@ -1,0 +1,356 @@
+import { describeFeishuMessage } from './feishu-content.js';
+import { isBotSenderType } from './event-normalizer.js';
+import { buildMemoryTerms } from './memory.js';
+
+export const MEMORY_TOOL_NAMES = Object.freeze([
+  'search_memory',
+  'search_history',
+  'remember_memory',
+  'forget_memory',
+]);
+
+const KIND_LABELS = Object.freeze({
+  fact: '事实',
+  preference: '偏好',
+  decision: '决定',
+  todo: '待办',
+  other: '其他',
+});
+
+function formatTime(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value)) return '未知时间';
+  try {
+    return new Date(value).toISOString();
+  } catch {
+    return '未知时间';
+  }
+}
+
+function truncate(text, maxChars) {
+  const chars = Array.from(typeof text === 'string' ? text : '');
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('')}…` : chars.join('');
+}
+
+function messageContent(message) {
+  if (typeof message?.contentText === 'string' && message.contentText.trim() !== '') return message.contentText;
+  if (message?.purgedAt) return '（原文已清理，可凭消息 ID 回源核对）';
+  return describeFeishuMessage(message);
+}
+
+function senderLabel(message) {
+  const raw = message?.senderName || message?.senderId || '未知发送者';
+  if (message?.senderType === 'self') return '[这位同事自己此前的发言]';
+  return isBotSenderType(message?.senderType) ? `[机器人] ${raw}` : raw;
+}
+
+function formatHistoryLine(message) {
+  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}`;
+}
+
+function summaryMatches(summary, terms) {
+  const haystack = summary.toLowerCase();
+  return terms.some((term) => haystack.includes(term));
+}
+
+function membershipMessage(store, chatId, ids) {
+  const wanted = Array.isArray(ids)
+    ? [...new Set(ids.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim()))]
+    : [];
+  if (wanted.length === 0) return { ids: [], valid: [] };
+  const found = store.getMessagesByIds(wanted, chatId);
+  const foundIds = new Set(found.map((message) => message.messageId));
+  const invalid = wanted.filter((id) => !foundIds.has(id));
+  if (invalid.length > 0) throw new Error(`来源消息不属于当前聊天：${invalid.join('、')}`);
+  return { ids: wanted.slice(0, 50), valid: found };
+}
+
+function textOutput(fallbackLabel) {
+  return {
+    schema: {
+      type: 'object',
+      properties: {
+        count: { type: 'number' },
+        message: { type: 'string' },
+      },
+      required: ['count', 'message'],
+      additionalProperties: false,
+    },
+    render(_args, value) {
+      return [{ type: 'text', text: typeof value?.message === 'string' && value.message !== '' ? value.message : fallbackLabel }];
+    },
+  };
+}
+
+export function registerMemoryTools(agent, { getContext, getSharedKnowledge = () => [], logger = console } = {}) {
+  const tools = agent?.ctx?.tools;
+  if (!tools || typeof tools.register !== 'function') {
+    logger.warn?.('[colleague-agent] Agent 缺少工具注册能力，无法提供记忆工具');
+    return false;
+  }
+  const requireContext = (agentInstance) => {
+    const context = typeof getContext === 'function' ? getContext(agentInstance) : null;
+    if (!context || typeof context.chatId !== 'string' || context.chatId === '' || !context.store) {
+      throw new Error('当前没有可用的聊天上下文，无法使用记忆工具');
+    }
+    return context;
+  };
+  const knowledge = () => {
+    try {
+      const entries = getSharedKnowledge();
+      return Array.isArray(entries) ? entries : [];
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 读取团队公共资料失败（已忽略）：${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  };
+
+  const searchMemoryTool = {
+    name: 'search_memory',
+    description: '检索长期记忆：本群记忆、当前会话摘要、已确认跨群共享的记忆和团队公共资料。返回条目 ID、内容、时间与来源消息 ID；需要了解过去聊过什么、用户偏好或决定时调用。不会返回其他群的原文。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '要检索的关键词或问题（中文短句即可）。' },
+        limit: { type: 'integer', description: '最多返回几条记忆，默认 5，最大 10。' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: textOutput('没有找到相关记忆。'),
+    execute: async (args) => {
+      const context = requireContext(agent);
+      const input = args && typeof args === 'object' ? args : {};
+      const query = typeof input.query === 'string' ? input.query.trim() : '';
+      if (query === '') throw new Error('需要提供要检索的 query');
+      const limit = Math.min(Math.max(Math.trunc(Number(input.limit) || 5), 1), 10);
+      const built = buildMemoryTerms(query);
+      const terms = built.length > 0 ? built : [query.toLowerCase()];
+      const store = context.store;
+      const chatId = context.chatId;
+      const memories = typeof store.searchMemories === 'function'
+        ? store.searchMemories({ chatId, terms, limit, includeGlobal: true })
+        : [];
+      const summaries = (typeof store.listChatSummaries === 'function' ? store.listChatSummaries(chatId, 20) : [])
+        .filter((summary) => summary.status === 'active' && summary.summary.trim() !== '' && summaryMatches(summary.summary, terms))
+        .slice(0, 3);
+      const knowledgeEntries = knowledge()
+        .filter((entry) => entry && typeof entry === 'object'
+          && terms.some((term) => `${entry.title ?? ''}\n${entry.content ?? ''}`.toLowerCase().includes(term)))
+        .slice(0, 3);
+      const lines = [];
+      if (memories.length > 0) {
+        lines.push(`相关记忆（${memories.length} 条）：`);
+        for (const memory of memories) {
+          const scope = memory.scope === 'global' ? '全局共享' : '本群';
+          const sources = memory.sourceMessageIds?.length > 0 ? `；来源：${memory.sourceMessageIds.join(', ')}` : '';
+          lines.push(`- [${memory.id}] ${KIND_LABELS[memory.kind] ?? memory.kind} · ${scope}（更新于 ${formatTime(memory.updatedAt)}${sources}）：${truncate(memory.content, 600)}`);
+        }
+      }
+      if (summaries.length > 0) {
+        lines.push(`相关会话摘要（${summaries.length} 条）：`);
+        for (const summary of summaries) {
+          const stream = summary.threadKey ? `话题 ${summary.threadKey}` : '主聊天流';
+          lines.push(`- [${summary.chatId} / ${stream}] 版本 ${summary.version}（更新于 ${formatTime(summary.updatedAt)}）：${truncate(summary.summary, 600)}`);
+        }
+      }
+      if (knowledgeEntries.length > 0) {
+        lines.push(`团队公共资料（${knowledgeEntries.length} 条，只读）：`);
+        for (const entry of knowledgeEntries) {
+          lines.push(`- [${entry.id ?? '公共资料'}] ${entry.title ?? '未命名'}：${truncate(entry.content ?? '', 600)}`);
+        }
+      }
+      const count = memories.length + summaries.length + knowledgeEntries.length;
+      return {
+        count,
+        message: count === 0 ? '没有找到相关记忆、摘要或团队公共资料。' : lines.join('\n'),
+      };
+    },
+  };
+
+  const searchHistoryTool = {
+    name: 'search_history',
+    description: '检索当前飞书聊天（含本群话题）的历史消息。可按关键词、时间范围或消息 ID 查询；只返回当前聊天，不跨群。原文已清理的消息会标注，需要时可凭消息 ID 回源核对。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '关键词（可选）。不填时按时间或消息 ID 查询。' },
+        message_ids: { type: 'array', items: { type: 'string' }, description: '要按 ID 查看的消息列表（可选）。' },
+        before: { type: 'integer', description: '只返回早于此毫秒时间戳的消息（可选）。' },
+        after: { type: 'integer', description: '只返回晚于此毫秒时间戳的消息（可选）。' },
+        limit: { type: 'integer', description: '最多返回多少条，默认 10，最大 30。' },
+      },
+      additionalProperties: false,
+    },
+    output: textOutput('没有找到符合条件的历史消息。'),
+    execute: async (args) => {
+      const context = requireContext(agent);
+      const input = args && typeof args === 'object' ? args : {};
+      const store = context.store;
+      const chatId = context.chatId;
+      const limit = Math.min(Math.max(Math.trunc(Number(input.limit) || 10), 1), 30);
+      const ids = Array.isArray(input.message_ids)
+        ? input.message_ids.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
+        : [];
+      let messages;
+      let note = '';
+      if (ids.length > 0) {
+        const found = typeof store.getMessagesByIds === 'function' ? store.getMessagesByIds(ids, chatId) : [];
+        const active = found.filter((message) => message.deleted !== true);
+        active.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
+        messages = active.slice(0, limit);
+        const missing = ids.length - messages.length;
+        if (missing > 0) note = `（另有 ${missing} 条消息已撤回、不可用或不在当前聊天）`;
+      } else if (typeof input.query === 'string' && input.query.trim() !== '') {
+        const terms = buildMemoryTerms(input.query);
+        messages = typeof store.searchMessagesInChat === 'function'
+          ? store.searchMessagesInChat(chatId, terms.length > 0 ? terms : input.query.trim(), limit)
+          : [];
+        messages = [...messages].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
+      } else {
+        messages = typeof store.listChatMessages === 'function'
+          ? store.listChatMessages(chatId, { before: input.before ?? null, after: input.after ?? null, limit })
+          : [];
+      }
+      if (!Array.isArray(messages) || messages.length === 0) {
+        return { count: 0, message: `没有找到符合条件的历史消息。${note}` };
+      }
+      return {
+        count: messages.length,
+        message: [`当前聊天历史消息（${messages.length} 条，按时间从旧到新）：`, ...messages.map(formatHistoryLine), ...(note ? [note] : [])].join('\n'),
+      };
+    },
+  };
+
+  const rememberMemoryTool = {
+    name: 'remember_memory',
+    description: '记录或更新一条本群长期记忆（事实、偏好、决定、待办等）。当用户明确说“记住/记一下”，或出现长期有效的偏好、决定时调用；传 id 表示更新已有本群记忆。可以把 share_candidate 设为 true 提名给管理员确认后跨群共享，但带“只在本群/别外传”的内容不得提名共享。全局共享记忆与团队公共资料只能由管理员维护。',
+    parameters: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: '要记住的内容（不超过 2000 字）。' },
+        kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'todo', 'other'], description: '记忆类型，默认 fact。' },
+        id: { type: 'string', description: '可选。要更新的本群记忆 ID；不填则新建。' },
+        source_message_ids: { type: 'array', items: { type: 'string' }, description: '可选。来源消息 ID；默认使用本轮触发消息。' },
+        share_candidate: { type: 'boolean', description: '可选。true 表示提名共享候选，待管理员后台确认后才跨群生效；false 表示不提名或撤回候选。' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          created: { type: 'boolean' },
+          shareStatus: { type: 'string' },
+          message: { type: 'string' },
+        },
+        required: ['id', 'created', 'shareStatus', 'message'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: typeof value?.message === 'string' ? value.message : '已处理记忆写入' }];
+      },
+    },
+    execute: async (args) => {
+      const context = requireContext(agent);
+      const input = args && typeof args === 'object' ? args : {};
+      const store = context.store;
+      const chatId = context.chatId;
+      const content = typeof input.content === 'string' ? input.content : '';
+      const kind = 'kind' in input ? input.kind : 'fact';
+      const requestedSources = Array.isArray(input.source_message_ids)
+        ? input.source_message_ids
+        : (Array.isArray(context.sourceMessageIds) ? context.sourceMessageIds : []);
+      const { ids } = membershipMessage(store, chatId, requestedSources);
+      const existingId = typeof input.id === 'string' ? input.id.trim() : '';
+      if (existingId !== '') {
+        if (typeof store.getMemory !== 'function') throw new Error('当前环境不支持更新记忆');
+        const existing = store.getMemory(existingId);
+        if (!existing) throw new Error(`找不到要更新的记忆：${existingId}`);
+        if (existing.scope !== 'chat' || existing.chatId !== chatId) {
+          throw new Error('只能更新本群记忆；全局共享记忆与团队公共资料由管理员维护');
+        }
+        const patch = { content, kind, status: 'active' };
+        if (ids.length > 0) patch.sourceMessageIds = ids;
+        if (input.share_candidate === true) patch.shareStatus = 'candidate';
+        else if (input.share_candidate === false && existing.shareStatus === 'candidate') patch.shareStatus = 'none';
+        const updated = store.updateMemory(existingId, patch);
+        const candidateNote = updated.shareStatus === 'candidate' ? '；已提名共享，待管理员在后台确认后才会在其他群生效' : '';
+        return {
+          id: updated.id,
+          created: false,
+          shareStatus: updated.shareStatus,
+          message: `已更新本群记忆 ${updated.id}${candidateNote}。`,
+        };
+      }
+      if (typeof store.createMemory !== 'function') throw new Error('当前环境不支持写入记忆');
+      const created = store.createMemory({
+        chatId,
+        content,
+        kind,
+        sourceMessageIds: ids,
+        createdBy: 'agent',
+        shareStatus: input.share_candidate === true ? 'candidate' : 'none',
+      });
+      const candidateNote = created.shareStatus === 'candidate' ? '；已提名共享，待管理员在后台确认后才会在其他群生效' : '';
+      return {
+        id: created.id,
+        created: true,
+        shareStatus: created.shareStatus,
+        message: `已记下本群记忆 ${created.id}${candidateNote}。`,
+      };
+    },
+  };
+
+  const forgetMemoryTool = {
+    name: 'forget_memory',
+    description: '删除一条本群记忆（当用户明确要求忘掉某条信息，或该记忆已错误/过期时）。只能删除当前群的本群记忆；全局共享记忆与团队公共资料由管理员维护。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要删除的本群记忆 ID。' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          deleted: { type: 'boolean' },
+          message: { type: 'string' },
+        },
+        required: ['deleted', 'message'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: typeof value?.message === 'string' ? value.message : '已处理记忆删除' }];
+      },
+    },
+    execute: async (args) => {
+      const context = requireContext(agent);
+      const input = args && typeof args === 'object' ? args : {};
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
+      if (id === '') throw new Error('需要提供要删除的记忆 id');
+      const store = context.store;
+      const existing = typeof store.getMemory === 'function' ? store.getMemory(id) : null;
+      if (!existing) throw new Error(`找不到要删除的记忆：${id}`);
+      if (existing.scope !== 'chat' || existing.chatId !== context.chatId) {
+        throw new Error('只能删除本群记忆；全局共享记忆与团队公共资料由管理员维护');
+      }
+      store.deleteMemory(id);
+      return { deleted: true, message: `已删除本群记忆 ${id}。` };
+    },
+  };
+
+  for (const tool of [searchMemoryTool, searchHistoryTool, rememberMemoryTool, forgetMemoryTool]) {
+    try {
+      tools.register(tool);
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 注册 ${tool.name} 工具失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return true;
+}

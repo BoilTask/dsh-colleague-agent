@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
 export const PRESET_TOOL_NAMES = Object.freeze([
@@ -21,7 +22,12 @@ export const PRESET_TOOL_NAMES = Object.freeze([
 // 这些名字由前置策略逐次审批，不能依赖预设裁剪。
 export const CUA_TOOL_NAMES = Object.freeze(['cua_run_code', 'cua']);
 export const ATTACHMENT_TOOL_NAME = 'send_attachment';
-export const ALLOWED_TOOL_NAMES = Object.freeze([...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME]);
+export const ALLOWED_TOOL_NAMES = Object.freeze([
+  ...PRESET_TOOL_NAMES,
+  ...CUA_TOOL_NAMES,
+  ATTACHMENT_TOOL_NAME,
+  ...MEMORY_TOOL_NAMES,
+]);
 
 function isInside(root, target) {
   const rel = path.relative(root, target);
@@ -115,6 +121,10 @@ export function summarizeToolCall(toolName, args) {
     const file = typeof input.path === 'string' ? input.path : safeJson(input);
     return `发送附件：${truncate(file, 240)}`;
   }
+  if (toolName === 'search_memory') return `检索记忆：${truncate(input.query ?? '', 120)}`;
+  if (toolName === 'search_history') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
+  if (toolName === 'remember_memory') return `记录记忆：${truncate(input.content ?? '', 160)}`;
+  if (toolName === 'forget_memory') return `删除记忆：${truncate(input.id ?? '', 80)}`;
   return truncate(safeJson(input), 200);
 }
 
@@ -173,6 +183,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     : {};
   if (name === 'switch_workspace') return { kind: 'allow' };
   const pathOptions = { workspace, workspaceRoots, cwd, otherWorkspaces };
+  if (MEMORY_TOOL_NAMES.includes(name)) return { kind: 'allow' };
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };

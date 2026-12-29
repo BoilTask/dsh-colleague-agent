@@ -1218,6 +1218,7 @@ export function apply(ctx) {
     workingDirectory: ctx.workingDirectory,
     sessionTitle: ctx.sessionTitle,
     getColleagues: () => service.configStore.snapshot().colleagues,
+    getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
     logger,
   });
   const service = new FeishuColleagueService({
