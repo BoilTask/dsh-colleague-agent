@@ -137,6 +137,10 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.match(panel.header.title.content, /执行过程/);
   assert.match(panel.header.title.content, /1 步进行中/);
   assert.match(panel.elements[0].content, /搜索内容 `部署` · \*\*进行中\*\*/);
+  assert.ok(
+    toolCard.body.elements.findIndex((element) => element.element_id === 'process_panel')
+      < toolCard.body.elements.findIndex((element) => element.element_id === 'thinking_panel'),
+  );
   assert.match(toolCard.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content, /正在搜索内容·/);
   state.apply({ type: 'paused', id: 'pause-1' });
   assert.equal(state.status, 'waiting-approval');
@@ -284,9 +288,10 @@ test('CardKit cards omit the answer element until visible answer text exists', (
   assert.equal(withText.body.elements.at(-1).content, '正在排查');
   state.apply({ type: 'tool-call-streaming', turn: 1, step: 2 });
   const folded = buildCardKitProgressCard({ label: '小同', state });
-  assert.deepEqual(folded.body.elements.map((element) => element.element_id), ['thinking_panel', 'process_panel', 'status']);
-  assert.equal(folded.body.elements[0].expanded, true);
-  assert.match(folded.body.elements[0].elements[0].content, /正在排查/);
+  assert.deepEqual(folded.body.elements.map((element) => element.element_id), ['process_panel', 'thinking_panel', 'status']);
+  const foldedThinking = folded.body.elements[1];
+  assert.equal(foldedThinking.expanded, true);
+  assert.match(foldedThinking.elements[0].content, /正在排查/);
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {
@@ -344,6 +349,8 @@ test('intermediate narration is folded into the thinking process instead of bein
   assert.equal(finalPanel.expanded, false);
   assert.match(finalPanel.elements[0].content, /思考过程/);
   assert.match(finalPanel.elements[0].content, /工具步骤/);
+  assert.ok(finalPanel.elements[0].content.indexOf('**工具步骤**') < finalPanel.elements[0].content.indexOf('**思考过程**'));
+  assert.match(finalPanel.header.title.content, /2 步已完成 · 思考 2 条/);
   assert.equal(cardText(final).includes('我先查一下'), true);
   assert.equal(cardText(final).includes('我再确认一下配置'), true);
   assert.equal(cardText(final).includes('补充说明'), false);

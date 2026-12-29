@@ -505,10 +505,10 @@ function buildProcessPanel(state, { final = false } = {}) {
   const failed = state.steps.filter((step) => step.status === 'failed').length;
   const running = state.steps.filter((step) => step.status === 'running').length;
   const summary = [];
-  if (includesProgressNotes) summary.push(`思考 ${progressNotes.length} 条`);
   if (done > 0) summary.push(`${done} 步已完成`);
   if (running > 0) summary.push(`${running} 步进行中`);
   if (failed > 0) summary.push(`${failed} 步未成功`);
+  if (includesProgressNotes) summary.push(`思考 ${progressNotes.length} 条`);
   if (final) {
     const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
     if (elapsed !== '') summary.push(`用时 ${elapsed}`);
@@ -518,17 +518,19 @@ function buildProcessPanel(state, { final = false } = {}) {
     ? '**执行过程**'
     : `**执行过程** · <font color='grey'>${summaryText}</font>`;
   const lines = [];
-  if (includesProgressNotes) {
-    lines.push('**思考过程**');
-    for (const line of buildProgressNoteLines(progressNotes)) lines.push(line);
-    if (state.steps.length > 0) lines.push('', '**工具步骤**');
-  }
+  const hasBothSections = includesProgressNotes && state.steps.length > 0;
+  if (hasBothSections) lines.push('**工具步骤**');
   const shown = state.steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = state.steps.length - shown.length;
   if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
   for (const step of shown) {
     const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
     lines.push(`- ${step.action}${target} · ${statusMarkup(step.status)}`);
+  }
+  if (includesProgressNotes) {
+    if (hasBothSections) lines.push('');
+    lines.push('**思考过程**');
+    for (const line of buildProgressNoteLines(progressNotes)) lines.push(line);
   }
   for (const note of state.notes.slice(-3)) {
     lines.push(`> ${note.slice(0, 240)}`);
@@ -585,10 +587,10 @@ export function buildProgressCard({ label, state, colleagueLabel = '' }) {
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
-  const progressNotesPanel = buildProgressNotesPanel(state);
-  if (progressNotesPanel) elements.push(progressNotesPanel);
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
+  const progressNotesPanel = buildProgressNotesPanel(state);
+  if (progressNotesPanel) elements.push(progressNotesPanel);
   elements.push({ tag: 'markdown', content: buildStatusLine(state) });
   const current = state.currentText.trim();
   if (current !== '') {
@@ -629,10 +631,10 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) 
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
-  const progressNotesPanel = buildProgressNotesPanel(state);
-  if (progressNotesPanel) elements.push(progressNotesPanel);
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
+  const progressNotesPanel = buildProgressNotesPanel(state);
+  if (progressNotesPanel) elements.push(progressNotesPanel);
   elements.push({ tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: buildStatusLine(state) });
   const current = state.currentText.trim();
   if (current !== '') {
