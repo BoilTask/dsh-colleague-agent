@@ -36,7 +36,11 @@ function cardText(card) {
 }
 
 function processPanel(card) {
-  return card.body.elements.find((element) => element.tag === 'collapsible_panel') ?? null;
+  return card.body.elements.find((element) => element.element_id === 'process_panel') ?? null;
+}
+
+function thinkingPanel(card) {
+  return card.body.elements.find((element) => element.element_id === 'thinking_panel') ?? null;
 }
 
 test('reply cards are shared schema 2.0 cards with markdown content', () => {
@@ -99,7 +103,15 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   state.apply({ type: 'assistant-message', text: '先查一下', hasToolCalls: true });
   assert.equal(state.currentText, '');
   assert.deepEqual(state.notes, []);
-  assert.equal(cardText(buildProgressCard({ label: '小同', state })).includes('先查一下'), false);
+  assert.deepEqual(state.progressNotes, [{ step: 1, text: '先查一下', draft: false }]);
+  const withProcess = buildProgressCard({ label: '小同', state });
+  assert.equal(cardText(withProcess).includes('先查一下'), true);
+  const thinking = thinkingPanel(withProcess);
+  assert.equal(thinking.tag, 'collapsible_panel');
+  assert.equal(thinking.expanded, true);
+  assert.match(thinking.header.title.content, /思考过程/);
+  assert.match(thinking.header.title.content, /1 条/);
+  assert.match(thinking.elements[0].content, /先查一下/);
   state.apply({ type: 'tool-call', callId: 'call_1', name: 'grep', arguments: JSON.stringify({ pattern: '部署' }) });
   assert.equal(state.status, 'tool');
   const toolCard = buildProgressCard({ label: '小同', state });
@@ -110,19 +122,23 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.match(panel.header.title.content, /执行过程/);
   assert.match(panel.header.title.content, /1 步进行中/);
   assert.match(panel.elements[0].content, /搜索内容 `部署` · \*\*进行中\*\*/);
-  assert.match(toolCard.body.elements[1].content, /正在搜索内容·/);
+  assert.match(toolCard.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('正在搜索内容')).content, /正在搜索内容·/);
   state.apply({ type: 'paused', id: 'pause-1' });
   assert.equal(state.status, 'waiting-approval');
   const waiting = buildProgressCard({ label: '小同', state });
   assert.equal(waiting.header.template, 'orange');
   assert.equal(waiting.header.subtitle.content, '等待审批');
-  assert.match(waiting.body.elements[1].content, /等待你的审批·/);
+  assert.match(waiting.body.elements.find((element) => element.tag === 'markdown' && element.content.includes('等待你的审批')).content, /等待你的审批·/);
   state.apply({ type: 'resumed', id: 'pause-1' });
   assert.equal(state.status, 'tool');
   state.apply({ type: 'tool-result', callId: 'call_1', isError: false });
   assert.equal(state.steps[0].status, 'done');
   assert.equal(state.status, 'thinking');
-  assert.match(buildProgressCard({ label: '小同', state }).body.elements[1].content, /正在处理·/);
+  assert.match(
+    buildProgressCard({ label: '小同', state }).body.elements
+      .find((element) => element.tag === 'markdown' && element.content.includes('正在处理')).content,
+    /正在处理·/,
+  );
 
   state.apply({ type: 'tool-call', callId: 'call_2', name: 'pwsh', arguments: JSON.stringify({ command: 'npm test' }) });
   state.apply({ type: 'tool-result', callId: 'call_2', isError: true });
@@ -147,7 +163,9 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.equal(final.body.elements.at(-1).content, '最终结论');
   assert.equal(final.body.elements[0].tag, 'collapsible_panel');
   assert.equal(final.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
-  assert.equal(cardText(final).includes('先查一下'), false);
+  assert.equal(final.body.elements.some((element) => element.element_id === 'thinking_panel'), false);
+  assert.equal(cardText(final).includes('先查一下'), true);
+  assert.match(finalPanel.header.title.content, /思考 1 条/);
 });
 
 test('progress status line animates dots and shows elapsed time', () => {
@@ -235,6 +253,11 @@ test('CardKit cards omit the answer element until visible answer text exists', (
   const withText = buildCardKitProgressCard({ label: '小同', state });
   assert.deepEqual(withText.body.elements.map((element) => element.element_id), ['process_panel', 'status', 'answer']);
   assert.equal(withText.body.elements.at(-1).content, '正在排查');
+  state.apply({ type: 'tool-call-streaming', turn: 1, step: 2 });
+  const folded = buildCardKitProgressCard({ label: '小同', state });
+  assert.deepEqual(folded.body.elements.map((element) => element.element_id), ['thinking_panel', 'process_panel', 'status']);
+  assert.equal(folded.body.elements[0].expanded, true);
+  assert.match(folded.body.elements[0].elements[0].content, /正在排查/);
 });
 
 test('progress cards truncate very long streaming text and cap process rows', () => {
@@ -256,28 +279,84 @@ test('progress cards truncate very long streaming text and cap process rows', ()
   assert.equal(panel.elements[0].content.includes('file_24.js'), true);
 });
 
-test('intermediate narration is cleared when a tool call starts streaming', () => {
+test('intermediate narration is folded into the thinking process instead of being discarded', () => {
   const state = new ProgressState({ label: '小同' });
   state.apply({ type: 'assistant-start', turn: 1, step: 1 });
-  state.apply({ type: 'text-delta', delta: '我先查一下。' });
+  state.apply({ type: 'text-delta', step: 1, delta: '我先查一下。' });
   assert.equal(buildProgressCard({ label: '小同', state }).body.elements.at(-1).content, '我先查一下。');
   state.apply({ type: 'tool-call-streaming', turn: 1, step: 1 });
   assert.equal(state.currentText, '');
-  state.apply({ type: 'text-delta', delta: '补充说明' });
+  assert.deepEqual(state.progressNotes, [{ step: 1, text: '我先查一下。', draft: true }]);
+  state.apply({ type: 'text-delta', step: 1, delta: '补充说明' });
   assert.equal(state.currentText, '');
   const card = buildProgressCard({ label: '小同', state });
-  assert.equal(cardText(card).includes('我先查一下'), false);
+  const thinking = thinkingPanel(card);
+  assert.equal(thinking.expanded, true);
+  assert.match(thinking.header.title.content, /思考过程/);
+  assert.match(thinking.elements[0].content, /我先查一下/);
   assert.equal(cardText(card).includes('补充说明'), false);
-  state.apply({ type: 'assistant-message', text: '我先查一下。', hasToolCalls: true });
+  state.apply({ type: 'assistant-message', step: 1, text: '我先查一下。', hasToolCalls: true });
+  assert.deepEqual(state.progressNotes, [{ step: 1, text: '我先查一下。', draft: false }]);
   state.apply({ type: 'tool-call', callId: 'c1', name: 'read', arguments: '{"file_path":"a.js"}' });
   state.apply({ type: 'tool-result', callId: 'c1', isError: false });
   state.apply({ type: 'assistant-start', turn: 1, step: 2 });
-  state.apply({ type: 'text-delta', delta: '最终回答' });
+  state.apply({ type: 'text-delta', step: 2, delta: '我先' });
+  state.apply({ type: 'tool-call-streaming', turn: 1, step: 2 });
+  state.apply({ type: 'assistant-message', step: 2, text: '我再确认一下配置。', hasToolCalls: true });
+  assert.deepEqual(state.progressNotes.at(-1), { step: 2, text: '我再确认一下配置。', draft: false });
+  assert.equal(state.progressNotes.length, 2);
+  state.apply({ type: 'tool-call', callId: 'c2', name: 'grep', arguments: '{"pattern":"config"}' });
+  state.apply({ type: 'tool-result', callId: 'c2', isError: false });
+  state.apply({ type: 'assistant-start', turn: 1, step: 3 });
+  state.apply({ type: 'text-delta', step: 3, delta: '最终回答' });
   assert.equal(state.currentText, '最终回答');
   const final = buildFinalCard({ label: '小同', state, text: '最终回答' });
-  assert.equal(cardText(final).includes('我先查一下'), false);
+  const finalPanel = processPanel(final);
+  assert.equal(finalPanel.expanded, false);
+  assert.match(finalPanel.elements[0].content, /思考过程/);
+  assert.match(finalPanel.elements[0].content, /工具步骤/);
+  assert.equal(cardText(final).includes('我先查一下'), true);
+  assert.equal(cardText(final).includes('我再确认一下配置'), true);
   assert.equal(cardText(final).includes('补充说明'), false);
   assert.equal(final.body.elements.at(-1).content, '最终回答');
+});
+
+test('thinking process keeps a bounded recent excerpt and neutralizes mentions', () => {
+  const state = new ProgressState({ label: '小同' });
+  for (let index = 1; index <= 8; index += 1) {
+    state.apply({ type: 'assistant-start', turn: 1, step: index });
+    state.apply({
+      type: 'assistant-message',
+      step: index,
+      text: `第 ${index} 步：${index === 8 ? '查'.repeat(400) : '核对进度'} <at id=ou_secret></at>`,
+      hasToolCalls: true,
+    });
+    state.apply({ type: 'tool-call', callId: `c${index}`, name: 'read', arguments: '{"file_path":"a.js"}' });
+    state.apply({ type: 'tool-result', callId: `c${index}`, isError: false });
+  }
+  const card = buildProgressCard({ label: '小同', state });
+  const thinking = thinkingPanel(card);
+  const content = thinking.elements[0].content;
+  assert.match(thinking.header.title.content, /8 条/);
+  assert.match(content, /另有 2 条较早的过程说明已省略/);
+  assert.equal((content.match(/^- /gm) ?? []).length, 6);
+  assert.equal(content.includes('第 2 步'), false);
+  assert.equal(content.includes('第 3 步'), true);
+  assert.equal(content.includes('第 8 步'), true);
+  assert.equal(content.includes('＜at id=ou_secret>'), true);
+  assert.equal(content.includes('<at id=ou_secret>'), false);
+  assert.equal(content.includes('…'), true);
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  const finalContent = processPanel(final).elements[0].content;
+  assert.match(finalContent, /思考过程/);
+  assert.match(finalContent, /另有 2 条较早的过程说明已省略/);
+
+  const plain = new ProgressState({ label: '小同' });
+  plain.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  plain.apply({ type: 'text-delta', step: 1, delta: '你好' });
+  plain.apply({ type: 'assistant-message', step: 1, text: '你好', hasToolCalls: false });
+  assert.equal(thinkingPanel(buildProgressCard({ label: '小同', state: plain })), null);
+  assert.equal(processPanel(buildFinalCard({ label: '小同', state: plain, text: '你好' })), null);
 });
 
 test('tool steps use human action names with short, sanitized targets', () => {

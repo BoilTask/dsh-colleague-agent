@@ -6,6 +6,7 @@ export const CANCELLED_TEXT = '已取消这次回复。';
 export const CARDKIT_ELEMENT_IDS = Object.freeze({
   status: 'status',
   process: 'process_panel',
+  thinking: 'thinking_panel',
   answer: 'answer',
 });
 export const CARDKIT_STREAMING_CONFIG = Object.freeze({
@@ -56,9 +57,21 @@ const TOOL_TARGET_FIELDS = Object.freeze({
 const PATH_TARGET_FIELDS = new Set(['file_path', 'path', 'subdir']);
 const TOOL_TARGET_MAX_CHARS = 28;
 const PROCESS_PANEL_VISIBLE_STEPS = 20;
+const PROCESS_PANEL_VISIBLE_PROGRESS_NOTES = 6;
+const PROGRESS_NOTE_STORED_MAX_CHARS = 2000;
+const PROGRESS_NOTE_EXCERPT_MAX_CHARS = 300;
 
 function normalizeText(value) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+function clampChars(text, maxChars) {
+  const chars = Array.from(text);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : text;
+}
+
+function normalizeProgressNote(value) {
+  return clampChars(normalizeText(value), PROGRESS_NOTE_STORED_MAX_CHARS);
 }
 
 function neutralizeMentions(text) {
@@ -221,8 +234,10 @@ export class ProgressState {
     this.status = 'thinking';
     this.steps = [];
     this.notes = [];
+    this.progressNotes = [];
     this.denials = [];
     this.currentText = '';
+    this.currentStep = null;
     this.waiting = 0;
     this.suppressText = false;
     this.now = typeof now === 'function' ? now : Date.now;
@@ -246,29 +261,75 @@ export class ProgressState {
     this.status = 'thinking';
   }
 
+  #stepOf(event) {
+    return Number.isSafeInteger(event?.step) ? event.step : this.currentStep;
+  }
+
+  #findDraftProgressNote(step) {
+    for (let index = this.progressNotes.length - 1; index >= 0; index -= 1) {
+      const note = this.progressNotes[index];
+      if (!note.draft) continue;
+      if (step === null || note.step === null || note.step === step) return index;
+    }
+    return -1;
+  }
+
+  #keepDraftProgressNote(text, step) {
+    const normalized = normalizeProgressNote(text);
+    if (normalized === '' || this.#findDraftProgressNote(step) >= 0) return;
+    this.progressNotes.push({ step, text: normalized, draft: true });
+  }
+
+  #foldProgressNote(text, step) {
+    const normalized = normalizeProgressNote(text);
+    if (normalized === '') return;
+    const draftIndex = this.#findDraftProgressNote(step);
+    if (draftIndex >= 0) {
+      const draft = this.progressNotes[draftIndex];
+      this.progressNotes[draftIndex] = { step: draft.step ?? step, text: normalized, draft: false };
+      return;
+    }
+    const last = this.progressNotes.at(-1);
+    if (last && last.text === normalized && (step === null || last.step === null || last.step === step)) {
+      last.draft = false;
+      return;
+    }
+    this.progressNotes.push({ step, text: normalized, draft: false });
+  }
+
   apply(event) {
     if (!event || typeof event !== 'object') return;
     switch (event.type) {
       case 'assistant-start':
+        if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         this.currentText = '';
         this.suppressText = false;
         this.#recomputeStatus();
         break;
       case 'text-delta':
         if (this.suppressText) break;
+        if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         if (typeof event.delta === 'string' && event.delta !== '') {
           this.currentText += event.delta;
           if (this.waiting === 0) this.status = 'answering';
         }
         break;
-      case 'tool-call-streaming':
+      case 'tool-call-streaming': {
+        const step = this.#stepOf(event);
+        if (this.currentText.trim() !== '') this.#keepDraftProgressNote(this.currentText, step);
         this.suppressText = true;
         this.currentText = '';
         if (this.waiting === 0) this.#recomputeStatus();
         break;
-      case 'assistant-message':
+      }
+      case 'assistant-message': {
+        const step = this.#stepOf(event);
+        if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         if (event.hasToolCalls) {
+          const text = typeof event.text === 'string' && event.text.trim() !== '' ? event.text : this.currentText;
+          if (text.trim() !== '') this.#foldProgressNote(text, step);
           this.currentText = '';
+          this.suppressText = true;
           this.status = this.waiting > 0 ? 'waiting-approval' : 'tool';
         } else if (typeof event.text === 'string' && event.text.trim() !== '') {
           this.currentText = event.text;
@@ -276,6 +337,7 @@ export class ProgressState {
           if (this.waiting === 0) this.status = 'finalizing';
         }
         break;
+      }
       case 'tool-call': {
         const callId = typeof event.callId === 'string' ? event.callId : '';
         const name = sanitizeToolName(event.name);
@@ -328,6 +390,7 @@ export class ProgressState {
       case 'workspace-switch': {
         this.sessionTitle = '';
         this.currentText = '';
+        this.currentStep = null;
         this.suppressText = false;
         for (const step of this.steps) {
           if (step.name === 'switch_workspace' && step.status === 'running') step.status = 'done';
@@ -378,40 +441,22 @@ function statusMarkup(status) {
   return '**进行中**';
 }
 
-function buildProcessPanel(state, { final = false } = {}) {
-  if (state.steps.length === 0 && state.notes.length === 0) return null;
-  const done = state.steps.filter((step) => step.status === 'done').length;
-  const failed = state.steps.filter((step) => step.status === 'failed').length;
-  const running = state.steps.filter((step) => step.status === 'running').length;
-  const summary = [];
-  if (done > 0) summary.push(`${done} 步已完成`);
-  if (running > 0) summary.push(`${running} 步进行中`);
-  if (failed > 0) summary.push(`${failed} 步未成功`);
-  if (final) {
-    const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
-    if (elapsed !== '') summary.push(`用时 ${elapsed}`);
-  }
-  const summaryText = summary.join(' · ');
-  const headerContent = summaryText === ''
-    ? '**执行过程**'
-    : `**执行过程** · <font color='grey'>${summaryText}</font>`;
+function buildProgressNoteLines(progressNotes) {
+  const shown = progressNotes.slice(-PROCESS_PANEL_VISIBLE_PROGRESS_NOTES);
+  const omitted = progressNotes.length - shown.length;
   const lines = [];
-  const shown = state.steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
-  const omitted = state.steps.length - shown.length;
-  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
-  for (const step of shown) {
-    const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
-    lines.push(`- ${step.action}${target} · ${statusMarkup(step.status)}`);
-  }
-  for (const note of state.notes.slice(-3)) {
-    lines.push(`> ${note.slice(0, 240)}`);
-  }
+  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 条较早的过程说明已省略</font>`);
+  for (const note of shown) lines.push(`- ${clampChars(note.text, PROGRESS_NOTE_EXCERPT_MAX_CHARS)}`);
+  return lines;
+}
+
+function buildCollapsibleProcessPanel({ elementId, title, expanded = false, content }) {
   return {
     tag: 'collapsible_panel',
-    element_id: 'process_panel',
-    expanded: false,
+    element_id: elementId,
+    expanded,
     header: {
-      title: { tag: 'markdown', content: headerContent },
+      title: { tag: 'markdown', content: title },
       vertical_align: 'center',
       icon: {
         tag: 'standard_icon',
@@ -425,8 +470,63 @@ function buildProcessPanel(state, { final = false } = {}) {
     border: { color: 'grey', corner_radius: '5px' },
     vertical_spacing: '4px',
     padding: '8px 8px 8px 8px',
-    elements: [{ tag: 'markdown', content: neutralizeMentions(lines.join('\n')) }],
+    elements: [{ tag: 'markdown', content: neutralizeMentions(content) }],
   };
+}
+
+function buildProgressNotesPanel(state) {
+  const progressNotes = Array.isArray(state?.progressNotes) ? state.progressNotes : [];
+  if (progressNotes.length === 0) return null;
+  return buildCollapsibleProcessPanel({
+    elementId: CARDKIT_ELEMENT_IDS.thinking,
+    title: `**思考过程** · <font color='grey'>${progressNotes.length} 条</font>`,
+    expanded: true,
+    content: buildProgressNoteLines(progressNotes).join('\n'),
+  });
+}
+
+function buildProcessPanel(state, { final = false } = {}) {
+  const progressNotes = Array.isArray(state.progressNotes) ? state.progressNotes : [];
+  const includesProgressNotes = final && progressNotes.length > 0;
+  if (state.steps.length === 0 && state.notes.length === 0 && !includesProgressNotes) return null;
+  const done = state.steps.filter((step) => step.status === 'done').length;
+  const failed = state.steps.filter((step) => step.status === 'failed').length;
+  const running = state.steps.filter((step) => step.status === 'running').length;
+  const summary = [];
+  if (includesProgressNotes) summary.push(`思考 ${progressNotes.length} 条`);
+  if (done > 0) summary.push(`${done} 步已完成`);
+  if (running > 0) summary.push(`${running} 步进行中`);
+  if (failed > 0) summary.push(`${failed} 步未成功`);
+  if (final) {
+    const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
+    if (elapsed !== '') summary.push(`用时 ${elapsed}`);
+  }
+  const summaryText = summary.join(' · ');
+  const headerContent = summaryText === ''
+    ? '**执行过程**'
+    : `**执行过程** · <font color='grey'>${summaryText}</font>`;
+  const lines = [];
+  if (includesProgressNotes) {
+    lines.push('**思考过程**');
+    for (const line of buildProgressNoteLines(progressNotes)) lines.push(line);
+    if (state.steps.length > 0) lines.push('', '**工具步骤**');
+  }
+  const shown = state.steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
+  const omitted = state.steps.length - shown.length;
+  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
+  for (const step of shown) {
+    const target = step.target ? ` \`${step.target}\`${step.targetExtra ? ` ${step.targetExtra}` : ''}` : '';
+    lines.push(`- ${step.action}${target} · ${statusMarkup(step.status)}`);
+  }
+  for (const note of state.notes.slice(-3)) {
+    lines.push(`> ${note.slice(0, 240)}`);
+  }
+  return buildCollapsibleProcessPanel({
+    elementId: CARDKIT_ELEMENT_IDS.process,
+    title: headerContent,
+    expanded: false,
+    content: lines.join('\n'),
+  });
 }
 
 function buildStatusLine(state) {
@@ -473,6 +573,8 @@ export function buildProgressCard({ label, state, colleagueLabel = '' }) {
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
+  const progressNotesPanel = buildProgressNotesPanel(state);
+  if (progressNotesPanel) elements.push(progressNotesPanel);
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
   elements.push({ tag: 'markdown', content: buildStatusLine(state) });
@@ -515,6 +617,8 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '' }) 
   const title = label || state.sessionTitle || state.label || '';
   const colleague = colleagueLabel || state.label || '';
   const elements = [];
+  const progressNotesPanel = buildProgressNotesPanel(state);
+  if (progressNotesPanel) elements.push(progressNotesPanel);
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
   elements.push({ tag: 'markdown', element_id: CARDKIT_ELEMENT_IDS.status, content: buildStatusLine(state) });

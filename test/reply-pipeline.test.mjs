@@ -1789,15 +1789,22 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   const contents = gateway.updates.map((update) => cardText(update.card));
   assert.ok(contents.some((content) => content.includes('等待你的审批')));
   assert.ok(contents.some((content) => /搜索内容 `部署`.*进行中/.test(content)));
-  assert.equal(contents.some((content) => content.includes('我先查一下')), false);
+  assert.ok(contents.some((content) => content.includes('我先查一下')));
+  const runningThinking = gateway.updates
+    .map((update) => update.card.body.elements.find((element) => element.element_id === 'thinking_panel'))
+    .find(Boolean);
+  assert.equal(runningThinking.expanded, true);
+  assert.match(runningThinking.elements[0].content, /我先查一下/);
   const finalCard = gateway.updates.at(-1).card;
   assert.equal(finalCard.header.template, 'blue');
   const panel = finalCard.body.elements[0];
   assert.equal(panel.tag, 'collapsible_panel');
   assert.equal(panel.expanded, false);
   assert.match(panel.header.title.content, /执行过程/);
+  assert.match(panel.header.title.content, /思考 1 条/);
   assert.match(panel.elements[0].content, /搜索内容 `部署`/);
   assert.match(panel.elements[0].content, /完成/);
+  assert.match(panel.elements[0].content, /我先查一下/);
   assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');
   assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
   assert.equal(gateway.calls.length, 0);
