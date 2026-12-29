@@ -34,6 +34,7 @@ window.__ModuleLoader__.load({
       form: {
         newTitle: '添加同事',
         editTitle: '编辑同事',
+        editTitleFor: '编辑同事：{label}',
         label: '显示名',
         labelPlaceholder: '例如：小同',
         brand: '平台',
@@ -169,6 +170,7 @@ window.__ModuleLoader__.load({
       form: {
         newTitle: 'Add colleague',
         editTitle: 'Edit colleague',
+        editTitleFor: 'Edit colleague: {label}',
         label: 'Display name',
         labelPlaceholder: 'e.g. Alex',
         brand: 'Platform',
@@ -363,7 +365,15 @@ window.__ModuleLoader__.load({
       const [maxAutoPerHour, setMaxAutoPerHour] = useState(String(editing?.replyGuard?.maxAutoPerHour ?? 6));
       const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
       const [formError, setFormError] = useState('');
+      const formRef = useRef(null);
       const formAllowedGroups = editing?.groups?.allow ?? [];
+
+      useEffect(() => {
+        const node = formRef.current;
+        if (!node) return;
+        node.scrollIntoView?.({ block: 'start' });
+        node.querySelector?.('#fcol-label')?.focus?.({ preventScroll: true });
+      }, []);
 
       const submit = async (event) => {
         event.preventDefault();
@@ -425,8 +435,10 @@ window.__ModuleLoader__.load({
         }
       };
 
-      return h('form', { className: 'fcol-card fcol-form', onSubmit: submit, noValidate: true },
-        h('h3', { className: 'fcol-card-title' }, t(editing ? 'form.editTitle' : 'form.newTitle')),
+      return h('form', { ref: formRef, className: 'fcol-card fcol-form', onSubmit: submit, noValidate: true },
+        h('h3', { className: 'fcol-card-title' }, editing
+          ? interpolate(t('form.editTitleFor'), { label: editing.label })
+          : t('form.newTitle')),
         h('div', { className: 'fcol-form-grid' },
           h(Field, { id: 'fcol-label', label: t('form.label') },
             h('input', { id: 'fcol-label', className: 'fcol-input', value: label, onChange: (e) => setLabel(e.target.value), placeholder: t('form.labelPlaceholder'), maxLength: 40, autoComplete: 'off' })),
@@ -627,13 +639,31 @@ window.__ModuleLoader__.load({
       };
 
       const saveColleague = async (payload) => {
-        await runAction('save', async () => {
+        setActionError('');
+        setNotice('');
+        setBusyKey('save');
+        try {
           const next = await apiRequest('/colleague', { method: 'POST', body: payload });
           setState(next);
           setForm(null);
           setNotice(t('notice.saved'));
-          return next;
-        }, '');
+        } finally {
+          setBusyKey('');
+        }
+      };
+
+      const openNewForm = () => {
+        setForm({ kind: 'new' });
+        setActionError('');
+        setNotice('');
+        setRemoveArmed('');
+      };
+
+      const openEditForm = (colleague) => {
+        setForm({ kind: 'edit', colleague });
+        setActionError('');
+        setNotice('');
+        setRemoveArmed('');
       };
 
       const toggleColleague = (colleague) => runAction(`toggle:${colleague.id}`, () => apiRequest('/colleague/toggle', {
@@ -711,8 +741,6 @@ window.__ModuleLoader__.load({
           setQrBusy(false);
         }
       };
-
-      const editing = form?.kind === 'edit' ? form.colleague : null;
 
       const registrationStatusText = (reg, isUpdate) => {
         if (!reg || reg.state === 'idle') return '';
@@ -858,16 +886,17 @@ window.__ModuleLoader__.load({
           h('div', { className: 'fcol-actions' },
             h('button', { type: 'button', className: 'fcol-btn', onClick: reload }, t('refresh')),
             h('button', { type: 'button', className: 'fcol-btn', onClick: () => openQrPanel() }, t('qr.open')),
-            h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: () => { setForm({ kind: 'new' }); setRemoveArmed(''); setActionError(''); setNotice(''); } }, t('add')))),
+            h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: openNewForm }, t('add')))),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
         state?.loadError ? h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' },
           h('strong', null, t('loadErrorTitle')),
           h('div', null, state.loadError.message),
           state.loadError.backupPath ? h('div', { className: 'fcol-mono fcol-pre' }, `${t('backupPrefix')}${state.loadError.backupPath}`) : null) : null,
-        form ? h(ColleagueForm, {
+        form?.kind === 'new' ? h(ColleagueForm, {
+          key: 'new',
           t,
-          editing,
+          editing: null,
           workspaces: state?.dshWorkspaces ?? [],
           busy: busyKey === 'save',
           onCancel: () => setForm(null),
@@ -878,11 +907,22 @@ window.__ModuleLoader__.load({
         !loading && state && state.colleagues.length === 0 && !form ? h('div', { className: 'fcol-empty' },
           h('h3', { className: 'fcol-card-title' }, t('emptyTitle')),
           h('p', { className: 'fcol-subtitle' }, t('emptyDesc')),
-          h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: () => setForm({ kind: 'new' }) }, t('add'))) : null,
+          h('button', { type: 'button', className: 'fcol-btn fcol-btn-primary', onClick: openNewForm }, t('add'))) : null,
         state ? state.colleagues.map((colleague) => {
           const status = colleague.status ?? { state: 'stopped' };
           const working = busyKey === `toggle:${colleague.id}` || busyKey === `test:${colleague.id}` || busyKey === `remove:${colleague.id}` || busyKey.startsWith(`allow:${colleague.id}:`);
           const boundWorkspace = (state.dshWorkspaces ?? []).find((item) => item.id === colleague.workspaceId);
+          if (form?.kind === 'edit' && form.colleague.id === colleague.id) {
+            return h(ColleagueForm, {
+              key: colleague.id,
+              t,
+              editing: colleague,
+              workspaces: state?.dshWorkspaces ?? [],
+              busy: busyKey === 'save',
+              onCancel: () => setForm(null),
+              onSubmit: saveColleague,
+            });
+          }
           return h('section', { key: colleague.id, className: 'fcol-card' },
             h('div', { className: 'fcol-card-head' },
               h('div', { className: 'fcol-card-title-wrap' },
@@ -896,7 +936,7 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void toggleColleague(colleague) }, t(colleague.enabled ? 'btn.disable' : 'btn.enable')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void testColleague(colleague) }, t(busyKey === `test:${colleague.id}` ? 'btn.testing' : 'btn.test')),
-                h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => { setRemoveArmed(''); setForm({ kind: 'edit', colleague }); } }, t('btn.edit')),
+                h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openEditForm(colleague) }, t('btn.edit')),
                 h('button', { type: 'button', className: `fcol-btn ${removeArmed === colleague.id ? 'fcol-btn-danger' : ''}`, disabled: working, onClick: () => removeColleague(colleague) }, t(removeArmed === colleague.id ? 'btn.confirm' : 'btn.remove')))),
             h('div', { className: 'fcol-meta' },
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.feishu.appId)),
@@ -928,6 +968,7 @@ window.__ModuleLoader__.load({
       '.fcol-title { margin: 0; font-size: 22px; line-height: 1.3; font-weight: 650; letter-spacing: -0.01em; }',
       '.fcol-subtitle { margin: 6px 0 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 1.65; max-width: 72ch; }',
       '.fcol-card, .fcol-empty { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); padding: 16px; }',
+      '.fcol-form { scroll-margin-top: 12px; }',
       '.fcol-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }',
       '.fcol-card { display: flex; flex-direction: column; gap: 12px; }',
       '.fcol-card-title { margin: 0; font-size: 16px; line-height: 1.4; font-weight: 650; }',
