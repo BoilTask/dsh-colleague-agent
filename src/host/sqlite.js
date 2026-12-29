@@ -1,9 +1,16 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
+const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
+const MEMORY_SCOPES = new Set(['chat', 'global']);
+const MEMORY_SHARE_STATUSES = new Set(['none', 'candidate', 'shared']);
+const MEMORY_STATUSES = new Set(['active', 'stale']);
+const SUMMARY_STATUSES = new Set(['active', 'stale', 'pending_rebuild']);
+const MEMORY_CONTENT_MAX_CHARS = 2000;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS seen_events (
@@ -30,7 +37,8 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at INTEGER NOT NULL,
   received_at INTEGER NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL DEFAULT 'event'
+  source TEXT NOT NULL DEFAULT 'event',
+  purged_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS messages_chat_created_idx ON messages(chat_id, created_at DESC);
@@ -122,6 +130,39 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
 );
 
 CREATE INDEX IF NOT EXISTS pending_approvals_colleague_idx ON pending_approvals(colleague_id);
+
+CREATE TABLE IF NOT EXISTS chat_summaries (
+  chat_id TEXT NOT NULL,
+  thread_key TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  covered_until_message_id TEXT,
+  covered_until_created_at INTEGER,
+  covered_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, thread_key)
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'chat',
+  share_status TEXT NOT NULL DEFAULT 'none',
+  kind TEXT NOT NULL DEFAULT 'fact',
+  content TEXT NOT NULL,
+  source_message_ids TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT NOT NULL DEFAULT 'agent',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  verified_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS memories_chat_scope_status_idx ON memories(chat_id, scope, status);
+CREATE INDEX IF NOT EXISTS memories_share_status_idx ON memories(share_status);
 `;
 
 function requireNonEmptyString(value, field) {
@@ -155,7 +196,90 @@ function mapMessage(row) {
     receivedAt: row.received_at,
     deleted: row.deleted === 1,
     source: row.source,
+    purgedAt: row.purged_at ?? null,
   };
+}
+
+function mapChatSummary(row) {
+  if (!row) return null;
+  return {
+    chatId: row.chat_id,
+    threadKey: row.thread_key,
+    summary: row.summary,
+    version: row.version,
+    coveredUntilMessageId: row.covered_until_message_id ?? null,
+    coveredUntilCreatedAt: row.covered_until_created_at ?? null,
+    coveredCount: row.covered_count,
+    status: row.status,
+    lastError: row.last_error ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapMemory(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    chatId: row.chat_id,
+    scope: row.scope,
+    shareStatus: row.share_status,
+    kind: row.kind,
+    content: row.content,
+    sourceMessageIds: parseJsonArray(row.source_message_ids).filter((id) => typeof id === 'string' && id !== ''),
+    createdBy: row.created_by,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    verifiedAt: row.verified_at ?? null,
+  };
+}
+
+function normalizeMemoryContent(value) {
+  if (typeof value !== 'string') throw new TypeError('memory.content 应为字符串');
+  const content = value.trim();
+  if (content === '') throw new TypeError('memory.content 不能为空');
+  if ([...content].length > MEMORY_CONTENT_MAX_CHARS) {
+    throw new TypeError(`memory.content 不能超过 ${MEMORY_CONTENT_MAX_CHARS} 字`);
+  }
+  return content;
+}
+
+function normalizeSourceMessageIds(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new TypeError('memory.sourceMessageIds 应为数组');
+  const ids = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (id !== '' && !ids.includes(id)) ids.push(id);
+  }
+  return ids.slice(0, 50);
+}
+
+function normalizeMemoryKind(value) {
+  const kind = value === undefined || value === null ? 'fact' : value;
+  if (!MEMORY_KINDS.has(kind)) throw new TypeError(`未知的记忆类型：${kind}`);
+  return kind;
+}
+
+function normalizeMemoryStatus(value) {
+  const status = value === undefined || value === null ? 'active' : value;
+  if (!MEMORY_STATUSES.has(status)) throw new TypeError(`未知的记忆状态：${status}`);
+  return status;
+}
+
+function memoryScore(content, terms) {
+  const haystack = content.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    let index = haystack.indexOf(term);
+    while (index !== -1) {
+      score += Math.min(term.length, 8);
+      index = haystack.indexOf(term, index + term.length);
+    }
+  }
+  return score;
 }
 
 function mapOutbox(row) {
@@ -221,6 +345,10 @@ function migrate(db, dbPath) {
       if (!columns.includes('added_by')) {
         db.exec('ALTER TABLE pending_groups ADD COLUMN added_by TEXT');
       }
+    }
+    const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    if (!messageColumns.includes('purged_at')) {
+      db.exec('ALTER TABLE messages ADD COLUMN purged_at INTEGER');
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
@@ -418,7 +546,11 @@ export class ColleagueStore {
     return this.#transaction(() => {
       const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
       if (!existing) return false;
-      this.db.prepare('UPDATE messages SET deleted = 1 WHERE message_id = ?').run(id);
+      this.db.prepare(`
+        UPDATE messages
+        SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?)
+        WHERE message_id = ?
+      `).run(this.now(), id);
       this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
       return true;
     });
@@ -869,5 +1001,439 @@ export class ColleagueStore {
       }
     }
     return entries;
+  }
+
+  listChatMessages(chatId, { before = null, after = null, limit = 20 } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
+    const conditions = ['chat_id = ?', 'deleted = 0'];
+    const params = [id];
+    if (typeof before === 'number' && Number.isFinite(before)) {
+      conditions.push('created_at < ?');
+      params.push(Math.trunc(before));
+    }
+    if (typeof after === 'number' && Number.isFinite(after)) {
+      conditions.push('created_at > ?');
+      params.push(Math.trunc(after));
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY created_at DESC, received_at DESC
+      LIMIT ?
+    `).all(...params, bounded);
+    return rows.map(mapMessage).reverse();
+  }
+
+  getMessagesByIds(ids, chatId = null) {
+    this.#assertOpen();
+    const unique = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      if (typeof id === 'string' && id.trim() !== '' && !unique.includes(id.trim())) unique.push(id.trim());
+    }
+    if (unique.length === 0) return [];
+    const bounded = unique.slice(0, 100);
+    const placeholders = bounded.map(() => '?').join(', ');
+    const params = [...bounded];
+    let chatFilter = '';
+    if (typeof chatId === 'string' && chatId !== '') {
+      chatFilter = ' AND chat_id = ?';
+      params.push(chatId);
+    }
+    return this.db.prepare(`SELECT * FROM messages WHERE message_id IN (${placeholders})${chatFilter}`)
+      .all(...params)
+      .map(mapMessage);
+  }
+
+  updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    const text = typeof contentText === 'string' && contentText !== '' ? contentText : null;
+    const raw = typeof rawContent === 'string' && rawContent !== '' ? rawContent : null;
+    return this.#transaction(() => {
+      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
+      if (!existing) return null;
+      this.db.prepare(`
+        UPDATE messages
+        SET content_text = ?, raw_content = ?, deleted = ?, purged_at = ?
+        WHERE message_id = ?
+      `).run(text, raw, deleted ? 1 : 0, text === null && raw === null ? this.now() : null, id);
+      this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
+      if (!deleted && text !== null) {
+        this.db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)').run(id, text);
+      }
+      return this.getMessage(id);
+    });
+  }
+
+  purgeExpiredMessages(cutoff) {
+    this.#assertOpen();
+    const cutoffAt = Number(cutoff);
+    if (!Number.isFinite(cutoffAt) || cutoffAt <= 0) throw new TypeError('cutoff 应为毫秒时间戳');
+    return this.#transaction(() => {
+      const rows = this.db.prepare(`
+        SELECT message_id FROM messages
+        WHERE deleted = 0 AND (content_text IS NOT NULL OR raw_content IS NOT NULL) AND created_at < ?
+      `).all(Math.trunc(cutoffAt));
+      const at = this.now();
+      const update = this.db.prepare(`
+        UPDATE messages
+        SET content_text = NULL, raw_content = NULL, purged_at = ?
+        WHERE message_id = ?
+      `);
+      const deleteFts = this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?');
+      for (const row of rows) {
+        deleteFts.run(row.message_id);
+        update.run(at, row.message_id);
+      }
+      return rows.length;
+    });
+  }
+
+  getChatSummary(chatId, threadKey = '') {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const key = typeof threadKey === 'string' ? threadKey : '';
+    return mapChatSummary(this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(id, key));
+  }
+
+  saveChatSummary(entry) {
+    this.#assertOpen();
+    const chatId = requireNonEmptyString(entry?.chatId, 'summary.chatId');
+    const threadKey = typeof entry?.threadKey === 'string' ? entry.threadKey : '';
+    const summary = requireNonEmptyString(entry?.summary, 'summary.summary');
+    if ([...summary].length > 8000) throw new TypeError('summary.summary 不能超过 8000 字');
+    const status = entry?.status === undefined ? 'active' : entry.status;
+    if (!SUMMARY_STATUSES.has(status)) throw new TypeError(`未知的摘要状态：${status}`);
+    const coveredUntilMessageId = optionalString(entry?.coveredUntilMessageId);
+    const coveredUntilCreatedAt = Number.isFinite(Number(entry?.coveredUntilCreatedAt))
+      && entry?.coveredUntilCreatedAt !== null
+      && entry?.coveredUntilCreatedAt !== undefined
+      ? Math.trunc(Number(entry.coveredUntilCreatedAt))
+      : null;
+    const coveredCount = Math.max(0, Math.trunc(Number(entry?.coveredCount) || 0));
+    const lastError = typeof entry?.lastError === 'string' && entry.lastError.trim() !== ''
+      ? entry.lastError.replace(/\s+/g, ' ').trim().slice(0, 500)
+      : null;
+    return this.#transaction(() => {
+      const now = this.now();
+      const existing = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(chatId, threadKey);
+      const version = existing ? existing.version + 1 : 1;
+      const createdAt = existing ? existing.created_at : now;
+      this.db.prepare(`
+        INSERT INTO chat_summaries(
+          chat_id, thread_key, summary, version, covered_until_message_id, covered_until_created_at,
+          covered_count, status, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, thread_key) DO UPDATE SET
+          summary = excluded.summary,
+          version = excluded.version,
+          covered_until_message_id = excluded.covered_until_message_id,
+          covered_until_created_at = excluded.covered_until_created_at,
+          covered_count = excluded.covered_count,
+          status = excluded.status,
+          last_error = excluded.last_error,
+          updated_at = excluded.updated_at
+      `).run(
+        chatId,
+        threadKey,
+        summary,
+        version,
+        coveredUntilMessageId,
+        coveredUntilCreatedAt,
+        coveredCount,
+        status,
+        lastError,
+        createdAt,
+        now,
+      );
+      return this.getChatSummary(chatId, threadKey);
+    });
+  }
+
+  markChatSummaryStale(chatId, threadKey = null) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const now = this.now();
+    if (threadKey === null) {
+      return this.db.prepare(`
+        UPDATE chat_summaries SET status = 'stale', updated_at = ?
+        WHERE chat_id = ? AND status IN ('active', 'pending_rebuild')
+      `).run(now, id).changes;
+    }
+    const key = typeof threadKey === 'string' ? threadKey : '';
+    return this.db.prepare(`
+      UPDATE chat_summaries SET status = 'stale', updated_at = ?
+      WHERE chat_id = ? AND thread_key = ? AND status IN ('active', 'pending_rebuild')
+    `).run(now, id, key).changes;
+  }
+
+  deleteChatSummary(chatId, threadKey = '') {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const key = typeof threadKey === 'string' ? threadKey : '';
+    return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').run(id, key).changes > 0;
+  }
+
+  deleteChatSummaries(chatId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
+  }
+
+  listChatSummaries(chatId = null, limit = 100) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 100), 1), 200);
+    const rows = chatId === null
+      ? this.db.prepare('SELECT * FROM chat_summaries ORDER BY updated_at DESC LIMIT ?').all(bounded)
+      : this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? ORDER BY updated_at DESC LIMIT ?')
+        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+    return rows.map(mapChatSummary);
+  }
+
+  listMessagesForSummary(chatId, { threadKey = '', afterCreatedAt = null, afterMessageId = null, limit = 200 } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 500);
+    const conditions = [
+      'chat_id = ?',
+      'deleted = 0',
+      'content_text IS NOT NULL',
+      "TRIM(content_text) != ''",
+    ];
+    const params = [id];
+    if (typeof threadKey === 'string' && threadKey !== '') {
+      conditions.push('(message_id = ? OR root_id = ? OR thread_id = ?)');
+      params.push(threadKey, threadKey, threadKey);
+    }
+    const afterAt = Number.isFinite(Number(afterCreatedAt)) && afterCreatedAt !== null && afterCreatedAt !== undefined
+      ? Math.trunc(Number(afterCreatedAt))
+      : null;
+    if (afterAt !== null) {
+      const afterId = optionalString(afterMessageId) ?? '';
+      conditions.push('(created_at > ? OR (created_at = ? AND message_id > ?))');
+      params.push(afterAt, afterAt, afterId);
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY created_at ASC, message_id ASC
+      LIMIT ?
+    `).all(...params, bounded);
+    return rows.map(mapMessage);
+  }
+
+  createMemory(entry) {
+    this.#assertOpen();
+    const chatId = requireNonEmptyString(entry?.chatId, 'memory.chatId');
+    const content = normalizeMemoryContent(entry?.content);
+    const kind = normalizeMemoryKind(entry?.kind);
+    const status = normalizeMemoryStatus(entry?.status);
+    let scope = entry?.scope === undefined ? 'chat' : entry.scope;
+    if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
+    let shareStatus = entry?.shareStatus === undefined ? 'none' : entry.shareStatus;
+    if (!MEMORY_SHARE_STATUSES.has(shareStatus)) throw new TypeError(`未知的共享状态：${shareStatus}`);
+    if (scope === 'global') shareStatus = 'shared';
+    if (shareStatus === 'shared') scope = 'global';
+    const createdBy = entry?.createdBy === 'admin' ? 'admin' : 'agent';
+    const sourceMessageIds = normalizeSourceMessageIds(entry?.sourceMessageIds);
+    const rawId = optionalString(entry?.id);
+    const id = rawId ?? `mem_${randomUUID()}`;
+    const now = this.now();
+    this.db.prepare(`
+      INSERT INTO memories(
+        id, chat_id, scope, share_status, kind, content, source_message_ids,
+        created_by, status, created_at, updated_at, verified_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      chatId,
+      scope,
+      shareStatus,
+      kind,
+      content,
+      JSON.stringify(sourceMessageIds),
+      createdBy,
+      status,
+      now,
+      now,
+      null,
+    );
+    return this.getMemory(id);
+  }
+
+  getMemory(id) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    return mapMemory(this.db.prepare('SELECT * FROM memories WHERE id = ?').get(memoryId));
+  }
+
+  updateMemory(id, patch = {}) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    const existing = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(memoryId);
+    if (!existing) return null;
+    const input = patch !== null && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    const content = 'content' in input ? normalizeMemoryContent(input.content) : existing.content;
+    const kind = 'kind' in input ? normalizeMemoryKind(input.kind) : existing.kind;
+    const status = 'status' in input ? normalizeMemoryStatus(input.status) : existing.status;
+    let scope = 'scope' in input ? input.scope : existing.scope;
+    if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
+    let shareStatus = 'shareStatus' in input ? input.shareStatus : existing.share_status;
+    if (!MEMORY_SHARE_STATUSES.has(shareStatus)) throw new TypeError(`未知的共享状态：${shareStatus}`);
+    if ('scope' in input && input.scope === 'global' && !('shareStatus' in input)) shareStatus = 'shared';
+    if (scope === 'global') shareStatus = 'shared';
+    if (shareStatus === 'shared') scope = 'global';
+    const sourceMessageIds = 'sourceMessageIds' in input
+      ? normalizeSourceMessageIds(input.sourceMessageIds)
+      : parseJsonArray(existing.source_message_ids);
+    this.db.prepare(`
+      UPDATE memories
+      SET chat_id = ?, scope = ?, share_status = ?, kind = ?, content = ?, source_message_ids = ?,
+          status = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      typeof input.chatId === 'string' && input.chatId.trim() !== '' ? input.chatId.trim() : existing.chat_id,
+      scope,
+      shareStatus,
+      kind,
+      content,
+      JSON.stringify(sourceMessageIds),
+      status,
+      this.now(),
+      memoryId,
+    );
+    return this.getMemory(memoryId);
+  }
+
+  deleteMemory(id) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    return this.db.prepare('DELETE FROM memories WHERE id = ?').run(memoryId).changes > 0;
+  }
+
+  listMemories({ chatId = null, scope = null, status = null, shareStatus = null, limit = 100 } = {}) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 100), 1), 200);
+    const conditions = [];
+    const params = [];
+    if (chatId !== null) {
+      conditions.push('chat_id = ?');
+      params.push(requireNonEmptyString(chatId, 'chatId'));
+    }
+    if (scope !== null) {
+      if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
+      conditions.push('scope = ?');
+      params.push(scope);
+    }
+    if (status !== null) {
+      if (!MEMORY_STATUSES.has(status)) throw new TypeError(`未知的记忆状态：${status}`);
+      conditions.push('status = ?');
+      params.push(status);
+    }
+    if (shareStatus !== null) {
+      if (!MEMORY_SHARE_STATUSES.has(shareStatus)) throw new TypeError(`未知的共享状态：${shareStatus}`);
+      conditions.push('share_status = ?');
+      params.push(shareStatus);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    return this.db.prepare(`
+      SELECT * FROM memories ${where}
+      ORDER BY updated_at DESC, created_at DESC, id ASC
+      LIMIT ?
+    `).all(...params, bounded).map(mapMemory);
+  }
+
+  searchMemories({ chatId, terms, limit = 10, includeGlobal = true } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const normalized = [];
+    for (const value of Array.isArray(terms) ? terms : []) {
+      if (typeof value !== 'string') continue;
+      const term = value.trim().toLowerCase();
+      if (term !== '' && !normalized.includes(term)) normalized.push(term);
+    }
+    if (normalized.length === 0) return [];
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
+    const rows = includeGlobal
+      ? this.db.prepare(`
+        SELECT * FROM memories
+        WHERE status = 'active' AND (
+          (chat_id = ? AND scope = 'chat') OR (scope = 'global' AND share_status = 'shared')
+        )
+      `).all(id)
+      : this.db.prepare(`
+        SELECT * FROM memories
+        WHERE status = 'active' AND chat_id = ? AND scope = 'chat'
+      `).all(id);
+    return rows
+      .map(mapMemory)
+      .map((memory) => ({ memory, score: memoryScore(memory.content, normalized) }))
+      .filter((entry) => entry.score > 0)
+      .sort((left, right) => (
+        right.score - left.score
+        || (right.memory.updatedAt ?? 0) - (left.memory.updatedAt ?? 0)
+        || left.memory.id.localeCompare(right.memory.id)
+      ))
+      .slice(0, bounded)
+      .map((entry) => entry.memory);
+  }
+
+  markMemoriesStaleBySource(messageId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    return this.#transaction(() => {
+      const rows = this.db.prepare(`
+        SELECT * FROM memories
+        WHERE status = 'active' AND source_message_ids LIKE ? ESCAPE '\\'
+      `).all(`%${escapeLike(id)}%`);
+      const update = this.db.prepare("UPDATE memories SET status = 'stale', updated_at = ? WHERE id = ?");
+      const now = this.now();
+      let changed = 0;
+      for (const row of rows) {
+        const sources = parseJsonArray(row.source_message_ids);
+        if (!sources.includes(id)) continue;
+        update.run(now, row.id);
+        changed += 1;
+      }
+      return changed;
+    });
+  }
+
+  promoteMemory(id) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    const existing = this.db.prepare('SELECT 1 AS hit FROM memories WHERE id = ?').get(memoryId);
+    if (!existing) return null;
+    this.db.prepare(`
+      UPDATE memories SET scope = 'global', share_status = 'shared', updated_at = ?
+      WHERE id = ?
+    `).run(this.now(), memoryId);
+    return this.getMemory(memoryId);
+  }
+
+  rejectMemoryCandidate(id) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    const existing = this.db.prepare("SELECT * FROM memories WHERE id = ? AND share_status = 'candidate'").get(memoryId);
+    if (!existing) return null;
+    this.db.prepare(`
+      UPDATE memories SET share_status = 'none', updated_at = ?
+      WHERE id = ?
+    `).run(this.now(), memoryId);
+    return this.getMemory(memoryId);
+  }
+
+  demoteMemory(id) {
+    this.#assertOpen();
+    const memoryId = requireNonEmptyString(id, 'memory.id');
+    const existing = this.db.prepare('SELECT 1 AS hit FROM memories WHERE id = ?').get(memoryId);
+    if (!existing) return null;
+    this.db.prepare(`
+      UPDATE memories SET scope = 'chat', share_status = 'none', updated_at = ?
+      WHERE id = ?
+    `).run(this.now(), memoryId);
+    return this.getMemory(memoryId);
   }
 }

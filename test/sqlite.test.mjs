@@ -489,3 +489,146 @@ test('a version 6 database migrates in place and gains reply_guard_events', asyn
     store.close();
   }
 });
+
+test('memories stay scoped to one chat until a shared candidate is promoted', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_100_000 });
+  const local = store.createMemory({
+    chatId: 'oc_a',
+    content: '项目发布窗口是周四下午',
+    kind: 'decision',
+    sourceMessageIds: ['om_a1', 'om_a1', ''],
+  });
+  assert.match(local.id, /^mem_/);
+  assert.equal(local.scope, 'chat');
+  assert.equal(local.shareStatus, 'none');
+  assert.deepEqual(local.sourceMessageIds, ['om_a1']);
+  const candidate = store.createMemory({
+    id: 'mem_candidate',
+    chatId: 'oc_a',
+    content: '团队周会定在周一上午',
+    shareStatus: 'candidate',
+  });
+  assert.equal(candidate.shareStatus, 'candidate');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_a', terms: ['团队周会'] }).map((entry) => entry.id), ['mem_candidate']);
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['团队周会'] }), []);
+  assert.equal(store.promoteMemory('mem_candidate').scope, 'global');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['团队周会'] }).map((entry) => entry.id), ['mem_candidate']);
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_b', terms: ['发布窗口'] }), []);
+  assert.equal(store.markMemoriesStaleBySource('om_a1'), 1);
+  assert.equal(store.getMemory(local.id).status, 'stale');
+  assert.deepEqual(store.searchMemories({ chatId: 'oc_a', terms: ['发布窗口'] }), []);
+  store.createMemory({ id: 'mem_c2', chatId: 'oc_a', content: '可共享的偏好', shareStatus: 'candidate' });
+  assert.equal(store.rejectMemoryCandidate('mem_c2').shareStatus, 'none');
+  assert.equal(store.rejectMemoryCandidate('mem_c2'), null);
+  const updated = store.updateMemory(local.id, { content: '项目发布窗口改到周五上午', status: 'active' });
+  assert.equal(updated.content, '项目发布窗口改到周五上午');
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.kind, 'decision');
+  assert.equal(store.demoteMemory('mem_candidate').scope, 'chat');
+  assert.equal(store.listMemories({ chatId: 'oc_a', scope: 'chat' }).length, 3);
+  assert.equal(store.deleteMemory(local.id), true);
+  assert.equal(store.getMemory(local.id), null);
+});
+
+test('chat summaries are versioned per chat and conversation stream and can be invalidated', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_200_000 });
+  const first = store.saveChatSummary({
+    chatId: 'oc_a',
+    summary: '第一版摘要',
+    coveredUntilMessageId: 'om_2',
+    coveredUntilCreatedAt: 2000,
+    coveredCount: 2,
+  });
+  assert.equal(first.version, 1);
+  const second = store.saveChatSummary({
+    chatId: 'oc_a',
+    summary: '第二版摘要',
+    coveredUntilMessageId: 'om_4',
+    coveredUntilCreatedAt: 4000,
+    coveredCount: 4,
+  });
+  assert.equal(second.version, 2);
+  assert.equal(second.createdAt, first.createdAt);
+  const topic = store.saveChatSummary({
+    chatId: 'oc_a',
+    threadKey: 'om_root',
+    summary: '话题摘要',
+    coveredUntilMessageId: 'om_t1',
+    coveredUntilCreatedAt: 3100,
+    coveredCount: 1,
+  });
+  assert.equal(topic.version, 1);
+  assert.equal(store.listChatSummaries('oc_a').length, 2);
+  store.recordInboundMessage(inbound({ messageId: 'om_1', eventId: 'e1', chatId: 'oc_a', contentText: '第一条', createdAt: 1000 }));
+  store.recordInboundMessage(inbound({ messageId: 'om_2', eventId: 'e2', chatId: 'oc_a', contentText: '第二条', createdAt: 2000 }));
+  store.recordInboundMessage(inbound({ messageId: 'om_3', eventId: 'e3', chatId: 'oc_a', contentText: '第三条', createdAt: 3000 }));
+  store.recordInboundMessage(inbound({
+    messageId: 'om_t1',
+    eventId: 'e4',
+    chatId: 'oc_a',
+    contentText: '话题内消息',
+    createdAt: 3100,
+    threadId: 'om_root',
+    rootId: 'om_root',
+  }));
+  assert.deepEqual(
+    store.listMessagesForSummary('oc_a', { afterCreatedAt: 2000, afterMessageId: 'om_2' }).map((entry) => entry.messageId),
+    ['om_3', 'om_t1'],
+  );
+  assert.deepEqual(
+    store.listMessagesForSummary('oc_a', { threadKey: 'om_root' }).map((entry) => entry.messageId),
+    ['om_t1'],
+  );
+  assert.equal(store.markChatSummaryStale('oc_a'), 2);
+  assert.equal(store.getChatSummary('oc_a').status, 'stale');
+  assert.equal(store.markChatSummaryStale('oc_a'), 0);
+  assert.equal(store.deleteChatSummary('oc_a'), true);
+  assert.equal(store.getChatSummary('oc_a'), null);
+  assert.equal(store.listChatSummaries('oc_a').length, 1);
+});
+
+test('expired message bodies and indexes are purged while metadata stays', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_300_000 });
+  store.recordInboundMessage(inbound({ messageId: 'om_old', eventId: 'e_old', contentText: '旧消息正文', createdAt: 1000 }));
+  store.recordInboundMessage(inbound({ messageId: 'om_new', eventId: 'e_new', contentText: '新消息正文', createdAt: 9000 }));
+  assert.equal(store.purgeExpiredMessages(5000), 1);
+  assert.equal(store.purgeExpiredMessages(5000), 0);
+  const old = store.getMessage('om_old');
+  assert.equal(old.contentText, null);
+  assert.equal(old.rawContent, null);
+  assert.equal(old.purgedAt, 1_700_000_300_000);
+  assert.deepEqual(store.searchMessagesInChat('oc_group1', '旧消息正文'), []);
+  assert.deepEqual(store.searchMessagesInChat('oc_group1', '新消息正文').map((entry) => entry.messageId), ['om_new']);
+  assert.deepEqual(store.listChatMessages('oc_group1').map((entry) => entry.messageId), ['om_old', 'om_new']);
+  assert.deepEqual(store.getMessagesByIds(['om_old', 'om_missing']).map((entry) => entry.messageId), ['om_old']);
+  const refreshed = store.updateMessageContent('om_old', { contentText: '回源后的新正文', rawContent: '{}' });
+  assert.equal(refreshed.contentText, '回源后的新正文');
+  assert.equal(refreshed.purgedAt, null);
+  assert.deepEqual(store.searchMessagesInChat('oc_group1', '回源后的新正文').map((entry) => entry.messageId), ['om_old']);
+  store.markMessageDeleted('om_new');
+  assert.equal(store.getMessage('om_new').contentText, null);
+  assert.equal(store.getMessage('om_new').deleted, true);
+});
+
+test('a version 7 database migrates in place and gains memory tables and purged_at', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v7-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE messages (message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL)');
+  raw.exec('PRAGMA user_version = 7');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    assert.ok(columns.includes('purged_at'));
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 8);
+    store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
+    store.saveChatSummary({ chatId: 'oc_migrated', summary: '迁移后可以写入摘要' });
+    assert.equal(store.listMemories({ chatId: 'oc_migrated' }).length, 1);
+    assert.equal(store.getChatSummary('oc_migrated').summary, '迁移后可以写入摘要');
+  } finally {
+    store.close();
+  }
+});
