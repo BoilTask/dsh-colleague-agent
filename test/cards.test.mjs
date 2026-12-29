@@ -206,6 +206,20 @@ test('status line animation keeps the command target position fixed', () => {
   }));
 });
 
+test('skill tool calls show the concrete skill name instead of a bare tool name', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'skill', arguments: JSON.stringify({ name: 'coding-standards' }) });
+  const running = buildProgressCard({ label: '小同', state });
+  assert.match(processPanel(running).elements[0].content, /加载技能 `coding-standards` · \*\*进行中\*\*/);
+  assert.equal(cardText(running).includes('工具 `skill`'), false);
+  assert.match(cardText(running), /正在加载技能/);
+  assert.equal(running.header.subtitle.content, '正在加载技能');
+  state.apply({ type: 'tool-result', callId: 'c1', isError: false });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  assert.match(processPanel(final).elements[0].content, /加载技能 `coding-standards` · <font color='grey'>完成<\/font>/);
+});
+
 test('status area puts action, target detail and animation on one line and progress meta on the second', () => {
   let clock = 1000;
   const state = new ProgressState({ label: '小同', now: () => clock });
