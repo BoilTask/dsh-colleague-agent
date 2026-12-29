@@ -5,6 +5,7 @@ import path from 'node:path';
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
 export const PRESET_TOOL_NAMES = Object.freeze([
   'read',
+  'read_image',
   'write',
   'edit',
   'apply_patch',
@@ -19,7 +20,8 @@ export const PRESET_TOOL_NAMES = Object.freeze([
 // CUA 由 DSH 直接注册在 Agent 作用域，tools.restrict 遮不住也列不进 allow；
 // 这些名字由前置策略逐次审批，不能依赖预设裁剪。
 export const CUA_TOOL_NAMES = Object.freeze(['cua_run_code', 'cua']);
-export const ALLOWED_TOOL_NAMES = Object.freeze([...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES]);
+export const ATTACHMENT_TOOL_NAME = 'send_attachment';
+export const ALLOWED_TOOL_NAMES = Object.freeze([...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME]);
 
 function isInside(root, target) {
   const rel = path.relative(root, target);
@@ -71,7 +73,7 @@ export function summarizeToolCall(toolName, args) {
     const command = typeof input.command === 'string' ? input.command : safeJson(input);
     return `命令：${truncate(command, 300)}`;
   }
-  if (toolName === 'read' || toolName === 'write' || toolName === 'edit') {
+  if (toolName === 'read' || toolName === 'read_image' || toolName === 'write' || toolName === 'edit') {
     const file = typeof input.file_path === 'string' ? input.file_path : safeJson(input);
     return `路径：${truncate(file, 240)}`;
   }
@@ -109,6 +111,10 @@ export function summarizeToolCall(toolName, args) {
     const target = [input.workspace, input.subdir].filter((value) => typeof value === 'string' && value.trim() !== '').join(' / ');
     return `切换工作区：${truncate(target || safeJson(input), 200)}`;
   }
+  if (toolName === ATTACHMENT_TOOL_NAME) {
+    const file = typeof input.path === 'string' ? input.path : safeJson(input);
+    return `发送附件：${truncate(file, 240)}`;
+  }
   return truncate(safeJson(input), 200);
 }
 
@@ -139,12 +145,12 @@ const CUA_APPROVAL = Object.freeze({
   zh: '操作本机桌面应用需要审批',
 });
 
-export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
-  const name = typeof exec?.name === 'string' ? exec.name : '';
-  const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
-    ? exec.arguments
-    : {};
-  if (name === 'switch_workspace') return { kind: 'allow' };
+const SEND_ATTACHMENT_APPROVAL = Object.freeze({
+  en: 'Send a file outside the workspace to the chat (approval required)',
+  zh: '发送工作区外文件到聊天需要审批',
+});
+
+function resolvePathOptions({ workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
   const rootInputs = (Array.isArray(workspaceRoots) && workspaceRoots.length > 0 ? workspaceRoots : [workspace])
     .filter((root) => typeof root === 'string' && root.trim() !== '');
   const workspaceRootReals = [...new Set((rootInputs.length > 0 ? rootInputs : ['.']).map((root) => realResolve(path.resolve(root))))];
@@ -152,6 +158,21 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   const otherWorkspaceReals = (Array.isArray(otherWorkspaces) ? otherWorkspaces : [])
     .filter((item) => typeof item === 'string' && item.trim() !== '')
     .map((item) => realResolve(path.resolve(item)));
+  return { cwdReal, workspaceRootReals, otherWorkspaceReals };
+}
+
+export function classifyWorkspacePath(targetPath, options = {}) {
+  const { cwdReal, workspaceRootReals, otherWorkspaceReals } = resolvePathOptions(options);
+  return classifyPath(targetPath, cwdReal, workspaceRootReals, otherWorkspaceReals);
+}
+
+export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd = null, otherWorkspaces = [] } = {}) {
+  const name = typeof exec?.name === 'string' ? exec.name : '';
+  const args = exec?.arguments !== null && typeof exec?.arguments === 'object' && !Array.isArray(exec.arguments)
+    ? exec.arguments
+    : {};
+  if (name === 'switch_workspace') return { kind: 'allow' };
+  const pathOptions = { workspace, workspaceRoots, cwd, otherWorkspaces };
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };
@@ -169,17 +190,25 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
       displayReason: { en: 'Run a command (approval required)', zh: '运行命令需要审批' },
     };
   }
-  if (name === 'read' || name === 'write' || name === 'edit') {
+  if (name === ATTACHMENT_TOOL_NAME) {
+    const file = typeof args.path === 'string' ? args.path.trim() : '';
+    if (file === '') return { kind: 'deny', reason: '缺少要发送的文件路径' };
+    const decision = classifyWorkspacePath(file, pathOptions);
+    if (decision.kind === 'inside') return { kind: 'allow' };
+    if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
+    return { kind: 'ask', reason: `发送工作区外文件到聊天需要审批：${truncate(file, 160)}`, displayReason: SEND_ATTACHMENT_APPROVAL };
+  }
+  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit') {
     const file = typeof args.file_path === 'string' ? args.file_path.trim() : '';
     if (file === '') return { kind: 'deny', reason: '缺少文件路径参数' };
-    const decision = classifyPath(file, cwdReal, workspaceRootReals, otherWorkspaceReals);
+    const decision = classifyWorkspacePath(file, pathOptions);
     if (decision.kind === 'inside') return { kind: 'allow' };
     if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
     return { kind: 'ask', reason: `访问工作区外路径需要审批：${truncate(file, 160)}`, displayReason: OUTSIDE_APPROVAL };
   }
   if (name === 'glob' || name === 'grep') {
     const target = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '.';
-    const decision = classifyPath(target, cwdReal, workspaceRootReals, otherWorkspaceReals);
+    const decision = classifyWorkspacePath(target, pathOptions);
     if (decision.kind === 'inside') return { kind: 'allow' };
     if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
     return { kind: 'ask', reason: `搜索工作区外路径需要审批：${truncate(target, 160)}`, displayReason: OUTSIDE_APPROVAL };
@@ -189,7 +218,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     if (files.length === 0) return { kind: 'deny', reason: '无法识别补丁涉及的文件路径' };
     let outside = null;
     for (const file of files) {
-      const decision = classifyPath(file, cwdReal, workspaceRootReals, otherWorkspaceReals);
+      const decision = classifyWorkspacePath(file, pathOptions);
       if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason };
       if (decision.kind === 'outside' && outside === null) outside = file;
     }

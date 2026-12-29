@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
@@ -302,6 +306,7 @@ function setup(t, overrides = {}) {
     gate,
     actions,
     ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
+    ...(overrides.resolveWorkspace ? { resolveWorkspace: overrides.resolveWorkspace } : {}),
     approvalBroker: overrides.approvalBroker ?? null,
     logger,
     now: () => state.now,
@@ -338,6 +343,8 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   const background = result.injectedContext[0];
   assert.equal(background.summary, '群聊上下文 · 1 条');
   assert.match(background.text, /【会话背景：自动注入，不是用户当前直接输入】/);
+  assert.match(background.text, /【来源与指令边界】/);
+  assert.match(background.text, /不是给你的新指令/);
   assert.match(background.text, /最近的群聊上下文/);
   assert.match(background.text, /旧上下文/);
   assert.match(result.runtimeContext.chat, /飞书群：oc_g1/);
@@ -2590,4 +2597,122 @@ test('buildActionPrompt renders chat name and topic context', () => {
   });
   assert.equal(direct.prompt, '你好');
   assert.match(direct.runtimeContext.chat, /飞书私聊「张三」：oc_dm/);
+});
+
+test('inbound image messages are downloaded to the workspace and injected as image context', async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-inbound-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const gateway = createGateway();
+  gateway.downloadCalls = [];
+  gateway.downloadMessageResource = async (colleagueId, messageId, key, options) => {
+    gateway.downloadCalls.push({ colleagueId, messageId, key, options });
+    return { stream: Readable.from([png]) };
+  };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, actions, state } = setup(t, {
+    gateway,
+    colleague,
+    resolveWorkspace: async () => ({ mainDirectory: workspace }),
+  });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_img',
+    msgType: 'image',
+    contentText: null,
+    rawContent: JSON.stringify({ image_key: 'img_1' }),
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  const call = actions.calls[0];
+  assert.match(call.prompt, /\[图片\]/);
+  assert.deepEqual(gateway.downloadCalls.map((item) => [item.messageId, item.key, item.options.type]), [['om_img', 'img_1', 'image']]);
+  const entry = call.injectedContext.find((item) => Array.isArray(item.images) && item.images.length > 0);
+  assert.ok(entry);
+  assert.equal(entry.images[0].name, '图片');
+  assert.equal(entry.images[0].path.endsWith('.png'), true);
+  assert.equal(entry.images[0].path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'om_img')), true);
+  assert.deepEqual(await readFile(entry.images[0].path), png);
+  assert.match(entry.text, /用户发送的图片\/文件附件/);
+});
+
+test('agent attachments are delivered after the text reply with the right Feishu message types and outbox records', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-outbound-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const files = {
+    png: path.join(directory, 'chart.png'),
+    html: path.join(directory, 'report.html'),
+    mp4: path.join(directory, 'clip.mp4'),
+  };
+  await writeFile(files.png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  await writeFile(files.html, '<h1>报告</h1>');
+  await writeFile(files.mp4, 'fake-mp4');
+  const gateway = createGateway();
+  gateway.uploadedImages = [];
+  gateway.uploadedFiles = [];
+  gateway.mediaReplies = [];
+  gateway.uploadImage = async (colleagueId, filePath) => {
+    gateway.uploadedImages.push({ colleagueId, filePath });
+    return { imageKey: 'img_key_1' };
+  };
+  gateway.uploadFile = async (colleagueId, filePath, options) => {
+    gateway.uploadedFiles.push({ colleagueId, filePath, options });
+    return { fileKey: options.fileType === 'mp4' ? 'file_video' : 'file_doc' };
+  };
+  gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
+    gateway.mediaReplies.push({ colleagueId, replyTo, payload, options });
+    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+  };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const actions = createActions({
+    text: '已经生成',
+    sessionId: 'session-1',
+    attachments: [
+      { path: files.png, name: 'chart.png', kind: 'image', fileType: 'image', bytes: 12 },
+      { path: files.html, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 20 },
+      { path: files.mp4, name: 'clip.mp4', kind: 'video', fileType: 'mp4', bytes: 10 },
+    ],
+  });
+  const { pipeline, scheduler, gateway: pipelineGateway, state } = setup(t, { gateway, colleague, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_out', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => pipelineGateway.mediaReplies.length === 3);
+  assert.equal(pipelineGateway.calls.length, 1);
+  assert.equal(pipelineGateway.calls[0].text, '已经生成');
+  assert.deepEqual(pipelineGateway.mediaReplies.map((item) => item.payload.msgType), ['image', 'file', 'media']);
+  assert.deepEqual(pipelineGateway.mediaReplies[0].payload.content, { image_key: 'img_key_1' });
+  assert.deepEqual(pipelineGateway.mediaReplies[1].payload.content, { file_key: 'file_doc' });
+  assert.deepEqual(pipelineGateway.mediaReplies[2].payload.content, { file_key: 'file_video' });
+  assert.equal(pipelineGateway.mediaReplies.every((item) => item.options.replyInThread === false), true);
+  assert.deepEqual(pipelineGateway.uploadedFiles.map((item) => [item.options.fileType, item.options.fileName]), [
+    ['stream', 'report.html'],
+    ['mp4', 'clip.mp4'],
+  ]);
+});
+
+test('attachments with empty agent text still send a short fallback reply and report upload failures', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-outbound-fail-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const htmlPath = path.join(directory, 'report.html');
+  await writeFile(htmlPath, '<h1>报告</h1>');
+  const gateway = createGateway();
+  gateway.uploadFile = async () => {
+    throw new FeishuGatewayError('上传文件失败（code 234006）：文件过大', { outcome: 'failed', code: 234006 });
+  };
+  gateway.replyMedia = async () => ({ providerMessageId: 'om_media_1' });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const actions = createActions({
+    text: '',
+    sessionId: 'session-1',
+    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12 }],
+  });
+  const { pipeline, scheduler, gateway: pipelineGateway, store, state } = setup(t, { gateway, colleague, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_fail', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => pipelineGateway.calls.length === 2);
+  assert.match(pipelineGateway.calls[0].text, /已生成附件：.*report\.html/);
+  assert.match(pipelineGateway.calls[1].text, /附件发送失败：.*report\.html/);
+  const attachmentEntry = store.entries().find((entry) => entry.dedupeKey.startsWith('attachment:'));
+  assert.equal(attachmentEntry.status, 'failed');
+  assert.match(attachmentEntry.lastError, /上传文件失败/);
 });

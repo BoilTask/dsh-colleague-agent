@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { normalizeColleague } from '../src/shared/config.js';
 import {
   FeishuGateway,
@@ -83,6 +85,27 @@ function createFakeSdk({ failHttp = null } = {}) {
             delete: async (payload) => {
               this.calls.push(['reactionDelete', payload]);
               return { code: 0, data: {} };
+            },
+          },
+          messageResource: {
+            get: async (payload) => {
+              this.calls.push(['messageResourceGet', payload]);
+              if (state.resourceResponder) return state.resourceResponder(payload);
+              return { getReadableStream: () => Readable.from([Buffer.from('resource-bytes')]) };
+            },
+          },
+          image: {
+            create: async (payload) => {
+              this.calls.push(['imageCreate', payload]);
+              if (state.imageResponder) return state.imageResponder(payload);
+              return { code: 0, msg: 'success', data: { image_key: 'img_uploaded' } };
+            },
+          },
+          file: {
+            create: async (payload) => {
+              this.calls.push(['fileCreate', payload]);
+              if (state.fileResponder) return state.fileResponder(payload);
+              return { code: 0, msg: 'success', data: { file_key: 'file_uploaded' } };
             },
           },
         },
@@ -231,6 +254,86 @@ test('replyText and sendText call the expected SDK methods with JSON text conten
   assert.equal(gateway.getStatus('xiaotong').state, 'stopped');
   await assert.rejects(() => gateway.replyText('xiaotong', 'om_1', 'x'), /尚未连接/);
   assert.equal(gateway.getStatus('unknown').state, 'stopped');
+});
+
+test('downloadMessageResource passes the resource type and returns the readable stream', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+
+  const downloaded = await gateway.downloadMessageResource('xiaotong', 'om_1', 'img_abc', { type: 'image' });
+  const chunks = [];
+  for await (const chunk of downloaded.stream) chunks.push(chunk);
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'resource-bytes');
+  assert.deepEqual(client.calls.at(-1), ['messageResourceGet', {
+    path: { message_id: 'om_1', file_key: 'img_abc' },
+    params: { type: 'image' },
+  }]);
+
+  state.resourceResponder = () => ({ getReadableStream: () => Readable.from([]) });
+  const empty = await gateway.downloadMessageResource('xiaotong', 'om_1', 'file_1');
+  assert.equal(typeof empty.stream[Symbol.asyncIterator], 'function');
+  assert.equal(client.calls.at(-1)[1].params.type, 'file');
+
+  state.resourceResponder = () => { throw new Error('resource denied'); };
+  await assert.rejects(
+    () => gateway.downloadMessageResource('xiaotong', 'om_1', 'file_1'),
+    (error) => error instanceof FeishuGatewayError && /下载消息资源失败/.test(error.message),
+  );
+  await assert.rejects(() => gateway.downloadMessageResource('xiaotong', 'om_1', 'file_1', { type: 'bad' }), /类型无效/);
+});
+
+test('uploadImage, uploadFile and replyMedia call the expected SDK methods', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  const filePath = fileURLToPath(new URL('./feishu-gateway.test.mjs', import.meta.url));
+
+  const image = await gateway.uploadImage('xiaotong', filePath);
+  assert.deepEqual(image, { imageKey: 'img_uploaded' });
+  const imageCall = client.calls.at(-1);
+  assert.equal(imageCall[0], 'imageCreate');
+  assert.equal(imageCall[1].data.image_type, 'message');
+  assert.equal(typeof imageCall[1].data.image.pipe, 'function');
+
+  const file = await gateway.uploadFile('xiaotong', filePath, { fileType: 'stream', fileName: 'report.html' });
+  assert.deepEqual(file, { fileKey: 'file_uploaded' });
+  const fileCall = client.calls.at(-1);
+  assert.equal(fileCall[0], 'fileCreate');
+  assert.equal(fileCall[1].data.file_type, 'stream');
+  assert.equal(fileCall[1].data.file_name, 'report.html');
+  assert.equal(typeof fileCall[1].data.file.pipe, 'function');
+
+  const video = await gateway.uploadFile('xiaotong', filePath, { fileType: 'mp4', fileName: 'clip.mp4', duration: 5000 });
+  assert.deepEqual(video, { fileKey: 'file_uploaded' });
+  assert.equal(client.calls.at(-1)[1].data.duration, 5000);
+
+  const reply = await gateway.replyMedia('xiaotong', 'om_1', {
+    msgType: 'image',
+    content: { image_key: 'img_uploaded' },
+  }, { replyInThread: true });
+  assert.deepEqual(reply, { providerMessageId: 'om_reply_1' });
+  assert.deepEqual(client.calls.at(-1), ['reply', {
+    path: { message_id: 'om_1' },
+    data: {
+      msg_type: 'image',
+      content: JSON.stringify({ image_key: 'img_uploaded' }),
+      reply_in_thread: true,
+    },
+  }]);
+
+  state.imageResponder = () => ({ code: 234006, msg: 'file size exceed' });
+  await assert.rejects(
+    () => gateway.uploadImage('xiaotong', filePath),
+    (error) => error instanceof FeishuGatewayError && error.outcome === 'failed' && /上传图片失败/.test(error.message),
+  );
+  state.fileResponder = () => ({ code: 0, data: {} });
+  await assert.rejects(() => gateway.uploadFile('xiaotong', filePath, { fileName: 'a.txt' }), /未返回文件 Key/);
+  await assert.rejects(() => gateway.replyMedia('xiaotong', 'om_1', { msgType: 'sticker', content: {} }), /不支持的媒体消息类型/);
 });
 
 test('credential verification errors hide secrets and connecting failures leave a failed status', async (t) => {

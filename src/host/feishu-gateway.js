@@ -1,4 +1,5 @@
 import * as defaultSdk from '@larksuiteoapi/node-sdk';
+import { createReadStream } from 'node:fs';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -742,6 +743,155 @@ export class FeishuGateway {
     } catch (error) {
       if (error instanceof FeishuGatewayError) throw error;
       throw new FeishuGatewayError(`删除表情回复失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
+  async downloadMessageResource(colleagueId, messageId, fileKey, { type = 'file' } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof messageId !== 'string' || messageId.trim() === '') {
+      throw new FeishuGatewayError('消息 ID 为空', { outcome: 'failed' });
+    }
+    if (typeof fileKey !== 'string' || fileKey.trim() === '') {
+      throw new FeishuGatewayError('资源 Key 为空', { outcome: 'failed' });
+    }
+    if (type !== 'image' && type !== 'file') {
+      throw new FeishuGatewayError('消息资源类型无效', { outcome: 'failed' });
+    }
+    const resource = entry.client?.im?.v1?.messageResource;
+    if (!resource || typeof resource.get !== 'function') {
+      throw new FeishuGatewayError('飞书 SDK 缺少消息资源下载能力', { outcome: 'failed' });
+    }
+    try {
+      const response = await resource.get({
+        path: { message_id: messageId, file_key: fileKey },
+        params: { type },
+      });
+      const stream = typeof response?.getReadableStream === 'function'
+        ? response.getReadableStream()
+        : response?.data;
+      if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
+        throw new Error('飞书未返回可读资源流');
+      }
+      return { stream };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`下载消息资源失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'failed',
+        cause: error,
+      });
+    }
+  }
+
+  async uploadImage(colleagueId, imagePath) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof imagePath !== 'string' || imagePath.trim() === '') {
+      throw new FeishuGatewayError('图片路径为空', { outcome: 'failed' });
+    }
+    const image = entry.client?.im?.v1?.image;
+    if (!image || typeof image.create !== 'function') {
+      throw new FeishuGatewayError('飞书 SDK 缺少图片上传能力', { outcome: 'failed' });
+    }
+    try {
+      const response = await image.create({
+        data: { image_type: 'message', image: createReadStream(imagePath) },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`上传图片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const imageKey = response.data?.image_key;
+      if (!imageKey) throw new FeishuGatewayError('飞书已响应，但未返回图片 Key', { outcome: 'failed' });
+      return { imageKey: String(imageKey) };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`上传图片失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'failed',
+        cause: error,
+      });
+    }
+  }
+
+  async uploadFile(colleagueId, filePath, { fileType = 'stream', fileName, duration } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof filePath !== 'string' || filePath.trim() === '') {
+      throw new FeishuGatewayError('文件路径为空', { outcome: 'failed' });
+    }
+    if (typeof fileName !== 'string' || fileName.trim() === '') {
+      throw new FeishuGatewayError('文件名称为空', { outcome: 'failed' });
+    }
+    const file = entry.client?.im?.v1?.file;
+    if (!file || typeof file.create !== 'function') {
+      throw new FeishuGatewayError('飞书 SDK 缺少文件上传能力', { outcome: 'failed' });
+    }
+    try {
+      const response = await file.create({
+        data: {
+          file_type: fileType,
+          file_name: fileName,
+          ...(Number.isFinite(duration) && duration > 0 ? { duration } : {}),
+          file: createReadStream(filePath),
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`上传文件失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const fileKey = response.data?.file_key;
+      if (!fileKey) throw new FeishuGatewayError('飞书已响应，但未返回文件 Key', { outcome: 'failed' });
+      return { fileKey: String(fileKey) };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`上传文件失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'failed',
+        cause: error,
+      });
+    }
+  }
+
+  async replyMedia(colleagueId, replyToMessageId, { msgType, content } = {}, { replyInThread = false } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
+      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
+    }
+    if (!['image', 'file', 'media'].includes(msgType)) {
+      throw new FeishuGatewayError('不支持的媒体消息类型', { outcome: 'failed' });
+    }
+    if (!content || typeof content !== 'object' || Array.isArray(content)) {
+      throw new FeishuGatewayError('媒体消息内容应为对象', { outcome: 'failed' });
+    }
+    try {
+      const response = await entry.client.im.v1.message.reply({
+        path: { message_id: replyToMessageId },
+        data: {
+          msg_type: msgType,
+          content: JSON.stringify(content),
+          ...(replyInThread ? { reply_in_thread: true } : {}),
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`发送${msgType === 'image' ? '图片' : (msgType === 'media' ? '视频' : '文件')}失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const providerMessageId = response.data?.message_id ?? null;
+      if (!providerMessageId) {
+        throw new FeishuGatewayError('飞书已响应，但未返回消息的 message_id', { outcome: 'unknown' });
+      }
+      return { providerMessageId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`发送媒体消息失败：${sanitizeText(error, entry.appSecret)}`, {
         outcome: 'unknown',
         cause: error,
       });

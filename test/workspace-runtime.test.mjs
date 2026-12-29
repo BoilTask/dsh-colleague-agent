@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -464,5 +464,57 @@ test('a stored session for the same chat and workspace resumes with its persiste
   assert.match(resumeContext, /当前工作目录：/);
   assert.match(resumeContext, new RegExp(harness.dirs.ssSubdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-old');
+  await harness.runtime.dispose();
+});
+
+test('send_attachment queues workspace files for delivery and rejects missing or denied paths', async (t) => {
+  const toolResults = [];
+  let policyOutside = null;
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, tools }) => {
+      const tool = tools.get('send_attachment');
+      assert.ok(tool, '应注册 send_attachment 工具');
+      toolResults.push(await tool.execute({ path: 'report.html' }, {}));
+      toolResults.push(await tool.execute({ path: 'photo.png' }, {}));
+      toolResults.push(await tool.execute({ path: 'clip.mp4' }, {}));
+      toolResults.push(await tool.execute({ path: 'report.html' }, {}));
+      await assert.rejects(() => tool.execute({ path: 'missing.html' }, {}), /不存在或无法访问/);
+      await assert.rejects(() => tool.execute({ path: harness.dirs.otherDir }, {}), /不是普通文件/);
+      await assert.rejects(
+        () => tool.execute({ path: path.join(os.homedir(), 'dsh-colleagues', 'colleague-other', 'secret.txt') }, {}),
+        /其他同事的工作区/,
+      );
+      policyOutside = await agent.invoke('tools/pre-execute', {
+        name: 'send_attachment',
+        arguments: { path: path.join(harness.dirs.otherDir, 'outside.txt') },
+      }, async () => ({ kind: 'allow' }));
+      finish(agent, '已生成附件');
+    },
+  });
+  await writeFile(path.join(harness.dirs.ssDir, 'report.html'), '<h1>报告</h1>');
+  await writeFile(path.join(harness.dirs.ssDir, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  await writeFile(path.join(harness.dirs.ssDir, 'clip.mp4'), 'fake-mp4');
+  await writeFile(path.join(harness.dirs.otherDir, 'outside.txt'), 'outside');
+
+  const result = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '把报告、图片和视频发给我',
+  });
+  assert.equal(result.text, '已生成附件');
+  assert.deepEqual(result.attachments.map((item) => [item.name, item.kind, item.fileType]), [
+    ['report.html', 'file', 'stream'],
+    ['photo.png', 'image', 'image'],
+    ['clip.mp4', 'video', 'mp4'],
+  ]);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(toolResults[1].kind, 'image');
+  assert.equal(toolResults[2].kind, 'video');
+  assert.equal(toolResults[3].queued, false);
+  assert.match(toolResults[0].message, /将在本轮最终回复后发送/);
+  assert.equal(policyOutside.kind, 'ask');
+  assert.match(policyOutside.reason, /发送工作区外文件/);
   await harness.runtime.dispose();
 });

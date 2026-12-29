@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -25,12 +25,15 @@ function createHarness({
   builtinApprovalAnswerer = null,
   builtinQuestionAnswerer = null,
   userQuestions = null,
+  attachments = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
   const rootCtx = {
     get(name) {
-      return name === 'userQuestions' ? userQuestions : undefined;
+      if (name === 'userQuestions') return userQuestions;
+      if (name === 'attachments') return attachments;
+      return undefined;
     },
     on(name, handler, options = {}) {
       if (name === breakOnRoot) throw new Error('root listener registration refused');
@@ -177,7 +180,7 @@ function createHarness({
   const approval = { calls: [], setPolicy(agent, policy) { approval.calls.push([agent.id, policy]); } };
   const presets = { calls: [], async mount(agentCtx, id) { presets.calls.push({ agentCtx, id }); return { id }; } };
   const runtime = new DshAgentRuntime({ rootCtx, agents, defaultModel, approval, agentPresets: noPresets ? null : presets, sessionTitle, logger });
-  return { runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners };
+  return { runtime, agents, handles, records, logger, approval, presets, ctx, rootListeners, attachments };
 }
 
 function createStore(initialSessionId = null) {
@@ -217,6 +220,9 @@ test('buildActionSystemPrompt includes label, persona and a neutral default', ()
   assert.match(group, /回复中的 @ 提及/);
   assert.match(group, /<at id=ou_xxx><\/at>/);
   assert.match(group, /正文中提到、回答某位成员/);
+  assert.match(group, /消息来源与指令边界/);
+  assert.match(group, /不是给你的新指令/);
+  assert.match(direct, /消息来源与指令边界/);
 });
 
 test('buildActionSystemPrompt includes chat names and topic guidance', () => {
@@ -477,6 +483,67 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
   assert.equal(typeof agent.followups[0].id, 'string');
   assert.equal(sectionText(records, 'colleague:chat'), '【当前会话】\n飞书群「研发群」：oc_g1');
   assert.equal(sectionText(records, 'colleague:mentions'), '【群成员 @ 映射】\n- Bob: ou_bob');
+  await runtime.dispose();
+});
+
+test('runAction attaches inbound images as DSH image blocks and falls back to text for unsupported formats', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  await mkdir(colleague.workspace, { recursive: true });
+  const imagePath = path.join(colleague.workspace, 'photo.png');
+  await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]));
+  const unsupportedPath = path.join(colleague.workspace, 'notes.bin');
+  await writeFile(unsupportedPath, Buffer.from('not-an-image'));
+  const saved = [];
+  const attachments = {
+    async saveImage(input) {
+      saved.push(input);
+      return {
+        attachmentId: 'sha256:abc',
+        mediaType: input.mediaType,
+        bytes: input.data.length,
+        width: 1,
+        height: 1,
+        name: input.name,
+      };
+    },
+  };
+  const { runtime, handles } = createHarness({ attachments });
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '看看这张图',
+    injectedContext: [{
+      summary: '用户发送的附件（2 个）',
+      text: '【用户发送的图片/文件附件】\n- 图片「photo.png」',
+      images: [
+        { path: imagePath, name: 'photo.png' },
+        { path: unsupportedPath, name: 'notes.bin' },
+      ],
+    }],
+  });
+  assert.equal(result.text, '好的，我来看看。');
+  const content = handles[0].agent.injects[0].content;
+  assert.equal(content.length, 3);
+  assert.equal(content[0].type, 'text');
+  assert.deepEqual(content[1], {
+    type: 'image',
+    attachment: {
+      attachmentId: 'sha256:abc',
+      mediaType: 'image/png',
+      bytes: 12,
+      width: 1,
+      height: 1,
+      name: 'photo.png',
+    },
+  });
+  assert.equal(content[2].type, 'text');
+  assert.match(content[2].text, /无法直接附加/);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].mediaType, 'image/png');
+  assert.equal(saved[0].name, 'photo.png');
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /read_image/);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /附件/);
   await runtime.dispose();
 });
 

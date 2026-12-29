@@ -1170,6 +1170,15 @@ export function apply(ctx) {
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,
     resolveChatInfo: (colleague, chatId, options) => service.resolveChatInfo(colleague.id, chatId, options),
+    resolveWorkspace: (colleague, chatId, store) => {
+      let activeRecord = null;
+      try {
+        activeRecord = store.getChatWorkspace?.(`${colleague.id}:${chatId}`) ?? null;
+      } catch {
+        // 读取聊天工作区失败时按默认工作区解析，后续运行时仍会重新校验并记录日志。
+      }
+      return workspaceResolver.resolveChat(colleague, chatId, activeRecord);
+    },
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,
