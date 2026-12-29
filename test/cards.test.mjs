@@ -14,6 +14,7 @@ import {
   buildThinkingCard,
   buildProgressCard,
   buildFinalCard,
+  buildContinuationCard,
   buildCardKitThinkingCard,
   buildCardKitProgressCard,
   buildApprovalCard,
@@ -545,4 +546,25 @@ test('CUA tool steps show a readable action and policy denials are explicit in t
   assert.match(notice.content, /mcp__dbx__dbx_list_tables/);
   assert.match(notice.content, /未在授权范围内/);
   assert.equal(cardText(final).includes('没能完成。'), true);
+});
+
+test('buildContinuationCard marks continuation cards and keeps only the answer body', () => {
+  const card = buildContinuationCard({
+    label: '排查部署',
+    colleagueLabel: '小同',
+    text: '<at id=ou_alice></at> 继续说明',
+    index: 1,
+    total: 2,
+  });
+  assert.equal(card.header.title.content, '排查部署');
+  assert.equal(card.header.subtitle.content, '小同 · 续 2/2');
+  assert.equal(card.header.template, 'blue');
+  assert.equal(card.config.update_multi, true);
+  assert.equal(card.body.elements.length, 1);
+  assert.equal(card.body.elements[0].content, '<at id=ou_alice></at> 继续说明');
+
+  const sameLabel = buildContinuationCard({ label: '小同', colleagueLabel: '小同', text: '<at id=all></at> 内容', index: 2, total: 3 });
+  assert.equal(sameLabel.header.subtitle.content, '续 3/3');
+  assert.equal(sameLabel.body.elements[0].content.includes('<at id=all>'), false);
+  assert.equal(buildContinuationCard({ label: '小同', text: '   ', index: 1, total: 2 }).body.elements[0].content, '…');
 });

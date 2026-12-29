@@ -4,6 +4,7 @@ import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
 import { describeFeishuMessage, extractMessageAttachments } from './feishu-content.js';
 import { buildInboundContextEntries, prepareInboundAttachments } from './inbound-media.js';
 import { MAX_OUTBOUND_ATTACHMENTS } from './attachments.js';
+import { planCardParts } from './card-split.js';
 import { messageThreadKey } from './topic.js';
 import {
   THINKING_TEXT,
@@ -14,6 +15,7 @@ import {
   buildThinkingCard,
   buildAnswerCard,
   buildFinalCard,
+  buildContinuationCard,
   buildProgressCard,
   buildCardKitThinkingCard,
   buildCardKitProgressCard,
@@ -41,6 +43,7 @@ const PROGRESS_HEARTBEAT_MS = 1000;
 const CARDKIT_FULL_INTERVAL_MS = 250;
 const CARDKIT_STREAM_INTERVAL_MS = 150;
 const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
+const CARD_SPLIT_TIMEOUT_MS = 60000;
 const RECALL_MAX_TERMS = 18;
 const RECALL_STOP_TERMS = new Set([
   '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
@@ -617,6 +620,7 @@ export class ReplyPipeline {
     resolveWorkspace = null,
     approvalBroker = null,
     interruptDetector = null,
+    llm = null,
     logger = console,
     now = Date.now,
     setTimeoutFn = setTimeout,
@@ -643,6 +647,7 @@ export class ReplyPipeline {
     this.interruptDetector = interruptDetector && typeof interruptDetector.judge === 'function'
       ? interruptDetector
       : null;
+    this.llm = llm && typeof llm.complete === 'function' ? llm : null;
     this.logger = logger;
     this.now = now;
     this.#reactions = new ReactionTracker({ gateway, logger });
@@ -1628,7 +1633,7 @@ export class ReplyPipeline {
     return { kind: 'cancelled', text: CANCELLED_TEXT };
   }
 
-  #watchCardTitle({ key, colleague, messageId, buildCard, updateCard = null, initialTitle = '', sessionId = '' }) {
+  #watchCardTitle({ key, colleague, initialTitle = '', sessionId = '', titleState = null, targets = [] }) {
     this.#stopTitleWatcher(key);
     if (!sessionId || typeof this.actions.watchSessionTitle !== 'function') return;
     let active = true;
@@ -1643,7 +1648,7 @@ export class ReplyPipeline {
       try {
         subscription?.dispose?.();
       } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 释放卡片标题监听失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
+        this.logger.warn?.(`[colleague-agent] 释放卡片标题监听失败（${colleague.id}）：${safeMessage(error)}`);
       }
     };
     entry.stop = stop;
@@ -1652,24 +1657,24 @@ export class ReplyPipeline {
       const title = typeof value === 'string' ? value.trim() : '';
       if (title === lastTitle) return;
       lastTitle = title;
+      if (titleState) titleState.current = title;
       chain = chain.then(async () => {
-        if (!active) return;
-        try {
-          if (typeof updateCard === 'function') {
-            await updateCard(buildCard(title));
-          } else {
-            await this.gateway.updateCard(colleague.id, messageId, buildCard(title));
+        for (const target of targets) {
+          if (!active) return;
+          try {
+            await target.update(title);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 更新回复卡片标题失败（${colleague.id} / ${target.messageId}）：${safeMessage(error)}`);
+            stop();
+            return;
           }
-        } catch (error) {
-          this.logger.warn?.(`[colleague-agent] 更新回复卡片标题失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
-          stop();
         }
       }).catch(() => {});
     };
     try {
       subscription = this.actions.watchSessionTitle(sessionId, applyTitle);
     } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 监听会话标题失败（${colleague.id} / ${messageId}）：${safeMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 监听会话标题失败（${colleague.id}）：${safeMessage(error)}`);
       return;
     }
     if (!subscription || typeof subscription.dispose !== 'function') return;
@@ -2186,6 +2191,8 @@ export class ReplyPipeline {
           sessionId: typeof action?.sessionId === 'string' ? action.sessionId : '',
           replyInThread,
           mentionNames,
+          signal: controller.signal,
+          run,
         })
         : await this.#sendReply(colleague, replyTarget, replyText, store, { replyInThread, mentionNames });
       let delivered = sent;
@@ -2226,50 +2233,195 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishCardReply({ colleague, message, text, store, progress, state = null, sessionId = '', replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() }) {
-    const chunks = splitReplyText(text);
-    if (chunks.length === 0) return false;
+  async #finishCardReply({
+    colleague,
+    message,
+    text,
+    store,
+    progress,
+    state = null,
+    sessionId = '',
+    replyInThread = messageThreadKey(message) !== '',
+    mentionNames = new Map(),
+    signal = null,
+    run = null,
+  }) {
+    const original = typeof text === 'string' ? text.trim() : '';
+    if (original === '') return false;
     const initialTitle = state?.sessionTitle || '';
-    const buildCard = (title) => {
+    const titleState = { current: initialTitle };
+    const buildCardFor = (part, meta, title = titleState.current) => {
       const label = title || colleague.label;
-      return state
-        ? buildFinalCard({ label, state, text: chunks[0], colleagueLabel: colleague.label })
-        : buildAnswerCard({ label, text: chunks[0], colleagueLabel: colleague.label });
+      if (meta.index === 0) {
+        return state
+          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label })
+          : buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
+      }
+      return buildContinuationCard({
+        label,
+        text: part,
+        colleagueLabel: colleague.label,
+        index: meta.index,
+        total: meta.total,
+      });
     };
+    let parts = null;
+    let legacyChunks = null;
+    try {
+      const plan = await planCardParts({
+        text: original,
+        buildCard: (part, meta) => buildCardFor(part, meta),
+        llm: this.llm,
+        signal,
+        logger: this.logger,
+        timeoutMs: CARD_SPLIT_TIMEOUT_MS,
+        now: this.now,
+      });
+      parts = plan.parts;
+    } catch (error) {
+      if (signal?.aborted) {
+        const outcome = this.#abortOutcome(run);
+        await this.#finishProgressCard({
+          progress,
+          colleague,
+          store,
+          card: this.#outcomeCard(outcome.kind, colleague, state),
+          text: outcome.text,
+        });
+        throw error?.name === 'AbortError' ? error : abortError();
+      }
+      this.logger.warn?.(`[colleague-agent] 长回答拆卡失败，退回首张卡片加文本续段：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      const chunks = splitReplyText(original);
+      if (chunks.length === 0) return false;
+      parts = [chunks[0]];
+      legacyChunks = chunks;
+    }
+    if (!Array.isArray(parts) || parts.length === 0) return false;
+    const total = parts.length;
+    const titleTargets = [];
     const updated = await this.#finishProgressCard({
       progress,
       colleague,
       store,
-      card: buildCard(initialTitle),
-      text: chunks[0],
+      card: buildCardFor(parts[0], { index: 0, total }),
+      text: parts[0],
     });
     let sentAny = false;
     if (updated) {
       sentAny = true;
+      titleTargets.push({
+        messageId: progress.messageId,
+        update: async (title) => {
+          const card = buildCardFor(parts[0], { index: 0, total }, title);
+          if (progress.cardkit) await this.#updateCardKitCard(colleague, progress, card);
+          else await this.gateway.updateCard(colleague.id, progress.messageId, card);
+        },
+      });
       this.#watchCardTitle({
         key: this.#chatKey(colleague.id, message.chatId),
         colleague,
-        messageId: progress.messageId,
-        buildCard,
-        updateCard: progress.cardkit
-          ? (card) => this.#updateCardKitCard(colleague, progress, card)
-          : null,
         initialTitle,
         sessionId,
+        titleState,
+        targets: titleTargets,
       });
-      if (chunks.length > 1) {
-        const rest = await this.#sendTextChunks(colleague, message, chunks, store, 1, { replyInThread, mentionNames });
-        if (rest) sentAny = true;
+      if (legacyChunks !== null) {
+        if (legacyChunks.length > 1) {
+          const rest = await this.#sendTextChunks(colleague, message, legacyChunks, store, 1, { replyInThread, mentionNames });
+          if (rest) sentAny = true;
+        }
+      } else {
+        for (let index = 1; index < parts.length; index += 1) {
+          const usedTitle = titleState.current;
+          const card = buildCardFor(parts[index], { index, total });
+          const result = await this.#sendFollowupCard({
+            colleague,
+            message,
+            store,
+            part: parts[index],
+            card,
+            cardNumber: index + 1,
+            replyInThread,
+          });
+          if (result.delivered) sentAny = true;
+          if (result.messageId) {
+            const messageId = result.messageId;
+            const target = {
+              messageId,
+              update: async (title) => {
+                await this.gateway.updateCard(colleague.id, messageId, buildCardFor(parts[index], { index, total }, title));
+              },
+            };
+            titleTargets.push(target);
+            if (titleState.current !== usedTitle) {
+              try {
+                await target.update(titleState.current);
+              } catch (error) {
+                this.logger.warn?.(`[colleague-agent] 更新后续回复卡片标题失败：${colleague.id} / ${messageId} / ${safeMessage(error)}`);
+              }
+            }
+          }
+          if (result.failed) {
+            const fallbackChunks = splitReplyText(parts[index]);
+            if (fallbackChunks.length > 0) {
+              const rest = await this.#sendTextChunks(colleague, message, fallbackChunks, store, 0, {
+                replyInThread,
+                mentionNames,
+                keyPrefix: `reply:${colleague.id}:${message.messageId}:card:${index + 1}:text`,
+              });
+              if (rest) sentAny = true;
+            }
+          }
+        }
       }
     } else {
       // 卡片更新失败：回退为文本回复，确保答案能送达。
       this.logger.warn?.(`[colleague-agent] 卡片更新失败，改用文本回复：${colleague.id} / ${message.messageId}`);
-      sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread, mentionNames });
+      sentAny = await this.#sendTextChunks(colleague, message, splitReplyText(original), store, 0, { replyInThread, mentionNames });
     }
     if (sentAny) {
-      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
+      const suffix = legacyChunks !== null && legacyChunks.length > 1
+        ? `${legacyChunks.length} 段`
+        : (total > 1 ? `${total} 张卡片` : '单段');
+      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${suffix}）`);
     }
     return sentAny;
+  }
+
+  async #sendFollowupCard({ colleague, message, store, part, card, cardNumber, replyInThread }) {
+    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card:${cardNumber}`;
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey,
+        chatId: message.chatId,
+        replyToMessageId: message.messageId,
+        text: part,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录回复卡片发送意图失败：${colleague.id} / ${message.messageId} / ${dedupeKey} / ${safeMessage(error)}`);
+      return { delivered: false, messageId: null, failed: false };
+    }
+    if (!intent.created) {
+      const messageId = typeof intent.entry?.providerMessageId === 'string' ? intent.entry.providerMessageId : null;
+      return { delivered: messageId !== null, messageId, failed: false };
+    }
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+      const result = await this.gateway.replyCard(colleague.id, message.messageId, card, { replyInThread });
+      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      return { delivered: true, messageId: result.providerMessageId || null, failed: false };
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const status = outcome === 'failed' ? 'failed' : 'unknown';
+      try {
+        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
+      } catch (statusError) {
+        this.logger.warn?.(`[colleague-agent] 更新回复卡片发送状态失败：${safeMessage(statusError)}`);
+      }
+      this.logger.warn?.(`[colleague-agent] 发送后续回复卡片失败（${status}）：${colleague.id} / ${message.messageId} / ${dedupeKey} / ${safeMessage(error)}`);
+      return { delivered: false, messageId: null, failed: true };
+    }
   }
 
   async #sendReply(colleague, message, text, store, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() } = {}) {
@@ -2282,14 +2434,15 @@ export class ReplyPipeline {
     return sentAny;
   }
 
-  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() } = {}) {
+  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map(), keyPrefix = '' } = {}) {
     let sentAny = false;
+    const intentPrefix = keyPrefix || `reply:${colleague.id}:${message.messageId}`;
     for (let index = startIndex; index < chunks.length; index += 1) {
       const chunk = formatMentionsForText(chunks[index], mentionNames);
       let intent;
       try {
         intent = store.createOutboxIntent({
-          dedupeKey: `reply:${colleague.id}:${message.messageId}:${index}`,
+          dedupeKey: `${intentPrefix}:${index}`,
           chatId: message.chatId,
           replyToMessageId: message.messageId,
           text: chunk,

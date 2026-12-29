@@ -185,6 +185,17 @@ function createActions(handler = { text: '可以，部署环境现在正常。' 
   return actions;
 }
 
+function createLlm(handler) {
+  const llm = {
+    calls: [],
+    async complete(request) {
+      llm.calls.push(request);
+      return typeof handler === 'function' ? handler(request) : handler;
+    },
+  };
+  return llm;
+}
+
 function createInterruptDetector(handler = { interrupt: true, confidence: 1, reason: '明确要求中断' }) {
   const detector = {
     calls: [],
@@ -324,6 +335,7 @@ function setup(t, overrides = {}) {
     storeFor: () => store,
     gate,
     ...(overrides.interruptDetector ? { interruptDetector: overrides.interruptDetector } : {}),
+    ...(overrides.llm ? { llm: overrides.llm } : {}),
     actions,
     ...(overrides.resolveChatInfo ? { resolveChatInfo: overrides.resolveChatInfo } : {}),
     ...(overrides.resolveWorkspace ? { resolveWorkspace: overrides.resolveWorkspace } : {}),
@@ -2088,24 +2100,196 @@ test('when OnIt cannot be added the Status_PrivateMessage receipt stays until cl
   ]);
 });
 
-test('long answers keep the first chunk in the card and send the rest as text replies', async (t) => {
+test('long answers that fit the real card budget stay in one card without text replies', async (t) => {
   const line = '甲'.repeat(2000);
   const longText = [line, line, line].join('\n');
   const gateway = createCardGateway();
   const actions = createActions({ text: longText });
-  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions });
+  const llm = createLlm(() => { throw new Error('卡片放得下时不应调用模型'); });
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
   pipeline.accept(state.colleague, message({ messageId: 'om_long' }), store);
   await scheduler.runPending();
-  await waitFor(() => gateway.calls.length === 2);
   await waitFor(() => gateway.reactionsRemoved.length === 1);
+  assert.equal(llm.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].card.body.elements[0].content, line);
-  assert.deepEqual(gateway.calls.map((call) => call.text), [line, line]);
+  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, longText);
+  assert.equal(gateway.calls.length, 0);
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), ['reply:colleague-1:om_long:card']);
+  assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
+  assert.equal(store.entries()[0].text, longText);
+});
+
+test('answers beyond the card budget are split by the model into follow-up cards in the same reply', async (t) => {
+  const lineA = '甲'.repeat(4000);
+  const lineB = '乙'.repeat(4000);
+  const lineC = '丙'.repeat(4000);
+  const longText = [lineA, lineB, lineC].join('\n');
+  const continuation = `（续）\n${lineB}\n${lineC}`;
+  const gateway = createCardGateway();
+  const actions = createActions({ text: longText, sessionId: 'session-split' });
+  let titleChange = null;
+  actions.watchSessionTitle = (sessionId, onChange) => {
+    assert.equal(sessionId, 'session-split');
+    titleChange = onChange;
+    return { title: '', dispose() {} };
+  };
+  let pipelineRef = null;
+  const llm = createLlm(async (request) => {
+    assert.equal(pipelineRef.getActivity().activeReplies.length, 1);
+    assert.equal(gateway.updates.length, 0);
+    assert.equal(gateway.calls.length, 0);
+    assert.equal(request.lightweight, true);
+    assert.equal(typeof request.signal?.aborted, 'boolean');
+    assert.match(request.system, /JSON/);
+    assert.match(request.prompt, /UTF-8 字节预算/);
+    return JSON.stringify({ cards: [lineA, continuation] });
+  });
+  const ctx = setup(t, { gateway, actions, llm });
+  pipelineRef = ctx.pipeline;
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_split', mentionedAccount: true }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+
+  assert.equal(llm.calls.length, 1);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(gateway.cardCalls.length, 2);
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, lineA);
+  const followup = gateway.cardCalls[1];
+  assert.equal(followup.replyTo, 'om_split');
+  assert.deepEqual(followup.options, gateway.cardCalls[0].options);
+  assert.equal(followup.card.header.subtitle.content, '续 2/2');
+  assert.equal(followup.card.body.elements.length, 1);
+  assert.equal(followup.card.body.elements[0].content, continuation);
+  const entries = ctx.store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_split:card', 'reply:colleague-1:om_split:card:2']);
+  assert.deepEqual(entries.map((entry) => entry.text), [lineA, continuation]);
+  assert.equal(entries.every((entry) => entry.status === 'sent'), true);
+  assert.equal(entries[1].providerMessageId, 'om_card_2');
+
+  titleChange('部署排查完成');
+  await waitFor(() => gateway.updates.length === 3);
+  assert.equal(gateway.updates[1].messageId, 'om_card_1');
+  assert.equal(gateway.updates[1].card.header.title.content, '部署排查完成');
+  assert.equal(gateway.updates[2].messageId, 'om_card_2');
+  assert.equal(gateway.updates[2].card.header.title.content, '部署排查完成');
+  assert.equal(gateway.updates[2].card.header.subtitle.content, '小同 · 续 2/2');
+  assert.equal(gateway.updates[2].card.body.elements[0].content, continuation);
+});
+
+test('invalid model splits fall back to rule-based cards without dropping content', async (t) => {
+  const lineA = '甲'.repeat(4000);
+  const lineB = '乙'.repeat(4000);
+  const lineC = '丙'.repeat(4000);
+  const longText = [lineA, lineB, lineC].join('\n');
+  const gateway = createCardGateway();
+  const actions = createActions({ text: longText });
+  const llm = createLlm(JSON.stringify({ cards: ['只保留一句'] }));
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions, llm });
+  pipeline.accept(state.colleague, message({ messageId: 'om_rule', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+
+  assert.equal(llm.calls.length, 1);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(gateway.cardCalls.length, 2);
+  assert.equal(gateway.updates.length, 1);
+  const first = gateway.updates[0].card.body.elements.at(-1).content;
+  const second = gateway.cardCalls[1].card.body.elements[0].content;
+  assert.equal(`${first}\n${second}`.replace(/\s+/gu, ''), longText.replace(/\s+/gu, ''));
+  assert.equal(gateway.cardCalls[1].card.header.subtitle.content, '续 2/2');
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), ['reply:colleague-1:om_rule:card', 'reply:colleague-1:om_rule:card:2']);
+  assert.match(logger.warnings.join('\n'), /长回答模型拆分不可用，改用规则拆卡/);
+  assert.match(logger.warnings.join('\n'), /分卡后正文缺失、改写或顺序变化/);
+});
+
+test('cancelling while waiting for the model split updates the card instead of finalizing it', async (t) => {
+  const longText = ['甲'.repeat(4000), '乙'.repeat(4000), '丙'.repeat(4000)].join('\n');
+  const gateway = createCardGateway();
+  const actions = createActions({ text: longText });
+  const llm = createLlm(({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => {
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      reject(error);
+    }, { once: true });
+  }));
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
+  pipeline.accept(state.colleague, message({ messageId: 'om_cancel_split', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => llm.calls.length === 1);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.updates.length, 0);
+
+  await pipeline.stopColleague('colleague-1');
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(gateway.updates.length, 1);
+  assert.match(gateway.updates[0].card.body.elements.at(-1).content, /已取消这次回复/);
+  assert.equal(store.entries()[0].text, '已取消这次回复。');
+});
+
+test('a failed follow-up card falls back to text chunks for that part only', async (t) => {
+  const lineA = '甲'.repeat(4000);
+  const lineB = '乙'.repeat(4000);
+  const lineC = '丙'.repeat(4000);
+  const longText = [lineA, lineB, lineC].join('\n');
+  let replyCardCalls = 0;
+  const gateway = createCardGateway({
+    onReplyCard() {
+      replyCardCalls += 1;
+      if (replyCardCalls === 2) throw new FeishuGatewayError('后续卡片发送失败', { outcome: 'failed' });
+      return { providerMessageId: `om_card_${replyCardCalls}` };
+    },
+  });
+  const actions = createActions({ text: longText });
+  const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
+  pipeline.accept(state.colleague, message({ messageId: 'om_follow_fail', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+
+  assert.equal(gateway.updates.length, 1);
+  assert.equal(gateway.calls.length, 2);
+  assert.equal(gateway.calls.map((call) => call.text).join(''), lineC);
+  const entries = store.entries();
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
+    'reply:colleague-1:om_follow_fail:card',
+    'reply:colleague-1:om_follow_fail:card:2',
+    'reply:colleague-1:om_follow_fail:card:2:text:0',
+    'reply:colleague-1:om_follow_fail:card:2:text:1',
+  ]);
+  assert.deepEqual(entries.map((entry) => entry.status), ['sent', 'failed', 'sent', 'sent']);
+  assert.match(logger.warnings.join('\n'), /发送后续回复卡片失败（failed）/);
+});
+
+test('CardKit final cards also continue into follow-up cards without text replies', async (t) => {
+  const lineA = '甲'.repeat(4000);
+  const lineB = '乙'.repeat(4000);
+  const lineC = '丙'.repeat(4000);
+  const longText = [lineA, lineB, lineC].join('\n');
+  const gateway = createCardKitGateway();
+  const actions = createActions({ text: longText });
+  const llm = createLlm(JSON.stringify({ cards: [lineA, `（续）\n${lineB}\n${lineC}`] }));
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
+  pipeline.accept(state.colleague, message({ messageId: 'om_ck_split', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.reactionsRemoved.length === 2);
+
+  assert.equal(llm.calls.length, 1);
+  assert.equal(gateway.calls.length, 0);
+  assert.equal(gateway.entityReplies.length, 1);
+  assert.equal(gateway.entityUpdates.length, 1);
+  assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
+  assert.equal(gateway.entityUpdates[0].card.body.elements.at(-1).content, lineA);
+  assert.equal(gateway.cardCalls.length, 1);
+  assert.equal(gateway.cardCalls[0].replyTo, 'om_ck_split');
+  assert.equal(gateway.cardCalls[0].card.header.subtitle.content, '续 2/2');
+  assert.match(gateway.cardCalls[0].card.body.elements[0].content, /乙/);
   assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
-    'reply:colleague-1:om_long:card',
-    'reply:colleague-1:om_long:1',
-    'reply:colleague-1:om_long:2',
+    'reply:colleague-1:om_ck_split:card',
+    'reply:colleague-1:om_ck_split:card:2',
   ]);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
 });

@@ -1224,6 +1224,7 @@ export function apply(ctx) {
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,
     interruptDetector,
+    llm,
     actions: agentRuntime,
     approvalBroker,
     logger,

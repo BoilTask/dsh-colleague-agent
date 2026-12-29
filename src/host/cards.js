@@ -674,6 +674,20 @@ export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
   });
 }
 
+export function buildContinuationCard({ label, text, colleagueLabel = '', index, total }) {
+  const body = preserveValidatedMentions(String(text ?? '').trim());
+  const title = label || '';
+  const colleague = colleagueSubtitle(title, colleagueLabel);
+  const continuation = `续 ${index + 1}/${total}`;
+  const subtitle = colleague === '' ? continuation : `${colleague} · ${continuation}`;
+  return buildCardWithElements({
+    label: title,
+    subtitle,
+    elements: [{ tag: 'markdown', content: body === '' ? '…' : body }],
+    template: 'blue',
+  });
+}
+
 function safeInline(value, max = 300) {
   return neutralizeMentions(String(value ?? '').replace(/`/g, '｀').replace(/\s+/g, ' ').trim()).slice(0, max);
 }
