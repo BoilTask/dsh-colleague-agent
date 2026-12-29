@@ -574,6 +574,18 @@ export class ColleagueStore {
     return this.db.prepare('SELECT * FROM outbox ORDER BY id DESC LIMIT ?').all(bounded).map(mapOutbox);
   }
 
+  listSentOutbox(chatId, limit = 50) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
+    return this.db.prepare(`
+      SELECT * FROM outbox
+      WHERE chat_id = ? AND status = 'sent' AND text IS NOT NULL AND TRIM(text) != ''
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?
+    `).all(id, bounded).map(mapOutbox).reverse();
+  }
+
   getAgentSession(sessionKey) {
     this.#assertOpen();
     const key = requireNonEmptyString(sessionKey, 'sessionKey');

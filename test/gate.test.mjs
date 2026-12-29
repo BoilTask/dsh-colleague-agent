@@ -35,6 +35,14 @@ test('message formatting and gate prompt include mention markers and separate co
   }));
   assert.match(botMessage, /\[机器人\] 另一个机器人/);
   assert.match(botMessage, /\[直接@了这位同事\]/);
+  const selfMessage = formatMessageForPrompt(message({
+    senderId: 'self',
+    senderName: null,
+    senderType: 'self',
+    contentText: '我看了那个群，最近在讨论重连问题。',
+  }));
+  assert.match(selfMessage, /\[这位同事自己此前的发言\]/);
+  assert.equal(selfMessage.includes('[机器人]'), false);
   const prompt = buildGateUserPrompt({
     colleague,
     chatId: 'oc_g1',
@@ -70,6 +78,29 @@ test('message formatting and gate prompt include mention markers and separate co
   assert.match(unmentionedPrompt, /本批消息都没有直接 @ 这位同事/);
   assert.match(unmentionedPrompt, /默认保持沉默/);
   assert.match(unmentionedPrompt, /无法确认是在找它时 reply=false/);
+  assert.match(unmentionedPrompt, /同一发送者刚找过它、或它刚发言后紧接着追问\/回应/);
+  assert.match(unmentionedPrompt, /同一发送者刚直接 @ 或向它提问、交办后继续追问/);
+  assert.match(unmentionedPrompt, /\[这位同事自己此前的发言\]/);
+  const followUpPrompt = buildGateUserPrompt({
+    colleague,
+    chatId: 'oc_g1',
+    contextMessages: [
+      message({ messageId: 'om_q', contentText: '@_user_1 看看另一个群最近在讨论什么', mentionedAccount: true }),
+      message({
+        messageId: 'om_bot_reply',
+        senderId: 'self',
+        senderName: null,
+        senderType: 'self',
+        contentText: '看了那个群，最近主要在聊重连问题。',
+      }),
+    ],
+    batch: [message({ messageId: 'om_followup', contentText: '你觉得如果我把你拉进去有实际意义吗' })],
+    now: 1_700_000_020_000,
+  });
+  assert.match(followUpPrompt, /\[这位同事自己此前的发言\]/);
+  assert.match(followUpPrompt, /最近主要在聊重连问题/);
+  assert.match(followUpPrompt, /即使没有再次 @ 或点名，也属于在找它/);
+  assert.match(followUpPrompt, /它不是其他机器人/);
   const closedPrompt = buildGateUserPrompt({
     colleague,
     chatId: 'oc_g1',

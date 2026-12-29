@@ -196,6 +196,39 @@ function buildRecallQuery(messages) {
   return parts.join(' ').slice(0, 200);
 }
 
+function toSelfContextMessage(entry) {
+  const at = Number.isFinite(entry.updatedAt) ? entry.updatedAt : entry.createdAt;
+  return {
+    messageId: entry.providerMessageId || `outbox:${entry.id}`,
+    chatId: entry.chatId,
+    chatType: 'group',
+    senderId: 'self',
+    senderType: 'self',
+    senderName: null,
+    msgType: 'text',
+    contentText: entry.text,
+    createdAt: at,
+    replyToMessageId: entry.replyToMessageId ?? null,
+  };
+}
+
+function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
+  const merged = new Map();
+  const add = (message) => {
+    if (!message || typeof message.messageId !== 'string' || message.messageId === '') return;
+    if (excludeIds.has(message.messageId)) return;
+    if (!merged.has(message.messageId)) merged.set(message.messageId, message);
+  };
+  for (const message of messages) add(message);
+  for (const entry of selfReplies) {
+    if (!entry || entry.status !== 'sent' || entry.text === THINKING_TEXT) continue;
+    add(toSelfContextMessage(entry));
+  }
+  return [...merged.values()]
+    .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+    .slice(-limit);
+}
+
 function cleanTaskTitleText(text) {
   return String(text ?? '')
     .replace(/@_user_\d+/g, ' ')
@@ -618,6 +651,17 @@ export class ReplyPipeline {
     return [...recalled.values()]
       .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
       .slice(-8);
+  }
+
+  #sentOutboxReplies(store, chatId, limit = 30) {
+    if (typeof store.listSentOutbox !== 'function') return [];
+    try {
+      const entries = store.listSentOutbox(chatId, limit);
+      return Array.isArray(entries) ? entries : [];
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 读取同事此前的回复记录失败（已忽略）：${safeMessage(error)}`);
+      return [];
+    }
   }
 
   #threadContextMessages(store, chatId, batch, { threadKey, threadIds, rootIds }, limit = 30) {
@@ -1174,14 +1218,28 @@ export class ReplyPipeline {
         ? store.listRecentChatMessages(chatId, 20)
         : [];
       const batchIds = new Set(messages.map((message) => message.messageId));
-      const contextMessages = recent.filter((message) => !batchIds.has(message.messageId));
-      const threadMessages = isTopic
+      const sentReplies = this.#sentOutboxReplies(store, chatId);
+      const contextMessages = isTopic
+        ? []
+        : mergeContextMessages(recent, sentReplies, batchIds, 20);
+      let threadMessages = isTopic
         ? this.#threadContextMessages(store, chatId, messages, {
           threadKey: effectiveThreadKey,
           threadIds,
           rootIds,
         })
         : [];
+      if (isTopic) {
+        const threadMessageIds = new Set([
+          effectiveThreadKey,
+          ...threadIds,
+          ...rootIds,
+          ...threadMessages.map((message) => message.messageId),
+          ...messages.map((message) => message.messageId),
+        ].filter((id) => typeof id === 'string' && id !== ''));
+        const threadReplies = sentReplies.filter((entry) => threadMessageIds.has(entry?.replyToMessageId));
+        threadMessages = mergeContextMessages(threadMessages, threadReplies, batchIds, 30);
+      }
       const contextIds = new Set([
         ...batchIds,
         ...contextMessages.map((message) => message.messageId),

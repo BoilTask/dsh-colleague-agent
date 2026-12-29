@@ -89,12 +89,16 @@ class FakeStore {
   constructor(recent = []) {
     this.recent = recent;
     this.outbox = new Map();
+    this.sentOutbox = [];
     this.nextId = 1;
     this.updates = [];
     this.gateDecisions = [];
   }
   listRecentChatMessages(chatId, limit = 20) {
     return this.recent.filter((entry) => entry.chatId === chatId).slice(-limit);
+  }
+  listSentOutbox(chatId, limit = 50) {
+    return this.sentOutbox.filter((entry) => entry.chatId === chatId).slice(-limit);
   }
   createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {
     if (this.outbox.has(dedupeKey)) return { created: false, entry: { ...this.outbox.get(dedupeKey) } };
@@ -746,6 +750,68 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
   assert.equal(entries[0].dedupeKey, 'reply:colleague-1:om_3:0');
   assert.equal(entries[0].providerMessageId, 'om_reply_1');
   assert.deepEqual(store.updates, [[1, 'sending'], [1, 'sent']]);
+});
+
+test('Gate and Action context include this colleague’s own sent replies and skip thinking placeholders', async (t) => {
+  const earlier = message({
+    messageId: 'om_question',
+    senderId: 'ou_alice',
+    contentText: '@_user_1 看看那个群最近在讨论什么',
+    mentionedAccount: true,
+    createdAt: 1_700_000_000_000,
+  });
+  const store = new FakeStore([earlier]);
+  store.sentOutbox = [
+    {
+      id: 7,
+      chatId: 'oc_g1',
+      providerMessageId: 'om_bot_reply',
+      replyToMessageId: 'om_question',
+      text: '看了那个群，最近主要在聊重连问题。',
+      status: 'sent',
+      createdAt: 1_700_000_001_000,
+      updatedAt: 1_700_000_002_000,
+    },
+    {
+      id: 8,
+      chatId: 'oc_g1',
+      providerMessageId: 'om_bot_thinking',
+      replyToMessageId: 'om_followup',
+      text: '正在处理…',
+      status: 'sent',
+      createdAt: 1_700_000_003_000,
+      updatedAt: 1_700_000_003_000,
+    },
+    {
+      id: 9,
+      chatId: 'oc_other',
+      providerMessageId: 'om_other_chat',
+      replyToMessageId: 'om_question',
+      text: '另一个群的上下文不应混入。',
+      status: 'sent',
+      createdAt: 1_700_000_004_000,
+      updatedAt: 1_700_000_004_000,
+    },
+  ];
+  const followup = message({
+    messageId: 'om_followup',
+    senderId: 'ou_alice',
+    contentText: '你觉得如果我把你拉进去有实际意义吗',
+    createdAt: 1_700_000_005_000,
+  });
+  const { pipeline, scheduler, gate, actions, state } = setup(t, { store });
+  pipeline.accept(state.colleague, followup, store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  assert.deepEqual(
+    gate.calls[0].contextMessages.map((entry) => entry.messageId),
+    ['om_question', 'om_bot_reply'],
+  );
+  assert.equal(gate.calls[0].contextMessages[1].senderType, 'self');
+  assert.match(actions.calls[0].prompt, /\[这位同事自己此前的发言\]/);
+  assert.match(actions.calls[0].prompt, /最近主要在聊重连问题/);
+  assert.equal(actions.calls[0].prompt.includes('正在处理'), false);
+  assert.equal(actions.calls[0].prompt.includes('另一个群的上下文不应混入'), false);
 });
 
 test('silence and failed judgement never call the Agent or send a message', async (t) => {

@@ -181,6 +181,24 @@ test('listRecentChatMessages scopes to one chat, excludes deleted and returns ol
   assert.throws(() => store.listRecentChatMessages('', 20), /chatId/);
 });
 
+test('listSentOutbox returns only sent non-empty replies for one chat in oldest-first order', async (t) => {
+  const { store } = await withStore(t);
+  const first = store.createOutboxIntent({ dedupeKey: 'reply:1', chatId: 'oc_a', text: '早先的回复' }).entry;
+  store.updateOutboxStatus(first.id, 'sending');
+  store.updateOutboxStatus(first.id, 'sent', { providerMessageId: 'om_reply_1' });
+  store.createOutboxIntent({ dedupeKey: 'pending:1', chatId: 'oc_a', text: '还在排队' });
+  const otherChat = store.createOutboxIntent({ dedupeKey: 'reply:2', chatId: 'oc_b', text: '另一个群' }).entry;
+  store.updateOutboxStatus(otherChat.id, 'sending');
+  store.updateOutboxStatus(otherChat.id, 'sent', { providerMessageId: 'om_reply_2' });
+  const later = store.createOutboxIntent({ dedupeKey: 'reply:4', chatId: 'oc_a', text: '后面的回复' }).entry;
+  store.updateOutboxStatus(later.id, 'sending');
+  store.updateOutboxStatus(later.id, 'sent', { providerMessageId: 'om_reply_4' });
+  assert.deepEqual(store.listSentOutbox('oc_a', 10).map((entry) => entry.text), ['早先的回复', '后面的回复']);
+  assert.deepEqual(store.listSentOutbox('oc_a', 1).map((entry) => entry.text), ['后面的回复']);
+  assert.deepEqual(store.listSentOutbox('oc_none', 10), []);
+  assert.throws(() => store.listSentOutbox('', 10), /chatId/);
+});
+
 test('agent session mappings upsert, delete and survive reopen', async (t) => {
   const { store, dbPath } = await withStore(t);
   assert.equal(store.getAgentSession('colleague-1:oc_g1'), null);
