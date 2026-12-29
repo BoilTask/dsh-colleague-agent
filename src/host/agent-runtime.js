@@ -33,6 +33,7 @@ const MAX_WORKSPACE_SWITCHES = 2;
 const INJECTED_CONTEXT_SOURCE_KIND = 'plugin:colleague-agent';
 const DELEGATED_CONTEXT_SECTION = 'colleague:delegated';
 const DELEGATED_CONTEXT_SUBAGENT_ORDER = 900;
+const CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 const CONTEXT_SUMMARY_MAX_CHARS = 120;
 const PROVENANCE_MAX_STEPS = 20;
 const PROVENANCE_REQUEST_MAX_CHARS = 800;
@@ -374,6 +375,7 @@ export class DshAgentRuntime {
 
   #registerRunTree(agent, runContext) {
     runContext.rootSessionId = agent.id;
+    runContext.rootAgent = agent;
     runContext.treeSessions = new Map();
     this.#sessionRuns.set(agent.id, runContext);
   }
@@ -384,36 +386,30 @@ export class DshAgentRuntime {
     }
   }
 
-  async #primeTreeSessions(agent, runContext, signal) {
-    const subagents = this.#subagentService();
-    if (!subagents || typeof subagents.listDescendants !== 'function') return;
-    let descendants;
+  #agentsService() {
+    return typeof this.agents?.get === 'function'
+      ? this.agents
+      : (typeof this.rootCtx?.agents?.get === 'function' ? this.rootCtx.agents : null);
+  }
+
+  #runForLiveChild(childId, subagents) {
+    if (!subagents || typeof subagents.rootOf !== 'function') return null;
+    const child = this.#agentsService()?.get?.(childId) ?? null;
+    if (!child) return null;
     try {
-      descendants = await subagents.listDescendants(agent.id, signal);
-    } catch (error) {
-      if (signal?.aborted) return;
-      this.logger.warn?.(`[colleague-agent] 读取子代理目录失败，历史子任务仍可在启动时发现：${safeMessage(error)}`);
-      return;
-    }
-    if (this.#sessionRuns.get(agent.id) !== runContext) return;
-    for (const row of Array.isArray(descendants) ? descendants : []) {
-      if (!row || row.kind === 'diagnostic' || typeof row.id !== 'string' || row.id === '' || row.id === agent.id) continue;
-      if (runContext.treeSessions.has(row.id)) continue;
-      runContext.treeSessions.set(row.id, {
-        id: row.id,
-        parentId: typeof row.parentId === 'string' ? row.parentId : '',
-        name: typeof row.path === 'string' ? row.path : (typeof row.name === 'string' ? row.name : ''),
-        label: typeof row.label === 'string' ? row.label : '',
-        started: false,
-      });
-      this.#sessionRuns.set(row.id, runContext);
+      const root = subagents.rootOf(child);
+      return root ? (this.#sessionRuns.get(root.id) ?? null) : null;
+    } catch {
+      return null;
     }
   }
 
   #handleSubagentStart(info) {
     if (!info || typeof info.id !== 'string' || info.id === '') return;
     const parentId = typeof info.parentSessionId === 'string' ? info.parentSessionId : '';
-    const runContext = this.#sessionRuns.get(parentId);
+    const subagents = this.#subagentService();
+    const runContext = this.#sessionRuns.get(parentId)
+      ?? (info.local === true ? this.#runForLiveChild(info.id, subagents) : null);
     if (!runContext || info.id === runContext.rootSessionId) return;
     let entry = runContext.treeSessions.get(info.id);
     if (!entry) {
@@ -421,16 +417,28 @@ export class DshAgentRuntime {
       runContext.treeSessions.set(info.id, entry);
     }
     this.#sessionRuns.set(info.id, runContext);
+    if (runContext.signal?.aborted) {
+      try {
+        subagents?.interrupt?.(info.id, { kind: 'ancestor', agent: runContext.rootAgent });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 取消后新建的子代理中断失败（${info.id}）：${safeMessage(error)}`);
+      }
+      try {
+        this.#agentsService()?.get?.(info.id)?.cancel?.({ kind: 'parent' });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 取消后新建的子代理取消失败（${info.id}）：${safeMessage(error)}`);
+      }
+      return;
+    }
     entry.started = true;
     this.#emitRunProgress(runContext, { type: 'subtask-start', id: info.id, name: entry.name, label: entry.label });
     if (info.local === true) this.#injectDelegatedContext(info.id, runContext);
-    entry.metaRefreshRequested = true;
-    void this.#enrichSubtaskMeta(runContext, info.id);
   }
 
   #handleSubagentEnd(info) {
     if (!info || typeof info.id !== 'string' || info.id === '') return;
-    const runContext = this.#sessionRuns.get(info.id);
+    const runContext = this.#sessionRuns.get(info.id)
+      ?? this.#sessionRuns.get(typeof info.parentSessionId === 'string' ? info.parentSessionId : '');
     if (!runContext) return;
     const status = info.stopReason === 'completed' ? 'done' : (info.stopReason === 'aborted' ? 'aborted' : 'failed');
     this.#emitRunProgress(runContext, { type: 'subtask-end', id: info.id, status });
@@ -517,22 +525,27 @@ export class DshAgentRuntime {
 
   #handleTreeSessionEvent(session, event) {
     if (!session || typeof session.id !== 'string' || !event || typeof event !== 'object') return;
-    const runContext = this.#sessionRuns.get(session.id);
-    if (!runContext || session.id === runContext.rootSessionId) return;
+    const subagents = this.#subagentService();
+    let runContext = this.#sessionRuns.get(session.id);
+    if (!runContext) {
+      runContext = this.#runForLiveChild(session.id, subagents)
+        ?? this.#sessionRuns.get(typeof session.header?.parentSession === 'string' ? session.header.parentSession : '');
+      if (!runContext) return;
+      this.#sessionRuns.set(session.id, runContext);
+    }
+    if (session.id === runContext.rootSessionId) return;
     let entry = runContext.treeSessions.get(session.id);
     if (!entry) {
       const parentId = typeof session.header?.parentSession === 'string' ? session.header.parentSession : '';
-      if (parentId === '' || this.#sessionRuns.get(parentId) !== runContext) return;
       entry = { id: session.id, parentId, name: '', label: '', started: false };
       runContext.treeSessions.set(session.id, entry);
-      this.#sessionRuns.set(session.id, runContext);
     }
     if (!entry.started) {
       entry.started = true;
       this.#emitRunProgress(runContext, { type: 'subtask-start', id: session.id, name: entry.name, label: entry.label });
       entry.metaRefreshRequested = true;
       void this.#enrichSubtaskMeta(runContext, session.id);
-    } else if (!entry.metaRefreshRequested) {
+    } else if (entry.name === '' && entry.label === '' && !entry.metaRefreshRequested) {
       // 历史子任务被重新唤醒时，启动事件可能已经发生在本次运行之前。
       entry.metaRefreshRequested = true;
       void this.#enrichSubtaskMeta(runContext, session.id);
@@ -1617,24 +1630,81 @@ export class DshAgentRuntime {
     return agent?.status === undefined || agent.status === 'idle';
   }
 
-  async #interruptDescendants(agent, subagents) {
-    if (!subagents || typeof subagents.listDescendants !== 'function' || typeof subagents.interrupt !== 'function') return;
-    let rows;
-    try {
-      rows = await subagents.listDescendants(agent.id);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 读取子代理列表失败，无法停止后代：${safeMessage(error)}`);
-      return;
+  async #cancelDescendants(agent, subagents) {
+    if (!subagents) return 0;
+    let rows = [];
+    if (typeof subagents.listDescendants === 'function') {
+      try {
+        rows = await subagents.listDescendants(agent.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取子代理列表失败，按在线子代理继续停止后代：${safeMessage(error)}`);
+      }
     }
+    const agents = this.#agentsService();
+    const descendantIds = [];
+    const seen = new Set();
+    const add = (id) => {
+      if (typeof id !== 'string' || id === '' || id === agent.id || seen.has(id)) return;
+      seen.add(id);
+      descendantIds.push(id);
+    };
     const descendants = (Array.isArray(rows) ? rows : [])
       .filter((row) => row && typeof row.id === 'string' && row.id !== '' && row.id !== agent.id)
       .sort((left, right) => (Number(right.depth) || 0) - (Number(left.depth) || 0));
-    for (const row of descendants) {
+    for (const row of descendants) add(row.id);
+    // 刚启动、尚未写入父目录的子代理也要停止；用在线代理树的根归属补齐。
+    if (agents && typeof agents.list === 'function' && typeof subagents.rootOf === 'function') {
+      let live = [];
       try {
-        subagents.interrupt(row.id, { kind: 'ancestor', agent });
+        live = agents.list();
       } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 中断子代理失败（${row.id}）：${safeMessage(error)}`);
+        this.logger.warn?.(`[colleague-agent] 列出在线代理失败：${safeMessage(error)}`);
       }
+      for (const candidate of Array.isArray(live) ? live : []) {
+        if (!candidate || candidate === agent || candidate.id === agent.id || seen.has(candidate.id)) continue;
+        try {
+          if (subagents.rootOf(candidate) === agent) add(candidate.id);
+        } catch {
+          // 独立会话或不属于当前子代理树的代理不处理。
+        }
+      }
+    }
+    for (const id of descendantIds) {
+      if (typeof subagents.interrupt === 'function') {
+        try {
+          subagents.interrupt(id, { kind: 'ancestor', agent });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 中断子代理失败（${id}）：${safeMessage(error)}`);
+        }
+      }
+      const child = agents?.get?.(id) ?? null;
+      if (child && typeof child.cancel === 'function') {
+        try {
+          // DSH 的 interrupt 对本地子代理保留收件箱；这里再取消一次并清空子代理的结算通知，
+          // 防止下层子代理结束时的通知唤醒中间层代理生成新回合。
+          child.cancel({ kind: 'parent' });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 取消子代理失败（${id}）：${safeMessage(error)}`);
+        }
+      }
+    }
+    return descendantIds.length;
+  }
+
+  async #waitWithinDeadline(task, deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { timedOut: true };
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve(task).then((value) => ({ timedOut: false, value })),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), remaining);
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -1669,50 +1739,47 @@ export class DshAgentRuntime {
   }
 
   async #stopTreeAndSettle(agent, subagents, runContext) {
-    const cancelRoot = () => {
+    const deadline = Date.now() + CANCEL_SETTLE_TIMEOUT_MS;
+    if (!subagents || typeof subagents.waitForTreeWork !== 'function') {
+      await this.#waitWithinDeadline(agent.whenIdle(), deadline);
+      return;
+    }
+    let firstCancelDone = false;
+    if (runContext?.descendantCancelPromise) {
+      try {
+        await runContext.descendantCancelPromise;
+        firstCancelDone = true;
+      } catch {
+        // 取消过程已在发起处记录；下面仍会重试。
+      }
+    }
+    for (let round = 0; round < 64 && Date.now() < deadline; round += 1) {
+      if (!firstCancelDone) await this.#cancelDescendants(agent, subagents);
+      firstCancelDone = false;
       try {
         agent.cancel({ kind: 'hook', reason: 'feishu-colleague cancelled' });
       } catch {
         // 取消失败时仍由 whenIdle 与调用方信号决定终态。
       }
-    };
-    if (!runContext?.abortInterruptStarted) {
-      await this.#interruptDescendants(agent, subagents);
-    }
-    if (!subagents || typeof subagents.waitForTreeWork !== 'function') {
-      await agent.whenIdle();
-      return;
-    }
-    let sawWork = false;
-    for (let round = 0; round < 64; round += 1) {
       const seqBefore = Number.isInteger(agent.session?.seq) ? agent.session.seq : 0;
-      let worked = false;
+      let wait;
       try {
-        worked = await subagents.waitForTreeWork(agent);
+        wait = await this.#waitWithinDeadline(subagents.waitForTreeWork(agent), deadline);
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 等待子代理停止失败：${safeMessage(error)}`);
-        cancelRoot();
-        await agent.whenIdle();
-        return;
+        break;
       }
-      if (!worked && !sawWork) {
-        await agent.whenIdle();
-        if (!this.#isAgentIdle(agent)) {
-          cancelRoot();
-          await agent.whenIdle();
-        }
-        return;
-      }
-      sawWork = true;
-      // 后方子代理结算后会把通知送进主会话收件箱，可能唤醒主代理开始新回合；
-      // 取消时清空这些通知并停掉被唤醒的回合，直到整棵树真正静止。
-      cancelRoot();
-      await agent.whenIdle();
-      cancelRoot();
+      if (wait.timedOut) break;
+      const idle = await this.#waitWithinDeadline(agent.whenIdle(), deadline);
+      if (idle.timedOut) break;
       const seqNow = Number.isInteger(agent.session?.seq) ? agent.session.seq : 0;
-      if (!worked && this.#isAgentIdle(agent) && seqNow === seqBefore) return;
+      if (wait.value === true || seqNow !== seqBefore || !this.#isAgentIdle(agent)) {
+        // 仍有后代工作，或结算通知刚唤醒了某一层代理；下一轮重新枚举取消并清空收件箱。
+        continue;
+      }
+      return;
     }
-    this.logger.warn?.(`[colleague-agent] 取消后子代理树未在预期轮次内静止（${agent.id}）`);
+    this.logger.warn?.(`[colleague-agent] 取消后子代理树未在 ${CANCEL_SETTLE_TIMEOUT_MS}ms 内完全停止（${agent.id}），继续后续处理`);
   }
 
   async #disposeEntry(entry) {
@@ -1804,8 +1871,7 @@ export class DshAgentRuntime {
         } catch {
           // 取消失败时仍由 whenIdle 和调用方信号决定终态。
         }
-        runContext.abortInterruptStarted = true;
-        void this.#interruptDescendants(agent, this.#subagentService());
+        runContext.descendantCancelPromise = this.#cancelDescendants(agent, this.#subagentService());
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       let beforeSeq = agent.session?.seq ?? 0;
@@ -1923,10 +1989,6 @@ export class DshAgentRuntime {
         const initialTitle = this.#sessionTitleOf(agent);
         if (emit && initialTitle !== '') emit({ type: 'session-title', title: initialTitle, sessionId: agent.id });
         beforeSeq = agent.session.seq;
-        if (subagents) {
-          await this.#primeTreeSessions(agent, runContext, signal);
-          if (signal?.aborted) throw abortError();
-        }
         const switchAvailable = this.#switchToolAgents.has(agent);
         const workspacePrompt = workspace.mode === 'dsh'
           ? buildWorkspacePrompt({ workspace: workspaceState, cwd, switchAvailable, note })

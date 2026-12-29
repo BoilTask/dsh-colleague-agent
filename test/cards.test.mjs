@@ -746,6 +746,35 @@ test('subtask panel stays bounded when many subagents run and finished', () => {
   assert.ok(JSON.stringify(card).length < 12000, `进度卡片过大：${JSON.stringify(card).length}`);
 });
 
+test('more than 12 running subtasks stay counted as running while the panel remains bounded', () => {
+  const state = new ProgressState({ label: '小同' });
+  for (let index = 0; index < 15; index += 1) {
+    const id = `child-${index}`;
+    state.apply({ type: 'subtask-start', id, name: `worker-${index}`, label: `并行任务 ${index}` });
+    state.apply({ type: 'subtask-tool-call', id, callId: `${id}-call`, name: 'read', arguments: JSON.stringify({ file_path: `src/file_${index}.js` }) });
+  }
+  assert.equal(state.subtasks.length, 15);
+  const running = buildProgressCard({ label: '小同', state });
+  const runningPanel = processPanel(running);
+  assert.match(runningPanel.header.title.content, /子任务 15 个进行中/);
+  assert.equal(runningPanel.header.title.content.includes('已结束'), false);
+  assert.match(runningPanel.elements[0].content, /另有 11 个子任务已省略/);
+  assert.equal((runningPanel.elements[0].content.match(/^- /gm) ?? []).length, 4);
+  assert.ok(JSON.stringify(running).length < 12000);
+
+  state.apply({ type: 'subtask-end', id: 'child-0', status: 'done' });
+  const mixed = buildProgressCard({ label: '小同', state });
+  assert.match(processPanel(mixed).header.title.content, /子任务 14 个进行中、1 个已结束/);
+
+  for (let index = 1; index < 15; index += 1) {
+    state.apply({ type: 'subtask-end', id: `child-${index}`, status: 'done' });
+  }
+  const ended = buildProgressCard({ label: '小同', state });
+  assert.match(processPanel(ended).header.title.content, /子任务 15 个已结束/);
+  assert.equal(state.subtasks.length, 12);
+  assert.match(processPanel(ended).elements[0].content, /另有 11 个子任务已省略/);
+});
+
 test('subagent and team task tools use readable action names and targets', () => {
   const state = new ProgressState({ label: '小同' });
   state.apply({ type: 'tool-call', callId: 'a', name: 'subagent_fork', arguments: JSON.stringify({ name: 'reviewer', description: '复核补丁' }) });

@@ -356,7 +356,8 @@ export class ProgressState {
   #trimSubtasks() {
     while (this.subtasks.length > SUBTASK_LIST_LIMIT) {
       const endedIndex = this.subtasks.findIndex((item) => item.status !== 'running');
-      this.subtasks.splice(endedIndex >= 0 ? endedIndex : 0, 1);
+      if (endedIndex < 0) break;
+      this.subtasks.splice(endedIndex, 1);
     }
   }
 
@@ -575,6 +576,7 @@ export class ProgressState {
           if (step.status === 'running') step.status = subtask.status === 'done' ? 'done' : subtask.status;
         }
         subtask.currentStep = null;
+        this.#trimSubtasks();
         break;
       }
       default:

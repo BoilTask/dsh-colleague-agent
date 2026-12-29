@@ -1331,8 +1331,12 @@ test('tree session events become subtask progress, inject child context and feed
   const outsidePath = path.join(os.tmpdir(), 'colleague-outside-secret.txt');
   const rows = [{ id: childId, parentId: 'session-1', path: 'reviewer', label: '审查改动', kind: 'child', depth: 1 }];
   let catalogReady = false;
+  let listDescendantCalls = 0;
   const subagents = {
-    async listDescendants() { return catalogReady ? rows : []; },
+    async listDescendants() {
+      listDescendantCalls += 1;
+      return catalogReady ? rows : [];
+    },
     async waitForTreeWork() { return false; },
   };
   const progressEvents = [];
@@ -1411,6 +1415,7 @@ test('tree session events become subtask progress, inject child context and feed
     onProgress: (event) => progressEvents.push(event),
   });
   assert.equal(result.text, '完成');
+  assert.equal(listDescendantCalls, 0, '名称/标签应由 catalog 事件提供，不应为每个子任务递归查询目录');
 
   const start = progressEvents.find((event) => event.type === 'subtask-start' && event.id === childId);
   assert.ok(start, '子任务启动事件应出现');
@@ -1475,6 +1480,7 @@ test('aborting interrupts live descendant agents in addition to cancelling the r
   const { colleague } = await withWorkspace(t);
   const interrupts = [];
   const started = Promise.withResolvers();
+  let treeWaitCalls = 0;
   const subagents = {
     interrupts,
     async listDescendants() {
@@ -1486,9 +1492,12 @@ test('aborting interrupts live descendant agents in addition to cancelling the r
     interrupt(id, authority) {
       interrupts.push([id, authority.kind, authority.agent.id]);
     },
-    async waitForTreeWork() { return false; },
+    async waitForTreeWork() {
+      treeWaitCalls += 1;
+      return treeWaitCalls === 1;
+    },
   };
-  const { runtime } = createHarness({
+  const harness = createHarness({
     subagents,
     onFollowup: async ({ agent }) => {
       started.resolve(agent);
@@ -1500,6 +1509,9 @@ test('aborting interrupts live descendant agents in addition to cancelling the r
       });
     },
   });
+  const { runtime } = harness;
+  const child = harness.makeChild('child-1');
+  const grandchild = harness.makeChild('grandchild-1');
   const controller = new AbortController();
   const action = runtime.runAction({
     colleague,
@@ -1511,12 +1523,67 @@ test('aborting interrupts live descendant agents in addition to cancelling the r
   const rootAgent = await started.promise;
   controller.abort();
   await assert.rejects(action, (error) => error?.name === 'AbortError');
-  assert.deepEqual(interrupts, [
+  assert.deepEqual(interrupts.slice(0, 2), [
     ['grandchild-1', 'ancestor', rootAgent.id],
     ['child-1', 'ancestor', rootAgent.id],
   ]);
+  assert.ok(treeWaitCalls >= 2, '被结算通知唤醒的后代应再次被取消并等待稳定');
+  assert.ok(child.agent.cancels.length >= 1, '中间层子代理应收到清空收件箱的取消');
+  assert.deepEqual(new Set(interrupts.map(([id]) => id)), new Set(['child-1', 'grandchild-1']));
   assert.ok(rootAgent.cancels.length >= 1);
   await runtime.dispose();
+});
+
+test('a subagent started after abort is cancelled immediately instead of keeping the tree alive', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const interrupts = [];
+  const started = Promise.withResolvers();
+  let rootAgent = null;
+  let harness = null;
+  const subagents = {
+    async listDescendants() { return []; },
+    interrupt(id, authority) { interrupts.push([id, authority.kind]); },
+    async waitForTreeWork() {
+      if (rootAgent) {
+        harness.emitRoot('subagent/start', {
+          id: 'late-child',
+          parentSessionId: rootAgent.id,
+          runId: 'late-run',
+          provider: 'spawn',
+          local: true,
+        });
+      }
+      return false;
+    },
+  };
+  harness = createHarness({
+    subagents,
+    onFollowup: async ({ agent }) => {
+      rootAgent = agent;
+      started.resolve(agent);
+      await new Promise((resolve) => {
+        agent.cancel = (cause) => {
+          agent.cancels.push(cause);
+          resolve();
+        };
+      });
+    },
+  });
+  const lateChild = harness.makeChild('late-child');
+  const controller = new AbortController();
+  const action = harness.runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '运行子任务',
+    signal: controller.signal,
+  });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(action, (error) => error?.name === 'AbortError');
+  assert.ok(interrupts.some(([id]) => id === 'late-child'));
+  assert.ok(lateChild.agent.cancels.some((cause) => cause?.kind === 'parent'));
+  await harness.runtime.dispose();
 });
 
 test('resetting chat sessions drains descendants before releasing the root handle', async (t) => {
