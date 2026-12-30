@@ -196,7 +196,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
 
   const searchHistoryTool = {
     name: 'colleague_history_search',
-    description: '检索当前飞书聊天（含本群话题）的历史消息。可按关键词、时间范围或消息 ID 查询；只返回当前聊天，不跨群。原文已清理的消息会标注，需要时可凭消息 ID 回源核对。',
+    description: '检索当前飞书聊天（含本群话题）的历史消息。可按关键词、时间范围或消息 ID 查询；只返回当前聊天，不跨群。按消息 ID 查询时，本地没有的消息会尝试从飞书回源并补入本地历史（需要应用有读取该消息的权限）；原文已清理的消息会标注，需要时可凭消息 ID 回源核对。',
     parameters: {
       type: 'object',
       properties: {
@@ -223,6 +223,29 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       if (ids.length > 0) {
         const found = typeof store.getMessagesByIds === 'function' ? store.getMessagesByIds(ids, chatId) : [];
         const active = found.filter((message) => message.deleted !== true);
+        const foundIds = new Set(active.map((message) => message.messageId));
+        if (memory && typeof memory.fetchHistoryMessage === 'function' && context.colleague?.id) {
+          for (const id of ids) {
+            if (active.length >= limit) break;
+            if (foundIds.has(id)) continue;
+            try {
+              const fetched = await memory.fetchHistoryMessage({
+                store,
+                colleagueId: context.colleague.id,
+                chatId,
+                chatType: context.chatType ?? '',
+                messageId: id,
+              });
+              if (fetched?.status === 'ok' && fetched.message && fetched.message.deleted !== true
+                && fetched.message.chatId === chatId) {
+                active.push(fetched.message);
+                foundIds.add(id);
+              }
+            } catch (error) {
+              logger.warn?.(`[colleague-agent] 回源历史消息失败（已忽略）：${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        }
         active.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
         messages = active.slice(0, limit);
         const missing = ids.length - messages.length;

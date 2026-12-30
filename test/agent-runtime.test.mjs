@@ -649,6 +649,9 @@ test('runAction attaches inbound images as DSH image blocks and falls back to te
   assert.match(buildActionSystemPrompt(colleague, 'group'), /read_image/);
   assert.match(buildActionSystemPrompt(colleague, 'group'), /附件/);
   assert.match(buildActionSystemPrompt(colleague, 'group'), /colleague_read_attachments/);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /自动注入的上下文有条数和长度上限/);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /被回复的父消息未完整展示/);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /按消息 ID 尝试从飞书回源/);
   await runtime.dispose();
 });
 

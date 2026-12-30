@@ -24,7 +24,7 @@ function inbound(overrides = {}) {
   };
 }
 
-async function setup(t, { sharedKnowledge = [] } = {}) {
+async function setup(t, { sharedKnowledge = [], memory = null } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-memory-tools-test-'));
   const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite'), now: () => 1_700_000_500_000 });
   t.after(async () => {
@@ -41,6 +41,7 @@ async function setup(t, { sharedKnowledge = [] } = {}) {
   const registered = registerMemoryTools(agent, {
     getContext: () => context,
     getSharedKnowledge: () => sharedKnowledge,
+    memory,
     logger: { info() {}, warn() {} },
   });
   assert.equal(registered, true);
@@ -226,4 +227,35 @@ test('colleague_history_search appends attachment hints for image and file messa
   const result = await tools.get('colleague_history_search').execute({ message_ids: ['om_img', 'om_file'] });
   assert.match(result.message, /om_img.*〔附件1个：1 图片；按需读取：colleague_read_attachments\(message_id="om_img"\)〕/);
   assert.match(result.message, /om_file.*〔附件1个：1 文件「报告\.pdf」；按需读取：colleague_read_attachments\(message_id="om_file"\)〕/);
+});
+
+test('colleague_history_search backfills message ids missing locally from Feishu source', async (t) => {
+  const fetched = [];
+  const memory = {
+    async fetchHistoryMessage({ store, colleagueId, chatId, chatType, messageId }) {
+      fetched.push({ colleagueId, chatId, chatType, messageId });
+      if (messageId === 'om_gone') return { status: 'deleted', message: null };
+      store.recordInboundMessage(inbound({
+        messageId,
+        eventId: `source-message:${messageId}`,
+        chatId,
+        chatType: chatType || 'group',
+        contentText: '回源得到的历史内容',
+        createdAt: 1_000,
+      }));
+      return { status: 'ok', message: store.getMessage(messageId) };
+    },
+  };
+  const { store, context, tools } = await setup(t, { memory });
+  context.colleague = { id: 'colleague-1' };
+  context.chatType = 'p2p';
+  const result = await tools.get('colleague_history_search').execute({ message_ids: ['om_remote', 'om_gone'] });
+  assert.equal(result.count, 1);
+  assert.match(result.message, /om_remote.*回源得到的历史内容/);
+  assert.match(result.message, /另有 1 条消息已撤回、不可用或不在当前聊天/);
+  assert.deepEqual(fetched, [
+    { colleagueId: 'colleague-1', chatId: 'oc_a', chatType: 'p2p', messageId: 'om_remote' },
+    { colleagueId: 'colleague-1', chatId: 'oc_a', chatType: 'p2p', messageId: 'om_gone' },
+  ]);
+  assert.equal(store.getMessage('om_remote').chatType, 'p2p');
 });

@@ -1,5 +1,6 @@
 import { describeFeishuMessage } from './feishu-content.js';
 import { normalizeHistoryMessage } from './feishu-history.js';
+import { fetchMessageFromSource } from './message-source.js';
 
 const SUMMARY_MAX_CHARS = 800;
 const SUMMARY_MESSAGE_MAX_CHARS = 600;
@@ -114,6 +115,19 @@ export class MemoryService {
 
   setGateway(gateway) {
     this.gateway = gateway && typeof gateway.getMessage === 'function' ? gateway : null;
+  }
+
+  async fetchHistoryMessage({ store, colleagueId, chatId, chatType = '', messageId }) {
+    return fetchMessageFromSource({
+      gateway: this.gateway,
+      store,
+      colleagueId,
+      chatId,
+      chatType,
+      messageId,
+      logger: this.logger,
+      purpose: '回源历史',
+    });
   }
 
   #verifiedKey(colleagueId, messageId) {
