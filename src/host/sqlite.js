@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 26;
+const SCHEMA_VERSION = 27;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -209,6 +209,17 @@ CREATE TABLE IF NOT EXISTS question_requests (
 );
 
 CREATE INDEX IF NOT EXISTS question_requests_colleague_idx ON question_requests(colleague_id);
+
+CREATE TABLE IF NOT EXISTS attachment_reviews (
+  id TEXT PRIMARY KEY,
+  colleague_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_id TEXT,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS attachment_reviews_colleague_idx ON attachment_reviews(colleague_id);
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -2806,6 +2817,62 @@ export class ColleagueStore {
         if (payload && typeof payload === 'object' && typeof payload.id === 'string') entries.push(payload);
       } catch {
         // 损坏的历史提问记录不用于恢复，避免阻塞启动。
+      }
+    }
+    return entries;
+  }
+
+  saveAttachmentReview(entry) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(entry?.id, 'attachmentReview.id');
+    const colleagueId = requireNonEmptyString(entry?.colleagueId, 'attachmentReview.colleagueId');
+    const chatId = requireNonEmptyString(entry?.chatId, 'attachmentReview.chatId');
+    const createdAt = Number(entry?.createdAt);
+    const payload = {
+      id,
+      colleagueId,
+      colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
+      chatId,
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      fileName: typeof entry.fileName === 'string' ? entry.fileName : '',
+      replyInThread: entry.replyInThread === true,
+      authorizedIds: entry.authorizedIds instanceof Set ? [...entry.authorizedIds] : (Array.isArray(entry.authorizedIds) ? entry.authorizedIds : []),
+      authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
+      settled: entry.settled === true,
+      outcome: typeof entry.outcome === 'string' ? entry.outcome : null,
+      decidedBy: typeof entry.decidedBy === 'string' ? entry.decidedBy : null,
+      createdAt: Number.isFinite(createdAt) ? Math.trunc(createdAt) : Date.now(),
+    };
+    this.db.prepare(`
+      INSERT INTO attachment_reviews(id, colleague_id, chat_id, message_id, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        colleague_id = excluded.colleague_id,
+        chat_id = excluded.chat_id,
+        message_id = excluded.message_id,
+        payload_json = excluded.payload_json,
+        created_at = excluded.created_at
+    `).run(id, colleagueId, chatId, payload.messageId, JSON.stringify(payload), payload.createdAt);
+    return payload;
+  }
+
+  deleteAttachmentReview(id) {
+    this.#assertOpen();
+    return this.db.prepare('DELETE FROM attachment_reviews WHERE id = ?').run(requireNonEmptyString(id, 'attachmentReview.id')).changes > 0;
+  }
+
+  listAttachmentReviews(colleagueId = null) {
+    this.#assertOpen();
+    const rows = colleagueId === null
+      ? this.db.prepare('SELECT payload_json FROM attachment_reviews ORDER BY created_at ASC, id ASC').all()
+      : this.db.prepare('SELECT payload_json FROM attachment_reviews WHERE colleague_id = ? ORDER BY created_at ASC, id ASC').all(requireNonEmptyString(colleagueId, 'colleagueId'));
+    const entries = [];
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json);
+        if (payload && typeof payload === 'object' && typeof payload.id === 'string') entries.push(payload);
+      } catch {
+        // 损坏的附件审核记录不用于恢复，避免阻塞启动。
       }
     }
     return entries;

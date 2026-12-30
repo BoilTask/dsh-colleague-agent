@@ -109,8 +109,10 @@ function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'o
 
 function createApprovalStore() {
   const rows = new Map();
+  const reviews = new Map();
   return {
     rows,
+    reviews,
     savePendingApproval(entry) {
       rows.set(entry.id, {
         ...entry,
@@ -123,6 +125,15 @@ function createApprovalStore() {
     },
     listPendingApprovals(colleagueId = null) {
       return [...rows.values()].filter((entry) => colleagueId === null || entry.colleagueId === colleagueId);
+    },
+    saveAttachmentReview(entry) {
+      reviews.set(entry.id, { ...entry, authorizedIds: [...entry.authorizedIds] });
+    },
+    deleteAttachmentReview(id) {
+      return reviews.delete(id);
+    },
+    listAttachmentReviews(colleagueId = null) {
+      return [...reviews.values()].filter((entry) => colleagueId === null || entry.colleagueId === colleagueId);
     },
   };
 }
@@ -487,4 +498,42 @@ test('failed approval card update keeps the settled record and recovery retries 
   const text = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /批准/);
   assert.equal(gateway.cardUpdates[0].card.body.elements.some((element) => element.tag === 'button'), false);
+});
+
+test('attachment review overrides persist until settled and stale review cards are closed on recovery', async (t) => {
+  const store = createApprovalStore();
+  const gateway = createGateway();
+  const { broker } = createBroker({ gateway, storeFor: () => store });
+  t.after(() => broker.dispose());
+  const override = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+  assert.ok(override);
+  assert.equal(store.reviews.size, 1);
+  override.attachMessage('om_review_1');
+  assert.equal([...store.reviews.values()][0].messageId, 'om_review_1');
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+    schema: '2.0',
+    event: {
+      operator: { open_id: operator },
+      action: { value: { action: 'approve_attachment_review', reviewId } },
+      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+    },
+  });
+  const decided = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: override.id }));
+  assert.equal(decided.toast.type, 'success');
+  assert.equal(await override.decision, 'allowed');
+  assert.equal(store.reviews.size, 0, '结算后清理持久记录');
+
+  const stale = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'chart.png' });
+  stale.attachMessage('om_review_2');
+  assert.equal(store.reviews.size, 1);
+  const restarted = createBroker({ gateway, storeFor: () => store });
+  const recovered = await restarted.broker.recoverStale('colleague-1');
+  assert.equal(recovered, 1);
+  assert.equal(store.reviews.size, 0);
+  const update = gateway.cardUpdates.at(-1);
+  assert.equal(update.messageId, 'om_review_2');
+  const text = update.card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /附件未发送/);
+  assert.match(text, /chart\.png/);
+  await restarted.broker.dispose();
 });

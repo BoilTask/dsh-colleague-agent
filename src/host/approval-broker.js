@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { buildApprovalCard } from './cards.js';
+import { buildApprovalCard, buildAttachmentReviewCard } from './cards.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
 import { messageThreadKey } from './topic.js';
 
@@ -75,6 +75,22 @@ export class ApprovalBroker {
       this.storeFor?.(entry.colleagueId)?.savePendingApproval?.(entry);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 保存待审批记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
+    }
+  }
+
+  #persistReview(entry) {
+    try {
+      this.storeFor?.(entry.colleagueId)?.saveAttachmentReview?.(entry);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 保存附件审核记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
+    }
+  }
+
+  #deleteReview(entry) {
+    try {
+      this.storeFor?.(entry.colleagueId)?.deleteAttachmentReview?.(entry.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理附件审核记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
     }
   }
 
@@ -253,6 +269,7 @@ export class ApprovalBroker {
     const entry = {
       id: randomUUID(),
       colleagueId: colleague.id,
+      colleagueLabel: typeof colleague.label === 'string' ? colleague.label : '',
       chatId,
       fileName: typeof fileName === 'string' ? fileName : '',
       replyInThread: Boolean(replyInThread),
@@ -265,11 +282,13 @@ export class ApprovalBroker {
       signal,
       onAbort: null,
       resolve: null,
+      createdAt: this.now(),
     };
     const decision = new Promise((resolve) => {
       entry.resolve = resolve;
     });
     this.#reviewOverrides.set(entry.id, entry);
+    this.#persistReview(entry);
     if (signal) {
       entry.onAbort = () => {
         this.#settleReviewOverride(entry, 'cancelled');
@@ -281,6 +300,7 @@ export class ApprovalBroker {
       decision,
       attachMessage: (messageId) => {
         entry.messageId = typeof messageId === 'string' && messageId !== '' ? messageId : null;
+        this.#persistReview(entry);
       },
       cancel: () => this.#settleReviewOverride(entry, 'cancelled'),
     };
@@ -294,6 +314,7 @@ export class ApprovalBroker {
     entry.decidedBy = decidedBy;
     if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
     this.#reviewOverrides.delete(entry.id);
+    this.#deleteReview(entry);
     try {
       entry.resolve(outcome);
     } catch {
@@ -425,6 +446,40 @@ export class ApprovalBroker {
         this.logger.warn?.(`[colleague-agent] 清理遗留审批记录失败：${colleagueId} / ${payload.id} / ${safeMessage(error)}`);
       }
       recovered += 1;
+    }
+    let reviewRows = [];
+    try {
+      reviewRows = typeof store.listAttachmentReviews === 'function' ? store.listAttachmentReviews(colleagueId) : [];
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取遗留附件审核记录失败：${colleagueId} / ${safeMessage(error)}`);
+      reviewRows = [];
+    }
+    for (const payload of Array.isArray(reviewRows) ? reviewRows : []) {
+      if (!payload || typeof payload.id !== 'string' || this.#reviewOverrides.has(payload.id)) continue;
+      if (!payload.messageId) {
+        try {
+          store.deleteAttachmentReview?.(payload.id);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 清理遗留附件审核记录失败：${colleagueId} / ${payload.id} / ${safeMessage(error)}`);
+        }
+        continue;
+      }
+      try {
+        await this.gateway.updateCard(colleagueId, payload.messageId, buildAttachmentReviewCard({
+          label: payload.colleagueLabel || 'AI 同事',
+          fileName: payload.fileName || '',
+          status: 'failed',
+        }));
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新遗留附件审核卡片失败：${colleagueId} / ${payload.messageId} / ${safeMessage(error)}`);
+        continue;
+      }
+      try {
+        store.deleteAttachmentReview?.(payload.id);
+        recovered += 1;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理遗留附件审核记录失败：${colleagueId} / ${payload.id} / ${safeMessage(error)}`);
+      }
     }
     if (recovered > 0) {
       this.logger.info?.(`[colleague-agent] 已处理 ${recovered} 条遗留审批记录（标记为已过期或已取消）：${colleagueId}`);
