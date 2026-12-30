@@ -10,6 +10,7 @@ import { isBotMessageTrigger } from '../src/host/event-normalizer.js';
 import { CleanupRegistry, configFingerprint } from '../src/host/cleanup-registry.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
 import { ConfigChangeLedger } from '../src/host/config-changes.js';
+import { EnableIntentLedger } from '../src/host/enable-intents.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -1018,6 +1019,14 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
+  const store = service.getColleagueStore(id);
+  const selfIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('oc_new_1');
+  assert.equal(selfIntent.status, 'completed');
+  assert.equal(selfIntent.policy, 'self');
+  assert.equal(selfIntent.trigger_message_id, 'om_cmd');
+  assert.equal(selfIntent.added_by, 'ou_adder');
+  const selfChat = store.db.prepare('SELECT auth_epoch FROM chat_auth WHERE chat_id = ?').get('oc_new_1');
+  assert.equal(selfIntent.bound_auth_epoch, selfChat.auth_epoch);
 
   // 启用后，其他成员的普通 @ 消息正常进入回复管道。
   await service.handleMessageEvent(id, messagePayload({
@@ -1044,6 +1053,10 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1', 'oc_new_2']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
+  const autoIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('oc_new_2');
+  assert.equal(autoIntent.status, 'completed');
+  assert.equal(autoIntent.policy, 'self');
+  assert.equal(autoIntent.trigger_message_id, 'om_q');
 });
 
 test('disabling requireAddedByToEnable auto-enables new and pending groups', async (t) => {
@@ -2433,4 +2446,60 @@ test('reconcile confirms a pending change when config already matches the target
   assert.equal(ledger.getPending(), null);
   assert.equal(chatAuth.getChat('oc_group1').allowedConfig, false);
   assert.equal(chatAuth.getChat('oc_group1').authorized, false);
+});
+
+test('startup reconciliation completes active enable intents for authorized chats and cancels expired ones', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-intents-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const clock = 1_800_000_000_000;
+  const makeService = () => new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => clock,
+  });
+  const first = makeService();
+  await first.start();
+  const created = await first.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_int1' },
+    appSecret: 'secret-int1',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  const store = first.getColleagueStore(id);
+  const intents = new EnableIntentLedger({ db: store.db, colleagueId: id, now: () => clock });
+  const active = intents.begin({
+    chatId: 'oc_group1', policy: 'self', appId: 'cli_int1', triggerMessageId: 'om_1', verifyDeadline: clock + 60_000, now: clock,
+  });
+  assert.equal(active.created, true);
+  const expired = intents.begin({
+    chatId: 'oc_other', policy: 'auto', appId: 'cli_int1', verifyDeadline: clock - 1, now: clock - 120_000,
+  });
+  assert.equal(expired.created, true);
+  await first.dispose();
+
+  const second = makeService();
+  t.after(async () => {
+    await second.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await second.start();
+  const reopened = second.getColleagueStore(id);
+  const ledger = new EnableIntentLedger({ db: reopened.db, colleagueId: id, now: () => clock });
+  const rows = ledger.listRecent(10);
+  const allowedIntent = rows.find((row) => row.chatId === 'oc_group1');
+  assert.equal(allowedIntent.status, 'completed');
+  assert.ok(allowedIntent.boundAuthEpoch >= 1);
+  const expiredIntent = rows.find((row) => row.chatId === 'oc_other');
+  assert.equal(expiredIntent.status, 'cancelled');
+  assert.equal(expiredIntent.reason, 'expired');
 });

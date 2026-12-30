@@ -9,8 +9,9 @@ import { ensureCredentialRetirementsSchema } from './credential-retirements.js';
 import { ensureAttachmentUploadSchema } from './attachment-uploads.js';
 import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
+import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 24;
+const SCHEMA_VERSION = 25;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1260,6 +1261,7 @@ function migrate(db, dbPath) {
     ensureAttachmentUploadSchema(db);
     ensureChatAuthSchema(db);
     ensureConfigChangesSchema(db);
+    ensureEnableIntentsSchema(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

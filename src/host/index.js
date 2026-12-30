@@ -40,6 +40,7 @@ import { CredentialRetirementLedger } from './credential-retirements.js';
 import { CleanupRegistry, configFingerprint } from './cleanup-registry.js';
 import { ChatAuthStore } from './chat-auth.js';
 import { ConfigChangeLedger } from './config-changes.js';
+import { EnableIntentLedger, ENABLE_INTENT_TTL_MS } from './enable-intents.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -220,6 +221,11 @@ export class FeishuColleagueService {
       await this.reconcileConfigChanges();
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复配置变更记录失败（已忽略）：${safeLogMessage(error)}`);
+    }
+    try {
+      await this.reconcileEnableIntents();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复启用意图记录失败（已忽略）：${safeLogMessage(error)}`);
     }
     try {
       this.purgeExpiredOriginals();
@@ -617,6 +623,75 @@ export class FeishuColleagueService {
       }
     }
     return { recovered, frozen };
+  }
+
+  #enableIntents(colleagueId, store = null) {
+    const target = store ?? this.#tryStore(colleagueId);
+    if (!target?.db) return null;
+    try {
+      return new EnableIntentLedger({ db: target.db, colleagueId, now: this.now });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 打开启用意图记录失败（${colleagueId}）：${safeLogMessage(error)}`);
+      return null;
+    }
+  }
+
+  async reconcileEnableIntents() {
+    const config = this.configStore.snapshot();
+    let completed = 0;
+    let cancelled = 0;
+    let frozen = 0;
+    for (const colleague of config.colleagues ?? []) {
+      const store = this.#tryStore(colleague.id);
+      if (!store?.db) continue;
+      let intents = null;
+      let chatAuth = null;
+      try {
+        intents = new EnableIntentLedger({ db: store.db, colleagueId: colleague.id, now: this.now });
+        chatAuth = this.#chatAuth(colleague.id, store);
+      } catch (error) {
+        frozen += 1;
+        this.logger.warn?.(`[colleague-agent] 读取启用意图记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+        continue;
+      }
+      let pendingChange = null;
+      try {
+        pendingChange = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? LIMIT 1').get(colleague.id) ?? null;
+      } catch {
+        pendingChange = null;
+      }
+      for (const intent of intents.listActive()) {
+        try {
+          const chat = chatAuth?.getChat(intent.chatId) ?? null;
+          if (chat && chat.allowedConfig && chat.authorized) {
+            intents.complete({ intentId: intent.intentId, boundAuthEpoch: chat.authEpoch });
+            completed += 1;
+            continue;
+          }
+          if (intent.status === 'compensation_pending') {
+            if (pendingChange) {
+              frozen += 1;
+              continue;
+            }
+            intents.cancel({ intentId: intent.intentId, reason: 'compensation_resolved' });
+            cancelled += 1;
+            continue;
+          }
+          if (Number(intent.verifyDeadline) <= this.now()) {
+            if (pendingChange) {
+              frozen += 1;
+              continue;
+            }
+            intents.cancel({ intentId: intent.intentId, reason: 'expired' });
+            cancelled += 1;
+          }
+        } catch (error) {
+          frozen += 1;
+          this.logger.warn?.(`[colleague-agent] 恢复启用意图失败（${colleague.id} / ${intent.intentId}）：${safeLogMessage(error)}`);
+        }
+      }
+    }
+    return { completed, cancelled, frozen };
   }
 
   async retireExpiredCredentials({ colleagueId = null } = {}) {
@@ -1056,8 +1131,26 @@ export class FeishuColleagueService {
         store.deletePendingGroup(group.chatId);
         continue;
       }
+      const intents = this.#enableIntents(colleagueId, store);
+      const begun = intents?.begin({
+        chatId: group.chatId,
+        policy: 'auto',
+        appId: latest.feishu.appId,
+        verifyDeadline: this.now() + ENABLE_INTENT_TTL_MS,
+      });
+      if (begun && !begun.created) continue;
       try {
         await this.setGroupAllowed({ id: colleagueId, chatId: group.chatId, allowed: true });
+        if (begun?.created) {
+          try {
+            intents.complete({
+              intentId: begun.intent.intentId,
+              boundAuthEpoch: this.#chatAuth(colleagueId, store)?.getChat(group.chatId)?.authEpoch ?? null,
+            });
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 记录启用意图完成失败（${colleagueId} / ${group.chatId}）：${safeLogMessage(error)}`);
+          }
+        }
         this.logger.info?.(`[colleague-agent] 配置关闭启用限制，自动启用待启用群：${colleagueId} / ${group.chatId}`);
         const updated = this.configStore.findColleague(colleagueId);
         if (updated) {
@@ -1071,6 +1164,13 @@ export class FeishuColleagueService {
           });
         }
       } catch (error) {
+        if (begun?.created) {
+          try {
+            const pendingChange = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? AND chat_id = ? LIMIT 1').get(colleagueId, group.chatId);
+            if (pendingChange) intents.markCompensation({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+            else intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+          } catch { /* 意图记录失败不阻塞原有失败处理 */ }
+        }
         this.logger.warn?.(`[colleague-agent] 自动启用待启用群失败（${colleagueId} / ${group.chatId}）：${safeLogMessage(error)}`);
       }
     }
@@ -1961,10 +2061,40 @@ export class FeishuColleagueService {
       const trustedHuman = isTrustedHumanSender(message) && !conflict;
       const canEnable = trustedHuman && (requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true);
       if (canEnable) {
+        const intents = this.#enableIntents(colleagueId, store);
+        const begun = intents?.begin({
+          chatId: message.chatId,
+          policy: requireAddedBy ? 'self' : 'auto',
+          addedBy,
+          appId: colleague.feishu.appId,
+          triggerMessageId: message.messageId,
+          verifyDeadline: this.now() + ENABLE_INTENT_TTL_MS,
+        });
+        if (begun && !begun.created) {
+          this.logger.info?.(`[colleague-agent] 启用意图进行中，跳过重复自助启用：${colleagueId} / ${message.chatId} / ${begun.intent.intentId}`);
+          return;
+        }
         try {
           await this.setGroupAllowed({ id: colleagueId, chatId: message.chatId, allowed: true });
+          if (begun?.created) {
+            try {
+              intents.complete({
+                intentId: begun.intent.intentId,
+                boundAuthEpoch: this.#chatAuth(colleagueId, store)?.getChat(message.chatId)?.authEpoch ?? null,
+              });
+            } catch (error) {
+              this.logger.warn?.(`[colleague-agent] 记录启用意图完成失败（${colleagueId} / ${message.chatId}）：${safeLogMessage(error)}`);
+            }
+          }
           this.logger.info?.(`[colleague-agent] ${requireAddedBy ? '添加人在群内发消息，自动启用本群' : '新群启用限制已关闭，消息触发自动启用本群'}：${colleagueId} / ${message.chatId}`);
         } catch (error) {
+          if (begun?.created) {
+            try {
+              const pendingChange = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? AND chat_id = ? LIMIT 1').get(colleagueId, message.chatId);
+              if (pendingChange) intents.markCompensation({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+              else intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+            } catch { /* 意图记录失败不阻塞原有失败处理 */ }
+          }
           this.logger.warn?.(`[colleague-agent] 自动启用本群失败（${colleagueId} / ${message.chatId}）：${safeLogMessage(error)}`);
           store.recordPendingGroup(message.chatId, { addedBy });
           return;
