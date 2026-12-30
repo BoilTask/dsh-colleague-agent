@@ -2700,3 +2700,58 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
   await waitFor(() => chatAuth.getChat('oc_group1')?.inGroup === false && chatAuth.getChat('oc_group1')?.membershipVerificationPending === false);
   assert.equal(store.getPendingGroup('oc_group1'), null);
 });
+
+test('saving a colleague with group allow changes uses pending CAS and reconcile applies the target', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-save-cas-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_save_cas' }, appSecret: 'secret-save-cas',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  const saved = await service.saveColleague({ id, groups: { allow: ['oc_group1', 'oc_group2'] } });
+  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['oc_group1', 'oc_group2']);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
+  assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
+  assert.equal(chatAuth.getChat('oc_group2').authorized, true);
+
+  chatAuth.setAllowedConfig({ chatId: 'oc_group2', allowed: false, now: clock });
+  const current = service.configStore.findColleague(id);
+  const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: id, now: () => clock });
+  ledger.begin({
+    scope: 'colleague',
+    oldFingerprint: 'old-fp',
+    newFingerprint: configFingerprint(current),
+    operation: { type: 'save_colleague', allowChanges: [{ chatId: 'oc_group2', oldAllowed: false, newAllowed: true }] },
+    now: clock,
+  });
+  const result = await service.reconcileConfigChanges();
+  assert.equal(result.recovered, 1);
+  assert.equal(ledger.getPending(), null);
+  assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
+  assert.equal(chatAuth.getChat('oc_group2').authorized, true);
+});

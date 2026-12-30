@@ -657,14 +657,28 @@ export class FeishuColleagueService {
       try {
         const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: colleague.id, now: this.now });
         const currentFingerprint = configFingerprint(colleague);
+        const operation = pending.operation ?? {};
+        const applyAllowChanges = (key) => {
+          const chatAuth = this.#chatAuth(colleague.id, store);
+          if (!chatAuth) return;
+          for (const change of operation.allowChanges ?? []) {
+            try {
+              chatAuth.setAllowedConfig({ chatId: change.chatId, allowed: change[key], chatType: 'group', now: this.now() });
+            } catch (error) {
+              this.logger.warn?.(`[colleague-agent] 对账应用聊天授权变更失败（${colleague.id} / ${change.chatId}）：${safeLogMessage(error)}`);
+            }
+          }
+        };
         if (currentFingerprint === pending.newFingerprint) {
+          if (operation.type === 'save_colleague' && Array.isArray(operation.allowChanges)) applyAllowChanges('newAllowed');
           ledger.confirm(pending.changeId);
           recovered += 1;
           continue;
         }
         if (currentFingerprint === pending.oldFingerprint) {
-          const operation = pending.operation ?? {};
-          if (pending.scope === 'group' && typeof operation.chatId === 'string' && typeof operation.oldAllowed === 'boolean') {
+          if (operation.type === 'save_colleague' && Array.isArray(operation.allowChanges)) {
+            applyAllowChanges('oldAllowed');
+          } else if (pending.scope === 'group' && typeof operation.chatId === 'string' && typeof operation.oldAllowed === 'boolean') {
             const chatAuth = this.#chatAuth(colleague.id, store);
             if (chatAuth) {
               chatAuth.setAllowedConfig({ chatId: operation.chatId, allowed: operation.oldAllowed, chatType: 'group', now: this.now() });
@@ -1570,8 +1584,81 @@ export class FeishuColleagueService {
         throw new ApiError(500, `保存 App Secret 失败：${safeLogMessage(error)}`);
       }
     }
+    const previousAllowSet = new Set(existing?.groups?.allow ?? []);
+    const nextAllowSet = new Set(normalized.groups?.allow ?? []);
+    const allowChanges = [];
+    for (const chatId of previousAllowSet) {
+      if (!nextAllowSet.has(chatId)) allowChanges.push({ chatId, oldAllowed: true, newAllowed: false });
+    }
+    for (const chatId of nextAllowSet) {
+      if (!previousAllowSet.has(chatId)) allowChanges.push({ chatId, oldAllowed: false, newAllowed: true });
+    }
+    const usePendingCas = Boolean(existing) && allowChanges.length > 0 && newSecretRef === null;
+    let pendingLedger = null;
+    let pendingChange = null;
+    let chatAuthForSave = null;
+    const oldConfigFingerprint = existing ? configFingerprint(existing) : null;
+    if (usePendingCas) {
+      const pendingStore = this.#tryStore(existing.id);
+      pendingLedger = pendingStore?.db
+        ? new ConfigChangeLedger({ db: pendingStore.db, colleagueId: existing.id, now: this.now })
+        : null;
+      if (pendingLedger?.getPending()) throw new ApiError(409, `该同事存在未解析的配置变更，暂时冻结：${existing.id}`);
+      chatAuthForSave = this.#chatAuth(existing.id);
+      if (pendingLedger) {
+        try {
+          pendingChange = pendingLedger.begin({
+            scope: 'colleague',
+            oldFingerprint: oldConfigFingerprint,
+            newFingerprint: configFingerprint(normalized),
+            operation: { type: 'save_colleague', allowChanges },
+          });
+        } catch (error) {
+          throw new ApiError(409, `登记配置变更失败：${safeLogMessage(error)}`);
+        }
+      }
+      if (chatAuthForSave) {
+        for (const change of allowChanges) {
+          try {
+            chatAuthForSave.setAllowedConfig({ chatId: change.chatId, allowed: change.newAllowed, chatType: 'group', now: this.now() });
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 预应用聊天授权变更失败（${existing.id} / ${change.chatId}）：${safeLogMessage(error)}`);
+          }
+        }
+      }
+    }
     try {
-      await this.configStore.upsertColleague(normalized);
+      if (usePendingCas) {
+        const written = await this.configStore.compareAndWriteColleague(existing.id, oldConfigFingerprint, () => normalized);
+        if (!written.applied) {
+          if (chatAuthForSave) {
+            for (const change of allowChanges) {
+              try {
+                chatAuthForSave.setAllowedConfig({ chatId: change.chatId, allowed: change.oldAllowed, chatType: 'group', now: this.now() });
+              } catch (error) {
+                this.logger.warn?.(`[colleague-agent] 回滚聊天授权变更失败（${existing.id} / ${change.chatId}）：${safeLogMessage(error)}`);
+              }
+            }
+          }
+          if (pendingLedger && pendingChange) {
+            try {
+              pendingLedger.cancel(pendingChange.changeId);
+            } catch (error) {
+              this.logger.warn?.(`[colleague-agent] 取消配置变更记录失败（${existing.id}）：${safeLogMessage(error)}`);
+            }
+          }
+          throw new ApiError(409, '配置已被其他变更修改，请重试');
+        }
+        if (pendingLedger && pendingChange) {
+          try {
+            pendingLedger.confirm(pendingChange.changeId);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 确认配置变更记录失败（${existing.id}）：${safeLogMessage(error)}`);
+          }
+        }
+      } else {
+        await this.configStore.upsertColleague(normalized);
+      }
     } catch (error) {
       if (newSecretRef) {
         try {
