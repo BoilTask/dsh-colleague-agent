@@ -579,6 +579,29 @@ function markdownElement(content) {
   return { tag: 'markdown', content: neutralizeMentions(content) };
 }
 
+function formatCompletionTime(ms) {
+  if (!Number.isFinite(ms)) return '';
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function buildCompletionNote(completedAt) {
+  const time = formatCompletionTime(completedAt);
+  if (time === '') return null;
+  return {
+    tag: 'div',
+    text: {
+      tag: 'plain_text',
+      content: `完成于 ${time}`,
+      text_size: 'notation',
+      text_color: 'grey',
+      text_align: 'right',
+    },
+  };
+}
+
 function buildProgressNotesPanel(state) {
   const progressNotes = Array.isArray(state?.progressNotes) ? state.progressNotes : [];
   if (progressNotes.length === 0) return null;
@@ -914,7 +937,7 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '', sp
   });
 }
 
-export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
+export function buildFinalCard({ label, state, text, colleagueLabel = '', completedAt = null }) {
   const elements = [];
   const panel = state ? buildProcessPanel(state, { final: true }) : null;
   if (panel) elements.push(panel);
@@ -922,6 +945,8 @@ export function buildFinalCard({ label, state, text, colleagueLabel = '' }) {
   elements.push({ tag: 'markdown', content: body === '' ? '…' : body });
   const denial = buildDenialNotice(state);
   if (denial) elements.push(denial);
+  const completionNote = buildCompletionNote(completedAt);
+  if (completionNote) elements.push(completionNote);
   const title = label || state?.sessionTitle || state?.label || '';
   const colleague = colleagueLabel || state?.label || '';
   return buildCardWithElements({

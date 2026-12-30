@@ -788,6 +788,33 @@ test('CUA tool steps show a readable action and policy denials are explicit in t
   assert.equal(cardText(final).includes('没能完成。'), true);
 });
 
+test('final cards append a right-aligned completion time note at the bottom', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'assistant-start', turn: 1, step: 1 });
+  state.apply({ type: 'assistant-message', text: '结论', hasToolCalls: false });
+  state.apply({ type: 'tool-denied', name: 'pwsh', reason: '未授权' });
+  const completedAt = new Date(2026, 11, 30, 9, 18, 45).getTime();
+  const card = buildFinalCard({ label: '小同', state, text: '结论', completedAt });
+  assert.deepEqual(card.body.elements.at(-1), {
+    tag: 'div',
+    text: {
+      tag: 'plain_text',
+      content: '完成于 2026-12-30 09:18',
+      text_size: 'notation',
+      text_color: 'grey',
+      text_align: 'right',
+    },
+  });
+  assert.match(card.body.elements.at(-2).content, /已拒绝的工具调用/);
+
+  const plainState = new ProgressState({ label: '小同', now: () => clock });
+  const plain = buildFinalCard({ label: '小同', state: plainState, text: '结论' });
+  assert.equal(plain.body.elements.at(-1).content, '结论');
+  const invalid = buildFinalCard({ label: '小同', state: plainState, text: '结论', completedAt: Number.NaN });
+  assert.equal(invalid.body.elements.at(-1).content, '结论');
+});
+
 test('buildContinuationCard marks continuation cards and keeps only the answer body', () => {
   const card = buildContinuationCard({
     label: '排查部署',

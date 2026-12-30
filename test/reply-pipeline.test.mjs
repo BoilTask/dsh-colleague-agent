@@ -320,6 +320,20 @@ async function settle() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+function lastMarkdownContent(card) {
+  for (let index = card.body.elements.length - 1; index >= 0; index -= 1) {
+    const element = card.body.elements[index];
+    if (element.tag === 'markdown') return element.content;
+  }
+  return undefined;
+}
+
+function localMinute(ms) {
+  const date = new Date(ms);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function setup(t, overrides = {}) {
   const scheduler = overrides.scheduler ?? new FakeScheduler();
   const store = overrides.store ?? new FakeStore();
@@ -1988,7 +2002,7 @@ test('reply card title follows DSH session title updates during generation', asy
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
   assert.equal(final.card.header.title.content, '排查部署失败');
-  assert.equal(final.card.body.elements.at(-1).content, '结论');
+  assert.equal(lastMarkdownContent(final.card), '结论');
 });
 
 test('a finished reply card keeps following DSH session title changes until the next card', async (t) => {
@@ -2012,12 +2026,20 @@ test('a finished reply card keeps following DSH session title changes until the 
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(typeof titleCallbacks[0], 'function');
   assert.equal(gateway.updates.at(-1).card.header.title.content, '初始标题');
+  const completionNote = gateway.updates.at(-1).card.body.elements.at(-1);
+  assert.equal(completionNote.tag, 'div');
+  assert.equal(completionNote.text.content, `完成于 ${localMinute(1_700_000_000_000)}`);
+  assert.equal(completionNote.text.text_align, 'right');
+  assert.equal(completionNote.text.text_size, 'notation');
+  assert.equal(completionNote.text.text_color, 'grey');
 
   const before = gateway.updates.length;
+  state.now += 5 * 60 * 1000;
   titleCallbacks[0]('部署排查完成');
   await waitFor(() => gateway.updates.length > before && gateway.updates.at(-1).card.header.title.content === '部署排查完成');
   assert.equal(gateway.updates.at(-1).messageId, 'om_card_1');
-  assert.equal(gateway.updates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(gateway.updates.at(-1).card), '最终回答');
+  assert.deepEqual(gateway.updates.at(-1).card.body.elements.at(-1), completionNote);
   assert.equal(gateway.cardCalls.length, 1);
 
   state.now += 40_000;
@@ -2390,7 +2412,7 @@ test('long answers that fit the real card budget stay in one card without text r
   assert.equal(llm.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, longText);
+  assert.equal(lastMarkdownContent(gateway.updates[0].card), longText);
   assert.equal(gateway.calls.length, 0);
   assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), ['reply:colleague-1:om_long:card']);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
@@ -2433,7 +2455,7 @@ test('answers beyond the card budget are split by the model into follow-up cards
   assert.equal(gateway.cardCalls.length, 2);
   assert.equal(gateway.updates.length, 1);
   assert.equal(gateway.updates[0].messageId, 'om_card_1');
-  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, lineA);
+  assert.equal(lastMarkdownContent(gateway.updates[0].card), lineA);
   const followup = gateway.cardCalls[1];
   assert.equal(followup.replyTo, 'om_split');
   assert.deepEqual(followup.options, gateway.cardCalls[0].options);
@@ -2473,7 +2495,7 @@ test('invalid model splits fall back to rule-based cards without dropping conten
   assert.equal(gateway.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 2);
   assert.equal(gateway.updates.length, 1);
-  const first = gateway.updates[0].card.body.elements.at(-1).content;
+  const first = lastMarkdownContent(gateway.updates[0].card);
   const second = gateway.cardCalls[1].card.body.elements[0].content;
   assert.equal(`${first}\n${second}`.replace(/\s+/gu, ''), longText.replace(/\s+/gu, ''));
   assert.equal(gateway.cardCalls[1].card.header.subtitle.content, '续 2/2');
@@ -2559,7 +2581,7 @@ test('CardKit final cards also continue into follow-up cards without text replie
   assert.equal(gateway.entityReplies.length, 1);
   assert.equal(gateway.entityUpdates.length, 1);
   assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
-  assert.equal(gateway.entityUpdates[0].card.body.elements.at(-1).content, lineA);
+  assert.equal(lastMarkdownContent(gateway.entityUpdates[0].card), lineA);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.cardCalls[0].replyTo, 'om_ck_split');
   assert.equal(gateway.cardCalls[0].card.header.subtitle.content, '续 2/2');
@@ -2668,7 +2690,7 @@ test('dispose waits for an in-flight reply to finish within the grace window ins
   const disposing = pipeline.dispose();
   releaseAction();
   await disposing;
-  assert.equal(gateway.updates.at(-1).card.body.elements.at(-1).content, '重载前完成的回复');
+  assert.equal(lastMarkdownContent(gateway.updates.at(-1).card), '重载前完成的回复');
   assert.equal(store.entries()[0].status, 'sent');
   assert.equal(store.entries()[0].text, '重载前完成的回复');
   assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes('插件正在重载或服务重启')), false);
@@ -2794,7 +2816,19 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
-  assert.deepEqual(final.card.body.elements, [{ tag: 'markdown', content: '你好' }]);
+  assert.deepEqual(final.card.body.elements, [
+    { tag: 'markdown', content: '你好' },
+    {
+      tag: 'div',
+      text: {
+        tag: 'plain_text',
+        content: `完成于 ${localMinute(ctx.state.now)}`,
+        text_size: 'notation',
+        text_color: 'grey',
+        text_align: 'right',
+      },
+    },
+  ]);
   assert.equal(gateway.calls.length, 0);
   assert.equal(ctx.store.entries()[0].text, '你好');
   assert.equal(ctx.store.entries()[0].status, 'sent');
@@ -2878,7 +2912,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.match(stepsPanel.elements[0].content, /搜索文件内容.*部署/);
   assert.match(stepsPanel.elements[0].content, /完成/);
   assert.match(notesPanel.elements[0].content, /我先查一下/);
-  assert.equal(finalCard.body.elements.at(-1).content, '结论是 A。');
+  assert.equal(lastMarkdownContent(finalCard), '结论是 A。');
   assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
   assert.equal(gateway.calls.length, 0);
 });
@@ -2930,7 +2964,7 @@ test('slow progress cards coalesce instead of queuing, refresh elapsed and final
   await waitFor(() => gateway.updates.length >= 3);
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   const final = gateway.updates.at(-1).card;
-  assert.equal(final.body.elements.at(-1).content, '最终答案');
+  assert.equal(lastMarkdownContent(final), '最终答案');
   assert.equal(ctx.store.entries()[0].text, '最终答案');
   assert.equal(ctx.store.entries()[0].status, 'sent');
   assert.equal(gateway.updates.length, 3);
@@ -2964,7 +2998,7 @@ test('CardKit flow creates a streaming card, updates the final card, closes stre
   assert.equal(gateway.entityUpdates.length, 1);
   assert.equal(gateway.entityUpdates[0].sequence, 1);
   assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
-  assert.equal(gateway.entityUpdates[0].card.body.elements.at(-1).content, '可以，部署环境现在正常。');
+  assert.equal(lastMarkdownContent(gateway.entityUpdates[0].card), '可以，部署环境现在正常。');
   assert.equal(gateway.settingsUpdates.length, 1);
   assert.equal(gateway.settingsUpdates[0].sequence, 2);
   assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
@@ -3015,7 +3049,7 @@ test('CardKit progress streams answer text through element content updates with 
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
   const lastEntityUpdate = gateway.entityUpdates.at(-1);
   assert.equal(lastEntityUpdate.card.config.streaming_mode, false);
-  assert.equal(lastEntityUpdate.card.body.elements.at(-1).content, '你好！');
+  assert.equal(lastMarkdownContent(lastEntityUpdate.card), '你好！');
   assert.equal(gateway.cardkitOps.at(-1).kind, 'settings');
   assert.deepEqual(gateway.settingsUpdates.at(-1).settings, { config: { streaming_mode: false } });
   assert.equal(ctx.store.entries()[0].text, '你好！');
@@ -3071,7 +3105,7 @@ test('CardKit progress reopens streaming mode before the 10 minute window expire
   assert.deepEqual(gateway.settingsUpdates[1].settings, { config: { streaming_mode: false } });
   const final = gateway.entityUpdates.at(-1);
   assert.equal(final.card.config.streaming_mode, false);
-  assert.equal(final.card.body.elements.at(-1).content, '第一段完成');
+  assert.equal(lastMarkdownContent(final.card), '第一段完成');
   assert.equal(ctx.store.entries()[0].text, '第一段完成');
   assert.equal(ctx.store.entries()[0].status, 'sent');
 });
@@ -3140,7 +3174,7 @@ test('CardKit streaming timeout errors reopen streaming mode and continue refres
   assert.equal(gateway.settingsUpdates.length, 2);
   assert.deepEqual(gateway.settingsUpdates[1].settings, { config: { streaming_mode: false } });
   assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, false);
-  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(gateway.entityUpdates.at(-1).card), '最终回答');
   assert.equal(ctx.store.entries()[0].text, '最终回答');
   assert.equal(ctx.store.entries()[0].status, 'sent');
 });
@@ -3198,7 +3232,7 @@ test('CardKit streaming renewal failures fall back to plain full-card updates', 
   assert.equal(gateway.settingsUpdates.length, 2);
   const final = gateway.entityUpdates.at(-1);
   assert.equal(final.card.config.streaming_mode, false);
-  assert.equal(final.card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(final.card), '最终回答');
   const operations = gateway.cardkitOps.map((op) => op.sequence);
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '最终回答');
@@ -3250,7 +3284,7 @@ test('CardKit progress retries a transient answer element failure in streaming m
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gateway.settingsUpdates.length, 1);
   assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
-  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(gateway.entityUpdates.at(-1).card), '最终回答');
   const operations = gateway.cardkitOps.map((op) => op.sequence);
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '最终回答');
@@ -3308,7 +3342,7 @@ test('CardKit progress retries transient full-card update failures instead of st
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gateway.settingsUpdates.length, 1);
   assert.deepEqual(gateway.settingsUpdates[0].settings, { config: { streaming_mode: false } });
-  assert.equal(gateway.entityUpdates.at(-1).card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(gateway.entityUpdates.at(-1).card), '最终回答');
   assert.equal(gateway.entityUpdates.at(-1).card.config.streaming_mode, false);
   const operations = gateway.cardkitOps.map((op) => op.sequence);
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
@@ -3471,7 +3505,7 @@ test('CardKit entity creation failure falls back to the PATCH card and backs off
   assert.equal(gateway.cardCalls.length, 1);
   assert.match(JSON.stringify(gateway.cardCalls[0].card), /正在处理/);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, '最终回答');
+  assert.equal(lastMarkdownContent(gateway.updates[0].card), '最终回答');
   assert.equal(gateway.entityReplies.length, 0);
   assert.equal(store.entries()[0].text, '最终回答');
   assert.match(logger.warnings.join('\n'), /创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片/);
@@ -3498,7 +3532,7 @@ test('CardKit entity reply rejection falls back to the PATCH card', async (t) =>
   assert.equal(gateway.entityReplies.length, 0);
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].card.body.elements.at(-1).content, '可以，部署环境现在正常。');
+  assert.equal(lastMarkdownContent(gateway.updates[0].card), '可以，部署环境现在正常。');
   assert.equal(gateway.calls.length, 0);
   const entries = store.entries();
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_ck5:card']);

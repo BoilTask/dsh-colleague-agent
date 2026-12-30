@@ -2906,13 +2906,14 @@ export class ReplyPipeline {
   }) {
     const original = typeof text === 'string' ? text.trim() : '';
     if (original === '') return false;
+    let completedAt = this.now();
     const initialTitle = state?.sessionTitle || '';
     const titleState = { current: initialTitle };
     const buildCardFor = (part, meta, title = titleState.current) => {
       const label = title || colleague.label;
       if (meta.index === 0) {
         return state
-          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label })
+          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label, completedAt })
           : buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
       }
       return buildContinuationCard({
@@ -2954,6 +2955,7 @@ export class ReplyPipeline {
       parts = [chunks[0]];
       legacyChunks = chunks;
     }
+    completedAt = this.now();
     if (!Array.isArray(parts) || parts.length === 0) return false;
     const total = parts.length;
     const titleTargets = [];
