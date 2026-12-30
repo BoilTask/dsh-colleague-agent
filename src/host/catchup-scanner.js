@@ -77,6 +77,29 @@ export class CatchupScanner {
     return mapRow(this.db.prepare('SELECT * FROM chat_watermarks WHERE chat_id = ?').get(chatId));
   }
 
+  unlockChat(chatId, { now = this.now() } = {}) {
+    const row = this.getRow(chatId);
+    if (!row) return null;
+    const at = Math.trunc(now);
+    const covered = Number(row.covered_until) || 0;
+    const startAt = Math.max(covered, at - CATCHUP_TTL_MS);
+    this.#save(chatId, {
+      scanStatus: 'scanning',
+      scanVersion: row.scan_version + 1,
+      scanStartAt: startAt,
+      scanUpperAt: at,
+      scanPageToken: null,
+      scanSeenTokens: [],
+      scanLastCreateTime: null,
+      scanLastMessageId: null,
+      scanRestarts: 0,
+      scanError: null,
+      scanNextAt: null,
+      transportFailures: 0,
+    }, at);
+    return this.getRow(chatId);
+  }
+
   #save(chatId, patch) {
     const columns = {
       chatType: 'chat_type', lastObservedAt: 'last_observed_at', coveredUntil: 'covered_until',

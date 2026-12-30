@@ -54,6 +54,7 @@ export function buildAdminRoutes(service, log = console, {
     ['/colleague/remove', 'POST', (body) => service.removeColleague(body)],
     ['/colleague/test', 'POST', (body) => service.testColleague(body)],
     ['/groups/allow', 'POST', (body) => service.setGroupAllowed(body)],
+    ['/catchup/resume', 'POST', (body) => service.resumeLockedCatchup(body ?? {})],
     ['/memory/list', 'GET', () => service.getMemoryOverview()],
     ['/memory/save', 'POST', (body) => service.saveMemory(body)],
     ['/memory/remove', 'POST', (body) => service.removeMemory(body)],

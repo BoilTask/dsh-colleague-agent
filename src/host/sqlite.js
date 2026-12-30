@@ -1240,7 +1240,19 @@ function writeBackupManifest(dbPath, manifest) {
   const manifestPath = `${dbPath}.backups.json`;
   const temporary = `${manifestPath}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  renameSync(temporary, manifestPath);
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      renameSync(temporary, manifestPath);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) break;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1)); } catch { /* ignore */ }
+    }
+  }
+  try { unlinkSync(temporary); } catch { /* ignore */ }
+  throw lastError;
 }
 
 export function listMigrationBackups(dbPath) {
@@ -1802,6 +1814,19 @@ export class ColleagueStore {
     return this.db.prepare(`
       SELECT * FROM messages
       WHERE reply_state = 'accepted' AND sender_type = 'user' AND deleted = 0 AND purged_at IS NULL AND created_at >= ?
+      ORDER BY created_at ASC, received_at ASC
+      LIMIT ?
+    `).all(Math.trunc(Number(since) || 0), bounded).map(mapMessage);
+  }
+
+  listDeferredMessages({ since = 0, limit = 100 } = {}) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 100), 1), 200);
+    // 冻结期间入站按方案保存为 received + inbound_phase 冻结原因（frozen_config/frozen_membership），解冻后由服务重放。
+    return this.db.prepare(`
+      SELECT * FROM messages
+      WHERE reply_state = 'received' AND inbound_phase IN ('frozen_config', 'frozen_membership')
+        AND sender_type = 'user' AND deleted = 0 AND purged_at IS NULL AND created_at >= ?
       ORDER BY created_at ASC, received_at ASC
       LIMIT ?
     `).all(Math.trunc(Number(since) || 0), bounded).map(mapMessage);

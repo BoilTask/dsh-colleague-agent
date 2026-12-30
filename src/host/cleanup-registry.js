@@ -171,6 +171,18 @@ export class CleanupRegistry {
     return await this.#replace(entry);
   }
 
+  async markPendingCleanup(changeId, pendingCleanup = []) {
+    assertChangeId(changeId);
+    const entry = this.entries.find((item) => item.changeId === changeId);
+    if (!entry) throw new CleanupRegistryError(`清理登记不存在：${changeId}`);
+    if (entry.status !== 'finished') {
+      entry.status = 'cleaning';
+      entry.pending_cleanup = Array.isArray(pendingCleanup) ? [...pendingCleanup] : [];
+      entry.updatedAt = this.now();
+    }
+    return await this.#replace(entry);
+  }
+
   async remove(changeId) {
     assertChangeId(changeId);
     const before = this.entries.length;

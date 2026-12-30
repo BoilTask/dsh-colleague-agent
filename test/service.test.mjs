@@ -1002,6 +1002,7 @@ test('new groups get onboarding, and only the operator who added the bot can ena
     event_id: 'evt_added_1',
     chat_id: 'oc_new_1',
     operator_id: { open_id: 'ou_adder' },
+    create_time: String(Math.floor(Date.now() / 1000)),
   });
   await waitFor(() => gateway.sendCalls.length === 1);
   assert.equal(gateway.sendCalls[0].chatId, 'oc_new_1');
@@ -1011,7 +1012,7 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
   assert.equal(state.colleagues[0].pendingGroups[0].addedBy, 'ou_adder');
-  assert.equal(state.colleagues[0].pendingGroups[0].memberVersion, 1);
+  assert.equal(state.colleagues[0].pendingGroups[0].memberVersion, 2);
   assert.equal(state.colleagues[0].pendingGroups[0].addedByEventId, 'evt_added_1');
   assert.equal(state.colleagues[0].pendingGroups[0].autoEnableConsumed, false);
 
@@ -1057,6 +1058,7 @@ test('new groups get onboarding, and only the operator who added the bot can ena
     event_id: 'evt_added_2',
     chat_id: 'oc_new_2',
     operator_id: { open_id: 'ou_adder' },
+    create_time: String(Math.floor(Date.now() / 1000)),
   });
   await waitFor(() => gateway.sendCalls.length === 2);
   await service.handleMessageEvent(id, messagePayload({
@@ -2104,6 +2106,7 @@ test('startup reconciliation finishes committed deletions and rolls back uncommi
   storeA.setMeta('lifecycle_state', 'deleting');
   storeA.setMeta('lifecycle_epoch', '1');
   storeA.setMeta('deleting_change_id', entryA.changeId);
+  storeA.setMeta('db_instance_id', 'db-a');
   await registry.writeCommitMarker({
     changeId: entryA.changeId, colleagueId: idA, dbInstanceId: 'db-a',
     configFingerprintBefore: entryA.config_fingerprint_before, configFingerprintAfter: 'absent', deletedAt: NOW,
@@ -2112,12 +2115,13 @@ test('startup reconciliation finishes committed deletions and rolls back uncommi
 
   const entryB = await registry.beginDelete({
     colleagueId: idB, appId: 'cli_rec2', brand: 'feishu', credentialRef: colleagueB.feishu.appSecretRef,
-    configFingerprintBefore: configFingerprint(colleagueB), dbInstanceId: 'db-b',
+    configFingerprintBefore: configFingerprint(first.configStore.findColleague(idB)), dbInstanceId: 'db-b',
     deletingLifecycleEpoch: 1, retentionDays: 30,
   });
   storeB.setMeta('lifecycle_state', 'deleting');
   storeB.setMeta('lifecycle_epoch', '1');
   storeB.setMeta('deleting_change_id', entryB.changeId);
+  storeB.setMeta('db_instance_id', 'db-b');
   await first.dispose();
 
   const restarted = makeService();
@@ -2827,6 +2831,158 @@ test('saving a colleague with both secret rotation and group allow changes uses 
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
   assert.equal(chatAuth.getChat('oc_group1').allowedConfig, true);
   assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
+});
+
+test('deferred messages are replayed once after membership audit clears the freeze', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-deferred-replay-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const accepted = [];
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    pipeline: {
+      accept(colleague, message) { accepted.push(message.messageId); },
+      stopColleague() {},
+      async dispose() {},
+    },
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_deferred' }, appSecret: 'secret-deferred',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_added', eventTime: null, now: clock });
+  store.recordInboundMessage({
+    eventId: 'evt_def1', messageId: 'om_def1', chatId: 'oc_group1', chatType: 'group',
+    senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
+    contentText: '@_user_1 请回答', rawContent: '{}', mentions: [], mentionedAccount: true, createdAt: clock,
+  });
+  // 模拟冻结期间到达的消息：观测器会把它记为 received + frozen_membership。
+  store.updateMessageReplyState('om_def1', { replyState: 'received', phase: 'frozen_membership' });
+  gateway.isInChatHandler = async () => true;
+  await service.toggleColleague({ id, enabled: false });
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => accepted.includes('om_def1'));
+  assert.equal(store.getMessage('om_def1').replyState, 'accepted', '解冻重放后按正常准入落 accepted，崩溃恢复仍可扫到');
+  assert.equal(store.getMessage('om_def1').inboundPhase, 'accepted');
+  assert.equal(accepted.filter((item) => item === 'om_def1').length, 1, '只重放一次');
+});
+
+test('cleanup entry stays pending when credential removal fails and reconcile retries after fix', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-cleanup-pending-'));
+  const secrets = new Map();
+  const failUnset = new Set();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) {
+      if (failUnset.has(ref)) throw new Error('vault busy');
+      secrets.delete(ref);
+    },
+  };
+  const clock = 1_800_000_000_000;
+  const makeService = () => new FeishuColleagueService({
+    dataDir, credentials, logger: silentLogger, defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(), now: () => clock,
+  });
+  const first = makeService();
+  await first.start();
+  const created = await first.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_cleanup_pending' }, appSecret: 'secret-cleanup',
+  });
+  const id = created.colleagues[0].id;
+  const ref = created.colleagues[0].feishu.appSecretRef;
+  failUnset.add(ref);
+  await first.removeColleague({ id });
+  const registry = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
+  const entry = registry.entries.find((item) => item.colleagueId === id);
+  assert.equal(entry.status, 'cleaning', '凭据清理失败不标记完成');
+  assert.ok(entry.pending_cleanup.some((item) => item.startsWith('credential:')));
+  assert.equal(secrets.has(ref), true);
+  await first.dispose();
+
+  failUnset.delete(ref);
+  const second = makeService();
+  t.after(async () => {
+    await second.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await second.start();
+  const registryAfter = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
+  assert.equal(registryAfter.entries.find((item) => item.changeId === entry.changeId).status, 'finished');
+  assert.equal(secrets.has(ref), false);
+});
+
+test('reconcile freezes cleanup entry when database instance no longer matches', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-cleanup-instance-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const clock = 1_800_000_000_000;
+  const makeService = () => new FeishuColleagueService({
+    dataDir, credentials, logger: silentLogger, defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(), now: () => clock,
+  });
+  const service = makeService();
+  let restarted = null;
+  t.after(async () => {
+    await service.dispose();
+    if (restarted) await restarted.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_cleanup_instance' }, appSecret: 'secret-instance',
+  });
+  const id = created.colleagues[0].id;
+  const ref = created.colleagues[0].feishu.appSecretRef;
+  const store = service.getColleagueStore(id);
+  store.setMeta('db_instance_id', 'db-1');
+  const registry = new CleanupRegistry({ dataDir, now: () => clock });
+  await registry.load();
+  const entry = await registry.beginDelete({
+    colleagueId: id, appId: 'cli_cleanup_instance', brand: 'feishu', credentialRef: ref,
+    configFingerprintBefore: configFingerprint(service.configStore.findColleague(id)), dbInstanceId: 'db-other',
+    deletingLifecycleEpoch: 1, retentionDays: 30,
+  });
+  await registry.writeCommitMarker({
+    changeId: entry.changeId, colleagueId: id, dbInstanceId: 'db-other',
+    configFingerprintBefore: entry.config_fingerprint_before, configFingerprintAfter: 'absent', deletedAt: clock,
+  });
+  await service.configStore.removeColleague(id);
+  await service.dispose();
+  // 清理登记由启动对账读取：重启服务，让新实例重新加载登记文件。
+  restarted = makeService();
+  await restarted.start();
+  const after = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'))
+    .entries.find((item) => item.changeId === entry.changeId);
+  assert.equal(after.status, 'preparing');
+  assert.equal(secrets.has(ref), true, '实例不匹配时不清理凭据');
 });
 
 test('permission notices report scope additions, runtime permission errors and audit failures', async (t) => {

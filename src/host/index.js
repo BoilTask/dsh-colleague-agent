@@ -144,6 +144,7 @@ export class FeishuColleagueService {
   #memorySweepTimer = null;
   #catchupTimer = null;
   #catchupScanners = new Map();
+  #catchupRunning = false;
   #startupRecovered = new Set();
   #cleanupRegistryInstance = null;
   #lifecycle = 'running';
@@ -544,6 +545,7 @@ export class FeishuColleagueService {
   }
 
   async #finishCleanupEntry(entry, registry) {
+    const pending = [];
     const store = this.#existingStore(entry.colleagueId);
     if (store?.db) {
       await this.#runCleanupClientTasks(entry, store);
@@ -551,6 +553,7 @@ export class FeishuColleagueService {
     try {
       await this.credentials.remove(entry.credentialRef);
     } catch (error) {
+      pending.push(`credential:${entry.credentialRef}`);
       this.logger.warn?.(`[colleague-agent] 移除凭据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
     }
     if (store?.db) {
@@ -562,16 +565,19 @@ export class FeishuColleagueService {
             await this.credentials.remove(row.ref);
             ledger.markRetired({ colleagueId: entry.colleagueId, ref: row.ref });
           } catch (error) {
+            pending.push(`credential_history:${row.ref}`);
             this.logger.warn?.(`[colleague-agent] 移除历史凭据引用失败（${entry.colleagueId} / ${row.ref}）：${safeLogMessage(error)}`);
           }
         }
       } catch (error) {
+        pending.push('credential_ledger');
         this.logger.warn?.(`[colleague-agent] 读取历史凭据退役义务失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
       }
       try {
         const purged = store.purgeAllContent({ now: this.now() });
         this.logger.info?.(`[colleague-agent] 已清理删除同事的本地内容（${entry.colleagueId}）：${JSON.stringify(purged)}`);
       } catch (error) {
+        pending.push('content');
         this.logger.warn?.(`[colleague-agent] 清理删除同事的本地内容失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
       }
       try {
@@ -579,14 +585,25 @@ export class FeishuColleagueService {
         store.setMeta('deleted_at', String(this.now()));
         store.setMeta('lifecycle_epoch', String(entry.deleting_lifecycle_epoch));
       } catch (error) {
+        pending.push('lifecycle_meta');
         this.logger.warn?.(`[colleague-agent] 更新删除生命周期元数据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
       }
+    }
+    if (pending.length > 0) {
+      try {
+        await registry.markPendingCleanup(entry.changeId, pending);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 记录未完成清理义务失败（${entry.changeId}）：${safeLogMessage(error)}`);
+      }
+      return false;
     }
     try {
       await registry.markFinished(entry.changeId);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新清理登记失败（${entry.changeId}）：${safeLogMessage(error)}`);
+      return false;
     }
+    return true;
   }
 
   async reconcileCleanupRegistry() {
@@ -603,7 +620,23 @@ export class FeishuColleagueService {
     for (const entry of registry.list()) {
       if (entry.status === 'finished') continue;
       try {
-        const configHas = (this.configStore.snapshot().colleagues ?? []).some((item) => item.id === entry.colleagueId);
+        const configColleague = (this.configStore.snapshot().colleagues ?? []).find((item) => item.id === entry.colleagueId) ?? null;
+        const configHas = Boolean(configColleague);
+        const existingStore = this.#existingStore(entry.colleagueId);
+        if (entry.db_instance_id && existingStore?.db) {
+          const storedInstance = existingStore.getMeta('db_instance_id', null);
+          if (storedInstance !== entry.db_instance_id) {
+            frozen += 1;
+            this.logger.warn?.(`[colleague-agent] 删除登记的数据库实例与当前同事库不一致，已冻结（${entry.changeId} / ${entry.colleagueId}）`);
+            continue;
+          }
+        }
+        if (configHas && entry.config_fingerprint_before
+          && configFingerprint(configColleague) !== entry.config_fingerprint_before) {
+          frozen += 1;
+          this.logger.warn?.(`[colleague-agent] 删除登记前的配置指纹与当前配置不一致，已冻结（${entry.changeId} / ${entry.colleagueId}）`);
+          continue;
+        }
         let marker = null;
         let markerError = null;
         try {
@@ -630,8 +663,9 @@ export class FeishuColleagueService {
             continue;
           }
         }
-        await this.#finishCleanupEntry(entry, registry);
-        recovered += 1;
+        const finished = await this.#finishCleanupEntry(entry, registry);
+        if (finished) recovered += 1;
+        else frozen += 1;
       } catch (error) {
         frozen += 1;
         this.logger.warn?.(`[colleague-agent] 恢复清理登记失败（${entry.changeId}）：${safeLogMessage(error)}`);
@@ -1186,6 +1220,11 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 恢复待处理消息失败（${colleague.id}）：${safeLogMessage(error)}`);
       }
     }
+    try {
+      await this.#replayDeferredMessages(colleague.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 重放冻结期间消息失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
     this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
@@ -1430,6 +1469,67 @@ export class FeishuColleagueService {
     return recovered;
   }
 
+  async #replayDeferredMessages(colleagueId, store = null) {
+    if (this.disposed) return 0;
+    const target = store ?? this.#tryStore(colleagueId);
+    if (!target || typeof target.listDeferredMessages !== 'function') return 0;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return 0;
+    let messages = [];
+    try {
+      messages = target.listDeferredMessages({ since: this.now() - ACCEPTED_MESSAGE_RECOVERY_TTL_MS, limit: 100 });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取冻结期间消息失败（${colleagueId}）：${safeLogMessage(error)}`);
+      return 0;
+    }
+    if (messages.length === 0) return 0;
+    let pendingConfigChange = null;
+    try {
+      pendingConfigChange = target.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? LIMIT 1').get(colleagueId) ?? null;
+    } catch {
+      pendingConfigChange = null;
+    }
+    const chatAuth = this.#chatAuth(colleagueId, target);
+    let replayed = 0;
+    for (const message of messages) {
+      if (this.disposed) break;
+      try {
+        if (target.getMessage(message.messageId)?.deleted) {
+          target.updateMessageReplyState(message.messageId, { replyState: 'skipped', phase: 'recalled' });
+          continue;
+        }
+        const run = target.db.prepare('SELECT id FROM reply_runs WHERE colleague_id = ? AND trigger_message_id = ? LIMIT 1')
+          .get(colleagueId, message.messageId);
+        if (run) {
+          target.updateMessageReplyState(message.messageId, { replyState: 'planning', phase: 'planning', runId: run.id });
+          continue;
+        }
+        if (pendingConfigChange) continue;
+        if (message.chatType !== 'p2p') {
+          const verdict = chatAuth?.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: this.now() });
+          if (verdict && !verdict.allowed) {
+            if (verdict.reason === 'membership_pending') continue;
+            target.updateMessageReplyState(message.messageId, { replyState: 'skipped', phase: 'unauthorized' });
+            continue;
+          }
+        }
+        this.pipeline?.accept?.(colleague, message, target);
+        // 正常准入后消息由管道/观测器落为 accepted；仅当管道未更新状态时补记 accepted，保证后续崩溃恢复仍能扫到。
+        const after = typeof target.getMessage === 'function' ? target.getMessage(message.messageId) : null;
+        if (after && after.replyState === 'received') {
+          target.updateMessageReplyState(message.messageId, { replyState: 'accepted', phase: 'accepted' });
+        }
+        replayed += 1;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 重放冻结期间消息失败（${colleagueId} / ${message.messageId}）：${safeLogMessage(error)}`);
+      }
+    }
+    if (replayed > 0) {
+      this.logger.info?.(`[colleague-agent] 已重放 ${replayed} 条冻结期间消息（${colleagueId}）`);
+    }
+    return replayed;
+  }
+
   async #runMembershipAudits(colleagueId) {
     if (this.disposed) return { audited: 0, failed: 0 };
     if (typeof this.gateway.isInChat !== 'function') return { audited: 0, failed: 0 };
@@ -1482,21 +1582,65 @@ export class FeishuColleagueService {
   }
 
   async #runCatchupScans() {
-    if (this.disposed) return;
-    const config = this.configStore.snapshot();
-    for (const colleague of config.colleagues ?? []) {
-      if (!colleague.enabled) continue;
-      try {
-        await this.#runCatchupFor(colleague);
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 补拉扫描异常（${colleague.id}）：${safeLogMessage(error)}`);
+    if (this.disposed || this.#catchupRunning) return;
+    this.#catchupRunning = true;
+    try {
+      const config = this.configStore.snapshot();
+      for (const colleague of config.colleagues ?? []) {
+        if (!colleague.enabled) continue;
+        try {
+          await this.#runCatchupFor(colleague);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 补拉扫描异常（${colleague.id}）：${safeLogMessage(error)}`);
+        }
+        try {
+          await this.#runMembershipAudits(colleague.id);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 成员回源核验异常（${colleague.id}）：${safeLogMessage(error)}`);
+        }
+        try {
+          await this.#replayDeferredMessages(colleague.id);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 重放冻结期间消息异常（${colleague.id}）：${safeLogMessage(error)}`);
+        }
       }
-      try {
-        await this.#runMembershipAudits(colleague.id);
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 成员回源核验异常（${colleague.id}）：${safeLogMessage(error)}`);
+    } finally {
+      this.#catchupRunning = false;
+    }
+  }
+
+  async resumeLockedCatchup({ colleagueId = null } = {}) {
+    const config = this.configStore.snapshot();
+    const targets = colleagueId ? [this.#requireColleague(colleagueId)] : (config.colleagues ?? []);
+    let unlocked = 0;
+    for (const colleague of targets) {
+      const store = this.#tryStore(colleague.id);
+      if (!store?.db) continue;
+      const entry = this.#catchupScanners.get(colleague.id);
+      const scanner = entry && entry.store === store ? entry.scanner : new CatchupScanner({
+        db: store.db,
+        colleagueId: colleague.id,
+        gateway: this.gateway,
+        store,
+        allowedGroups: () => this.configStore.findColleague(colleague.id)?.groups?.allow ?? [],
+        logger: this.logger,
+        now: this.now,
+        onEligible: (message) => {
+          const latest = this.configStore.findColleague(colleague.id) ?? colleague;
+          if (!latest.enabled) return;
+          this.pipeline?.accept?.(latest, message, store);
+        },
+      });
+      const rows = store.db.prepare("SELECT chat_id FROM chat_watermarks WHERE colleague_id = ? AND scan_status = 'paused_locked'").all(colleague.id);
+      for (const row of rows) {
+        try {
+          if (scanner.unlockChat(row.chat_id, { now: this.now() })) unlocked += 1;
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 解锁补拉扫描失败（${colleague.id} / ${row.chat_id}）：${safeLogMessage(error)}`);
+        }
       }
     }
+    return { unlocked };
   }
 
   async #backfillGroupHistory(colleagueId, chatId) {

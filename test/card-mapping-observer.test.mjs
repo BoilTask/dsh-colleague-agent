@@ -4,8 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { openColleagueStore } from '../src/host/sqlite.js';
-import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
-import { INTERRUPTED_TEXT } from '../src/host/cards.js';
+import { cardOutcomeKind, installCardMappingObserver } from '../src/host/card-mapping-observer.js';
+import {
+  buildCancelledCard, buildFailureCard, buildFinalCard, buildInterruptedByUserCard, buildInterruptedCard,
+  CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT,
+} from '../src/host/cards.js';
+import { ChatAuthStore } from '../src/host/chat-auth.js';
 
 const logger = { info() {}, warn() {}, error() {} };
 
@@ -450,4 +454,86 @@ test('recoverAll marks the message of a stopped run as cancelled', async (t) => 
   assert.equal(recovered.interruptReason, 'user_interrupt');
   assert.equal(store.getMessage(message.messageId).replyState, 'cancelled');
   assert.equal(store.getMessage(message.messageId).inboundPhase, 'recovered');
+});
+
+test('card outcome classification matches notice elements exactly instead of answer substrings', () => {
+  const finalCard = buildFinalCard({ label: '小同', state: null, text: `说明：${FAILURE_TEXT} 以上是引用`, colleagueLabel: '小同' });
+  assert.equal(cardOutcomeKind(finalCard), null);
+  assert.equal(cardOutcomeKind(buildFailureCard({ label: '小同' })), 'failed');
+  assert.equal(cardOutcomeKind(buildCancelledCard({ label: '小同' })), 'cancelled');
+  assert.equal(cardOutcomeKind(buildInterruptedByUserCard({ label: '小同' })), 'interrupted');
+  const longInterrupted = { body: { elements: [{ tag: 'markdown', content: '过程说明'.repeat(300) }, { tag: 'markdown', content: INTERRUPTED_TEXT }] } };
+  assert.equal(cardOutcomeKind(longInterrupted), 'interrupted', '长卡片尾部的中断提示仍可识别');
+});
+
+test('messages arriving during event-triggered membership verification are deferred instead of skipped', async (t) => {
+  const { store, pipeline, colleague, accepted } = await setup(t);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: 'col1', now: () => Date.now() });
+  chatAuth.setAllowedConfig({ chatId: 'oc_chat1', allowed: true, now: Date.now() });
+  // 例行审计不撤权；成员事件缺少可信时间时进入待核验，此时到达的消息必须暂存等待重放。
+  chatAuth.applyMemberEvent({ chatId: 'oc_chat1', kind: 'bot_added', eventTime: null, now: Date.now() });
+  assert.equal(chatAuth.getChat('oc_chat1').membershipVerificationPending, true);
+  const message = inbound('om_frozen');
+  store.recordInboundMessage(message);
+  pipeline.accept(colleague, message, store);
+  assert.equal(accepted.length, 0, '冻结期间不进入管道');
+  assert.equal(store.getMessage(message.messageId).replyState, 'received', '按方案以 received 保存，由冻结原因区分');
+  assert.equal(store.getMessage(message.messageId).inboundPhase, 'frozen_membership');
+});
+
+test('stale probe is pruned when its message was gated silent so later continue is not swallowed', async (t) => {
+  const { store, gateway, pipeline, observer, colleague } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const now = Date.now();
+  const run = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_old_task',
+    requestExcerpt: '旧任务', state: 'interrupted', now,
+  });
+  mapping.createCard({
+    dedupeKey: 'outbound:old:card', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
+    triggerMessageId: 'om_old_task', mode: 'patch', kind: 'progress', cardMessageId: 'om_old_card',
+    messageState: 'confirmed', state: 'interrupted', interruptedAt: now - 1000, continuationUntil: now + 86400000, now,
+  });
+  const first = inbound('om_first_continue', { contentText: '继续' });
+  store.recordInboundMessage(first);
+  pipeline.accept(colleague, first, store);
+  assert.equal(observer.probes.size, 1);
+  store.recordGateDecision({
+    chatId: first.chatId, messageIds: [first.messageId], reply: false, confidence: 0.9, reason: '无需回复',
+    closeBotThread: false, botThreadClosed: false, degraded: false,
+  });
+  const second = inbound('om_second_continue', { contentText: '继续' });
+  store.recordInboundMessage(second);
+  pipeline.accept(colleague, second, store);
+  assert.equal(gateway.textReplies.length, 0, '旧 probe 已清理，不误发冲突说明');
+  assert.equal(observer.probes.size, 1);
+  assert.ok(observer.probes.has('col1:om_second_continue'));
+});
+
+test('pipeline user interrupt marker on the signal cancels the run', async (t) => {
+  const controller = new AbortController();
+  const { store, pipeline, observer, colleague } = await setup(t, {
+    actionImpl: (input) => new Promise((resolve, reject) => {
+      input.signal.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true });
+    }),
+  });
+  const message1 = inbound('om_marker_stop');
+  store.recordInboundMessage(message1);
+  pipeline.accept(colleague, message1, store);
+  const promise = pipeline.actions.runAction({
+    colleague, chatId: message1.chatId, chatType: 'group', store, prompt: message1.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId },
+    threadKey: '', signal: controller.signal,
+  });
+  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:om_marker_stop')?.state === 'running');
+  controller.signal.interruptReason = { kind: 'user' };
+  controller.abort();
+  await assert.rejects(promise, /aborted/);
+  const run = observer.mappingFor(store).getRun('reply:col1:om_marker_stop');
+  assert.equal(run.state, 'cancelled');
+  assert.equal(run.interruptReason, 'user_interrupt');
 });

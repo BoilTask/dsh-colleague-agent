@@ -89,6 +89,7 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/colleague/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/colleague/test`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/groups/allow`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/catchup/resume`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/memory/list`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/memory/save`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/memory/remove`, 'POST', 'buffered'],

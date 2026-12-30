@@ -180,3 +180,32 @@ test('catchup scanner handles protocol errors from gateway and invalid end token
   assert.equal(ended.status, 'paused_retry');
   assert.equal(h2.scanner.getRow('oc_g').scan_error, 'end_with_token');
 });
+
+test('paused_locked chat can be unlocked by explicit rescan and records a new version', async () => {
+  const h = makeHarness({
+    pages: () => {
+      const error = new Error('bad response');
+      error.protocol = true;
+      throw error;
+    },
+  });
+  await h.scanner.scanChat('oc_g', 'group');
+  let retryRow = h.scanner.getRow('oc_g');
+  h.setNow(retryRow.scan_next_at);
+  await h.scanner.scanChat('oc_g', 'group');
+  retryRow = h.scanner.getRow('oc_g');
+  h.setNow(retryRow.scan_next_at);
+  await h.scanner.scanChat('oc_g', 'group');
+  const row = h.scanner.getRow('oc_g');
+  assert.equal(row.scan_status, 'paused_locked');
+  const versionBefore = row.scan_version;
+  const unlockAt = row.scan_next_at + 60_000;
+  const unlocked = h.scanner.unlockChat('oc_g', { now: unlockAt });
+  assert.equal(unlocked.scan_status, 'scanning');
+  assert.equal(unlocked.scan_version, versionBefore + 1);
+  assert.equal(unlocked.scan_restarts, 0);
+  assert.equal(unlocked.scan_error, null);
+  assert.equal(unlocked.scan_start_at, Math.max(row.covered_until, unlockAt - 10 * 60 * 1000));
+  assert.equal(unlocked.scan_upper_at, unlockAt);
+  assert.equal(h.scanner.unlockChat('oc_missing'), null);
+});

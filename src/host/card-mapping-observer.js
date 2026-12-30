@@ -48,6 +48,36 @@ export function extractCardText(card) {
   return clipText(parts.join(' '), 500);
 }
 
+const OUTCOME_NOTICE_KIND = new Map([
+  [INTERRUPTED_TEXT.trim(), 'interrupted'],
+  [INTERRUPTED_BY_USER_TEXT.trim(), 'interrupted'],
+  [CANCELLED_TEXT.trim(), 'cancelled'],
+  [FAILURE_TEXT.trim(), 'failed'],
+]);
+
+/**
+ * 终态卡片只按构建出的通知元素精确匹配判定，避免回答正文恰好包含提示语时被误判。
+ */
+export function cardOutcomeKind(card) {
+  const notices = new Set();
+  const visit = (value, depth = 0) => {
+    if (depth > 8 || value === null || value === undefined || typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    if (value.tag === 'markdown' && typeof value.content === 'string') notices.add(value.content.trim());
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') visit(child, depth + 1);
+    }
+  };
+  visit(card);
+  for (const [notice, kind] of OUTCOME_NOTICE_KIND) {
+    if (notices.has(notice)) return kind;
+  }
+  return null;
+}
+
 function errorOutcome(error) {
   if (error instanceof FeishuGatewayError) return error.outcome === 'failed' ? 'failed' : 'unknown';
   return 'unknown';
@@ -253,10 +283,39 @@ export function installCardMappingObserver({
     }
   };
 
-  const pruneProbes = () => {
+  const probeIsLive = (store, probe) => {
+    if (!probe || typeof probe.triggerMessageId !== 'string' || probe.triggerMessageId === '') return false;
+    if (!store || typeof store.getMessage !== 'function') return true;
+    let message = null;
+    try {
+      message = store.getMessage(probe.triggerMessageId);
+    } catch {
+      return true;
+    }
+    if (!message || message.deleted) return false;
+    if (['skipped', 'deferred', 'cancelled', 'failed', 'interrupted', 'replied', 'silent', 'recovered'].includes(message.replyState)) return false;
+    try {
+      if (typeof store.listRecentGateDecisions === 'function' && typeof probe.chatId === 'string' && probe.chatId !== '') {
+        const decisions = store.listRecentGateDecisions(probe.chatId, 50);
+        for (const decision of decisions) {
+          if (!Array.isArray(decision.messageIds) || !decision.messageIds.includes(probe.triggerMessageId)) continue;
+          if (decision.reply === false) return false;
+          break;
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      const run = store.db?.prepare('SELECT state FROM reply_runs WHERE trigger_message_id = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(probe.triggerMessageId);
+      if (run && !['queued', 'preparing', 'running', 'finalizing'].includes(run.state)) return false;
+    } catch { /* ignore */ }
+    return true;
+  };
+
+  const pruneProbes = (store = null) => {
     const cutoff = now() - 30 * 60 * 1000;
     for (const [key, value] of probes) {
-      if (!value || value.createdAt < cutoff) probes.delete(key);
+      if (!value || value.createdAt < cutoff || (store && !probeIsLive(store, value))) probes.delete(key);
     }
     while (probes.size > 500) probes.delete(probes.keys().next().value);
   };
@@ -294,7 +353,7 @@ export function installCardMappingObserver({
             const pending = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? LIMIT 1').get(colleague.id);
             if (pending) {
               logger.warn?.(`[colleague-agent] 配置变更待恢复，暂时冻结并跳过消息（${colleague.id} / ${message.messageId}）`);
-              markMessageState(store, message.messageId, { replyState: 'skipped', phase: 'frozen' });
+              markMessageState(store, message.messageId, { replyState: 'received', phase: 'frozen_config' });
               return;
             }
           }
@@ -303,7 +362,11 @@ export function installCardMappingObserver({
             const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
             if (!verdict.allowed) {
               logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
-              markMessageState(store, message.messageId, { replyState: 'skipped', phase: 'unauthorized' });
+              if (verdict.reason === 'membership_pending') {
+                markMessageState(store, message.messageId, { replyState: 'received', phase: 'frozen_membership' });
+              } else {
+                markMessageState(store, message.messageId, { replyState: 'skipped', phase: verdict.reason === 'before_eligible' ? 'before_eligible' : 'unauthorized' });
+              }
               return;
             }
           }
@@ -320,7 +383,7 @@ export function installCardMappingObserver({
             const chatId = typeof message.chatId === 'string' ? message.chatId : '';
             const threadKey = messageThreadKey(message);
             if (!isNegativeOrSwitch(text) && isContinuationLike(text)) {
-              pruneProbes();
+              pruneProbes(store);
               const quotedId = quotedCardIdOf(message);
               const quotedCard = quotedId ? mapping.getCardByMessageId(colleague.id, quotedId) : null;
               let target = null;
@@ -501,10 +564,13 @@ export function installCardMappingObserver({
             }, Math.max(5, Math.floor(RUN_CLAIM_LEASE_MS / 3)));
             claimTimer?.unref?.();
             const abortSignal = input.signal;
+            const isUserInterrupt = (signal) => signal?.interruptReason?.kind === 'user' || signal?.reason?.kind === 'user';
             const onAbort = () => {
               try {
                 mapping.requestRunStop(run.id, {
-                  reason: abortSignal?.reason?.kind === 'user' ? 'user_interrupt' : 'aborted',
+                  reason: isUserInterrupt(abortSignal)
+                    ? 'user_interrupt'
+                    : (abortSignal?.cancelReason ? 'colleague_stopped' : 'aborted'),
                   now: now(),
                 });
               } catch (error) {
@@ -565,12 +631,15 @@ export function installCardMappingObserver({
               return result;
             } catch (error) {
               const aborted = error?.name === 'AbortError';
-              const userStop = aborted && input.signal?.reason?.kind === 'user';
+              const userStop = aborted && isUserInterrupt(input.signal);
+              const colleagueStop = aborted && Boolean(input.signal?.cancelReason);
               pendingFinalRuns.delete(replyRunIdFor(colleague.id, triggerMessageId));
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), {
-                state: userStop ? 'cancelled' : (aborted ? 'interrupted' : 'failed'),
+                state: userStop || colleagueStop ? 'cancelled' : (aborted ? 'interrupted' : 'failed'),
                 finishedAt: now(),
-                interruptReason: userStop ? 'user_interrupt' : (aborted ? 'agent_aborted' : 'agent_failed'),
+                interruptReason: userStop
+                  ? 'user_interrupt'
+                  : (colleagueStop ? 'colleague_stopped' : (aborted ? 'agent_aborted' : 'agent_failed')),
                 lastError: error instanceof Error ? error.message : String(error),
               }, now());
               releaseClaim();
@@ -613,8 +682,8 @@ export function installCardMappingObserver({
 
   const handleFinalUpdateSuccess = (mapping, row, card) => {
     if (row.state === 'delivery_unknown' || row.finalUnknownSeen === true) return;
-    const text = extractCardText(card);
-    if (text.includes(INTERRUPTED_TEXT) || text.includes(INTERRUPTED_BY_USER_TEXT)) {
+    const outcome = cardOutcomeKind(card);
+    if (outcome === 'interrupted') {
       mapping.updateCard(row.id, {
         state: 'interrupted', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
       }, now());
@@ -622,8 +691,8 @@ export function installCardMappingObserver({
       pendingFinalRuns.delete(row.runId);
       return;
     }
-    if (text.includes(FAILURE_TEXT) || text.includes(CANCELLED_TEXT)) {
-      const cancelled = text.includes(CANCELLED_TEXT);
+    if (outcome === 'cancelled' || outcome === 'failed') {
+      const cancelled = outcome === 'cancelled';
       mapping.updateCard(row.id, {
         state: cancelled ? 'cancelled' : 'failed', finalWriteState: 'none',
         interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
@@ -646,19 +715,19 @@ export function installCardMappingObserver({
 
   const handleProgressUpdateSuccess = (mapping, row, card) => {
     if (row.state === 'final' || row.finalWriteState === 'confirmed' || row.state === 'delivery_unknown') return;
-    const text = extractCardText(card);
+    const outcome = cardOutcomeKind(card);
     if (cardCarriesAnswer(card)) {
       mapping.updateCard(row.id, { answerExposure: 'possible' }, now());
     }
-    if (text.includes(INTERRUPTED_TEXT) || text.includes(INTERRUPTED_BY_USER_TEXT)) {
+    if (outcome === 'interrupted') {
       mapping.updateCard(row.id, {
         state: 'interrupted', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
       }, now());
       mapping.updateRun(row.runId, { state: 'interrupted', interruptReason: 'pipeline_interrupted', finishedAt: now() }, now());
       return;
     }
-    if (text.includes(FAILURE_TEXT) || text.includes(CANCELLED_TEXT)) {
-      const cancelled = text.includes(CANCELLED_TEXT);
+    if (outcome === 'cancelled' || outcome === 'failed') {
+      const cancelled = outcome === 'cancelled';
       mapping.updateCard(row.id, {
         state: cancelled ? 'cancelled' : 'failed', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
       }, now());
@@ -1062,8 +1131,17 @@ export function installCardMappingObserver({
         if (mapping) mapping.recoverInterrupted({ colleagueId: colleague.id, now: now() });
         if (mapping) {
           for (const run of mapping.listStartupInterruptedRuns(colleague.id)) {
+            const targetState = run.state === 'failed' ? 'failed' : (run.state === 'cancelled' ? 'cancelled' : 'interrupted');
+            let current = null;
+            try {
+              current = typeof store.getMessage === 'function' ? store.getMessage(run.triggerMessageId) : null;
+            } catch {
+              current = null;
+            }
+            if (!current) continue;
+            if (current.replyState === targetState && current.replyRunId === run.id) continue;
             markMessageState(store, run.triggerMessageId, {
-              replyState: run.state === 'failed' ? 'failed' : (run.state === 'cancelled' ? 'cancelled' : 'interrupted'),
+              replyState: targetState,
               phase: 'recovered',
               runId: run.id,
             });
