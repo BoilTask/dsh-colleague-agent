@@ -2271,13 +2271,13 @@ export class ReplyPipeline {
     }
   }
 
-  async #prepareInboundAttachments({ colleague, chatId, store, messages, signal }) {
+  async #prepareInboundAttachments({ colleague, chatId, store, messages, signal, threadKey = '' }) {
     if (typeof this.gateway.downloadMessageResource !== 'function') return [];
     if (!messages.some((message) => extractMessageAttachments(message).length > 0)) return [];
     let workspace = null;
     if (typeof this.resolveWorkspace === 'function') {
       try {
-        workspace = await this.resolveWorkspace(colleague, chatId, store);
+        workspace = await this.resolveWorkspace(colleague, chatId, store, threadKey);
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 解析入站附件工作区失败（${colleague.id} / ${chatId}）：${safeMessage(error)}`);
       }
@@ -2677,6 +2677,7 @@ export class ReplyPipeline {
           store,
           messages,
           signal: controller.signal,
+          threadKey: effectiveThreadKey,
         });
         if (inboundAttachments.length > 0) {
           actionInput.injectedContext.push(...buildInboundContextEntries({

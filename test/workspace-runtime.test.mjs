@@ -508,6 +508,7 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
   assert.match(legacyContext, /允许的工作区：/);
   assert.match(legacyContext, /「Other」id: ws-other/);
   assert.match(legacyContext, /colleague_switch_workspace/);
+  assert.match(legacyContext, /正在讨论的内容明显属于另一个允许的工作区/);
   assert.equal(legacyContext.includes('Only Other'), false);
   const rerunContext = workspaceBySession.get('1:session-2') ?? '';
   assert.match(rerunContext, /已根据你的判断切换到工作区「Other」/);
@@ -521,13 +522,129 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
   });
   assert.deepEqual(second, {
     text: '已回到默认工作区',
-    sessionId: 'session-1',
+    sessionId: 'session-3',
   });
   assert.equal(harness.store.chatWorkspaces.has('colleague-1:oc_g1'), false);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1'), 'session-3');
+  assert.equal(harness.handles[0].disposed, 1);
   assert.deepEqual(harness.workingDirectory.setCalls, [
     { agentId: 'session-2', target: harness.dirs.otherDir },
-    { agentId: 'session-1', target: harness.dirs.legacyDir },
+    { agentId: 'session-3', target: harness.dirs.legacyDir },
   ]);
+  await harness.runtime.dispose();
+});
+
+test('workspace switches are isolated per topic within the same group chat', async (t) => {
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, tools }) => {
+      if (agent.id === 'session-1') {
+        agent.append('turn/start', { turn: 1 });
+        await tools.get('colleague_switch_workspace').execute({ workspace: 'Other' }, { signal: undefined });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      finish(agent, `完成-${agent.id}`);
+    },
+  });
+
+  const topicA = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    threadKey: 'thread-a',
+    store: harness.store,
+    prompt: '话题 A 去 Other 讨论',
+  });
+  assert.deepEqual(topicA, {
+    text: '完成-session-2',
+    sessionId: 'session-2',
+    workspaceId: 'ws-other',
+    workspaceTitle: 'Other',
+    cwd: harness.dirs.otherDir,
+  });
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1:thread:thread-a'), {
+    workspaceId: 'ws-other',
+    configBinding: 'ws-ss',
+  });
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss:thread:thread-a'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other:thread:thread-a'), 'session-2');
+
+  const topicB = await harness.runtime.runAction({
+    colleague: baseColleague,
+    chatId: 'oc_g1',
+    threadKey: 'thread-b',
+    store: harness.store,
+    prompt: '话题 B 留在默认工作区',
+  });
+  assert.deepEqual(topicB, {
+    text: '完成-session-3',
+    sessionId: 'session-3',
+    workspaceId: 'ws-ss',
+    workspaceTitle: 'SS',
+    cwd: harness.dirs.ssDir,
+  });
+  assert.equal(harness.creates.length, 3);
+  assert.equal(harness.creates[2].meta.cwd, harness.dirs.ssDir);
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1:thread:thread-b'), {
+    workspaceId: 'ws-ss',
+    configBinding: 'ws-ss',
+  });
+  assert.equal(harness.store.chatWorkspaces.has('colleague-1:oc_g1'), false);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss:thread:thread-b'), 'session-3');
+  assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
+  assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1', 'session-3']);
+  await harness.runtime.dispose();
+});
+
+test('switching back to a workspace starts a fresh session instead of resuming the old one', async (t) => {
+  let phase = 1;
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    behavior: async ({ agent, tools }) => {
+      if (phase === 1 && agent.id === 'session-1') {
+        agent.append('turn/start', { turn: 1 });
+        await tools.get('colleague_switch_workspace').execute({ workspace: 'Other' }, { signal: undefined });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      if (phase === 1) {
+        finish(agent, `已在 Other 完成-${agent.id}`);
+        return;
+      }
+      if (agent.id === 'session-2') {
+        agent.append('turn/start', { turn: 1 });
+        await tools.get('colleague_switch_workspace').execute({ workspace: 'SS' }, { signal: undefined });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      finish(agent, `已回到 SS 新会话-${agent.id}`);
+    },
+  });
+
+  const first = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '切到 Other' });
+  assert.equal(first.sessionId, 'session-2');
+  assert.equal(first.workspaceId, 'ws-other');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+
+  phase = 2;
+  const second = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '切回 SS' });
+  assert.deepEqual(second, {
+    text: '已回到 SS 新会话-session-3',
+    sessionId: 'session-3',
+    workspaceId: 'ws-ss',
+    workspaceTitle: 'SS',
+    cwd: harness.dirs.ssDir,
+  });
+  assert.equal(harness.creates.length, 3);
+  assert.equal(harness.resumes.length, 0);
+  assert.deepEqual(harness.creates.map((request) => request.meta.cwd), [harness.dirs.ssDir, harness.dirs.otherDir, harness.dirs.ssDir]);
+  assert.equal(harness.handles[0].disposed, 1);
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-3');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1', 'session-3']);
+  assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
   await harness.runtime.dispose();
 });
 

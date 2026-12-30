@@ -4,6 +4,11 @@ import path from 'node:path';
 const LEGACY_CONFIG_BINDING = 'legacy';
 const LEGACY_WORKSPACE_TITLE = '默认工作区';
 
+export function workspaceChatKey(colleagueId, chatId, threadKey = '') {
+  const base = `${colleagueId}:${chatId}`;
+  return threadKey ? `${base}:thread:${threadKey}` : base;
+}
+
 export class WorkspaceBindingError extends Error {
   constructor(message) {
     super(message);

@@ -23,6 +23,7 @@ import {
 } from './outbound-policy.js';
 import { AttachmentReviewer, SUSPICIOUS_SOURCE_MIN_CONFIDENCE } from './outbound-review.js';
 import { buildAttachmentReviewCard } from './cards.js';
+import { workspaceChatKey } from './workspace-resolver.js';
 
 const PERSONA_SECTION = 'colleague:persona';
 const CHAT_CONTEXT_SECTION = 'colleague:chat';
@@ -192,7 +193,7 @@ export function buildWorkspacePrompt({ workspace, cwd, switchAvailable = false, 
     }
   }
   if (switchAvailable) {
-    lines.push('当用户明确要求把对话切换到某个工作区，或需要进入当前工作区的子目录时，先调用 `colleague_switch_workspace` 工具切换，再开始操作；只能使用上面列出的工作区和它们内部的真实子目录，不要猜未列出的路径。切换后请在回复里简要说明切到了哪里。');
+    lines.push('当用户明确要求把对话切换到某个工作区、正在讨论的内容明显属于另一个允许的工作区，或需要进入当前工作区的子目录时，先调用 `colleague_switch_workspace` 工具切换，再开始操作；只能使用上面列出的工作区和它们内部的真实子目录，不要猜未列出的路径。当前会话已属于某个工作区时不会把旧会话迁移过去，跨工作区切换会在目标工作区新建会话并保留旧会话。切换后请在回复里简要说明切到了哪里。');
   }
   return lines.join('\n');
 }
@@ -828,7 +829,7 @@ export class DshAgentRuntime {
     }
     const tool = {
       name: SWITCH_TOOL_NAME,
-      description: '切换当前会话的工作区或工作目录。当用户明确要求把对话切换到某个工作区，或需要进入当前工作区的子目录时调用。跨工作区切换会开启或恢复该工作区下的会话。',
+      description: '切换当前对话的工作区或工作目录。当用户明确要求把对话切换到某个工作区、正在讨论的内容明显属于另一个允许的工作区，或需要进入当前工作区的子目录时调用。跨工作区切换不会迁移旧会话，会在目标工作区新建会话并保留当前会话。',
       parameters: {
         type: 'object',
         properties: {
@@ -1576,8 +1577,8 @@ export class DshAgentRuntime {
     return threadKey ? `${base}:thread:${threadKey}` : base;
   }
 
-  #resolveRunWorkspace(colleague, chatId, store) {
-    const chatKey = `${colleague.id}:${chatId}`;
+  #resolveRunWorkspace(colleague, chatId, store, threadKey = '') {
+    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey);
     if (!this.workspaceResolver) {
       if (colleague.workspaceId) throw new Error('DSH 工作区服务不可用，无法解析已绑定的工作区');
       const root = typeof colleague.workspace === 'string' ? colleague.workspace : '';
@@ -1604,7 +1605,10 @@ export class DshAgentRuntime {
       this.logger.warn?.(`[colleague-agent] 读取聊天工作区失败（${chatKey}）：${safeMessage(error)}`);
     }
     const allColleagues = typeof this.getColleagues === 'function' ? (this.getColleagues() ?? []) : [];
-    const workspace = this.workspaceResolver.resolveChat(colleague, chatId, activeRecord, allColleagues);
+    const workspace = {
+      ...this.workspaceResolver.resolveChat(colleague, chatId, activeRecord, allColleagues),
+      chatKey,
+    };
     if (workspace.mode !== 'dsh' && activeRecord) {
       try {
         store.deleteChatWorkspace?.(chatKey);
@@ -1626,14 +1630,18 @@ export class DshAgentRuntime {
     return workspace;
   }
 
-  async #acquire(colleague, chatId, store, systemPrompt, workspace, threadKey = '') {
+  async #acquire(colleague, chatId, store, systemPrompt, workspace, threadKey = '', { forceNew = false } = {}) {
     const key = this.#workspaceSessionKey(colleague, chatId, workspace, threadKey);
     const existing = this.#handles.get(key);
-    if (existing) return existing;
+    if (existing && !forceNew) return existing;
+    if (existing) {
+      await this.#disposeEntry(existing);
+      this.#handles.delete(key);
+    }
     if (!workspace.mainDirectory) throw new Error('工作区主目录为空');
     const promptState = { chat: '', mentions: '', workspace: '' };
     const setup = this.#setup(systemPrompt, promptState);
-    const storedSessionId = store.getAgentSession?.(key) ?? null;
+    const storedSessionId = forceNew ? null : (store.getAgentSession?.(key) ?? null);
     if (storedSessionId) {
       let handle = null;
       try {
@@ -1965,6 +1973,7 @@ export class DshAgentRuntime {
       : '';
     let switchCount = 0;
     let forcedCwd = null;
+    let forceNewSession = false;
     let note = '';
     const pendingAttachments = [];
     let runProvenance = null;
@@ -1972,8 +1981,9 @@ export class DshAgentRuntime {
     let returned = false;
     try {
       for (;;) {
-      const workspace = this.#resolveRunWorkspace(colleague, chatId, store);
-      const { agent, promptState } = await this.#acquire(colleague, chatId, store, systemPrompt, workspace, threadKey);
+      const workspace = this.#resolveRunWorkspace(colleague, chatId, store, threadKey);
+      const { agent, promptState } = await this.#acquire(colleague, chatId, store, systemPrompt, workspace, threadKey, { forceNew: forceNewSession });
+      forceNewSession = false;
       await this.#ensureTeamMode(agent, signal);
       if (signal?.aborted) throw abortError();
       const cwd = await this.#ensureCwd(agent, workspace, forcedCwd, signal);
@@ -2200,6 +2210,7 @@ export class DshAgentRuntime {
         }
         switchCount += 1;
         forcedCwd = pending.cwd;
+        forceNewSession = true;
         note = `已根据你的判断切换到工作区「${pending.title}」（${pending.cwd}）。请继续完成用户请求。`;
         this.logger.info?.(`[colleague-agent] 会话切换工作区：${workspace.chatKey} / ${workspace.workspaceId || 'legacy'} -> ${pending.workspaceId || 'legacy'}${pending.reason ? ` / ${pending.reason}` : ''}`);
         if (typeof onProgress === 'function') {

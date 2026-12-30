@@ -35,7 +35,7 @@ import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
 import { messageThreadKey } from './topic.js';
-import { WorkspaceResolver } from './workspace-resolver.js';
+import { WorkspaceResolver, workspaceChatKey } from './workspace-resolver.js';
 
 export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
 
@@ -1486,10 +1486,10 @@ export function apply(ctx) {
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
     getColleagues: () => service.configStore.snapshot().colleagues,
     resolveChatInfo: (colleague, chatId, options) => service.resolveChatInfo(colleague.id, chatId, options),
-    resolveWorkspace: (colleague, chatId, store) => {
+    resolveWorkspace: (colleague, chatId, store, threadKey = '') => {
       let activeRecord = null;
       try {
-        activeRecord = store.getChatWorkspace?.(`${colleague.id}:${chatId}`) ?? null;
+        activeRecord = store.getChatWorkspace?.(workspaceChatKey(colleague.id, chatId, threadKey)) ?? null;
       } catch {
         // 读取聊天工作区失败时按默认工作区解析，后续运行时仍会重新校验并记录日志。
       }
