@@ -3,8 +3,9 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureReplyMappingSchema } from './reply-mapping.js';
+import { ensureReactionSchema } from './reaction-ledger.js';
 
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1169,20 +1170,6 @@ function migrate(db, dbPath) {
     throw new Error(`数据库版本 ${version} 高于支持的版本 ${SCHEMA_VERSION}：${dbPath}`);
   }
   if (version === SCHEMA_VERSION) return;
-  if (version === 15) {
-    backupBeforeMigration(db, dbPath, 15);
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      ensureReplyMappingSchema(db);
-      verifyReplyMappingV16(db);
-      db.exec('PRAGMA user_version = 16');
-      db.exec('COMMIT');
-    } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
-      throw new Error(`数据库迁移失败（${dbPath}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-    }
-    return;
-  }
   backupBeforeMigration(db, dbPath, version);
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -1245,6 +1232,7 @@ function migrate(db, dbPath) {
     }
     ensureReplyMappingSchema(db);
     verifyReplyMappingV16(db);
+    ensureReactionSchema(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

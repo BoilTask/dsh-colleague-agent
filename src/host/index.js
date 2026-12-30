@@ -628,6 +628,11 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复遗留审批记录失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
+    try {
+      await this.cardMappingObserver?.recoverAll?.([colleague]);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
     for (const chatId of latest.groups?.allow ?? []) {

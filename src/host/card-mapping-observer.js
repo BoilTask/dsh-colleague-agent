@@ -13,6 +13,7 @@ import { CARD_CONTINUATION_TTL_MS, ReplyMapping, replyRunIdFor } from './reply-m
 import { CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT, INTERRUPTED_BY_USER_TEXT } from './cards.js';
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { messageThreadKey } from './topic.js';
+import { ReactionLedger } from './reaction-ledger.js';
 
 const UNKNOWN_NOTICE_TEXT = '上次的回复结果尚未确认，为避免重复发送我没有自动重试；如确认要重新生成请明确说明。';
 const CONFLICT_NOTICE_TEXT = '这个未完成任务已经在另一条消息里接续处理，本次没有重复执行。';
@@ -88,6 +89,8 @@ export function installCardMappingObserver({
   const originalActions = pipeline.actions;
   const originalAccept = typeof pipeline.accept === 'function' ? pipeline.accept.bind(pipeline) : null;
   const mappings = new WeakMap();
+  const ledgers = new WeakMap();
+  const reconcilingStores = new WeakSet();
   const pendingFinalRuns = new Set();
   const probes = new Map();
   const settleTimers = new Map();
@@ -138,11 +141,44 @@ export function installCardMappingObserver({
       mappings.set(store, mapping);
       try {
         mapping.recoverInterrupted({ now: now() });
+        const ledger = ledgerFor(store);
+        if (ledger) void reconcileStore(store, ledger);
       } catch (error) {
         logger.warn?.(`[colleague-agent] 启动恢复卡片映射失败（已忽略）：${error instanceof Error ? error.message : String(error)}`);
       }
     }
     return mapping;
+  };
+
+  const ledgerFor = (store) => {
+    if (!store || !store.db) return null;
+    let ledger = ledgers.get(store);
+    if (!ledger) {
+      ledger = new ReactionLedger({ db: store.db, now, logger });
+      ledgers.set(store, ledger);
+    }
+    return ledger;
+  };
+
+  const reconcileStore = async (store, ledger = ledgerFor(store)) => {
+    if (!ledger || reconcilingStores.has(store)) return null;
+    if (typeof originalGateway.removeReaction !== 'function') return null;
+    reconcilingStores.add(store);
+    try {
+      const summary = await ledger.reconcile({
+        remove: (colleagueId, messageId, reactionId) => originalGateway.removeReaction(colleagueId, messageId, reactionId),
+        now: now(),
+      });
+      if (summary.removed > 0 || summary.lost > 0 || summary.pending > 0) {
+        logger.info?.(`[colleague-agent] 表情遗留对账：清理 ${summary.removed}，无法确认 ${summary.lost}，待重试 ${summary.pending}`);
+      }
+      return summary;
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 表情遗留对账失败（已忽略）：${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    } finally {
+      reconcilingStores.delete(store);
+    }
   };
 
   const ensureRunForTrigger = (mapping, store, colleagueId, triggerMessageId, { state = 'preparing', requestText = '' } = {}) => {
@@ -561,6 +597,50 @@ export function installCardMappingObserver({
   };
 
   const gatewayOverrides = {
+    async addReaction(colleagueId, messageId, emojiType = 'OnIt', options = {}) {
+      const { store, mapping } = mappingContext(colleagueId);
+      const ledger = ledgerFor(store);
+      if (!mapping || !ledger) return await originalGateway.addReaction(colleagueId, messageId, emojiType, options);
+      const begin = ledger.beginAdd({ colleagueId: colleagueId, messageId, emojiType, now: now() });
+      if (!begin.add) {
+        return { reactionId: begin.row.reactionId ?? null };
+      }
+      try {
+        const result = await originalGateway.addReaction(colleagueId, messageId, emojiType, options);
+        ledger.markAddSuccess(begin.row.id, { reactionId: result?.reactionId ?? null, now: now() });
+        return result;
+      } catch (error) {
+        const failed = errorOutcome(error) === 'failed';
+        ledger.markAddFailed(begin.row.id, {
+          error: error instanceof Error ? error.message : String(error), unknown: !failed, now: now(),
+        });
+        throw error;
+      }
+    },
+    async removeReaction(colleagueId, messageId, reactionId, options = {}) {
+      const { store, mapping } = mappingContext(colleagueId);
+      const ledger = ledgerFor(store);
+      if (!mapping || !ledger) return await originalGateway.removeReaction(colleagueId, messageId, reactionId, options);
+      const begin = ledger.beginRemove({ colleagueId, messageId, reactionId, now: now() });
+      try {
+        const result = await originalGateway.removeReaction(colleagueId, messageId, reactionId, options);
+        if (begin) ledger.markRemoved(begin.id, { now: now() });
+        return result;
+      } catch (error) {
+        const code = error?.code ?? error?.outbound?.code ?? null;
+        if (begin && (code === 231003 || code === 230011)) {
+          ledger.markRemoved(begin.id, { now: now() });
+          return { removed: true };
+        }
+        if (begin) {
+          ledger.markRemoveFailed(begin.id, {
+            error: error instanceof Error ? error.message : String(error),
+            unknown: errorOutcome(error) === 'unknown', now: now(),
+          });
+        }
+        throw error;
+      }
+    },
     async replyCard(colleagueId, replyToMessageId, card, options = {}) {
       const { store, mapping } = mappingContext(colleagueId);
       if (!mapping) return await originalGateway.replyCard(colleagueId, replyToMessageId, card, options);
@@ -864,10 +944,12 @@ export function installCardMappingObserver({
     setLlm,
     probes,
     pendingFinalRuns,
-    recoverAll(colleagues = []) {
+    async recoverAll(colleagues = []) {
       for (const colleague of colleagues) {
-        const { mapping } = mappingContext(colleague.id);
+        const { store, mapping } = mappingContext(colleague.id);
         if (mapping) mapping.recoverInterrupted({ colleagueId: colleague.id, now: now() });
+        const ledger = ledgerFor(store);
+        if (ledger) await reconcileStore(store, ledger);
       }
     },
   };
