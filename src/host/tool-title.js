@@ -86,6 +86,7 @@ const PLUGIN_TOOL_TITLES = Object.freeze({
   colleague_request_sensitive_share: '申请敏感信息分享',
   colleague_memory_search: '检索记忆',
   colleague_history_search: '检索历史消息',
+  colleague_read_attachments: '读取消息附件',
   colleague_memory_save: '记录记忆',
   colleague_memory_forget: '删除记忆',
   // CUA 顶层调用在 DSH 里按“操作电脑”活动行展示，摘要取程序描述。
@@ -307,6 +308,9 @@ function specializedSummary(name, args, rawText) {
   }
   if (name === 'colleague_memory_search' || name === 'colleague_history_search') {
     return pickStringSummary(args, ['query'], true) ?? pickStringSummary(args, ['message_ids'], true) ?? genericValueSummary(args, rawText);
+  }
+  if (name === 'colleague_read_attachments') {
+    return pickStringSummary(args, ['message_id'], true) ?? genericValueSummary(args, rawText);
   }
   if (name === 'colleague_memory_save') {
     return pickStringSummary(args, ['content'], false) ?? genericValueSummary(args, rawText);

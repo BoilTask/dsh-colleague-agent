@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
+import { MESSAGE_MEDIA_TOOL_NAME } from './message-media-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
@@ -28,6 +29,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   ...CUA_TOOL_NAMES,
   ATTACHMENT_TOOL_NAME,
   SENSITIVE_SHARE_TOOL_NAME,
+  MESSAGE_MEDIA_TOOL_NAME,
   ...MEMORY_TOOL_NAMES,
 ]);
 
@@ -131,6 +133,11 @@ export function summarizeToolCall(toolName, args) {
   }
   if (toolName === 'colleague_memory_search') return `检索记忆：${truncate(input.query ?? '', 120)}`;
   if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
+  if (toolName === MESSAGE_MEDIA_TOOL_NAME) {
+    const messageId = typeof input.message_id === 'string' ? input.message_id.trim() : '';
+    const indices = Array.isArray(input.indices) && input.indices.length > 0 ? `；序号 ${input.indices.join(',')}` : '';
+    return `读取消息附件：${truncate(messageId || safeJson(input), 100)}${indices}`;
+  }
   if (toolName === 'colleague_memory_save') return `记录记忆：${truncate(input.content ?? '', 160)}`;
   if (toolName === 'colleague_memory_forget') return `删除记忆：${truncate(input.id ?? '', 80)}`;
   if (toolName === 'subagent' || toolName === 'subagent_fork') {
@@ -207,6 +214,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   if (MEMORY_TOOL_NAMES.includes(name)) return { kind: 'allow' };
   if (name === ATTACHMENT_TOOL_NAME) return { kind: 'allow' };
   if (name === SENSITIVE_SHARE_TOOL_NAME) return { kind: 'allow' };
+  if (name === MESSAGE_MEDIA_TOOL_NAME) return { kind: 'allow' };
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };

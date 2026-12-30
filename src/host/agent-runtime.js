@@ -13,6 +13,7 @@ import {
 import { isAdminBatchTriggered } from './interaction-auth.js';
 import { MAX_OUTBOUND_ATTACHMENTS, classifyOutboundAttachment, sniffImageMediaType } from './attachments.js';
 import { registerMemoryTools } from './memory-tools.js';
+import { registerMessageMediaTools, MESSAGE_MEDIA_TOOL_NAME } from './message-media-tools.js';
 import { COLLEAGUE_DENIED_TOOL_NAMES } from './config-tools.js';
 import {
   SENSITIVE_SHARE_TOOL_NAME,
@@ -45,7 +46,7 @@ const PROVENANCE_SUSPICIOUS_COMMAND = /(?:\.ssh\b|id_(?:rsa|ed25519|ecdsa|dsa)\b
 const READ_ONLY_TOOL_NAMES = new Set([
   'read', 'read_image', 'glob', 'grep', 'web_search', 'ask_user_question', 'skill',
   'colleague_switch_workspace', 'colleague_send_attachment', 'colleague_request_sensitive_share',
-  'colleague_memory_search', 'colleague_history_search',
+  'colleague_memory_search', 'colleague_history_search', MESSAGE_MEDIA_TOOL_NAME,
   'wait_agent', 'list_agents', 'list_subagent_models',
   'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
 ]);
@@ -719,6 +720,28 @@ export class DshAgentRuntime {
     return content;
   }
 
+  async #saveMessageImage(filePath, name) {
+    const data = await readFile(filePath);
+    const mediaType = sniffImageMediaType(data);
+    if (!mediaType) return null;
+    const attachments = this.rootCtx?.get?.('attachments') ?? this.rootCtx?.attachments;
+    if (!attachments || typeof attachments.saveImage !== 'function') {
+      throw new Error('当前 DSH 附件服务不可用，无法把图片直接展示给模型');
+    }
+    const ref = await attachments.saveImage({ data, mediaType, name: name || path.basename(filePath) });
+    return {
+      attachmentId: ref.attachmentId,
+      mediaType: ref.mediaType,
+      bytes: ref.bytes,
+      width: ref.width,
+      height: ref.height,
+      ...(typeof ref.name === 'string' && ref.name !== '' ? { name: ref.name } : {}),
+      ...(ref.originalDimensions
+        ? { originalDimensions: { width: ref.originalDimensions.width, height: ref.originalDimensions.height } }
+        : {}),
+    };
+  }
+
   #setup(systemPrompt, promptState) {
     return async (agentCtx) => {
       if (!agentCtx?.systemPrompt || typeof agentCtx.systemPrompt.section !== 'function') {
@@ -782,6 +805,7 @@ export class DshAgentRuntime {
     this.#registerAttachmentTool(agent);
     this.#registerSensitiveShareTool(agent);
     this.#registerMemoryToolSuite(agent);
+    this.#registerMessageMediaToolSuite(agent);
     this.#bindQuestionAnswerer(agent);
   }
 
@@ -790,6 +814,14 @@ export class DshAgentRuntime {
       getContext: (instance) => this.#runContexts.get(instance.id),
       getSharedKnowledge: () => (typeof this.getSharedKnowledge === 'function' ? this.getSharedKnowledge() : []),
       memory: this.memory,
+      logger: this.logger,
+    });
+  }
+
+  #registerMessageMediaToolSuite(agent) {
+    registerMessageMediaTools(agent, {
+      getContext: (instance) => this.#runContexts.get(instance.id),
+      saveImage: (filePath, name) => this.#saveMessageImage(filePath, name),
       logger: this.logger,
     });
   }

@@ -1,4 +1,4 @@
-import { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { extractMessageAttachments } from './feishu-content.js';
 import {
@@ -7,6 +7,10 @@ import {
   imageExtensionFor,
   sniffImageMediaType,
 } from './attachments.js';
+
+const INBOUND_IMAGE_EXTENSIONS = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+  .map(imageExtensionFor)
+  .filter((extension) => extension !== '');
 
 function safeErrorMessage(error) {
   const message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -49,6 +53,31 @@ async function readFileHead(filePath, length) {
   } finally {
     await handle.close();
   }
+}
+
+async function existingFileBytes(filePath) {
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.size > 0 ? info.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function findExistingAttachment(targetPath, kind) {
+  const candidates = kind === 'image'
+    ? [targetPath, ...INBOUND_IMAGE_EXTENSIONS.map((extension) => `${targetPath}${extension}`)]
+    : [targetPath];
+  for (const candidate of candidates) {
+    const bytes = await existingFileBytes(candidate);
+    if (bytes > 0) return { path: candidate, bytes };
+  }
+  return null;
+}
+
+function attachmentTargetPath(workspaceRoot, messageId, index, name) {
+  const safeMessageId = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
+  return path.join(workspaceRoot, '.colleague-agent', 'inbound', safeMessageId, `${index + 1}-${name}`);
 }
 
 async function downloadToFile({
@@ -114,61 +143,75 @@ async function storeImage({ gateway, colleagueId, messageId, resourceKey, resour
   return { path: finalPath, bytes, mediaType };
 }
 
-export async function prepareInboundAttachments({
+export async function downloadMessageAttachments({
   gateway,
   colleague,
   workspaceRoot,
-  messages,
+  message,
+  indices = null,
+  kinds = null,
   signal,
   logger = console,
+  reuseExisting = false,
 }) {
-  if (!gateway || typeof gateway.downloadMessageResource !== 'function') return [];
-  if (typeof workspaceRoot !== 'string' || workspaceRoot.trim() === '') return [];
-  if (typeof colleague?.id !== 'string' || colleague.id === '') return [];
+  const messageId = typeof message?.messageId === 'string' ? message.messageId : '';
+  if (messageId === '') return [];
+  const attachments = extractMessageAttachments(message).filter((item) => item && item.resourceKey !== '');
+  if (attachments.length === 0) return [];
+  const selected = Array.isArray(indices) ? new Set(indices) : null;
+  const allowedKinds = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null;
   const results = [];
-  for (const message of Array.isArray(messages) ? messages : []) {
-    const attachments = extractMessageAttachments(message).filter((item) => item && item.resourceKey !== '');
-    if (attachments.length === 0) continue;
-    const messageId = typeof message.messageId === 'string' ? message.messageId : '';
-    if (messageId === '') continue;
-    const safeMessageId = messageId.replace(/[^A-Za-z0-9_-]/g, '_');
-    const directory = path.join(workspaceRoot, '.colleague-agent', 'inbound', safeMessageId);
-    let imageCount = 0;
-    for (let index = 0; index < attachments.length; index += 1) {
-      if (signal?.aborted) throw abortError();
-      const attachment = attachments[index];
-      const fallback = attachment.kind === 'image'
-        ? `image-${index + 1}`
-        : attachment.kind === 'video'
-          ? `video-${index + 1}.mp4`
-          : attachment.kind === 'audio'
-            ? `audio-${index + 1}.opus`
-            : `file-${index + 1}`;
-      const name = sanitizeFileName(attachment.name, fallback);
-      const base = { messageId, kind: attachment.kind, name, role: 'attachment' };
-      if (attachment.kind === 'image' && imageCount >= MAX_INBOUND_IMAGES) {
-        results.push({ ...base, error: `单条消息最多下载 ${MAX_INBOUND_IMAGES} 张图片` });
+  let imageCount = 0;
+  for (let index = 0; index < attachments.length; index += 1) {
+    const position = index + 1;
+    if (selected && !selected.has(position)) continue;
+    if (signal?.aborted) throw abortError();
+    const attachment = attachments[index];
+    if (allowedKinds && !allowedKinds.has(attachment.kind)) continue;
+    const fallback = attachment.kind === 'image'
+      ? `image-${position}`
+      : attachment.kind === 'video'
+        ? `video-${position}.mp4`
+        : attachment.kind === 'audio'
+          ? `audio-${position}.opus`
+          : `file-${position}`;
+    let name = sanitizeFileName(attachment.name, fallback);
+    if (attachment.kind === 'video' && path.extname(name) === '') name = `${name}.mp4`;
+    if (attachment.kind === 'audio' && path.extname(name) === '') name = `${name}.opus`;
+    const base = { messageId, index: position, kind: attachment.kind, name, role: 'attachment' };
+    const targetPath = attachmentTargetPath(workspaceRoot, messageId, index, name);
+    const directory = path.dirname(targetPath);
+    if (attachment.kind === 'image' && imageCount >= MAX_INBOUND_IMAGES) {
+      results.push({ ...base, error: `单条消息最多下载 ${MAX_INBOUND_IMAGES} 张图片` });
+      continue;
+    }
+    try {
+      if (attachment.kind === 'image') {
+        imageCount += 1;
+        if (reuseExisting) {
+          const existing = await findExistingAttachment(targetPath, 'image');
+          if (existing) {
+            const mediaType = sniffImageMediaType(await readFileHead(existing.path, 16));
+            results.push({ ...base, path: existing.path, bytes: existing.bytes, mediaType });
+            continue;
+          }
+        }
+        const stored = await storeImage({
+          gateway,
+          colleagueId: colleague.id,
+          messageId,
+          resourceKey: attachment.resourceKey,
+          resourceType: 'image',
+          targetPath,
+          signal,
+        });
+        results.push({ ...base, ...stored });
         continue;
       }
-      try {
-        if (attachment.kind === 'image') {
-          imageCount += 1;
-          const targetPath = path.join(directory, `${index + 1}-${name}`);
-          const stored = await storeImage({
-            gateway,
-            colleagueId: colleague.id,
-            messageId,
-            resourceKey: attachment.resourceKey,
-            resourceType: 'image',
-            targetPath,
-            signal,
-          });
-          results.push({ ...base, ...stored });
-          continue;
-        }
-        await mkdir(directory, { recursive: true });
-        const targetPath = path.join(directory, `${index + 1}-${name}`);
-        const bytes = await downloadToFile({
+      await mkdir(directory, { recursive: true });
+      let bytes = reuseExisting ? await existingFileBytes(targetPath) : 0;
+      if (bytes === 0) {
+        bytes = await downloadToFile({
           gateway,
           colleagueId: colleague.id,
           messageId,
@@ -178,36 +221,80 @@ export async function prepareInboundAttachments({
           maxBytes: MAX_INBOUND_FILE_BYTES,
           signal,
         });
-        results.push({ ...base, path: targetPath, bytes });
-        if (attachment.kind === 'video' && attachment.coverKey) {
-          const coverName = `${attachment.name} 封面`;
-          try {
-            if (imageCount >= MAX_INBOUND_IMAGES) {
-              results.push({ messageId, kind: 'image', name: coverName, role: 'video-cover', error: `单条消息最多下载 ${MAX_INBOUND_IMAGES} 张图片` });
-              continue;
+      }
+      results.push({ ...base, path: targetPath, bytes });
+      if (attachment.kind === 'video' && attachment.coverKey) {
+        const coverName = `${attachment.name} 封面`;
+        try {
+          if (imageCount >= MAX_INBOUND_IMAGES) {
+            results.push({ messageId, index: position, kind: 'image', name: coverName, role: 'video-cover', error: `单条消息最多下载 ${MAX_INBOUND_IMAGES} 张图片` });
+            continue;
+          }
+          imageCount += 1;
+          const coverTarget = attachmentTargetPath(workspaceRoot, messageId, index, 'cover');
+          let stored = null;
+          if (reuseExisting) {
+            const existing = await findExistingAttachment(coverTarget, 'image');
+            if (existing) {
+              stored = {
+                path: existing.path,
+                bytes: existing.bytes,
+                mediaType: sniffImageMediaType(await readFileHead(existing.path, 16)),
+              };
             }
-            imageCount += 1;
-            const stored = await storeImage({
+          }
+          if (!stored) {
+            stored = await storeImage({
               gateway,
               colleagueId: colleague.id,
               messageId,
               resourceKey: attachment.coverKey,
               resourceType: 'image',
-              targetPath: path.join(directory, `${index + 1}-cover`),
+              targetPath: coverTarget,
               signal,
             });
-            results.push({ messageId, kind: 'image', name: coverName, role: 'video-cover', ...stored });
-          } catch (error) {
-            if (error?.name === 'AbortError' || signal?.aborted) throw error;
-            results.push({ messageId, kind: 'image', name: coverName, role: 'video-cover', error: safeErrorMessage(error) });
           }
+          results.push({ messageId, index: position, kind: 'image', name: coverName, role: 'video-cover', ...stored });
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal?.aborted) throw error;
+          results.push({ messageId, index: position, kind: 'image', name: coverName, role: 'video-cover', error: safeErrorMessage(error) });
         }
-      } catch (error) {
-        if (error?.name === 'AbortError' || signal?.aborted) throw error;
-        logger.warn?.(`[colleague-agent] 下载入站附件失败（${colleague.id} / ${messageId} / ${attachment.kind}）：${safeErrorMessage(error)}`);
-        results.push({ ...base, error: safeErrorMessage(error) });
       }
+    } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) throw error;
+      logger.warn?.(`[colleague-agent] 下载入站附件失败（${colleague.id} / ${messageId} / ${attachment.kind}）：${safeErrorMessage(error)}`);
+      results.push({ ...base, error: safeErrorMessage(error) });
     }
+  }
+  return results;
+}
+
+export async function prepareInboundAttachments({
+  gateway,
+  colleague,
+  workspaceRoot,
+  messages,
+  kinds = null,
+  signal,
+  logger = console,
+  reuseExisting = false,
+}) {
+  if (!gateway || typeof gateway.downloadMessageResource !== 'function') return [];
+  if (typeof workspaceRoot !== 'string' || workspaceRoot.trim() === '') return [];
+  if (typeof colleague?.id !== 'string' || colleague.id === '') return [];
+  const results = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    const items = await downloadMessageAttachments({
+      gateway,
+      colleague,
+      workspaceRoot,
+      message,
+      kinds,
+      signal,
+      logger,
+      reuseExisting,
+    });
+    results.push(...items);
   }
   return results;
 }

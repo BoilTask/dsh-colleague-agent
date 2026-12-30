@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { MEMORY_TOOL_NAMES } from '../src/host/memory-tools.js';
+import { MESSAGE_MEDIA_TOOL_NAME } from '../src/host/message-media-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from '../src/host/outbound-policy.js';
 import {
   ALLOWED_TOOL_NAMES,
@@ -27,7 +28,7 @@ test('only the curated tool set is exposed to colleagues', () => {
   assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question', 'skill']);
   assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
   assert.equal(ATTACHMENT_TOOL_NAME, 'colleague_send_attachment');
-  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, SENSITIVE_SHARE_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, SENSITIVE_SHARE_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
 });
 
 test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
@@ -44,6 +45,7 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('skill', { name: 'coding-standards' }), { kind: 'allow' });
   assert.deepEqual(policy('colleague_send_attachment', { path: 'report.html' }), { kind: 'allow' });
   assert.deepEqual(policy(SENSITIVE_SHARE_TOOL_NAME, { category: '内部财务数据', purpose: '核对' }), { kind: 'allow' });
+  assert.deepEqual(policy(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1] }), { kind: 'allow' });
   for (const name of MEMORY_TOOL_NAMES) {
     assert.deepEqual(policy(name, {}), { kind: 'allow' });
   }
@@ -152,6 +154,7 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
   assert.equal(summarizeToolCall('skill', { name: 'coding-standards' }), '加载技能：coding-standards');
   assert.equal(summarizeToolCall('colleague_send_attachment', { path: 'out/report.html' }), '发送附件：out/report.html');
+  assert.equal(summarizeToolCall(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1, 3] }), '读取消息附件：om_1；序号 1,3');
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);
