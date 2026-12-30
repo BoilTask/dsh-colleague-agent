@@ -404,12 +404,12 @@ test('in-progress cards place a 16px transparent spinner before the status text 
   assert.equal(JSON.stringify(final).includes('"tag":"img"'), false);
 });
 
-test('the bundled loading spinner is a small looping GIF sized for the 16px status slot', () => {
+test('the bundled loading spinner is a high-resolution looping GIF sized for the 16px status slot', () => {
   const bytes = readFileSync(fileURLToPath(new URL('../assets/loading-spinner.gif', import.meta.url)));
   assert.equal(bytes.subarray(0, 6).toString('ascii'), 'GIF89a');
-  assert.equal(bytes.readUInt16LE(6), 32);
-  assert.equal(bytes.readUInt16LE(8), 32);
-  assert.ok(bytes.length <= 10 * 1024, `loading-spinner.gif 过大：${bytes.length} 字节`);
+  assert.equal(bytes.readUInt16LE(6), 512);
+  assert.equal(bytes.readUInt16LE(8), 512);
+  assert.ok(bytes.length <= 512 * 1024, `loading-spinner.gif 过大：${bytes.length} 字节`);
   const netscape = bytes.indexOf(Buffer.from('NETSCAPE2.0'));
   assert.ok(netscape >= 0);
   assert.equal(bytes.readUInt16LE(netscape + 13), 0);

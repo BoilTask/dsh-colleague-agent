@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -64,6 +65,7 @@ const CARDKIT_BACKOFF_MS = 5 * 60 * 1000;
 const CARD_SPLIT_TIMEOUT_MS = 60000;
 const SPINNER_IMAGE_PATH = fileURLToPath(new URL('../../assets/loading-spinner.gif', import.meta.url));
 const SPINNER_IMAGE_RETRY_MS = 5 * 60 * 1000;
+const SPINNER_CACHE_VERSION = 2;
 const RECALL_MAX_TERMS = 18;
 const RECALL_STOP_TERMS = new Set([
   '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
@@ -704,6 +706,7 @@ export class ReplyPipeline {
   #spinnerImageFailures = new Map();
   #spinnerCacheFile = null;
   #spinnerCacheLoaded = false;
+  #spinnerAssetFingerprintCache = null;
   #deliveryStates = new Map();
   #reactions;
   #disposed = false;
@@ -1423,17 +1426,22 @@ export class ReplyPipeline {
     if (this.#spinnerCacheLoaded) return;
     this.#spinnerCacheLoaded = true;
     if (this.#spinnerCacheFile === null) return;
+    const assetFingerprint = this.#spinnerAssetFingerprint();
     try {
       const parsed = JSON.parse(readFileSync(this.#spinnerCacheFile, 'utf8'));
+      if (parsed?.version !== SPINNER_CACHE_VERSION) return;
       const entries = parsed?.colleagues;
       if (!entries || typeof entries !== 'object') return;
       for (const [colleagueId, entry] of Object.entries(entries)) {
-        if (typeof entry?.imageKey === 'string' && entry.imageKey.trim() !== '') {
-          this.#spinnerImages.set(colleagueId, {
-            imageKey: entry.imageKey.trim(),
-            appId: typeof entry.appId === 'string' ? entry.appId : '',
-          });
-        }
+        const imageKey = typeof entry?.imageKey === 'string' ? entry.imageKey.trim() : '';
+        if (imageKey === '') continue;
+        const cachedFingerprint = typeof entry.assetFingerprint === 'string' ? entry.assetFingerprint : '';
+        if (assetFingerprint !== '' && cachedFingerprint !== assetFingerprint) continue;
+        this.#spinnerImages.set(colleagueId, {
+          imageKey,
+          appId: typeof entry.appId === 'string' ? entry.appId : '',
+          assetFingerprint: cachedFingerprint,
+        });
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') {
@@ -1442,13 +1450,27 @@ export class ReplyPipeline {
     }
   }
 
+  #spinnerAssetFingerprint() {
+    if (this.#spinnerAssetFingerprintCache !== null) return this.#spinnerAssetFingerprintCache;
+    let fingerprint = '';
+    if (typeof this.spinnerImagePath === 'string' && this.spinnerImagePath !== '') {
+      try {
+        fingerprint = createHash('sha256').update(readFileSync(this.spinnerImagePath)).digest('hex');
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取进度转圈图失败，无法校验缓存指纹：${safeMessage(error)}`);
+      }
+    }
+    this.#spinnerAssetFingerprintCache = fingerprint;
+    return fingerprint;
+  }
+
   #saveSpinnerCache() {
     if (this.#spinnerCacheFile === null) return;
     try {
       mkdirSync(path.dirname(this.#spinnerCacheFile), { recursive: true });
       writeFileSync(
         this.#spinnerCacheFile,
-        JSON.stringify({ version: 1, colleagues: Object.fromEntries(this.#spinnerImages) }, null, 2),
+        JSON.stringify({ version: SPINNER_CACHE_VERSION, colleagues: Object.fromEntries(this.#spinnerImages) }, null, 2),
         'utf8',
       );
     } catch (error) {
@@ -1481,7 +1503,7 @@ export class ReplyPipeline {
       .then((result) => {
         const imageKey = typeof result?.imageKey === 'string' ? result.imageKey.trim() : '';
         if (imageKey === '') throw new Error('上传进度转圈图未返回 image_key');
-        this.#spinnerImages.set(colleagueId, { imageKey, appId });
+        this.#spinnerImages.set(colleagueId, { imageKey, appId, assetFingerprint: this.#spinnerAssetFingerprint() });
         this.#spinnerImageFailures.delete(colleagueId);
         this.#saveSpinnerCache();
         return imageKey;

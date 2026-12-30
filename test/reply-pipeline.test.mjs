@@ -3381,7 +3381,9 @@ test('progress cards upload the spinner image once per colleague and reuse the p
   assert.match(statusRow.columns[1].elements[0].content, /正在处理/);
   assert.equal(first.store.entries()[0].text, '第一轮回答');
   const cached = JSON.parse(await readFile(cacheFile, 'utf8'));
+  assert.equal(cached.version, 2);
   assert.equal(cached.colleagues['colleague-1'].imageKey, 'img_spinner_cached');
+  assert.match(cached.colleagues['colleague-1'].assetFingerprint, /^[0-9a-f]{64}$/);
 
   const restartedGateway = createCardKitGateway();
   let restartedUploads = 0;
@@ -3401,6 +3403,44 @@ test('progress cards upload the spinner image once per colleague and reuse the p
   const restartedRow = restartedGateway.createdCards[0].card.body.elements[0];
   assert.equal(restartedRow.tag, 'column_set');
   assert.equal(restartedRow.columns[0].elements[0].img_key, 'img_spinner_cached');
+});
+
+test('spinner cache entries from an old format or an old asset fingerprint are re-uploaded', async (t) => {
+  const seeds = [
+    ['legacy-version', { version: 1, colleagues: { 'colleague-1': { imageKey: 'img_spinner_legacy', appId: '' } } }],
+    ['stale-fingerprint', {
+      version: 2,
+      colleagues: { 'colleague-1': { imageKey: 'img_spinner_stale', appId: '', assetFingerprint: 'stale-fingerprint' } },
+    }],
+  ];
+  for (const [label, seed] of seeds) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), `colleague-spinner-${label}-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const cacheFile = path.join(dir, 'loading-spinners.json');
+    await writeFile(cacheFile, JSON.stringify(seed), 'utf8');
+    const uploads = [];
+    const gateway = createCardKitGateway();
+    gateway.uploadImage = async (colleagueId, imagePath) => {
+      uploads.push({ colleagueId, imagePath });
+      return { imageKey: `img_spinner_${label}` };
+    };
+    const ctx = setup(t, {
+      gateway,
+      actions: createActions({ text: '缓存失效后重传的回答', sessionId: `session-spin-${label}` }),
+      spinnerCacheFile: cacheFile,
+    });
+    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `om_spin_${label}` }), ctx.store);
+    await ctx.scheduler.runPending();
+    await waitFor(() => gateway.reactionsRemoved.length === 1);
+    assert.equal(uploads.length, 1, label);
+    const row = gateway.createdCards[0].card.body.elements[0];
+    assert.equal(row.tag, 'column_set', label);
+    assert.equal(row.columns[0].elements[0].img_key, `img_spinner_${label}`, label);
+    const cached = JSON.parse(await readFile(cacheFile, 'utf8'));
+    assert.equal(cached.version, 2, label);
+    assert.equal(cached.colleagues['colleague-1'].imageKey, `img_spinner_${label}`, label);
+    assert.match(cached.colleagues['colleague-1'].assetFingerprint, /^[0-9a-f]{64}$/, label);
+  }
 });
 
 test('spinner upload failures fall back to plain status rows and retry after the cooldown', async (t) => {
