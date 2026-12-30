@@ -60,7 +60,7 @@ function inbound(messageId, overrides = {}) {
   };
 }
 
-async function setup(t, { actionImpl } = {}) {
+async function setup(t, { actionImpl, claimLeaseMs } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-observer-'));
   const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
   t.after(async () => {
@@ -94,6 +94,7 @@ async function setup(t, { actionImpl } = {}) {
   };
   const observer = installCardMappingObserver({
     pipeline, storeFor: () => store, logger, now: () => Date.now(),
+    ...(claimLeaseMs === undefined ? {} : { claimLeaseMs }),
   });
   const colleague = { id: 'col1', label: '小同', enabled: true, feishu: { appId: 'cli_x' } };
   return { store, gateway, actions, pipeline, observer, colleague, accepted, dir };
@@ -369,4 +370,34 @@ test('duplicate runAction for the same run is rejected while the first claim is 
   assert.equal(first.text, '完成');
   const mapping = observer.mappingFor(store);
   assert.equal(mapping.getRun(runId).claimToken, null, '执行完成后释放占用');
+});
+
+test('active run claim is renewed by heartbeat while the agent runs', async (t) => {
+  let releaseFirst;
+  const gate = new Promise((resolve) => { releaseFirst = resolve; });
+  const { store, pipeline, observer, colleague, actions } = await setup(t, {
+    claimLeaseMs: 60,
+    actionImpl: async () => {
+      await gate;
+      return { text: '完成', sessionId: 's1' };
+    },
+  });
+  const message1 = inbound('om_heartbeat');
+  store.recordInboundMessage(message1);
+  pipeline.accept(colleague, message1, store);
+  const request = {
+    colleague, chatId: message1.chatId, chatType: 'group', store, prompt: message1.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId }, threadKey: '',
+  };
+  const firstPromise = pipeline.actions.runAction(request);
+  await waitFor(() => actions.inputs.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const second = await pipeline.actions.runAction(request);
+  assert.match(second.text, /正在处理中/, '心跳续租后仍拒绝重复执行');
+  assert.equal(actions.inputs.length, 1);
+  releaseFirst();
+  const first = await firstPromise;
+  assert.equal(first.text, '完成');
+  const mapping = observer.mappingFor(store);
+  assert.equal(mapping.getRun('reply:col1:om_heartbeat').claimToken, null);
 });

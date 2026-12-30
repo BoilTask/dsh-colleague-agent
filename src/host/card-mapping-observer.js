@@ -82,7 +82,7 @@ function cardCarriesAnswer(card) {
  * 仅通过包装 accept / actions.runAction / gateway 记录映射、注入接续上下文并在接续占用时阻止重复执行。
  */
 export function installCardMappingObserver({
-  pipeline, storeFor, getColleague = null, logger = console, llm = null, now = Date.now,
+  pipeline, storeFor, getColleague = null, logger = console, llm = null, now = Date.now, claimLeaseMs = 60_000,
 }) {
   if (!pipeline || pipeline.__cardMappingInstalled) return null;
   pipeline.__cardMappingInstalled = true;
@@ -92,7 +92,7 @@ export function installCardMappingObserver({
   const mappings = new WeakMap();
   const mappingStores = new WeakMap();
   const observerId = randomUUID();
-  const RUN_CLAIM_LEASE_MS = 60_000;
+  const RUN_CLAIM_LEASE_MS = Math.max(20, Math.trunc(Number(claimLeaseMs) || 60_000));
   const ledgers = new WeakMap();
   const reconcilingStores = new WeakSet();
   const pendingFinalRuns = new Set();
@@ -492,7 +492,16 @@ export function installCardMappingObserver({
               return { text: '这条消息对应的任务正在处理中，请稍候再试。', sessionId: null };
             }
             const claimToken = claim.token;
+            const claimTimer = setInterval(() => {
+              try {
+                mapping.renewRunLease(run.id, claimToken, { leaseMs: RUN_CLAIM_LEASE_MS, now: now() });
+              } catch (error) {
+                logger.warn?.(`[colleague-agent] 续租回复任务占用失败（${run.id}）：${error instanceof Error ? error.message : String(error)}`);
+              }
+            }, Math.max(5, Math.floor(RUN_CLAIM_LEASE_MS / 3)));
+            claimTimer?.unref?.();
             const releaseClaim = () => {
+              try { clearInterval(claimTimer); } catch { /* ignore */ }
               try {
                 mapping.releaseRunClaim(run.id, claimToken, { now: now() });
               } catch (error) {
