@@ -204,6 +204,7 @@ export class ChatAuthStore {
       membership_verify_generation: existing.membershipVerifyGeneration + 1,
       membership_requires_new_cycle: 0,
       membership_verify_reason: 'audit',
+      membership_audit_next_at: null,
       authorized: 0,
     }, now);
   }

@@ -2642,3 +2642,61 @@ test('deleting a colleague closes leftover CardKit streams and removes reactions
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM reply_cards').get().n, 0);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM message_reactions').get().n, 0);
 });
+
+test('membership audit rebuilds the current-cycle pending group without inheriting the old adder', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-audit-pending-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_audit_pending' }, appSecret: 'secret-audit-pending',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: false, now: clock });
+  chatAuth.beginMembershipAudit({ chatId: 'oc_group1', now: clock });
+  store.recordPendingGroup('oc_group1', { addedBy: 'ou_old', memberVersion: 1, eventId: 'evt_old', now: clock });
+  gateway.isInChatHandler = async () => true;
+  await service.toggleColleague({ id, enabled: false });
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => store.getPendingGroup('oc_group1')?.addedBy === null);
+  const row = chatAuth.getChat('oc_group1');
+  assert.equal(row.inGroup, true);
+  assert.equal(row.authorized, false);
+  const pending = store.getPendingGroup('oc_group1');
+  assert.ok(pending);
+  assert.equal(pending.addedBy, null, '不继承旧添加人');
+  assert.equal(pending.addedByEventId, null);
+  assert.equal(pending.memberVersion, row.memberVersion);
+  assert.equal(pending.autoEnableConsumed, false);
+
+  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: true, now: clock + 1000 });
+  chatAuth.beginMembershipAudit({ chatId: 'oc_group1', now: clock + 1000 });
+  gateway.isInChatHandler = async () => false;
+  await service.toggleColleague({ id, enabled: false });
+  await service.toggleColleague({ id, enabled: true });
+  await waitFor(() => chatAuth.getChat('oc_group1')?.inGroup === false && chatAuth.getChat('oc_group1')?.membershipVerificationPending === false);
+  assert.equal(store.getPendingGroup('oc_group1'), null);
+});

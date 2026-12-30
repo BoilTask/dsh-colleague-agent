@@ -1339,7 +1339,24 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 成员回源核验失败（${colleagueId} / ${chat.chatId}）：${safeLogMessage(error)}`);
         continue;
       }
-      chatAuth.completeMembershipAudit({ chatId: chat.chatId, inGroup, now: this.now() });
+      const outcome = chatAuth.completeMembershipAudit({ chatId: chat.chatId, inGroup, now: this.now() });
+      try {
+        if (inGroup) {
+          if (outcome.chat && outcome.chat.allowedConfig === false) {
+            store.deletePendingGroup(chat.chatId);
+            store.recordPendingGroup(chat.chatId, {
+              addedBy: null,
+              memberVersion: outcome.chat.memberVersion,
+              eventId: null,
+              now: this.now(),
+            });
+          }
+        } else {
+          store.deletePendingGroup(chat.chatId);
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 同步成员核验后的待启用记录失败（${colleagueId} / ${chat.chatId}）：${safeLogMessage(error)}`);
+      }
       audited += 1;
     }
     return { audited, failed };
