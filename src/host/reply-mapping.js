@@ -10,6 +10,7 @@ const RUN_COLUMNS = [
   'continued_from_run_id', 'continuation_claimed_by', 'continuation_claimed_at', 'continuation_kind', 'delivery_unknown',
   'planned_parts', 'heartbeat_at', 'started_at', 'updated_at', 'finished_at', 'interrupt_reason', 'last_error', 'retention_until',
   'owner_id', 'claim_token', 'lease_until',
+  'stop_requested_at', 'stop_reason',
 ];
 const CARD_COLUMNS = [
   'id', 'dedupe_key', 'run_id', 'colleague_id', 'chat_id', 'chat_type', 'thread_key', 'trigger_message_id',
@@ -34,6 +35,8 @@ const RUN_PATCH_COLUMNS = {
   interruptReason: 'interrupt_reason',
   lastError: 'last_error',
   retentionUntil: 'retention_until',
+  stopRequestedAt: 'stop_requested_at',
+  stopReason: 'stop_reason',
 };
 
 const CARD_PATCH_COLUMNS = {
@@ -115,6 +118,8 @@ function mapRun(row) {
     ownerId: row.owner_id ?? null,
     claimToken: row.claim_token ?? null,
     leaseUntil: row.lease_until ?? null,
+    stopRequestedAt: row.stop_requested_at ?? null,
+    stopReason: row.stop_reason ?? null,
   };
 }
 
@@ -210,6 +215,8 @@ CREATE TABLE IF NOT EXISTS reply_runs (
   owner_id TEXT,
   claim_token TEXT,
   lease_until INTEGER,
+  stop_requested_at INTEGER,
+  stop_reason TEXT,
   UNIQUE(colleague_id, trigger_message_id, attempt)
 );
 CREATE INDEX IF NOT EXISTS reply_runs_state_updated_idx ON reply_runs(state, updated_at);
@@ -281,6 +288,8 @@ export function ensureReplyMappingSchema(db) {
   if (!runColumns.includes('owner_id')) db.exec('ALTER TABLE reply_runs ADD COLUMN owner_id TEXT');
   if (!runColumns.includes('claim_token')) db.exec('ALTER TABLE reply_runs ADD COLUMN claim_token TEXT');
   if (!runColumns.includes('lease_until')) db.exec('ALTER TABLE reply_runs ADD COLUMN lease_until INTEGER');
+  if (!runColumns.includes('stop_requested_at')) db.exec('ALTER TABLE reply_runs ADD COLUMN stop_requested_at INTEGER');
+  if (!runColumns.includes('stop_reason')) db.exec('ALTER TABLE reply_runs ADD COLUMN stop_reason TEXT');
 }
 
 export class ReplyMapping {
@@ -348,6 +357,15 @@ export class ReplyMapping {
       UPDATE reply_runs SET owner_id = NULL, claim_token = NULL, lease_until = NULL, updated_at = ?
       WHERE id = ? AND claim_token = ?
     `).run(at, id, token).changes > 0;
+  }
+
+  requestRunStop(id, { reason = 'stop_requested', now = this.now() } = {}) {
+    const at = Math.trunc(now);
+    return this.db.prepare(`
+      UPDATE reply_runs
+      SET stop_requested_at = COALESCE(stop_requested_at, ?), stop_reason = COALESCE(stop_reason, ?), updated_at = ?
+      WHERE id = ?
+    `).run(at, typeof reason === 'string' && reason !== '' ? reason.slice(0, 120) : 'stop_requested', at, id).changes > 0;
   }
 
   getRunByTrigger(colleagueId, triggerMessageId, attempt = 1) {
@@ -845,6 +863,10 @@ export class ReplyMapping {
         updatedRuns += 1;
         if (run.delivery_unknown === 1) {
           this.db.prepare(`UPDATE reply_runs SET state = 'failed', finished_at = ?, interrupt_reason = 'startup_recovery', owner_id = NULL, claim_token = NULL, lease_until = NULL, updated_at = ? WHERE id = ?`).run(at, at, run.id);
+          continue;
+        }
+        if (run.stop_requested_at !== null && run.stop_requested_at !== undefined) {
+          this.db.prepare(`UPDATE reply_runs SET state = 'cancelled', finished_at = ?, interrupt_reason = ?, owner_id = NULL, claim_token = NULL, lease_until = NULL, updated_at = ? WHERE id = ?`).run(at, run.stop_reason || 'stop_requested', at, run.id);
           continue;
         }
         const runCards = this.db.prepare('SELECT * FROM reply_cards WHERE run_id = ?').all(run.id);

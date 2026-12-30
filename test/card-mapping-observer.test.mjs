@@ -401,3 +401,33 @@ test('active run claim is renewed by heartbeat while the agent runs', async (t) 
   const mapping = observer.mappingFor(store);
   assert.equal(mapping.getRun('reply:col1:om_heartbeat').claimToken, null);
 });
+
+test('user interrupt persists a stop request and marks the run cancelled', async (t) => {
+  const controller = new AbortController();
+  const { store, pipeline, observer, colleague } = await setup(t, {
+    actionImpl: (input) => new Promise((resolve, reject) => {
+      input.signal.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true });
+    }),
+  });
+  const message1 = inbound('om_stop');
+  store.recordInboundMessage(message1);
+  pipeline.accept(colleague, message1, store);
+  const promise = pipeline.actions.runAction({
+    colleague, chatId: message1.chatId, chatType: 'group', store, prompt: message1.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId },
+    threadKey: '', signal: controller.signal,
+  });
+  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:om_stop')?.state === 'running');
+  controller.abort({ kind: 'user', messageId: 'om_int' });
+  await assert.rejects(promise, /aborted/);
+  const run = observer.mappingFor(store).getRun('reply:col1:om_stop');
+  assert.equal(run.state, 'cancelled');
+  assert.equal(run.interruptReason, 'user_interrupt');
+  assert.equal(run.stopReason, 'user_interrupt');
+  assert.ok(run.stopRequestedAt > 0);
+  assert.equal(run.claimToken, null);
+});

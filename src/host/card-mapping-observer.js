@@ -500,8 +500,22 @@ export function installCardMappingObserver({
               }
             }, Math.max(5, Math.floor(RUN_CLAIM_LEASE_MS / 3)));
             claimTimer?.unref?.();
+            const abortSignal = input.signal;
+            const onAbort = () => {
+              try {
+                mapping.requestRunStop(run.id, {
+                  reason: abortSignal?.reason?.kind === 'user' ? 'user_interrupt' : 'aborted',
+                  now: now(),
+                });
+              } catch (error) {
+                logger.warn?.(`[colleague-agent] 记录回复任务停止请求失败（${run.id}）：${error instanceof Error ? error.message : String(error)}`);
+              }
+            };
+            if (abortSignal?.aborted) onAbort();
+            else if (typeof abortSignal?.addEventListener === 'function') abortSignal.addEventListener('abort', onAbort, { once: true });
             const releaseClaim = () => {
               try { clearInterval(claimTimer); } catch { /* ignore */ }
+              if (typeof abortSignal?.removeEventListener === 'function') abortSignal.removeEventListener('abort', onAbort);
               try {
                 mapping.releaseRunClaim(run.id, claimToken, { now: now() });
               } catch (error) {
@@ -551,11 +565,12 @@ export function installCardMappingObserver({
               return result;
             } catch (error) {
               const aborted = error?.name === 'AbortError';
+              const userStop = aborted && input.signal?.reason?.kind === 'user';
               pendingFinalRuns.delete(replyRunIdFor(colleague.id, triggerMessageId));
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), {
-                state: aborted ? 'interrupted' : 'failed',
+                state: userStop ? 'cancelled' : (aborted ? 'interrupted' : 'failed'),
                 finishedAt: now(),
-                interruptReason: aborted ? 'agent_aborted' : 'agent_failed',
+                interruptReason: userStop ? 'user_interrupt' : (aborted ? 'agent_aborted' : 'agent_failed'),
                 lastError: error instanceof Error ? error.message : String(error),
               }, now());
               releaseClaim();

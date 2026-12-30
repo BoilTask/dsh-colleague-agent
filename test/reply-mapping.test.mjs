@@ -279,3 +279,17 @@ test('run claims are exclusive until lease expiry and startup recovery clears th
   assert.equal(recovered.claimToken, null);
   assert.equal(recovered.leaseUntil, null);
 });
+
+test('runs with a persisted stop request recover as cancelled', () => {
+  const { mapping } = setup();
+  const run = start(mapping, { state: 'running' });
+  assert.equal(mapping.requestRunStop(run.run.id, { reason: 'user_interrupt', now: NOW + 1000 }), true);
+  const stopped = mapping.getRun(run.run.id);
+  assert.equal(stopped.stopRequestedAt, NOW + 1000);
+  assert.equal(stopped.stopReason, 'user_interrupt');
+  mapping.recoverInterrupted({ now: NOW + 2000 });
+  const recovered = mapping.getRun(run.run.id);
+  assert.equal(recovered.state, 'cancelled');
+  assert.equal(recovered.interruptReason, 'user_interrupt');
+  assert.equal(recovered.finishedAt, NOW + 2000);
+});
