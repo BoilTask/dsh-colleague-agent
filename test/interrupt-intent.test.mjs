@@ -69,6 +69,8 @@ test('questions, negations and examples are not treated as explicit interrupts',
     '@_user_1 继续做',
     '@_user_1 先把这个做完，再做那个',
     '@_user_1 这个线程怎么停止',
+    '@_user_1 停止别的群里的任务',
+    '@_user_1 中断别人的回复',
     '',
   ];
   for (const text of negatives) {
@@ -87,10 +89,21 @@ test('interrupt text extraction only accepts human text or rich-text messages', 
 test('explicit rule hits return immediately without a model call', async (t) => {
   const llm = createLlm('{"interrupt": false, "confidence": 0, "reason": "不应调用"}');
   const detector = new InterruptDetector({ llm, logger: { warn() {} } });
-  const decision = await detector.judge({ colleague, chatId: 'oc_g1', message: message() });
+  const decision = await detector.judge({
+    colleague,
+    chatId: 'oc_g1',
+    message: message(),
+    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'] },
+  });
   assert.equal(decision.interrupt, true);
   assert.equal(decision.source, 'rule');
   assert.equal(decision.confidence, 1);
+  assert.equal(decision.targetMessageId, 'om_prev');
+  assert.equal(llm.calls.length, 0);
+
+  const unlocated = await detector.judge({ colleague, chatId: 'oc_g1', message: message() });
+  assert.equal(unlocated.interrupt, false);
+  assert.equal(unlocated.reason, '无法定位当前正在处理的回复');
   assert.equal(llm.calls.length, 0);
 });
 
@@ -108,17 +121,18 @@ test('non-text messages do not invoke the model', async () => {
 });
 
 test('model-judged colloquial interrupts require high confidence and pass lightweight flags', async () => {
-  const llm = createLlm('{"interrupt": true, "confidence": 0.86, "reason": "要求按新思路重做"}');
+  const llm = createLlm('{"interrupt": true, "target_message_id": "om_prev", "confidence": 0.86, "reason": "明确要求停掉当前任务"}');
   const detector = new InterruptDetector({ llm, logger: { warn() {} } });
   const decision = await detector.judge({
     colleague,
     chatId: 'oc_g1',
-    message: message({ contentText: '@_user_1 不对，不是这个意思，别按刚才的来，按新思路重做' }),
+    message: message({ contentText: '@_user_1 这个先别弄了，赶紧停掉' }),
     contextMessages: [],
-    activeReply: { triggerMessageId: 'om_prev', elapsedMs: 5000 },
+    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'], elapsedMs: 5000 },
     now: 1_700_000_010_000,
   });
   assert.equal(decision.interrupt, true);
+  assert.equal(decision.targetMessageId, 'om_prev');
   assert.equal(decision.source, 'model');
   assert.equal(llm.calls.length, 1);
   assert.equal(llm.calls[0].lightweight, true);
@@ -127,16 +141,47 @@ test('model-judged colloquial interrupts require high confidence and pass lightw
   assert.match(llm.calls[0].prompt, /已进行 5 秒/);
 
   const low = new InterruptDetector({
-    llm: createLlm('{"interrupt": true, "confidence": 0.5, "reason": "不确定"}'),
+    llm: createLlm('{"interrupt": true, "target_message_id": "om_prev", "confidence": 0.5, "reason": "不确定"}'),
     logger: { warn() {} },
   });
   const lowDecision = await low.judge({
     colleague,
     chatId: 'oc_g1',
     message: message({ contentText: '@_user_1 不对，别按刚才的来' }),
+    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'] },
   });
   assert.equal(lowDecision.interrupt, false);
   assert.equal(lowDecision.confidence, 0.5);
+});
+
+test('model interrupt verdicts without a matching target message fail closed', async () => {
+  const missing = new InterruptDetector({
+    llm: createLlm('{"interrupt": true, "confidence": 0.95, "reason": "没给目标"}'),
+    logger: { warn() {} },
+  });
+  const missingDecision = await missing.judge({
+    colleague,
+    chatId: 'oc_g1',
+    message: message({ contentText: '@_user_1 这个先别弄了，赶紧停掉' }),
+    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'] },
+  });
+  assert.equal(missingDecision.interrupt, false);
+  assert.equal(missingDecision.targetMessageId, null);
+  assert.equal(missingDecision.claimedInterrupt, true);
+  assert.match(missingDecision.reason, /目标/);
+
+  const wrong = new InterruptDetector({
+    llm: createLlm('{"interrupt": true, "target_message_id": "om_other", "confidence": 0.95, "reason": "指别的任务"}'),
+    logger: { warn() {} },
+  });
+  const wrongDecision = await wrong.judge({
+    colleague,
+    chatId: 'oc_g1',
+    message: message({ contentText: '@_user_1 停掉别的群那个任务' }),
+    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'] },
+  });
+  assert.equal(wrongDecision.interrupt, false);
+  assert.equal(wrongDecision.targetMessageId, null);
 });
 
 test('model failure, invalid output and non-boolean flags fail closed', async (t) => {
@@ -167,10 +212,11 @@ test('model failure, invalid output and non-boolean flags fail closed', async (t
   assert.equal(invalidDecision.interrupt, false);
   assert.equal(invalidDecision.reason, 'interrupt_judge_invalid_output');
   assert.equal(parseInterruptDecision('{"interrupt": "yes"}'), null);
-  assert.deepEqual(parseInterruptDecision('```json\n{"interrupt": true, "confidence": 2, "reason": "ok"}\n```'), {
+  assert.deepEqual(parseInterruptDecision('```json\n{"interrupt": true, "target_message_id": "om_prev", "confidence": 2, "reason": "ok"}\n```'), {
     interrupt: true,
     confidence: 1,
     reason: 'ok',
+    targetMessageId: 'om_prev',
   });
 });
 
@@ -199,13 +245,23 @@ test('interrupt prompt includes context, active reply and strict criteria', () =
     chatId: 'oc_g1',
     message: message({ contentText: '@_user_1 不对，换个思路' }),
     contextMessages: [message({ messageId: 'om_prev', contentText: '帮我写一个周报', senderName: 'Alice' })],
-    activeReply: { triggerMessageId: 'om_prev', elapsedMs: 1500 },
+    activeReply: {
+      triggerMessageId: 'om_prev',
+      triggerMessageIds: ['om_prev'],
+      triggerText: '帮我写一个周报',
+      triggerSenderName: 'Alice',
+      threadKey: 'om_root',
+      elapsedMs: 1500,
+    },
     now: 1_700_000_010_000,
   });
   assert.match(prompt, /小同/);
   assert.match(prompt, /om_prev/);
-  assert.match(prompt, /已进行 2 秒/);
+  assert.match(prompt, /om_root/);
   assert.match(prompt, /帮我写一个周报/);
+  assert.match(prompt, /已进行 2 秒/);
   assert.match(prompt, /interrupt=false/);
+  assert.match(prompt, /正常排队/);
+  assert.match(prompt, /target_message_id/);
   assert.match(prompt, /拿不准时 interrupt=false/);
 });

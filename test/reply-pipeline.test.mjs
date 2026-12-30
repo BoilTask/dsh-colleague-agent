@@ -4332,6 +4332,7 @@ test('explicit user interrupt aborts the in-flight reply and continues with the 
     interrupt: request.message.messageId === 'om_interrupt',
     confidence: 1,
     reason: '明确要求中断',
+    targetMessageId: request.activeReply.triggerMessageId,
   }));
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state, logger } = setup(t, {
@@ -4394,6 +4395,7 @@ test('messages queued before an interrupt keep FIFO and only the interrupt batch
     interrupt: request.message.messageId === 'om_interrupt',
     confidence: request.message.messageId === 'om_interrupt' ? 1 : 0.1,
     reason: '测试判定',
+    targetMessageId: request.activeReply.triggerMessageId,
   }));
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 50, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, {
@@ -4496,7 +4498,7 @@ test('a late interrupt verdict does not abort a reply that started after the ori
   await waitFor(() => gateway.calls.length === 1);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2 && secondSignal !== null);
-  resolveJudge({ interrupt: true, confidence: 1, reason: '迟到的判定' });
+  resolveJudge({ interrupt: true, confidence: 1, reason: '迟到的判定', targetMessageId: 'om_first' });
   await settle();
   assert.equal(secondSignal.aborted, false);
   assert.equal(actions.calls.length, 2);
@@ -4527,7 +4529,12 @@ test('service reload during an interrupted run reports service interruption inst
     }
     return { text: '不应到达' };
   });
-  const detector = createInterruptDetector({ interrupt: true, confidence: 1, reason: '明确要求中断' });
+  const detector = createInterruptDetector((request) => ({
+    interrupt: true,
+    confidence: 1,
+    reason: '明确要求中断',
+    targetMessageId: request.activeReply.triggerMessageId,
+  }));
   const gateway = createCardGateway();
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, {
@@ -4571,7 +4578,12 @@ test('private chat messages can interrupt the active reply without an @ mention'
     }
     return { text: '私聊新回复' };
   });
-  const detector = createInterruptDetector({ interrupt: true, confidence: 1, reason: '私聊明确要求中断' });
+  const detector = createInterruptDetector((request) => ({
+    interrupt: true,
+    confidence: 1,
+    reason: '私聊明确要求中断',
+    targetMessageId: request.activeReply.triggerMessageId,
+  }));
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, interruptDetector: detector, colleague });
   pipeline.accept(state.colleague, message({
@@ -4598,6 +4610,148 @@ test('private chat messages can interrupt the active reply without an @ mention'
   await waitFor(() => gateway.calls.length === 1);
   assert.equal(gateway.calls[0].text, '私聊新回复');
   assert.equal(actions.calls.length, 2);
+});
+
+test('messages in another topic or quoting another message cannot interrupt the active reply', async (t) => {
+  const gateway = createGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '后续回复' };
+  });
+  const detector = createInterruptDetector((request) => ({
+    interrupt: true,
+    confidence: 1,
+    reason: '明确要求中断',
+    targetMessageId: request.activeReply.triggerMessageId,
+  }));
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state, logger } = setup(t, { gateway, actions, interruptDetector: detector, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_a',
+    rootId: 'om_root_a',
+    threadId: 'om_thread_a',
+    chatMode: 'topic',
+    contentText: '写报告',
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await started;
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_b',
+    rootId: 'om_root_b',
+    threadId: 'om_thread_b',
+    chatMode: 'topic',
+    contentText: '停止',
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(detector.calls.length, 0);
+  assert.equal(firstSignal.aborted, false);
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_quote_other',
+    rootId: 'om_root_a',
+    threadId: 'om_thread_a',
+    chatMode: 'topic',
+    parentId: 'om_other_message',
+    contentText: '停止',
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await settle();
+  assert.equal(detector.calls.length, 0);
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(logger.infos.filter((line) => line.includes('中断判定跳过')).length >= 2, true);
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_stop_active',
+    rootId: 'om_root_a',
+    threadId: 'om_thread_a',
+    chatMode: 'topic',
+    parentId: 'om_topic_a',
+    contentText: '停止',
+    mentionedAccount: true,
+  }), null);
+  await waitFor(() => firstSignal.aborted);
+  await scheduler.runPending();
+  assert.equal(detector.calls.length, 1);
+  assert.equal(detector.calls[0].activeReply.triggerMessageId, 'om_topic_a');
+  assert.deepEqual(detector.calls[0].activeReply.triggerMessageIds, ['om_topic_a']);
+  assert.equal(detector.calls[0].activeReply.threadKey, 'om_root_a');
+  assert.equal(detector.calls[0].activeReply.triggerText, '写报告');
+  assert.equal(detector.calls[0].activeReply.triggerSenderName, 'Alice');
+  await waitFor(() => pipeline.getActivity().idle === true);
+});
+
+test('interrupt verdicts must point at a message in the active batch before aborting', async (t) => {
+  const gateway = createGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '新任务结果' };
+  });
+  const detector = createInterruptDetector((request) => {
+    if (request.message.messageId === 'om_wrong_target') {
+      return { interrupt: true, confidence: 1, reason: '指别的旧任务', targetMessageId: 'om_old' };
+    }
+    if (request.message.messageId === 'om_missing_target') {
+      return { interrupt: true, confidence: 1, reason: '没给目标' };
+    }
+    return { interrupt: true, confidence: 1, reason: '目标正确', targetMessageId: request.activeReply.triggerMessageId };
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state, logger } = setup(t, { gateway, actions, interruptDetector: detector, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧任务', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await started;
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_wrong_target', contentText: '停掉旧的那个', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => detector.calls.length === 1);
+  await settle();
+  assert.equal(firstSignal.aborted, false);
+  assert.equal(logger.infos.some((line) => line.includes('忽略中断判定：目标消息不属于当前回复')), true);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_missing_target', contentText: '停掉吧', mentionedAccount: true }), null);
+  await scheduler.runPending();
+  await waitFor(() => detector.calls.length === 2);
+  await settle();
+  assert.equal(firstSignal.aborted, false);
+
+  pipeline.accept(state.colleague, message({ messageId: 'om_right_target', contentText: '停止', mentionedAccount: true }), null);
+  await waitFor(() => firstSignal.aborted);
+  await scheduler.runPending();
+  assert.equal(detector.calls.length, 3);
+  assert.equal(detector.calls[0].activeReply.triggerText, '旧任务');
+  assert.deepEqual(detector.calls[0].activeReply.triggerMessageIds, ['om_first']);
+  await waitFor(() => pipeline.getActivity().idle === true);
 });
 
 test('a quote reply with @ mention injects the old parent message and reply relation from local history', async (t) => {

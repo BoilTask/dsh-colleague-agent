@@ -1003,6 +1003,10 @@ export class ReplyPipeline {
     if (!detector || this.#disposed) return;
     const run = this.#runs.get(key);
     if (!run || run.controller.signal.aborted || run.abortReason) return;
+    if (!this.#matchesInterruptScope(message, run)) {
+      this.logger.info?.(`[colleague-agent] 中断判定跳过：消息与当前回复不在同一对话或引用了其他消息：${colleague.id} / ${message.chatId} / 当前触发 ${run.triggerMessageId} / 消息 ${message.messageId}`);
+      return;
+    }
     const controller = new AbortController();
     const check = { controller, run };
     run.checks.add(check);
@@ -1025,6 +1029,7 @@ export class ReplyPipeline {
       try {
         contextMessages = store.listRecentChatMessages(message.chatId, 10)
           .filter((item) => item && item.messageId !== message.messageId)
+          .filter((item) => messageThreadKey(item) === run.threadKey)
           .slice(-6);
       } catch (error) {
         this.logger.info?.(`[colleague-agent] 读取中断判断上下文失败（已忽略）：${safeMessage(error)}`);
@@ -1037,15 +1042,37 @@ export class ReplyPipeline {
       contextMessages,
       activeReply: {
         triggerMessageId: run.triggerMessageId,
+        triggerMessageIds: run.triggerMessageIds,
+        triggerText: run.triggerText,
+        triggerSenderName: run.triggerSenderName,
+        threadKey: run.threadKey,
         startedAt: run.startedAt,
         elapsedMs: Math.max(0, this.now() - run.startedAt),
       },
       signal: controller.signal,
       now: this.now(),
     });
-    if (!result || result.interrupt !== true) return;
+    if (!result || result.interrupt !== true) {
+      if (result?.claimedInterrupt === true) {
+        this.logger.info?.(`[colleague-agent] 忽略中断判定（目标未确认）：${colleague.id} / ${message.chatId} / 消息 ${message.messageId} / ${result.reason || '无法确认中断目标'}`);
+      }
+      return;
+    }
     if (this.#disposed || this.#runs.get(key) !== run) return;
     if (run.controller.signal.aborted || run.abortReason) return;
+    if (!this.#matchesInterruptScope(message, run)) {
+      this.logger.info?.(`[colleague-agent] 忽略中断判定：目标对话范围已变化：${colleague.id} / ${message.chatId} / 当前触发 ${run.triggerMessageId} / 消息 ${message.messageId}`);
+      return;
+    }
+    const activeIds = Array.isArray(run.triggerMessageIds) && run.triggerMessageIds.length > 0
+      ? run.triggerMessageIds
+      : [run.triggerMessageId];
+    const targetMessageId = typeof result.targetMessageId === 'string' ? result.targetMessageId.trim() : '';
+    const quotedParentId = typeof message?.parentId === 'string' ? message.parentId.trim() : '';
+    if (targetMessageId === '' || !activeIds.includes(targetMessageId) || (quotedParentId !== '' && quotedParentId !== targetMessageId)) {
+      this.logger.info?.(`[colleague-agent] 忽略中断判定：目标消息不属于当前回复：${colleague.id} / ${message.chatId} / 当前触发 ${run.triggerMessageId} / 判定目标 ${targetMessageId || '未提供'} / 消息 ${message.messageId}`);
+      return;
+    }
     this.#interruptRequests.set(message.messageId, {
       messageId: message.messageId,
       colleagueId: colleague.id,
@@ -1053,7 +1080,7 @@ export class ReplyPipeline {
       senderId: typeof message.senderId === 'string' ? message.senderId : '',
       senderName: typeof message.senderName === 'string' ? message.senderName : '',
       at: this.now(),
-      targetTriggerMessageId: run.triggerMessageId,
+      targetTriggerMessageId: targetMessageId,
     });
     run.abortReason = {
       kind: 'user',
@@ -1061,8 +1088,20 @@ export class ReplyPipeline {
       senderId: typeof message.senderId === 'string' ? message.senderId : '',
       senderName: typeof message.senderName === 'string' ? message.senderName : '',
     };
-    this.logger.info?.(`[colleague-agent] 收到明确中断指令，中止当前回复：${colleague.id} / ${message.chatId} / 当前触发 ${run.triggerMessageId} / 中断消息 ${message.messageId}`);
+    this.logger.info?.(`[colleague-agent] 收到明确中断指令，中止当前回复：${colleague.id} / ${message.chatId} / 目标 ${targetMessageId} / 当前触发 ${run.triggerMessageId} / 中断消息 ${message.messageId}`);
     run.controller.abort();
+  }
+
+  #matchesInterruptScope(message, run) {
+    if (!message || !run) return false;
+    const runThreadKey = typeof run.threadKey === 'string' ? run.threadKey : '';
+    if (messageThreadKey(message) !== runThreadKey) return false;
+    const parentId = typeof message.parentId === 'string' ? message.parentId.trim() : '';
+    if (parentId === '') return true;
+    const activeIds = Array.isArray(run.triggerMessageIds) && run.triggerMessageIds.length > 0
+      ? run.triggerMessageIds
+      : [run.triggerMessageId];
+    return activeIds.includes(parentId);
   }
 
   #enqueue(item) {
@@ -2639,6 +2678,13 @@ export class ReplyPipeline {
       controller,
       startedAt: this.now(),
       triggerMessageId: last.messageId,
+      triggerMessageIds: messages
+        .map((message) => (typeof message?.messageId === 'string' ? message.messageId : ''))
+        .filter((messageId) => messageId !== ''),
+      triggerText: describeFeishuMessage(last).slice(0, 300),
+      triggerSenderId: typeof last.senderId === 'string' ? last.senderId : '',
+      triggerSenderName: typeof last.senderName === 'string' ? last.senderName : '',
+      threadKey: typeof threadKey === 'string' ? threadKey : '',
       abortReason: null,
       checks: new Set(),
     };
@@ -2678,6 +2724,7 @@ export class ReplyPipeline {
       chatMode: chatInfo.chatMode || last.chatMode,
       groupMessageType: chatInfo.groupMessageType || last.groupMessageType,
     });
+    run.threadKey = effectiveThreadKey;
     let isTopic = effectiveThreadKey !== '';
     let replyInThread = isTopic;
     const isBotBatch = messages.every((item) => isBotSenderType(item?.senderType));

@@ -12,6 +12,7 @@ const PREVIOUS_NOT_NEEDED = /(?:之前|刚才|上面|前面|上一条|上轮|当
 const STOP_CURRENT = /(?:停止|中断|停掉|取消|终止|放弃)(?:掉|一下)?\s*(?:当前|现在)?的?\s*(?:生成|回复|回答|输出|任务|处理)(?:吧)?\s*[。！!，,~～\s]*$/;
 const LEADING_COMMAND = /^(?:请|你先|先|麻烦)?\s*(?:中断|停止|停|停掉|停下|终止|暂停|取消|别做了|别继续了|别生成了|不要继续了|不要做了)(?:一下|掉|吧|了)?\s*[，,。.!！;；:：]\s*\S/;
 const SHORT_COMMAND = /^(?:请|你先|先|麻烦)?\s*(?:中断|停止|停|停掉|停下|终止|暂停|取消|别做了|别继续了|别生成了|不要继续了|不要做了)(?:一下|掉|吧|了)?[。！!，,~～\s]*$/;
+const OTHER_TARGET = /(?:别的|其他|另外的?|另一个|他人|别人|他的|她的|他们的)(?:人|同事|机器人|群|聊天|对话|群聊|私聊|任务|回复|消息|请求|工作|事情)/;
 
 const INTERRUPT_SYSTEM_PROMPT = [
   '你是飞书聊天中 AI 同事的中断意图判断器。',
@@ -49,11 +50,26 @@ export function matchExplicitInterrupt(text) {
   if (normalized === '') return false;
   if (QUESTION_OR_EXAMPLE.test(normalized)) return false;
   if (NEGATED_STOP.test(normalized)) return false;
+  if (OTHER_TARGET.test(normalized)) return false;
   return PREVIOUS_TARGET_STOP.test(normalized)
     || PREVIOUS_NOT_NEEDED.test(normalized)
     || STOP_CURRENT.test(normalized)
     || LEADING_COMMAND.test(normalized)
     || SHORT_COMMAND.test(normalized);
+}
+
+function activeReplyMessageIds(activeReply) {
+  const ids = new Set();
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed !== '') ids.add(trimmed);
+  };
+  if (Array.isArray(activeReply?.triggerMessageIds)) {
+    for (const value of activeReply.triggerMessageIds) add(value);
+  }
+  add(activeReply?.triggerMessageId);
+  return ids;
 }
 
 export function buildInterruptPrompt({
@@ -70,27 +86,43 @@ export function buildInterruptPrompt({
   const elapsedSeconds = Number.isFinite(activeReply?.elapsedMs)
     ? Math.max(0, Math.round(activeReply.elapsedMs / 1000))
     : null;
-  const activeLines = activeReply?.triggerMessageId
-    ? [
-      `当前正在进行的回复触发消息 ID：${activeReply.triggerMessageId}${elapsedSeconds === null ? '' : `（已进行 ${elapsedSeconds} 秒）`}`,
-      '',
-    ]
-    : [];
+  const triggerMessageId = typeof activeReply?.triggerMessageId === 'string' ? activeReply.triggerMessageId.trim() : '';
+  const batchIds = [...activeReplyMessageIds(activeReply)];
+  const activeLines = [];
+  if (triggerMessageId !== '' || batchIds.length > 0) {
+    activeLines.push('当前正在进行的回复（唯一可被中断的目标）：');
+    if (triggerMessageId !== '') activeLines.push(`- 触发消息 ID：${triggerMessageId}`);
+    if (batchIds.length > 0) activeLines.push(`- 本轮批次消息 ID：${batchIds.join(', ')}`);
+    if (typeof activeReply?.triggerText === 'string' && activeReply.triggerText.trim() !== '') {
+      activeLines.push(`- 触发消息内容：${activeReply.triggerText.trim().slice(0, 300)}`);
+    }
+    if (typeof activeReply?.triggerSenderName === 'string' && activeReply.triggerSenderName !== '') {
+      activeLines.push(`- 请求人：${activeReply.triggerSenderName}`);
+    }
+    if (typeof activeReply?.threadKey === 'string' && activeReply.threadKey !== '') {
+      activeLines.push(`- 所在话题键：${activeReply.threadKey}`);
+    }
+    if (elapsedSeconds !== null) activeLines.push(`- 已进行 ${elapsedSeconds} 秒`);
+    activeLines.push('');
+  }
   return [
     `你是飞书聊天中 AI 同事「${colleague?.label || 'AI 同事'}」的中断意图判断器。`,
     `聊天：${chatId}；当前时间：${new Date(now).toISOString()}`,
     ...activeLines,
-    '最近的聊天上下文（按时间从旧到新）：',
+    '最近的聊天上下文（按时间从旧到新，方括号内为消息 ID）：',
     context,
     '',
     '需要判断的新消息（真人直接对这位同事说的）：',
     formatMessageForPrompt(message),
     '',
     '判断标准：',
-    '- 只有新消息明确要求这位同事立刻停止、中断或取消它当前正在进行的回复或任务，才输出 interrupt=true；同时提出新要求、新理解或要求按新方向重做，也属于中断。',
-    '- 以下情况 interrupt=false：只是追问、补充信息、提出新任务，或让它在完成当前任务后做别的；询问“怎么/为什么/能不能”中断；假设、举例、转述规则；要求停止别的机器人、其他人或以前聊天里的任务；没有明确要求停止或推翻当前回复；无法确认。',
+    '- 只有新消息明确要求这位同事立刻停止、中断或取消上面这个当前正在进行的回复或任务，才输出 interrupt=true。',
+    '- 提出新任务、追问、补充信息、纠正细节、换个方案或按新方向重做，只要没有明确要求停止、取消或放弃当前回复，就属于正常排队处理：interrupt=false。',
+    '- 以下情况 interrupt=false：只是追问、补充信息、提出新任务，或让它在完成当前任务后做别的；询问“怎么/为什么/能不能”中断；假设、举例、转述规则；要求停止别的机器人、其他人、其他群或对话、或者以前已完成的任务；没有明确要求停止当前回复；无法确认它指的就是上面这个当前回复。',
+    '- 你必须确认新消息明确指向上面列出的当前回复；如果它指向别的消息、别的对话，或者无法判断具体指哪一个，输出 interrupt=false。',
+    '- 当 interrupt=true 时，target_message_id 必须是上面“当前正在进行的回复”的触发消息 ID 或本轮批次消息 ID 之一；interrupt=false 时 target_message_id 为 null。',
     '- 拿不准时 interrupt=false。',
-    '- 只输出一个合法 JSON 对象：{"interrupt": boolean, "confidence": 0 到 1 的数字, "reason": "不超过 60 字的简短理由"}。',
+    '- 只输出一个合法 JSON 对象：{"interrupt": boolean, "target_message_id": string 或 null, "confidence": 0 到 1 的数字, "reason": "不超过 60 字的简短理由"}。',
   ].join('\n');
 }
 
@@ -115,10 +147,13 @@ export function parseInterruptDecision(text) {
   const reason = typeof parsed.reason === 'string'
     ? parsed.reason.replace(/\s+/g, ' ').trim().slice(0, 200)
     : '';
+  const rawTarget = parsed.target_message_id;
+  const targetMessageId = typeof rawTarget === 'string' && rawTarget.trim() !== '' ? rawTarget.trim() : null;
   return {
     interrupt: parsed.interrupt,
     confidence,
     reason: reason || '未提供理由',
+    targetMessageId,
   };
 }
 
@@ -135,8 +170,14 @@ export class InterruptDetector {
   async judge({ colleague, chatId, message, contextMessages = [], activeReply = null, signal, now = Date.now() }) {
     const text = extractInterruptText(message);
     if (text === '') return { interrupt: false, confidence: 0, reason: '没有可判断的文字', source: 'none' };
+    const targetIds = activeReplyMessageIds(activeReply);
     if (matchExplicitInterrupt(text)) {
-      return { interrupt: true, confidence: 1, reason: '明确的停止/中断指令', source: 'rule' };
+      if (targetIds.size === 0) {
+        return { interrupt: false, confidence: 0, reason: '无法定位当前正在处理的回复', source: 'rule', targetMessageId: null };
+      }
+      const triggerId = typeof activeReply?.triggerMessageId === 'string' ? activeReply.triggerMessageId.trim() : '';
+      const targetMessageId = triggerId !== '' && targetIds.has(triggerId) ? triggerId : [...targetIds][0];
+      return { interrupt: true, confidence: 1, reason: '明确的停止/中断指令', source: 'rule', targetMessageId };
     }
     const recentContext = (Array.isArray(contextMessages) ? contextMessages : []).slice(-MAX_CONTEXT_MESSAGES);
     let raw;
@@ -159,11 +200,20 @@ export class InterruptDetector {
       return { interrupt: false, confidence: 0, reason: 'interrupt_judge_invalid_output', degraded: true, source: 'model' };
     }
     const interrupt = decision.interrupt === true && decision.confidence >= this.minConfidence;
+    const targetMessageId = typeof decision.targetMessageId === 'string' && targetIds.has(decision.targetMessageId)
+      ? decision.targetMessageId
+      : null;
+    const confirmed = interrupt && targetIds.size > 0 && targetMessageId !== null;
+    const claimedInterrupt = decision.interrupt === true;
+    let reason = decision.reason;
+    if (interrupt && !confirmed) reason = targetIds.size === 0 ? '无法定位当前正在处理的回复' : '中断目标无法确认';
     return {
-      interrupt,
+      interrupt: confirmed,
       confidence: decision.confidence,
-      reason: decision.reason,
+      reason,
       source: 'model',
+      targetMessageId: confirmed ? targetMessageId : null,
+      claimedInterrupt,
     };
   }
 }
