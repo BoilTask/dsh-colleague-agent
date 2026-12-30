@@ -91,6 +91,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
   const handles = [];
   const creates = [];
   const resumes = [];
+  let sessionChanges = 0;
   const sections = new Map();
   const setupCtx = {
     systemPrompt: {
@@ -198,6 +199,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
       get: (session) => (titles.has(session.id) ? { title: titles.get(session.id) } : undefined),
     },
     getColleagues: () => [colleague, ...others],
+    onSessionChange: () => { sessionChanges += 1; },
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     logger: quietLogger,
   });
@@ -208,6 +210,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     handles,
     creates,
     resumes,
+    sessionChanges: () => sessionChanges,
     workspaces,
     workingDirectory,
     dirs,
@@ -765,4 +768,34 @@ test('colleague_send_attachment queues readable files from any workspace and rej
   assert.equal(toolResults[4].name, 'outside.txt');
   assert.match(toolResults[0].message, /将在本轮最终回复后发送/);
   await harness.runtime.dispose();
+});
+
+test('session creation and reset notify the session-change callback once per change', async (t) => {
+  const colleague = { ...baseColleague };
+  const harness = await createHarness(t, {
+    colleague,
+    behavior: async ({ agent }) => { finish(agent, `完成-${agent.id}`); },
+  });
+  const before = harness.sessionChanges();
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '第一次' });
+  assert.equal(harness.sessionChanges(), before + 1);
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '第二次' });
+  assert.equal(harness.sessionChanges(), before + 1);
+  await harness.runtime.resetChatSessions(colleague.id, 'oc_g1', { store: harness.store, deferIfActive: false });
+  assert.equal(harness.sessionChanges(), before + 2);
+  await harness.runtime.releaseColleague(colleague.id);
+  assert.equal(harness.sessionChanges(), before + 2);
+});
+
+test('resuming a stored session notifies the session-change callback', async (t) => {
+  const harness = await createHarness(t, {
+    colleague: baseColleague,
+    resumeSessions: ({ dirs }) => ({ 'session-old': { cwd: dirs.ssSubdir, workspaceId: 'ws-ss' } }),
+    behavior: async ({ agent }) => { finish(agent, `恢复-${agent.id}`); },
+  });
+  harness.store.sessions.set('colleague-1:oc_g1:ws-ss', 'session-old');
+  const before = harness.sessionChanges();
+  await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '继续' });
+  assert.equal(harness.resumes.length, 1);
+  assert.equal(harness.sessionChanges(), before + 1);
 });

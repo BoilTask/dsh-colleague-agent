@@ -1605,6 +1605,7 @@ export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
   const workspaceResolver = new WorkspaceResolver({ registry: ctx.workspaceRegistry, logger });
   const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
+  let sessionRevision = 0;
   const agentRuntime = new DshAgentRuntime({
     rootCtx: ctx,
     agents: ctx.agents,
@@ -1618,6 +1619,7 @@ export function apply(ctx) {
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
     getDefaults: () => service.configStore.snapshot().defaults ?? {},
     llm,
+    onSessionChange: () => { sessionRevision += 1; },
     logger,
   });
   const dataDir = resolveDataDir();
@@ -1674,7 +1676,7 @@ export function apply(ctx) {
   pipeline.setActivityListener(() => {
     void service.publishActivity();
   });
-  installAdminApi(ctx, service, logger);
+  installAdminApi(ctx, service, logger, { getSessionRevision: () => sessionRevision });
   installConfigTools(ctx, service, { logger, agentRuntime });
   ctx.effect(() => {
     void service.start().catch((error) => {

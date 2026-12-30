@@ -59,7 +59,7 @@ npm test
 
 ### DSH Desktop 界面自动热更新
 
-DSH Desktop 的 Electron 窗口没有可用的页面刷新入口，也不消费 Web 的 HMR 流。插件客户端每 2 秒轮询宿主 `/api/colleague-agent/client-revision`（宿主通过 `clientModules.rebuilt` 刷新并返回当前 `client.js` 版本）；发现版本变化时调用 `ctx.modules.entries.reload('dsh-colleague-agent', rev)` 原位替换自身，无需退出 DSH。**首次启用该机制需要重启一次 DSH 加载新版客户端代码；之后修改设置页界面会自动热更新。** 宿主插件代码仍通过插件重载（`plugin_manager set_plugin`）生效。
+DSH Desktop 的 Electron 窗口没有可用的页面刷新入口，也不消费 Web 的 HMR 流。插件客户端每 2 秒轮询宿主 `/api/colleague-agent/client-revision`（宿主通过 `clientModules.rebuilt` 刷新并返回当前 `client.js` 版本）；发现版本变化时调用 `ctx.modules.entries.reload('dsh-colleague-agent', rev)` 原位替换自身，无需退出 DSH。**首次启用该机制需要重启一次 DSH 加载新版客户端代码；之后修改设置页界面会自动热更新。** 宿主插件代码仍通过插件重载（`plugin_manager set_plugin`）生效。同一轮询还会比较宿主返回的 `sessionRev`（同事会话新建、恢复、挂载或重置时递增），变化时调用 DSH 客户端的 `sessions.refresh()` 重新拉取侧边栏会话列表；窗口重新可见或获得焦点时也会立即刷新一次（1 秒内合并），避免 DSH 的会话增量事件漏发后必须重开窗口或用 Web 打开才看见 AI 同事会话。
 
 ## 文档
 

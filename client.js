@@ -1841,7 +1841,7 @@ window.__ModuleLoader__.load({
     ].join('\n');
 
     return {
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'sessions'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh: FLAT_ZH, en: FLAT_EN }), 'dsh-colleague-agent: locale dictionaries');
         const t = ctx.locale.bind(NS);
@@ -1859,12 +1859,38 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t, startAiConfig }),
         }, FeishuColleagueSettings));
+        const sessions = ctx.sessions ?? (typeof ctx.get === 'function' ? ctx.get('sessions') : null);
+        let lastSessionRefreshAt = 0;
+        const refreshSessions = () => {
+          if (typeof sessions?.refresh !== 'function') return;
+          const now = Date.now();
+          if (now - lastSessionRefreshAt < 1000) return;
+          lastSessionRefreshAt = now;
+          Promise.resolve()
+            .then(() => sessions.refresh())
+            .catch((error) => console.warn('[colleague-agent] 刷新侧边栏会话列表失败', error));
+        };
+        // DSH 侧边栏的会话列表依赖不可重放的增量事件更新，漏事件后要等连接重建才会补拉；
+        // 窗口回到前台时主动刷新一次，避免要重开窗口才看见新会话。
+        ctx.effect(() => {
+          const target = typeof window !== 'undefined' ? window : null;
+          const doc = typeof document !== 'undefined' ? document : null;
+          const onVisibility = () => { if (doc?.visibilityState === 'visible') refreshSessions(); };
+          const onFocus = () => refreshSessions();
+          if (typeof doc?.addEventListener === 'function') doc.addEventListener('visibilitychange', onVisibility);
+          if (typeof target?.addEventListener === 'function') target.addEventListener('focus', onFocus);
+          return () => {
+            if (typeof doc?.removeEventListener === 'function') doc.removeEventListener('visibilitychange', onVisibility);
+            if (typeof target?.removeEventListener === 'function') target.removeEventListener('focus', onFocus);
+          };
+        }, 'dsh-colleague-agent: session list refresh');
         // DSH Desktop 的 Electron 窗口没有可用的页面刷新入口，也不消费 Web 的 HMR 流；
         // 这里轮询宿主侧的客户端 bundle 版本，发现变化时用 DSH 的 entries.reload 原位替换自身。
         const modules = typeof ctx.get === 'function' ? ctx.get('modules') : ctx.modules;
         if (modules?.entries?.reload && typeof fetch === 'function' && typeof setInterval === 'function') {
           ctx.effect(() => {
             let lastRev = null;
+            let lastSessionRev = null;
             let reloading = false;
             let stopped = false;
             const timer = setInterval(async () => {
@@ -1874,8 +1900,14 @@ window.__ModuleLoader__.load({
                 const response = await fetch('api/colleague-agent/client-revision', { credentials: 'same-origin', cache: 'no-store' });
                 if (!response?.ok) return;
                 const payload = await response.json();
+                if (stopped) return;
+                const sessionRev = payload?.sessionRev ?? null;
+                if (sessionRev !== null) {
+                  if (lastSessionRev !== null && sessionRev !== lastSessionRev) refreshSessions();
+                  lastSessionRev = sessionRev;
+                }
                 const rev = typeof payload?.rev === 'string' && payload.rev !== '' ? payload.rev : null;
-                if (rev === null || stopped) return;
+                if (rev === null) return;
                 if (lastRev === null) { lastRev = rev; return; }
                 if (rev === lastRev) return;
                 lastRev = rev;

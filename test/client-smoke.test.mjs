@@ -23,7 +23,7 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
     assert.equal(name, 'react');
     return fakeReact;
   });
-  assert.deepEqual(Array.from(plugin.inject), ['slots', 'locale', 'uiWorkspace']);
+  assert.deepEqual(Array.from(plugin.inject), ['slots', 'locale', 'uiWorkspace', 'sessions']);
 
   const registeredLocales = [];
   const registeredSlots = [];
@@ -115,14 +115,15 @@ test('client polls the host revision and reloads its own module without a page r
   const intervals = [];
   const fetchResponses = [];
   const reloads = [];
+  const refreshes = [];
   const sandbox = {
     window: { __ModuleLoader__: { load(definition) { loaded = definition; } } },
     console,
     document: { visibilityState: 'visible' },
     fetch: async (url) => {
       assert.equal(url, 'api/colleague-agent/client-revision');
-      const rev = fetchResponses.shift();
-      return { ok: true, json: async () => ({ rev }) };
+      const payload = fetchResponses.shift();
+      return { ok: true, json: async () => payload };
     },
     setInterval: (fn, ms) => {
       const timer = { fn, ms, cleared: false };
@@ -156,19 +157,24 @@ test('client polls the host revision and reloads its own module without a page r
     },
     locale: { register() { return () => {}; }, bind() { return (key) => key; } },
     slots: { inject(name, callback) { callback(); }, register() { return () => {}; } },
+    sessions: { async refresh() { refreshes.push('refresh'); } },
   };
   plugin.apply(ctx);
   assert.equal(intervals.length, 1);
   assert.equal(intervals[0].ms, 2000);
-  const tick = async (rev) => {
-    fetchResponses.push(rev);
+  const tick = async (rev, sessionRev) => {
+    fetchResponses.push({ rev, sessionRev });
     await intervals[0].fn();
   };
-  await tick('rev-1');
+  await tick('rev-1', 1);
   assert.deepEqual(reloads, []);
-  await tick('rev-1');
+  assert.deepEqual(refreshes, []);
+  await tick('rev-1', 1);
   assert.deepEqual(reloads, []);
-  await tick('rev-2');
+  assert.deepEqual(refreshes, []);
+  await tick('rev-1', 2);
+  assert.deepEqual(refreshes, ['refresh']);
+  await tick('rev-2', 2);
   assert.deepEqual(reloads, [['dsh-colleague-agent', 'rev-2']]);
   for (const dispose of disposers) dispose();
   assert.equal(intervals[0].cleared, true);
@@ -242,4 +248,73 @@ test('settings header renders the AI setup button and closes settings before sta
   assert.equal(startSessionCalls[0][0], undefined);
   assert.equal(startSessionCalls[0][1].prompt, 'colleague-agent:aiConfig.prompt');
   assert.equal(startSessionCalls[0][1].whenDraftExists, 'append');
+});
+
+test('client refreshes the sidebar session list when the window returns or gains focus', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let loaded;
+  let fakeNow = 1_000_000;
+  class FakeDate extends Date {
+    static now() { return fakeNow; }
+  }
+  const documentListeners = new Map();
+  const windowListeners = new Map();
+  const refreshes = [];
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load(definition) { loaded = definition; } },
+      addEventListener(name, fn) { windowListeners.set(name, fn); },
+      removeEventListener(name, fn) { if (windowListeners.get(name) === fn) windowListeners.delete(name); },
+    },
+    document: {
+      visibilityState: 'hidden',
+      addEventListener(name, fn) { documentListeners.set(name, fn); },
+      removeEventListener(name, fn) { if (documentListeners.get(name) === fn) documentListeners.delete(name); },
+    },
+    Date: FakeDate,
+    console,
+  };
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' });
+  const fakeReact = {
+    createElement: () => null,
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [value, () => {}],
+  };
+  const plugin = loaded.factory(() => fakeReact);
+  const disposers = [];
+  const ctx = {
+    effect(fn) {
+      const dispose = fn();
+      if (typeof dispose === 'function') disposers.push(dispose);
+      return dispose;
+    },
+    locale: { register() { return () => {}; }, bind() { return (key) => key; } },
+    slots: { inject(name, callback) { callback(); }, register() { return () => {}; } },
+    sessions: { async refresh() { refreshes.push('refresh'); } },
+  };
+  plugin.apply(ctx);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  documentListeners.get('visibilitychange')();
+  assert.deepEqual(refreshes, []);
+  sandbox.document.visibilityState = 'visible';
+  documentListeners.get('visibilitychange')();
+  await flush();
+  assert.deepEqual(refreshes, ['refresh']);
+
+  fakeNow += 2000;
+  windowListeners.get('focus')();
+  await flush();
+  assert.deepEqual(refreshes, ['refresh', 'refresh']);
+
+  fakeNow += 200;
+  windowListeners.get('focus')();
+  await flush();
+  assert.deepEqual(refreshes, ['refresh', 'refresh']);
+
+  for (const dispose of disposers) dispose();
+  assert.equal(documentListeners.size, 0);
+  assert.equal(windowListeners.size, 0);
 });

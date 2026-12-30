@@ -275,6 +275,7 @@ export class DshAgentRuntime {
     llm = null,
     outboundReviewer = null,
     unrestrictedAccess = true,
+    onSessionChange = null,
     logger = console,
   }) {
     if (!agents || typeof agents.create !== 'function' || typeof agents.resume !== 'function') {
@@ -295,6 +296,7 @@ export class DshAgentRuntime {
     this.llm = llm;
     this.outboundReviewer = outboundReviewer ?? new AttachmentReviewer({ llm, logger });
     this.unrestrictedAccess = unrestrictedAccess !== false;
+    this.onSessionChange = typeof onSessionChange === 'function' ? onSessionChange : null;
     this.logger = logger;
     this.rootCtx = rootCtx;
     if (rootCtx && typeof rootCtx.on === 'function') {
@@ -309,6 +311,15 @@ export class DshAgentRuntime {
 
   setMemory(memory) {
     this.memory = memory;
+  }
+
+  #notifySessionChange() {
+    if (!this.onSessionChange) return;
+    try {
+      this.onSessionChange();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 会话变更通知失败：${safeMessage(error)}`);
+    }
   }
 
   #registerRootAnswerers(rootCtx) {
@@ -1706,6 +1717,7 @@ export class DshAgentRuntime {
           throw error;
         }
         this.#handles.set(key, entry);
+        this.#notifySessionChange();
         return entry;
       }
     }
@@ -1738,6 +1750,7 @@ export class DshAgentRuntime {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 保存群会话映射失败（${key}）：${safeMessage(error)}`);
     }
+    this.#notifySessionChange();
     return entry;
   }
 
@@ -2385,6 +2398,7 @@ export class DshAgentRuntime {
       this.logger.warn?.(`[colleague-agent] 清除失效会话映射失败（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
     }
     this.logger.info?.(`[colleague-agent] 已重置聊天会话：${colleagueId} / ${chatId} / 释放 ${reset} 个`);
+    if (reset > 0) this.#notifySessionChange();
     return { deferred: false, reset };
   }
 
@@ -2430,5 +2444,6 @@ export class DshAgentRuntime {
       this.#provenanceSessions.delete(entry.agent.id);
     }
     await Promise.allSettled(entries.map(([, entry]) => this.#disposeEntry(entry)));
+    if (entries.length > 0) this.#notifySessionChange();
   }
 }
