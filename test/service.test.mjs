@@ -2755,3 +2755,56 @@ test('saving a colleague with group allow changes uses pending CAS and reconcile
   assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
   assert.equal(chatAuth.getChat('oc_group2').authorized, true);
 });
+
+test('saving a colleague with both secret rotation and group allow changes uses pending CAS', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-save-cas-cred-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_save_cas_cred' }, appSecret: 'secret-1',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  const baseRef = created.colleagues[0].feishu.appSecretRef;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  const saved = await service.saveColleague({ id, appSecret: 'secret-2', groups: { allow: ['oc_group1', 'oc_group3'] } });
+  assert.equal(saved.colleagues[0].feishu.appSecretRef, `${baseRef}:v2`);
+  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['oc_group1', 'oc_group3']);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
+  assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
+  assert.equal(chatAuth.getChat('oc_group3').authorized, true);
+
+  const original = service.configStore.compareAndWriteColleague.bind(service.configStore);
+  service.configStore.compareAndWriteColleague = async () => { throw new Error('disk full'); };
+  await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-3', groups: { allow: ['oc_group3'] } }), /disk full/);
+  service.configStore.compareAndWriteColleague = original;
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 1);
+  assert.equal(secrets.has(`${baseRef}:v3`), false, '配置写入失败时回滚未激活的新凭据引用');
+  const result = await service.reconcileConfigChanges();
+  assert.equal(result.recovered, 1);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
+  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, true);
+  assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
+});

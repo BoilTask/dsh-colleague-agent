@@ -1593,7 +1593,7 @@ export class FeishuColleagueService {
     for (const chatId of nextAllowSet) {
       if (!previousAllowSet.has(chatId)) allowChanges.push({ chatId, oldAllowed: false, newAllowed: true });
     }
-    const usePendingCas = Boolean(existing) && allowChanges.length > 0 && newSecretRef === null;
+    const usePendingCas = Boolean(existing) && allowChanges.length > 0;
     let pendingLedger = null;
     let pendingChange = null;
     let chatAuthForSave = null;
