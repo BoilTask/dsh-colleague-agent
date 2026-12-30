@@ -251,6 +251,26 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
   assert.equal(gateway.cardSends.length, 0);
   assert.equal(gateway.textReplies.length, 2);
   assert.match(gateway.textReplies[1].text, /已经在另一条消息里接续/);
+
+  // A normal question quoting an unknown card is not blocked as continuation.
+  const m4 = inbound('om_q_plain', { contentText: '引用里的接口返回值单位是什么', parentId: 'om_old_card' });
+  store.recordInboundMessage(m4);
+  pipeline.accept(colleague, m4, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(accepted.length, 1, 'non-continuation question should reach pipeline');
+  assert.equal(gateway.textReplies.length, 2);
+
+  // No-reference continue when the latest task is already claimed is deduped and never reaches Agent.
+  const m5 = inbound('om_no_ref_continue', { contentText: '继续' });
+  store.recordInboundMessage(m5);
+  pipeline.accept(colleague, m5, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const m6 = inbound('om_no_ref_continue_2', { contentText: '继续' });
+  store.recordInboundMessage(m6);
+  pipeline.accept(colleague, m6, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(actions.inputs.length, 0);
+  assert.equal(gateway.textReplies.length, 2, 'no additional notice for the already claimed latest task');
 });
 
 test('observer marks final unknown as delivery_unknown and never falls back to text', async (t) => {

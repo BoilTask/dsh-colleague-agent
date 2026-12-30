@@ -586,7 +586,10 @@ export function installCardMappingObserver({
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (errorOutcome(error) === 'failed') mapping.markCardSendFailed(row.id, { error: message, now: now() });
+        if (errorOutcome(error) === 'failed') {
+          mapping.markCardSendFailed(row.id, { error: message, now: now() });
+          if (isFinal) mapping.updateRun(run.id, { state: 'failed', lastError: message, finishedAt: now() }, now());
+        }
         else {
           mapping.markCardSendUnknown(row.id, { error: message, now: now() });
           if (isFinal) mapping.updateRun(run.id, { deliveryUnknown: true, state: 'failed', lastError: message, finishedAt: now() }, now());
@@ -619,7 +622,10 @@ export function installCardMappingObserver({
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (errorOutcome(error) === 'failed') mapping.markCardSendFailed(row.id, { error: message, now: now() });
+        if (errorOutcome(error) === 'failed') {
+          mapping.markCardSendFailed(row.id, { error: message, now: now() });
+          if (isFinal) mapping.updateRun(run.id, { state: 'failed', lastError: message, finishedAt: now() }, now());
+        }
         else {
           mapping.markCardSendUnknown(row.id, { error: message, now: now() });
           if (isFinal) mapping.updateRun(run.id, { deliveryUnknown: true, state: 'failed', lastError: message, finishedAt: now() }, now());

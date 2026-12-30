@@ -177,3 +177,26 @@ test('real outbound unknown final update marks run delivery unknown and blocks r
   assert.equal(gateway.calls.length, 1);
   assert.match(gateway.calls[0].text, /结果尚未确认/);
 });
+
+test('real pipeline failure card is not recorded as a completed final answer', async (t) => {
+  const store = await createRealStore(t);
+  const first = humanMessage({ messageId: 'om_empty_result' });
+  recordRows(store, [first]);
+  const gateway = addOutbound(createCardGateway());
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
+  const actions = createActions({ text: '', sessionId: null });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
+  const observer = installCardMappingObserver({
+    pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
+  });
+  const mapping = observer.mappingFor(store);
+  ctx.pipeline.accept(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  const runId = 'reply:colleague-test:om_empty_result';
+  await waitFor(() => ['failed', 'interrupted', 'cancelled'].includes(mapping.getRun(runId)?.state));
+  const run = mapping.getRun(runId);
+  assert.notEqual(run.state, 'replied');
+  const card = mapping.listCardsForRun(runId).find((item) => item.kind === 'progress');
+  assert.notEqual(card.finalWriteState, 'confirmed');
+  assert.notEqual(card.state, 'final');
+});
