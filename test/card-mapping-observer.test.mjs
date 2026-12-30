@@ -64,7 +64,7 @@ function inbound(messageId, overrides = {}) {
   };
 }
 
-async function setup(t, { actionImpl, claimLeaseMs } = {}) {
+async function setup(t, { actionImpl, claimLeaseMs, frozenOutbound = false } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-observer-'));
   const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
   t.after(async () => {
@@ -72,6 +72,19 @@ async function setup(t, { actionImpl, claimLeaseMs } = {}) {
     await rm(dir, { recursive: true, force: true });
   });
   const gateway = new FakeGateway();
+  // 与真实 FeishuGateway 一致：outbound 是冻结对象，observer 的包装不能违反 Proxy 不变量。
+  if (frozenOutbound) {
+    gateway.outbound = Object.freeze({
+      replyCard: (...args) => gateway.replyCard(...args),
+      replyCardEntity: (...args) => gateway.replyCardEntity(...args),
+      updateCard: (...args) => gateway.updateCard(...args),
+      updateCardEntity: (...args) => gateway.updateCardEntity(...args),
+      updateCardElementContent: async (colleagueId, cardId, elementId, content, sequence) => ({
+        colleagueId, cardId, elementId, content, sequence,
+      }),
+      replyText: (...args) => gateway.replyText(...args),
+    });
+  }
   const actions = {
     inputs: [],
     async runAction(input) {
@@ -536,4 +549,29 @@ test('pipeline user interrupt marker on the signal cancels the run', async (t) =
   const run = observer.mappingFor(store).getRun('reply:col1:om_marker_stop');
   assert.equal(run.state, 'cancelled');
   assert.equal(run.interruptReason, 'user_interrupt');
+});
+
+test('observer wraps a frozen gateway.outbound without breaking outbound calls', async (t) => {
+  const { store, gateway, pipeline, observer, colleague } = await setup(t, { frozenOutbound: true });
+  const message1 = inbound('om_frozen_outbound');
+  store.recordInboundMessage(message1);
+  const outbound = pipeline.gateway.outbound;
+  const sent = await outbound.replyCardEntity(colleague.id, message1.messageId, 'cardkit_frozen_1');
+  assert.ok(sent.providerMessageId);
+  const updated = await outbound.updateCardEntity(colleague.id, 'cardkit_frozen_1', {
+    header: { title: { content: '处理中' } },
+    elements: [{ tag: 'markdown', content: '步骤 1' }],
+  }, 1);
+  assert.equal(updated.cardId, 'cardkit_frozen_1');
+  assert.equal(gateway.cardUpdates.at(-1).sequence, 1);
+  const elementResult = await outbound.updateCardElementContent(
+    colleague.id, 'cardkit_frozen_1', 'answer', '正在输出', 2,
+  );
+  assert.equal(elementResult.sequence, 2);
+  const mapping = observer.mappingFor(store);
+  const run = mapping.getRun(`reply:col1:${message1.messageId}`);
+  assert.ok(run);
+  const card = mapping.listCardsForRun(run.id).find((item) => item.cardkitCardId === 'cardkit_frozen_1');
+  assert.ok(card);
+  assert.equal(card.cardkitSequence, 2);
 });

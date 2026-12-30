@@ -1085,13 +1085,9 @@ export function installCardMappingObserver({
     },
   } : null;
   const wrappedOutbound = originalOutbound && outboundOverrides
-    ? new Proxy(originalOutbound, {
-      get(target, prop) {
-        if (Object.prototype.hasOwnProperty.call(outboundOverrides, prop)) return outboundOverrides[prop];
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    })
+    // gateway.outbound 由 FeishuGateway 冻结为非可配置属性，Proxy get 返回覆盖函数会触发不变量 TypeError；
+    // 原来的出站函数都绑定在网关实例上，复制到新对象即可安全覆盖。
+    ? { ...originalOutbound, ...outboundOverrides }
     : null;
 
   const wrappedGateway = new Proxy(originalGateway, {
