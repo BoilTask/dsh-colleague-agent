@@ -1,9 +1,32 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 15;
+export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
+export const ANSWER_CLAIM_LEASE_MS = 120000;
+export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
+const V_EMPTY = V_EMPTY_CONTENT_VERSION;
+const CONFIRMED_SENDER_TYPES = new Set(['user', 'app', 'bot']);
+const ANSWER_EXPOSURE_TEXT = {
+  none: '[answer-claim]',
+  possible: '[answer-claim:possible]',
+  confirmed: '[answer-claim:exposed]',
+};
+const ANSWER_EXPOSURE_RANK = { none: 0, possible: 1, confirmed: 2 };
+const CARD_CLOSE_OUTCOMES = new Set(['merged', 'silent', 'cancelled']);
+const UPDATE_OUTCOMES = new Set([
+  'readable',
+  'confirmed-empty',
+  'unexpandable',
+  'parse-error',
+  'unavailable',
+  'forbidden',
+  'deleted',
+]);
+const REPLY_BASE_RE = /^reply:([^:]+):([^:]+):([^:]+):v([0-9]+)$/;
+const CARD_KEY_RE = /^(reply:[^:]+:[^:]+:[^:]+:v[0-9]+):card(?::i([0-9]+))?(?::a([0-9]+):cont:([0-9]+))?$/;
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
@@ -44,7 +67,9 @@ CREATE TABLE IF NOT EXISTS messages (
   received_at INTEGER NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'event',
-  purged_at INTEGER
+  purged_at INTEGER,
+  source_version TEXT,
+  source_readable INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS messages_chat_created_idx ON messages(chat_id, created_at DESC);
@@ -180,6 +205,22 @@ CREATE TABLE IF NOT EXISTS chat_summaries (
   PRIMARY KEY (chat_id, thread_key)
 );
 
+CREATE TABLE IF NOT EXISTS summary_generations (
+  chat_id TEXT NOT NULL,
+  thread_key TEXT NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, thread_key)
+);
+
+CREATE TABLE IF NOT EXISTS protected_messages (
+  message_id TEXT PRIMARY KEY,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  purged_at INTEGER,
+  recalled INTEGER NOT NULL DEFAULT 0,
+  recorded_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL,
@@ -252,6 +293,8 @@ function mapMessage(row) {
     deleted: row.deleted === 1,
     source: row.source,
     purgedAt: row.purged_at ?? null,
+    sourceVersion: row.source_version ?? null,
+    sourceReadable: row.source_readable !== 0,
   };
 }
 
@@ -322,6 +365,71 @@ function normalizeMemoryStatus(value) {
   const status = value === undefined || value === null ? 'active' : value;
   if (!MEMORY_STATUSES.has(status)) throw new TypeError(`未知的记忆状态：${status}`);
   return status;
+}
+
+function normalizeChatSummaryEntry(entry) {
+  const chatId = requireNonEmptyString(entry?.chatId, 'summary.chatId');
+  const threadKey = typeof entry?.threadKey === 'string' ? entry.threadKey : '';
+  const summary = requireNonEmptyString(entry?.summary, 'summary.summary');
+  if ([...summary].length > 8000) throw new TypeError('summary.summary 不能超过 8000 字');
+  const status = entry?.status === undefined ? 'active' : entry.status;
+  if (!SUMMARY_STATUSES.has(status)) throw new TypeError(`未知的摘要状态：${status}`);
+  const coveredUntilMessageId = optionalString(entry?.coveredUntilMessageId);
+  const coveredUntilCreatedAt = Number.isFinite(Number(entry?.coveredUntilCreatedAt))
+    && entry?.coveredUntilCreatedAt !== null
+    && entry?.coveredUntilCreatedAt !== undefined
+    ? Math.trunc(Number(entry.coveredUntilCreatedAt))
+    : null;
+  const coveredCount = Math.max(0, Math.trunc(Number(entry?.coveredCount) || 0));
+  const lastError = typeof entry?.lastError === 'string' && entry.lastError.trim() !== ''
+    ? entry.lastError.replace(/\s+/g, ' ').trim().slice(0, 500)
+    : null;
+  return {
+    chatId,
+    threadKey,
+    summary,
+    status,
+    coveredUntilMessageId,
+    coveredUntilCreatedAt,
+    coveredCount,
+    lastError,
+  };
+}
+
+function writeChatSummaryRow(db, entry, now) {
+  const existing = db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?')
+    .get(entry.chatId, entry.threadKey);
+  const version = existing ? existing.version + 1 : 1;
+  const createdAt = existing ? existing.created_at : now;
+  db.prepare(`
+    INSERT INTO chat_summaries(
+      chat_id, thread_key, summary, version, covered_until_message_id, covered_until_created_at,
+      covered_count, status, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(chat_id, thread_key) DO UPDATE SET
+      summary = excluded.summary,
+      version = excluded.version,
+      covered_until_message_id = excluded.covered_until_message_id,
+      covered_until_created_at = excluded.covered_until_created_at,
+      covered_count = excluded.covered_count,
+      status = excluded.status,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `).run(
+    entry.chatId,
+    entry.threadKey,
+    entry.summary,
+    version,
+    entry.coveredUntilMessageId,
+    entry.coveredUntilCreatedAt,
+    entry.coveredCount,
+    entry.status,
+    entry.lastError,
+    createdAt,
+    now,
+  );
+  return db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?')
+    .get(entry.chatId, entry.threadKey);
 }
 
 function memoryScore(content, terms) {
@@ -444,6 +552,568 @@ function normalizeSearchTerms(terms, limit = 18) {
   return normalized;
 }
 
+function computeContentVersion(msgType, contentText, mentionsJson) {
+  const text = typeof contentText === 'string' ? contentText : '';
+  const ids = [...new Set(parseMessageMentions(mentionsJson).map((mention) => mention.id))].sort();
+  return createHash('sha256').update(`${msgType ?? ''}\n${text}\n${ids.join(',')}`).digest('hex').slice(0, 12);
+}
+
+function computeStoredVersionFromRow(row) {
+  if (typeof row?.source_version === 'string' && row.source_version !== '') return row.source_version;
+  if (row?.source_readable === 0) return V_EMPTY;
+  return computeContentVersion(row?.msg_type, row?.content_text, row?.mentions_json);
+}
+
+function normalizeAnswerReason(reason) {
+  if (typeof reason !== 'string') return null;
+  const trimmed = reason.trim();
+  return trimmed === '' ? null : trimmed.slice(0, 500);
+}
+
+function parseAnswerExposure(text) {
+  if (text === ANSWER_EXPOSURE_TEXT.possible) return 'possible';
+  if (text === ANSWER_EXPOSURE_TEXT.confirmed) return 'confirmed';
+  return 'none';
+}
+
+function parseDeliveryState(lastError) {
+  if (typeof lastError !== 'string' || lastError.trim() === '') {
+    return { ok: false, deliveryAttempts: 0, reason: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(lastError);
+  } catch {
+    return { ok: false, deliveryAttempts: 0, reason: null };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, deliveryAttempts: 0, reason: null };
+  }
+  if (!Number.isInteger(parsed.deliveryAttempts) || parsed.deliveryAttempts < 0) {
+    return { ok: false, deliveryAttempts: 0, reason: null };
+  }
+  if (parsed.reason !== null && parsed.reason !== undefined && typeof parsed.reason !== 'string') {
+    return { ok: false, deliveryAttempts: 0, reason: null };
+  }
+  return {
+    ok: true,
+    deliveryAttempts: parsed.deliveryAttempts,
+    reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+  };
+}
+
+function encodeDeliveryState(deliveryAttempts, reason) {
+  return JSON.stringify({ deliveryAttempts, reason: normalizeAnswerReason(reason) });
+}
+
+function parseAnswerBaseKey(key, field = 'key') {
+  if (typeof key !== 'string' || key === '') throw new TypeError(`${field} 不能为空`);
+  const base = key.endsWith(':answered') ? key.slice(0, -':answered'.length) : key;
+  const match = REPLY_BASE_RE.exec(base);
+  if (!match) throw new TypeError(`${field} 不是合法的版本化回答键：${key}`);
+  return {
+    base,
+    colleagueId: match[1],
+    chatId: match[2],
+    messageId: match[3],
+    version: Number(match[4]),
+  };
+}
+
+function requireMatchingChatId(parsed, chatId) {
+  if (chatId === undefined || chatId === null) return;
+  const value = requireNonEmptyString(chatId, 'chatId');
+  if (value !== parsed.chatId) throw new TypeError(`chatId 与回答键不一致：${value}`);
+}
+
+function normalizeExpectedAttempt(expectedAttempt) {
+  const attempt = Number(expectedAttempt);
+  if (!Number.isInteger(attempt) || attempt < 1) {
+    throw new TypeError('expectedAttempt 应为正整数');
+  }
+  return attempt;
+}
+
+function normalizeExposureInput(exposure) {
+  if (exposure === 'exposed') return 'confirmed';
+  if (exposure === 'none' || exposure === 'possible' || exposure === 'confirmed') return exposure;
+  throw new TypeError(`未知的正文曝光状态：${exposure}`);
+}
+
+function resolveUpdateOutcome(patch) {
+  if (patch?.deleted === true) return 'deleted';
+  const raw = patch?.outcome ?? patch?.classification ?? patch?.subtype ?? patch?.subKind ?? patch?.result ?? null;
+  if (raw === 'found') {
+    const sub = patch?.foundSubtype
+      ?? patch?.subtype
+      ?? patch?.subKind
+      ?? (patch?.classification && patch.classification !== 'found' ? patch.classification : null);
+    if (sub) return sub;
+    return patch?.sourceReadable === false ? 'confirmed-empty' : 'readable';
+  }
+  if (raw === 'recalled') return 'deleted';
+  if (raw !== null && raw !== undefined) return raw;
+  if (patch?.sourceReadable === false) return 'confirmed-empty';
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'contentText')) {
+    return typeof patch.contentText === 'string' && patch.contentText !== '' ? 'readable' : 'confirmed-empty';
+  }
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'rawContent')) return 'confirmed-empty';
+  return 'unavailable';
+}
+
+function parseCardKey(key, field = 'cardKey') {
+  if (typeof key !== 'string' || key === '') throw new TypeError(`${field} 不能为空`);
+  const match = CARD_KEY_RE.exec(key);
+  if (!match) throw new TypeError(`${field} 不是合法的卡片实例键：${key}`);
+  const instance = match[2] === undefined ? 1 : Number(match[2]);
+  if (match[2] !== undefined && instance < 2) {
+    throw new TypeError(`${field} 的实例编号必须 ≥2 或省略：${key}`);
+  }
+  const attempt = match[3] === undefined ? null : Number(match[3]);
+  const contIndex = match[4] === undefined ? null : Number(match[4]);
+  if (attempt !== null && attempt < 1) throw new TypeError(`${field} 的 attempt 必须 ≥1：${key}`);
+  if (contIndex !== null && contIndex < 1) throw new TypeError(`${field} 的续卡序号必须 ≥1：${key}`);
+  const base = match[1];
+  const baseMatch = REPLY_BASE_RE.exec(base);
+  return {
+    base,
+    colleagueId: baseMatch[1],
+    chatId: baseMatch[2],
+    messageId: baseMatch[3],
+    version: Number(baseMatch[4]),
+    instance,
+    attempt,
+    contIndex,
+    isContinuation: attempt !== null,
+  };
+}
+
+function parseFinalCarrierRow(row) {
+  if (!row) return null;
+  const providerMessageId = row.provider_message_id ?? null;
+  if (row.text === '[final-carrier:text]') {
+    return { carrierKind: 'text', carrierKey: null, providerMessageId };
+  }
+  if (typeof row.text === 'string' && row.text.startsWith('[final-carrier:card:') && row.text.endsWith(']')) {
+    const carrierKey = row.text.slice('[final-carrier:card:'.length, -1);
+    if (carrierKey !== '') return { carrierKind: 'card', carrierKey, providerMessageId };
+  }
+  return null;
+}
+
+function isStructuredOutboxKey(key) {
+  return typeof key === 'string' && (
+    /^reply:[^:]+:[^:]+:[^:]+:v[0-9]+:/.test(key)
+    || /^attachment:[^:]+:[^:]+:[^:]+:v[0-9]+:a[0-9]+:i[0-9]+:/.test(key)
+  );
+}
+
+function isControlOutboxKey(key) {
+  return typeof key === 'string' && (
+    key.endsWith(':answered') || key.endsWith(':closed') || key.endsWith(':final-carrier')
+  );
+}
+
+function listRegisteredSummaryScopesDb(db, chatId) {
+  const rows = db.prepare(`
+    SELECT thread_key FROM summary_generations WHERE chat_id = ?
+    UNION
+    SELECT thread_key FROM chat_summaries WHERE chat_id = ?
+  `).all(chatId, chatId);
+  return rows.map((row) => row.thread_key);
+}
+
+function bumpSummaryScopeDb(db, chatId, threadKey, now) {
+  db.prepare(`
+    INSERT INTO summary_generations(chat_id, thread_key, generation, updated_at)
+    VALUES (?, ?, 1, ?)
+    ON CONFLICT(chat_id, thread_key) DO UPDATE SET
+      generation = summary_generations.generation + 1,
+      updated_at = excluded.updated_at
+  `).run(chatId, threadKey, now);
+  return db.prepare(`
+    UPDATE chat_summaries SET status = 'stale', updated_at = ?
+    WHERE chat_id = ? AND thread_key = ? AND status IN ('active', 'pending_rebuild')
+  `).run(now, chatId, threadKey).changes;
+}
+
+function invalidateSummaryScopesDb(db, chatId, {
+  messageId = null,
+  rootId = null,
+  threadId = null,
+  allTopics = false,
+  createMain = true,
+  now = Date.now(),
+} = {}) {
+  const scopes = new Set();
+  if (createMain) scopes.add('');
+  const registered = listRegisteredSummaryScopesDb(db, chatId);
+  if (registered.includes('')) scopes.add('');
+  const matchKeys = [messageId, rootId, threadId]
+    .filter((value) => typeof value === 'string' && value !== '');
+  for (const key of registered) {
+    if (key === '') continue;
+    if (allTopics || matchKeys.includes(key)) scopes.add(key);
+  }
+  let staleChanges = 0;
+  for (const key of scopes) staleChanges += bumpSummaryScopeDb(db, chatId, key, now);
+  return { scopes: scopes.size, staleChanges };
+}
+
+function invalidateSummariesForMessageRowDb(db, row, now) {
+  return invalidateSummaryScopesDb(db, row.chat_id, {
+    messageId: row.message_id,
+    rootId: row.root_id,
+    threadId: row.thread_id,
+    createMain: true,
+    now,
+  });
+}
+
+function invalidateSummariesForOutboxMessageDb(db, messageId, now) {
+  const rows = db.prepare(`
+    SELECT DISTINCT chat_id FROM outbox WHERE provider_message_id = ?
+  `).all(messageId);
+  let scopes = 0;
+  for (const row of rows) {
+    scopes += invalidateSummaryScopesDb(db, row.chat_id, { allTopics: true, createMain: true, now }).scopes;
+  }
+  return scopes;
+}
+
+function markMemoriesStaleBySourceDb(db, messageId, now) {
+  const rows = db.prepare(`
+    SELECT id, source_message_ids FROM memories
+    WHERE status = 'active' AND source_message_ids LIKE ? ESCAPE '\\'
+  `).all(`%${escapeLike(messageId)}%`);
+  const update = db.prepare("UPDATE memories SET status = 'stale', updated_at = ? WHERE id = ?");
+  let changed = 0;
+  for (const row of rows) {
+    const sources = parseJsonArray(row.source_message_ids);
+    if (!sources.includes(messageId)) continue;
+    update.run(now, row.id);
+    changed += 1;
+  }
+  return changed;
+}
+
+function upsertProtectionDb(db, messageId, { deleted = null, purgedAt = null, recalled = null } = {}, now) {
+  const existing = db.prepare('SELECT * FROM protected_messages WHERE message_id = ?').get(messageId);
+  if (existing) {
+    db.prepare(`
+      UPDATE protected_messages
+      SET deleted = MAX(deleted, ?), recalled = MAX(recalled, ?), purged_at = COALESCE(purged_at, ?)
+      WHERE message_id = ?
+    `).run(
+      deleted === null ? existing.deleted : (deleted ? 1 : 0),
+      recalled === null ? existing.recalled : (recalled ? 1 : 0),
+      purgedAt ?? null,
+      messageId,
+    );
+    return;
+  }
+  db.prepare(`
+    INSERT INTO protected_messages(message_id, deleted, purged_at, recalled, recorded_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(messageId, deleted ? 1 : 0, purgedAt ?? null, recalled ? 1 : 0, now);
+}
+
+function insertTombstoneDb(db, messageId, now) {
+  return db.prepare(`
+    INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at)
+    VALUES (?, 'recall_tombstone', ?, ?)
+  `).run(`recall-tombstone:${messageId}`, messageId, now).changes > 0;
+}
+
+function isTombstonedDb(db, messageId) {
+  return Boolean(db.prepare(`
+    SELECT 1 AS hit FROM seen_events WHERE event_id = ? AND kind = 'recall_tombstone'
+  `).get(`recall-tombstone:${messageId}`));
+}
+
+function deleteMessageFtsDb(db, messageId) {
+  db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(messageId);
+}
+
+function rebuildMessageFtsDb(db, messageId, contentText) {
+  deleteMessageFtsDb(db, messageId);
+  if (typeof contentText === 'string' && contentText.trim() !== '') {
+    db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)').run(messageId, contentText);
+  }
+}
+
+function recallMessageDb(db, messageId, { eventId = null, now = Date.now() } = {}) {
+  let eventRecorded = false;
+  if (eventId) {
+    const seen = db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(eventId);
+    if (!seen) {
+      db.prepare("INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, 'recall', ?, ?)")
+        .run(eventId, messageId, now);
+      eventRecorded = true;
+    }
+  }
+  const tombstoneInserted = insertTombstoneDb(db, messageId, now);
+  const row = db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
+  let messageUpdated = false;
+  if (row) {
+    const needsUpdate = row.deleted !== 1
+      || row.content_text !== null
+      || row.raw_content !== null
+      || row.purged_at === null
+      || row.source_readable !== 0
+      || row.source_version !== V_EMPTY;
+    if (needsUpdate) {
+      db.prepare(`
+        UPDATE messages
+        SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?),
+            source_version = ?, source_readable = 0
+        WHERE message_id = ?
+      `).run(now, V_EMPTY, messageId);
+      messageUpdated = true;
+    }
+  }
+  deleteMessageFtsDb(db, messageId);
+  upsertProtectionDb(db, messageId, { deleted: true, purgedAt: now, recalled: true }, now);
+  let memoriesInvalidated = 0;
+  let scopesInvalidated = 0;
+  if (tombstoneInserted || messageUpdated) {
+    memoriesInvalidated = markMemoriesStaleBySourceDb(db, messageId, now);
+  }
+  if (messageUpdated || (!row && tombstoneInserted)) {
+    if (row) scopesInvalidated = invalidateSummariesForMessageRowDb(db, row, now).scopes;
+    else scopesInvalidated = invalidateSummariesForOutboxMessageDb(db, messageId, now);
+  }
+  return { eventRecorded, tombstoneInserted, messageUpdated, memoriesInvalidated, scopesInvalidated };
+}
+
+const OUTBOX_CLASSIFIED_CTE = `
+WITH outbox_norm AS (
+  SELECT o.*,
+    CASE
+      WHEN o.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+        THEN 'reply:' || substr(o.dedupe_key, 12)
+      ELSE o.dedupe_key
+    END AS norm_key
+  FROM outbox o
+),
+outbox_base AS (
+  SELECT n.*,
+    CASE
+      WHEN instr(n.norm_key, ':v') > 0
+        AND instr(substr(n.norm_key, instr(n.norm_key, ':v') + 2), ':') > 0
+      THEN substr(
+        n.norm_key,
+        1,
+        instr(n.norm_key, ':v') + instr(substr(n.norm_key, instr(n.norm_key, ':v') + 2), ':')
+      )
+      ELSE NULL
+    END AS base_key,
+    CASE
+      WHEN n.dedupe_key GLOB 'reply:*:v[0-9]*:*'
+        OR n.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      THEN 1 ELSE 0
+    END AS is_structured
+  FROM outbox_norm n
+),
+outbox_suffix AS (
+  SELECT b.*,
+    CASE WHEN b.base_key IS NOT NULL THEN substr(b.norm_key, length(b.base_key) + 1) ELSE '' END AS suffix
+  FROM outbox_base b
+),
+outbox_classified AS (
+  SELECT s.*,
+    CASE
+      WHEN instr(s.suffix, ':a') > 0 THEN CAST(substr(s.suffix, instr(s.suffix, ':a') + 2) AS INTEGER)
+      ELSE NULL
+    END AS key_attempt
+  FROM outbox_suffix s
+)
+`;
+
+function visibleOutboxCondition(a = 'o') {
+  const control = `(${a}.dedupe_key LIKE '%:answered' OR ${a}.dedupe_key LIKE '%:closed' OR ${a}.dedupe_key LIKE '%:final-carrier')`;
+  const closed = `EXISTS (SELECT 1 FROM outbox oc WHERE oc.dedupe_key = ${a}.dedupe_key || ':closed')`;
+  const provider = `(${a}.provider_message_id IS NOT NULL AND TRIM(${a}.provider_message_id) != '')`;
+  const veto = `(${a}.provider_message_id IS NULL OR TRIM(${a}.provider_message_id) = '' OR (
+    NOT EXISTS (
+      SELECT 1 FROM seen_events ot
+      WHERE ot.event_id = 'recall-tombstone:' || ${a}.provider_message_id AND ot.kind = 'recall_tombstone'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM messages om
+      WHERE om.message_id = ${a}.provider_message_id AND om.deleted = 1
+    )
+  ))`;
+  const answeredAttempt = `EXISTS (
+    SELECT 1 FROM outbox oa
+    WHERE oa.dedupe_key = ${a}.base_key || ':answered' AND oa.status = 'sent' AND oa.attempt = ${a}.key_attempt
+  )`;
+  const finalCard = `EXISTS (
+    SELECT 1 FROM outbox ofc
+    WHERE ofc.dedupe_key = ${a}.base_key || ':final-carrier'
+      AND ofc.status = 'sent'
+      AND ofc.text = '[final-carrier:card:' || ${a}.dedupe_key || ']'
+      AND ofc.provider_message_id IS NOT NULL
+      AND ofc.provider_message_id = ${a}.provider_message_id
+      AND EXISTS (
+        SELECT 1 FROM outbox oa2
+        WHERE oa2.dedupe_key = ${a}.base_key || ':answered' AND oa2.status = 'sent'
+      )
+  )`;
+  const structured = `(
+    (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND (${a}.suffix = ':card' OR (${a}.suffix GLOB ':card:i[0-9]*' AND instr(${a}.suffix, ':a') = 0))
+      AND ${provider} AND ${finalCard}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND instr(${a}.suffix, ':cont:') > 0 AND instr(${a}.suffix, ':text:') = 0
+      AND ${a}.suffix GLOB '*:card*:a[0-9]*:cont:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND ${a}.suffix GLOB ':a[0-9]*:text:[0-9]*'
+      AND instr(${a}.suffix, ':cont:') = 0 AND instr(${a}.suffix, ':card') = 0
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND instr(${a}.suffix, ':cont:') > 0
+      AND ${a}.suffix GLOB '*:cont:[0-9]*:a[0-9]*:text:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND ${a}.suffix GLOB ':a[0-9]*:i[0-9]*:notice:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.dedupe_key GLOB 'attachment:*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+  )`;
+  const legacy = `(${a}.is_structured = 0
+    AND ${a}.text NOT IN ('正在处理…', '已排队')
+    AND ${a}.text NOT LIKE '[answer-claim%'
+    AND ${a}.text NOT LIKE '[card-closed:%'
+    AND ${a}.text NOT LIKE '[final-carrier:%')`;
+  return `(${a}.status = 'sent' AND ${a}.text IS NOT NULL AND TRIM(${a}.text) != ''
+    AND NOT ${control} AND NOT ${closed} AND ${veto}
+    AND (${structured} OR ${legacy}))`;
+}
+
+function repairProtectedStateOnUpgrade(db, now) {
+  const recallRows = db.prepare(`
+    SELECT DISTINCT message_id FROM seen_events
+    WHERE kind IN ('recall', 'recall_tombstone') AND message_id IS NOT NULL AND TRIM(message_id) != ''
+  `).all();
+  for (const { message_id: messageId } of recallRows) {
+    const tombstoneInserted = insertTombstoneDb(db, messageId, now);
+    upsertProtectionDb(db, messageId, { deleted: true, purgedAt: now, recalled: true }, now);
+    const row = db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
+    let changed = false;
+    if (row) {
+      const needsUpdate = row.deleted !== 1
+        || row.content_text !== null
+        || row.raw_content !== null
+        || row.purged_at === null
+        || row.source_readable !== 0
+        || row.source_version !== V_EMPTY;
+      if (needsUpdate) {
+        db.prepare(`
+          UPDATE messages
+          SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?),
+              source_version = ?, source_readable = 0
+          WHERE message_id = ?
+        `).run(now, V_EMPTY, messageId);
+        changed = true;
+      }
+    }
+    deleteMessageFtsDb(db, messageId);
+    if (changed || (!row && tombstoneInserted)) {
+      markMemoriesStaleBySourceDb(db, messageId, now);
+      if (row) invalidateSummariesForMessageRowDb(db, row, now);
+      else invalidateSummariesForOutboxMessageDb(db, messageId, now);
+    }
+  }
+
+  const protectedRows = db.prepare('SELECT * FROM protected_messages').all();
+  for (const protectedRow of protectedRows) {
+    const row = db.prepare('SELECT * FROM messages WHERE message_id = ?').get(protectedRow.message_id);
+    if (!row) continue;
+    const recalled = protectedRow.recalled === 1
+      || protectedRow.deleted === 1
+      || isTombstonedDb(db, protectedRow.message_id);
+    if (recalled) {
+      const needsUpdate = row.deleted !== 1
+        || row.content_text !== null
+        || row.raw_content !== null
+        || row.purged_at === null
+        || row.source_readable !== 0
+        || row.source_version !== V_EMPTY;
+      if (needsUpdate) {
+        db.prepare(`
+          UPDATE messages
+          SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?),
+              source_version = ?, source_readable = 0
+          WHERE message_id = ?
+        `).run(protectedRow.purged_at ?? now, V_EMPTY, protectedRow.message_id);
+        markMemoriesStaleBySourceDb(db, protectedRow.message_id, now);
+        invalidateSummariesForMessageRowDb(db, row, now);
+      }
+      deleteMessageFtsDb(db, protectedRow.message_id);
+    } else if (protectedRow.purged_at !== null && protectedRow.purged_at !== undefined) {
+      const needsUpdate = row.purged_at === null || row.content_text !== null || row.raw_content !== null;
+      if (needsUpdate) {
+        db.prepare(`
+          UPDATE messages
+          SET purged_at = COALESCE(purged_at, ?), content_text = NULL, raw_content = NULL
+          WHERE message_id = ?
+        `).run(protectedRow.purged_at, protectedRow.message_id);
+        markMemoriesStaleBySourceDb(db, protectedRow.message_id, now);
+        invalidateSummariesForMessageRowDb(db, row, now);
+      }
+      deleteMessageFtsDb(db, protectedRow.message_id);
+    }
+  }
+
+  const currentRows = db.prepare('SELECT * FROM messages WHERE deleted = 1 OR purged_at IS NOT NULL').all();
+  for (const row of currentRows) {
+    upsertProtectionDb(db, row.message_id, {
+      deleted: row.deleted === 1,
+      purgedAt: row.purged_at ?? now,
+      recalled: false,
+    }, now);
+    const needsClear = row.content_text !== null || row.raw_content !== null;
+    const needsSource = row.deleted === 1 && (row.source_readable !== 0 || row.source_version !== V_EMPTY);
+    if (needsClear) {
+      db.prepare('UPDATE messages SET content_text = NULL, raw_content = NULL WHERE message_id = ?')
+        .run(row.message_id);
+    }
+    if (row.deleted === 1) {
+      db.prepare(`
+        UPDATE messages SET purged_at = COALESCE(purged_at, ?), source_version = ?, source_readable = 0
+        WHERE message_id = ?
+      `).run(now, V_EMPTY, row.message_id);
+    }
+    deleteMessageFtsDb(db, row.message_id);
+    if (needsClear || needsSource) {
+      markMemoriesStaleBySourceDb(db, row.message_id, now);
+      invalidateSummariesForMessageRowDb(db, row, now);
+    }
+  }
+
+  const tombstoneRows = db.prepare(`
+    SELECT message_id FROM seen_events
+    WHERE kind = 'recall_tombstone' AND message_id IS NOT NULL AND TRIM(message_id) != ''
+  `).all();
+  for (const { message_id: messageId } of tombstoneRows) {
+    upsertProtectionDb(db, messageId, { deleted: true, purgedAt: now, recalled: true }, now);
+  }
+}
+
 function migrate(db, dbPath) {
   const row = db.prepare('PRAGMA user_version').get();
   const version = Number(row?.user_version ?? 0);
@@ -480,6 +1150,36 @@ function migrate(db, dbPath) {
     if (!messageColumns.includes('mentioned_account')) {
       db.exec('ALTER TABLE messages ADD COLUMN mentioned_account INTEGER NOT NULL DEFAULT 0');
     }
+    if (!messageColumns.includes('source_version')) {
+      db.exec('ALTER TABLE messages ADD COLUMN source_version TEXT');
+    }
+    if (!messageColumns.includes('source_readable')) {
+      db.exec('ALTER TABLE messages ADD COLUMN source_readable INTEGER NOT NULL DEFAULT 1');
+    }
+    const now = Date.now();
+    db.prepare(`
+      INSERT OR IGNORE INTO summary_generations(chat_id, thread_key, generation, updated_at)
+      SELECT chat_id, thread_key, 0, ? FROM chat_summaries
+    `).run(now);
+    const upgradedMessageColumns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    const repairRequiredColumns = [
+      'chat_id',
+      'thread_id',
+      'root_id',
+      'msg_type',
+      'content_text',
+      'raw_content',
+      'mentions_json',
+      'update_time',
+      'deleted',
+      'source',
+      'purged_at',
+      'source_version',
+      'source_readable',
+    ];
+    if (repairRequiredColumns.every((column) => upgradedMessageColumns.includes(column))) {
+      repairProtectedStateOnUpgrade(db, now);
+    }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {
@@ -515,6 +1215,7 @@ export function openColleagueStore({ dbPath, now = Date.now }) {
 
 export class ColleagueStore {
   #closed = false;
+  #appliedFetchSeq = new Map();
 
   constructor({ db, dbPath, now = Date.now }) {
     this.db = db;
@@ -560,17 +1261,48 @@ export class ColleagueStore {
     if (!Number.isFinite(createdAt) || createdAt <= 0) throw new TypeError('message.createdAt 应为毫秒时间戳');
     const eventId = optionalString(message.eventId);
     const receivedAt = this.now();
+    const source = typeof message.source === 'string' && message.source !== '' ? message.source : 'event';
+    const incomingConfirmed = source === 'event' && CONFIRMED_SENDER_TYPES.has(senderType);
 
     return this.#transaction(() => {
+      if (isTombstonedDb(this.db, messageId)) {
+        if (eventId) {
+          this.db.prepare('INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
+            .run(eventId, 'message', messageId, receivedAt);
+        }
+        return { inserted: false, reason: 'recalled' };
+      }
       if (eventId) {
         const seen = this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(eventId);
         if (seen) return { inserted: false, reason: 'duplicate_event' };
       }
-      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(messageId);
+      const existing = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
       if (existing) {
         if (eventId) {
           this.db.prepare('INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
             .run(eventId, 'message', messageId, receivedAt);
+        }
+        if (existing.deleted === 0 && incomingConfirmed) {
+          const existingType = existing.sender_type;
+          if (existingType === 'unknown') {
+            this.db.prepare(`
+              UPDATE messages
+              SET sender_id = ?, sender_type = ?, sender_name = COALESCE(?, sender_name)
+              WHERE message_id = ?
+            `).run(senderId, senderType, optionalString(message.senderName), messageId);
+            invalidateSummariesForMessageRowDb(this.db, existing, receivedAt);
+            return { inserted: false, reason: 'duplicate_message', identityCompleted: true };
+          }
+          if (CONFIRMED_SENDER_TYPES.has(existingType)
+            && (existingType !== senderType || existing.sender_id !== senderId)) {
+            this.db.prepare("UPDATE messages SET sender_type = 'conflict' WHERE message_id = ?").run(messageId);
+            markMemoriesStaleBySourceDb(this.db, messageId, receivedAt);
+            invalidateSummariesForMessageRowDb(this.db, existing, receivedAt);
+            return { inserted: false, reason: 'duplicate_message', identityConflict: true };
+          }
+          if (existingType === 'conflict') {
+            return { inserted: false, reason: 'duplicate_message', identityConflict: true };
+          }
         }
         return { inserted: false, reason: 'duplicate_message' };
       }
@@ -584,12 +1316,16 @@ export class ColleagueStore {
       const updateTime = Number.isFinite(Number(message?.updateTime)) && Number(message?.updateTime) > 0
         ? Math.trunc(Number(message.updateTime))
         : Math.trunc(createdAt);
+      const sourceVersion = optionalString(message.sourceVersion)
+        ?? (message.sourceReadable === false ? V_EMPTY : null);
+      const sourceReadable = message.sourceReadable === false ? 0 : 1;
       this.db.prepare(`
         INSERT INTO messages(
           message_id, chat_id, chat_type, thread_id, root_id, parent_id,
           sender_id, sender_type, sender_name, msg_type, content_text, raw_content, update_time,
-          mentions_json, mentioned_account, created_at, received_at, deleted, source
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          mentions_json, mentioned_account, created_at, received_at, deleted, source,
+          source_version, source_readable
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `).run(
         messageId,
         chatId,
@@ -608,9 +1344,11 @@ export class ColleagueStore {
         message.mentionedAccount === true ? 1 : 0,
         Math.trunc(createdAt),
         receivedAt,
-        typeof message.source === 'string' && message.source !== '' ? message.source : 'event',
+        source,
+        sourceVersion,
+        sourceReadable,
       );
-      if (contentText) {
+      if (contentText && contentText.trim() !== '') {
         this.db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)')
           .run(messageId, contentText);
       }
@@ -627,6 +1365,57 @@ export class ColleagueStore {
       this.db.prepare('INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
         .run(id, eventKind, optionalString(messageId), this.now());
       return true;
+    });
+  }
+
+  recordRecallTombstone(messageId) {
+    const id = requireNonEmptyString(messageId, 'messageId');
+    return this.#transaction(() => {
+      const now = this.now();
+      const inserted = insertTombstoneDb(this.db, id, now);
+      upsertProtectionDb(this.db, id, { deleted: true, purgedAt: now, recalled: true }, now);
+      const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
+      if (row) {
+        const needsUpdate = row.deleted !== 1
+          || row.content_text !== null
+          || row.raw_content !== null
+          || row.purged_at === null
+          || row.source_readable !== 0
+          || row.source_version !== V_EMPTY;
+        if (needsUpdate) {
+          this.db.prepare(`
+            UPDATE messages
+            SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?),
+                source_version = ?, source_readable = 0
+            WHERE message_id = ?
+          `).run(now, V_EMPTY, id);
+          deleteMessageFtsDb(this.db, id);
+          markMemoriesStaleBySourceDb(this.db, id, now);
+          invalidateSummariesForMessageRowDb(this.db, row, now);
+        }
+      }
+      return inserted;
+    });
+  }
+
+  isMessageTombstoned(messageId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    return isTombstonedDb(this.db, id);
+  }
+
+  recordMessageRecall({ eventId = null, messageId, source = null } = {}) {
+    const id = requireNonEmptyString(messageId, 'messageId');
+    const normalizedEventId = optionalString(eventId);
+    const recallSource = optionalString(source);
+    return this.#transaction(() => {
+      const now = this.now();
+      const result = recallMessageDb(this.db, id, { eventId: normalizedEventId, now });
+      return {
+        recalled: true,
+        source: recallSource,
+        ...result,
+      };
     });
   }
 
@@ -679,14 +1468,30 @@ export class ColleagueStore {
   markMessageDeleted(messageId) {
     const id = requireNonEmptyString(messageId, 'messageId');
     return this.#transaction(() => {
-      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
+      const existing = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
       if (!existing) return false;
-      this.db.prepare(`
-        UPDATE messages
-        SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?)
-        WHERE message_id = ?
-      `).run(this.now(), id);
-      this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
+      const now = this.now();
+      insertTombstoneDb(this.db, id, now);
+      const needsUpdate = existing.deleted !== 1
+        || existing.content_text !== null
+        || existing.raw_content !== null
+        || existing.purged_at === null
+        || existing.source_readable !== 0
+        || existing.source_version !== V_EMPTY;
+      if (needsUpdate) {
+        this.db.prepare(`
+          UPDATE messages
+          SET deleted = 1, content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?),
+              source_version = ?, source_readable = 0
+          WHERE message_id = ?
+        `).run(now, V_EMPTY, id);
+        deleteMessageFtsDb(this.db, id);
+        markMemoriesStaleBySourceDb(this.db, id, now);
+        invalidateSummariesForMessageRowDb(this.db, existing, now);
+      } else {
+        deleteMessageFtsDb(this.db, id);
+      }
+      upsertProtectionDb(this.db, id, { deleted: true, purgedAt: now, recalled: true }, now);
       return true;
     });
   }
@@ -900,6 +1705,9 @@ export class ColleagueStore {
         VALUES (?, ?, ?, ?, 'pending', ?, ?)
       `).run(key, targetChatId, optionalString(replyToMessageId), body, at, at);
       const entry = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(Number(result.lastInsertRowid));
+      if (isControlOutboxKey(key)) {
+        invalidateSummaryScopesDb(this.db, targetChatId, { allTopics: true, createMain: true, now: at });
+      }
       return { created: true, entry: mapOutbox(entry) };
     });
   }
@@ -914,14 +1722,24 @@ export class ColleagueStore {
     if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
     const at = this.now();
     const attempt = status === 'sending' ? 1 : 0;
-    const result = this.db.prepare(`
-      UPDATE outbox
-      SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
-          text = COALESCE(?, text), last_error = ?, updated_at = ?
-      WHERE id = ?
-    `).run(status, attempt, providerMessageId, text, error, at, id);
-    if (result.changes === 0) throw new Error(`找不到出站记录 ${id}`);
-    return this.getOutbox(id);
+    return this.#transaction(() => {
+      const before = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
+      if (!before) throw new Error(`找不到出站记录 ${id}`);
+      this.db.prepare(`
+        UPDATE outbox
+        SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
+            text = COALESCE(?, text), last_error = ?, updated_at = ?
+        WHERE id = ?
+      `).run(status, attempt, providerMessageId, text, error, at, id);
+      const after = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
+      const visibilityChanged = before.status !== after.status
+        || before.text !== after.text
+        || before.provider_message_id !== after.provider_message_id;
+      if (visibilityChanged && (isStructuredOutboxKey(after.dedupe_key) || isControlOutboxKey(after.dedupe_key))) {
+        invalidateSummaryScopesDb(this.db, after.chat_id, { allTopics: true, createMain: true, now: at });
+      }
+      return mapOutbox(after);
+    });
   }
 
   listOutbox(limit = 20) {
@@ -935,11 +1753,534 @@ export class ColleagueStore {
     const id = requireNonEmptyString(chatId, 'chatId');
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
     return this.db.prepare(`
-      SELECT * FROM outbox
-      WHERE chat_id = ? AND status = 'sent' AND text IS NOT NULL AND TRIM(text) != ''
-      ORDER BY updated_at DESC, id DESC
+      ${OUTBOX_CLASSIFIED_CTE}
+      SELECT * FROM outbox_classified o
+      WHERE o.chat_id = ? AND ${visibleOutboxCondition('o')}
+      ORDER BY o.updated_at DESC, o.id DESC
       LIMIT ?
     `).all(id, bounded).map(mapOutbox).reverse();
+  }
+
+  getAnswerState(key) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+    const carrierRow = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:final-carrier`);
+    const delivery = row ? parseDeliveryState(row.last_error) : { ok: false, deliveryAttempts: 0, reason: null };
+    return {
+      exists: Boolean(row),
+      status: row?.status ?? null,
+      attempt: row?.attempt ?? null,
+      exposure: row ? parseAnswerExposure(row.text) : null,
+      deliveryAttempts: delivery.ok ? delivery.deliveryAttempts : null,
+      reason: delivery.ok ? delivery.reason : null,
+      deliveryStateValid: delivery.ok,
+      updatedAt: row?.updated_at ?? null,
+      finalCarrier: parseFinalCarrierRow(carrierRow),
+    };
+  }
+
+  claimAnswer(key, chatId, leaseMs = ANSWER_CLAIM_LEASE_MS, now = null) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    requireMatchingChatId(parsed, chatId);
+    const lease = leaseMs === undefined || leaseMs === null ? ANSWER_CLAIM_LEASE_MS : Number(leaseMs);
+    if (!Number.isFinite(lease) || lease <= 0) throw new TypeError('leaseMs 应为正数');
+    const at = now === undefined || now === null ? this.now() : Number(now);
+    if (!Number.isFinite(at) || at <= 0) throw new TypeError('now 应为毫秒时间戳');
+    const answeredKey = `${parsed.base}:answered`;
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(answeredKey);
+      const writeClaim = (attempt) => {
+        const lastError = encodeDeliveryState(0, null);
+        if (!row) {
+          this.db.prepare(`
+            INSERT INTO outbox(
+              dedupe_key, chat_id, reply_to_message_id, text, status, attempt,
+              provider_message_id, last_error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'sending', ?, NULL, ?, ?, ?)
+          `).run(
+            answeredKey,
+            parsed.chatId,
+            parsed.messageId,
+            ANSWER_EXPOSURE_TEXT.none,
+            attempt,
+            lastError,
+            at,
+            at,
+          );
+        } else {
+          this.db.prepare(`
+            UPDATE outbox
+            SET status = 'sending', attempt = ?, text = ?, last_error = ?, updated_at = ?
+            WHERE dedupe_key = ?
+          `).run(attempt, ANSWER_EXPOSURE_TEXT.none, lastError, at, answeredKey);
+        }
+        return { claimed: true, attempt };
+      };
+      if (!row) return writeClaim(1);
+      if (row.status === 'sent') return { claimed: false, reason: 'sent' };
+      if (row.status === 'unknown') return { claimed: false, reason: 'unknown' };
+      const exposure = parseAnswerExposure(row.text);
+      if (row.status === 'failed') {
+        if (exposure !== 'none') return { claimed: false, reason: `exposure_${exposure}` };
+        return writeClaim(row.attempt + 1);
+      }
+      if (row.status === 'pending' || row.status === 'sending') {
+        if (at < row.updated_at + lease) return { claimed: false, reason: 'lease_active' };
+        if (exposure !== 'none') return { claimed: false, reason: `exposure_${exposure}` };
+        return writeClaim(row.attempt + 1);
+      }
+      return { claimed: false, reason: `status_${row.status}` };
+    });
+  }
+
+  renewAnswerLease(key, expectedAttempt) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    const at = this.now();
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { renewed: false, reason: 'missing' };
+      if (row.status !== 'sending') return { renewed: false, reason: `status_${row.status}` };
+      if (row.attempt !== expected) return { renewed: false, reason: 'attempt_mismatch' };
+      this.db.prepare('UPDATE outbox SET updated_at = ? WHERE dedupe_key = ?')
+        .run(at, `${parsed.base}:answered`);
+      return { renewed: true, attempt: row.attempt, updatedAt: at };
+    });
+  }
+
+  setAnswerExposure(key, exposure, expectedAttempt) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const target = normalizeExposureInput(exposure);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { updated: false, reason: 'missing', exposure: null, attempt: null };
+      const current = parseAnswerExposure(row.text);
+      if (row.status !== 'sending') {
+        return { updated: false, reason: `status_${row.status}`, exposure: current, attempt: row.attempt };
+      }
+      if (row.attempt !== expected) {
+        return { updated: false, reason: 'attempt_mismatch', exposure: current, attempt: row.attempt };
+      }
+      const targetRank = ANSWER_EXPOSURE_RANK[target];
+      const currentRank = ANSWER_EXPOSURE_RANK[current];
+      if (targetRank < currentRank) {
+        return { updated: false, reason: 'no_downgrade', exposure: current, attempt: row.attempt };
+      }
+      if (targetRank === currentRank) {
+        return { updated: false, reason: 'unchanged', exposure: current, attempt: row.attempt };
+      }
+      this.db.prepare('UPDATE outbox SET text = ? WHERE dedupe_key = ?')
+        .run(ANSWER_EXPOSURE_TEXT[target], `${parsed.base}:answered`);
+      return { updated: true, exposure: target, attempt: row.attempt };
+    });
+  }
+
+  rollbackAnswerExposure(key, expectedAttempt) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { updated: false, reason: 'missing', exposure: null, attempt: null };
+      const current = parseAnswerExposure(row.text);
+      if (row.status !== 'sending') {
+        return { updated: false, reason: `status_${row.status}`, exposure: current, attempt: row.attempt };
+      }
+      if (row.attempt !== expected) {
+        return { updated: false, reason: 'attempt_mismatch', exposure: current, attempt: row.attempt };
+      }
+      if (current !== 'possible') {
+        return {
+          updated: false,
+          reason: current === 'confirmed' ? 'confirmed_no_rollback' : 'not_possible',
+          exposure: current,
+          attempt: row.attempt,
+        };
+      }
+      this.db.prepare('UPDATE outbox SET text = ? WHERE dedupe_key = ?')
+        .run(ANSWER_EXPOSURE_TEXT.none, `${parsed.base}:answered`);
+      return { updated: true, exposure: 'none', attempt: row.attempt };
+    });
+  }
+
+  incrementAnswerDeliveryAttempt(key, expectedAttempt, options = {}) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    let maxAttempts = ANSWER_DELIVERY_MAX_ATTEMPTS;
+    if (typeof options === 'number') maxAttempts = options;
+    else if (options && typeof options === 'object' && options.maxAttempts !== undefined) {
+      maxAttempts = Number(options.maxAttempts);
+    }
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new TypeError('maxAttempts 应为正整数');
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { allowed: false, incremented: false, reason: 'missing' };
+      if (row.status !== 'sending') {
+        return { allowed: false, incremented: false, reason: `status_${row.status}`, attempt: row.attempt };
+      }
+      if (row.attempt !== expected) {
+        return { allowed: false, incremented: false, reason: 'attempt_mismatch', attempt: row.attempt };
+      }
+      const delivery = parseDeliveryState(row.last_error);
+      if (!delivery.ok) {
+        return {
+          allowed: false,
+          incremented: false,
+          reason: 'delivery_state_unreadable',
+          attempt: row.attempt,
+        };
+      }
+      if (delivery.deliveryAttempts >= maxAttempts) {
+        return {
+          allowed: false,
+          incremented: false,
+          reason: 'budget_exhausted',
+          attempt: row.attempt,
+          deliveryAttempts: delivery.deliveryAttempts,
+        };
+      }
+      const nextAttempts = delivery.deliveryAttempts + 1;
+      this.db.prepare('UPDATE outbox SET last_error = ? WHERE dedupe_key = ?')
+        .run(encodeDeliveryState(nextAttempts, delivery.reason), `${parsed.base}:answered`);
+      return {
+        allowed: true,
+        incremented: true,
+        deliveryAttempts: nextAttempts,
+        attempt: row.attempt,
+      };
+    });
+  }
+
+  markAnswerSent(key, expectedAttempt, { carrierKind, carrierKey = null, providerMessageId } = {}) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    if (carrierKind !== 'card' && carrierKind !== 'text') {
+      throw new TypeError(`carrierKind 必须为 card 或 text：${carrierKind}`);
+    }
+    const providerId = requireNonEmptyString(providerMessageId, 'providerMessageId');
+    let normalizedCarrierKey = null;
+    if (carrierKind === 'card') {
+      normalizedCarrierKey = requireNonEmptyString(carrierKey, 'carrierKey');
+      const card = parseCardKey(normalizedCarrierKey, 'carrierKey');
+      if (card.base !== parsed.base || card.isContinuation) {
+        throw new TypeError(`carrierKey 不属于当前回答的主载体卡片：${normalizedCarrierKey}`);
+      }
+    }
+    const at = this.now();
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { updated: false, reason: 'missing' };
+      if (row.status !== 'sending') return { updated: false, reason: `status_${row.status}` };
+      if (row.attempt !== expected) return { updated: false, reason: 'attempt_mismatch' };
+      const delivery = parseDeliveryState(row.last_error);
+      const nextLastError = delivery.ok
+        ? encodeDeliveryState(delivery.deliveryAttempts, null)
+        : row.last_error;
+      this.db.prepare(`
+        UPDATE outbox
+        SET status = 'sent', text = ?, last_error = ?, updated_at = ?
+        WHERE dedupe_key = ?
+      `).run(ANSWER_EXPOSURE_TEXT.confirmed, nextLastError, at, `${parsed.base}:answered`);
+      const carrierText = carrierKind === 'card'
+        ? `[final-carrier:card:${normalizedCarrierKey}]`
+        : '[final-carrier:text]';
+      const carrierDedupeKey = `${parsed.base}:final-carrier`;
+      const existingCarrier = this.db.prepare('SELECT 1 AS hit FROM outbox WHERE dedupe_key = ?')
+        .get(carrierDedupeKey);
+      if (existingCarrier) {
+        this.db.prepare(`
+          UPDATE outbox
+          SET chat_id = ?, reply_to_message_id = ?, text = ?, status = 'sent', attempt = ?,
+              provider_message_id = ?, last_error = NULL, updated_at = ?
+          WHERE dedupe_key = ?
+        `).run(
+          parsed.chatId,
+          parsed.messageId,
+          carrierText,
+          expected,
+          providerId,
+          at,
+          carrierDedupeKey,
+        );
+      } else {
+        this.db.prepare(`
+          INSERT INTO outbox(
+            dedupe_key, chat_id, reply_to_message_id, text, status, attempt,
+            provider_message_id, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, 'sent', ?, ?, NULL, ?, ?)
+        `).run(
+          carrierDedupeKey,
+          parsed.chatId,
+          parsed.messageId,
+          carrierText,
+          expected,
+          providerId,
+          at,
+          at,
+        );
+      }
+      invalidateSummaryScopesDb(this.db, parsed.chatId, { allTopics: true, createMain: true, now: at });
+      return {
+        updated: true,
+        status: 'sent',
+        attempt: expected,
+        exposure: 'confirmed',
+        carrierKind,
+        carrierKey: normalizedCarrierKey,
+        providerMessageId: providerId,
+      };
+    });
+  }
+
+  markAnswerFailed(key, expectedAttempt, reason = null) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    const at = this.now();
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { updated: false, reason: 'missing' };
+      const exposure = parseAnswerExposure(row.text);
+      if (row.status !== 'sending') {
+        return { updated: false, reason: `status_${row.status}`, exposure, attempt: row.attempt };
+      }
+      if (row.attempt !== expected) {
+        return { updated: false, reason: 'attempt_mismatch', exposure, attempt: row.attempt };
+      }
+      if (exposure !== 'none') {
+        return { updated: false, reason: `exposure_${exposure}`, exposure, attempt: row.attempt };
+      }
+      const delivery = parseDeliveryState(row.last_error);
+      if (!delivery.ok) {
+        return { updated: false, reason: 'delivery_state_unreadable', exposure, attempt: row.attempt };
+      }
+      const normalizedReason = normalizeAnswerReason(reason);
+      this.db.prepare(`
+        UPDATE outbox
+        SET status = 'failed', last_error = ?, updated_at = ?
+        WHERE dedupe_key = ?
+      `).run(encodeDeliveryState(delivery.deliveryAttempts, normalizedReason), at, `${parsed.base}:answered`);
+      return {
+        updated: true,
+        status: 'failed',
+        attempt: expected,
+        exposure,
+        deliveryAttempts: delivery.deliveryAttempts,
+        reason: normalizedReason,
+      };
+    });
+  }
+
+  markAnswerUnknown(key, expectedAttempt, reason = null) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(key);
+    const expected = normalizeExpectedAttempt(expectedAttempt);
+    const at = this.now();
+    return this.#transaction(() => {
+      const row = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${parsed.base}:answered`);
+      if (!row) return { updated: false, reason: 'missing' };
+      const exposure = parseAnswerExposure(row.text);
+      if (row.status !== 'sending') {
+        return { updated: false, reason: `status_${row.status}`, exposure, attempt: row.attempt };
+      }
+      if (row.attempt !== expected) {
+        return { updated: false, reason: 'attempt_mismatch', exposure, attempt: row.attempt };
+      }
+      const delivery = parseDeliveryState(row.last_error);
+      if (!delivery.ok) {
+        return { updated: false, reason: 'delivery_state_unreadable', exposure, attempt: row.attempt };
+      }
+      const normalizedReason = normalizeAnswerReason(reason);
+      this.db.prepare(`
+        UPDATE outbox
+        SET status = 'unknown', last_error = ?, updated_at = ?
+        WHERE dedupe_key = ?
+      `).run(encodeDeliveryState(delivery.deliveryAttempts, normalizedReason), at, `${parsed.base}:answered`);
+      return {
+        updated: true,
+        status: 'unknown',
+        attempt: expected,
+        exposure,
+        deliveryAttempts: delivery.deliveryAttempts,
+        reason: normalizedReason,
+      };
+    });
+  }
+
+  #allocateCardInstanceLocked(parsed, now) {
+    const base = parsed.base;
+    const rows = this.db.prepare(`
+      SELECT dedupe_key FROM outbox WHERE dedupe_key = ? OR dedupe_key LIKE ? ESCAPE '\\'
+    `).all(`${base}:card`, `${escapeLike(base)}:card%`);
+    let maxInstance = 0;
+    const consider = (key) => {
+      const closedKey = key.endsWith(':closed') ? key.slice(0, -':closed'.length) : key;
+      if (closedKey === `${base}:card`) {
+        maxInstance = Math.max(maxInstance, 1);
+        return;
+      }
+      const suffixPrefix = `${base}:card:i`;
+      if (closedKey.startsWith(suffixPrefix)) {
+        const tail = closedKey.slice(suffixPrefix.length);
+        if (/^[0-9]+$/.test(tail)) maxInstance = Math.max(maxInstance, Number(tail));
+      }
+    };
+    for (const row of rows) consider(row.dedupe_key);
+    const markerPrefix = `${base}:card-instance:`;
+    const markers = this.db.prepare(`
+      SELECT event_id FROM seen_events WHERE event_id LIKE ? ESCAPE '\\'
+    `).all(`${escapeLike(markerPrefix)}%`);
+    for (const marker of markers) {
+      const tail = marker.event_id.slice(markerPrefix.length);
+      if (/^[0-9]+$/.test(tail)) maxInstance = Math.max(maxInstance, Number(tail));
+    }
+    const instance = maxInstance + 1;
+    const cardKey = instance === 1 ? `${base}:card` : `${base}:card:i${instance}`;
+    this.db.prepare(`
+      INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at)
+      VALUES (?, 'card_instance', ?, ?)
+    `).run(`${markerPrefix}${instance}`, parsed.messageId, now);
+    return { instance, cardKey };
+  }
+
+  allocateCardInstance(baseKey, { chatId = null } = {}) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(baseKey);
+    requireMatchingChatId(parsed, chatId);
+    const at = this.now();
+    return this.#transaction(() => this.#allocateCardInstanceLocked(parsed, at));
+  }
+
+  createCardOutboxIntent({
+    baseKey,
+    chatId = null,
+    replyToMessageId = null,
+    text,
+    instance = null,
+  } = {}) {
+    this.#assertOpen();
+    const parsed = parseAnswerBaseKey(baseKey);
+    requireMatchingChatId(parsed, chatId);
+    const body = requireNonEmptyString(text, 'text');
+    const at = this.now();
+    return this.#transaction(() => {
+      let allocation;
+      if (instance !== null && instance !== undefined) {
+        const number = Number(instance);
+        if (!Number.isInteger(number) || number < 1) throw new TypeError('instance 应为正整数');
+        allocation = {
+          instance: number,
+          cardKey: number === 1 ? `${parsed.base}:card` : `${parsed.base}:card:i${number}`,
+        };
+        this.db.prepare(`
+          INSERT OR IGNORE INTO seen_events(event_id, kind, message_id, received_at)
+          VALUES (?, 'card_instance', ?, ?)
+        `).run(`${parsed.base}:card-instance:${number}`, parsed.messageId, at);
+      } else {
+        allocation = this.#allocateCardInstanceLocked(parsed, at);
+      }
+      const existing = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(allocation.cardKey);
+      if (existing) {
+        return {
+          created: false,
+          instance: allocation.instance,
+          cardKey: allocation.cardKey,
+          entry: mapOutbox(existing),
+        };
+      }
+      const result = this.db.prepare(`
+        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+      `).run(
+        allocation.cardKey,
+        parsed.chatId,
+        optionalString(replyToMessageId) ?? parsed.messageId,
+        body,
+        at,
+        at,
+      );
+      const entry = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(Number(result.lastInsertRowid));
+      return {
+        created: true,
+        instance: allocation.instance,
+        cardKey: allocation.cardKey,
+        entry: mapOutbox(entry),
+      };
+    });
+  }
+
+  closeCardInstance(cardKey, { outcome = 'cancelled', providerMessageId = null } = {}) {
+    this.#assertOpen();
+    const parsed = parseCardKey(cardKey);
+    if (!CARD_CLOSE_OUTCOMES.has(outcome)) {
+      throw new TypeError(`未知的卡片关闭结局：${outcome}`);
+    }
+    const at = this.now();
+    const closedKey = `${cardKey}:closed`;
+    return this.#transaction(() => {
+      const existingClosed = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(closedKey);
+      if (existingClosed) {
+        return {
+          closed: false,
+          alreadyClosed: true,
+          outcome,
+          cardKey,
+          entry: mapOutbox(existingClosed),
+          instanceEntry: null,
+        };
+      }
+      const instance = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(cardKey);
+      let instanceEntry = null;
+      if (instance) {
+        if (instance.status === 'pending' || instance.status === 'sending') {
+          this.db.prepare(`
+            UPDATE outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE dedupe_key = ?
+          `).run(`card-closed:${outcome}`, at, cardKey);
+          const updated = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(cardKey);
+          instanceEntry = mapOutbox(updated);
+        } else {
+          instanceEntry = mapOutbox(instance);
+        }
+      }
+      const providerId = optionalString(providerMessageId) ?? instance?.provider_message_id ?? null;
+      this.db.prepare(`
+        INSERT INTO outbox(
+          dedupe_key, chat_id, reply_to_message_id, text, status, attempt,
+          provider_message_id, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'sent', 0, ?, NULL, ?, ?)
+      `).run(
+        closedKey,
+        parsed.chatId,
+        parsed.messageId,
+        `[card-closed:${outcome}]`,
+        providerId,
+        at,
+        at,
+      );
+      const entry = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(closedKey);
+      invalidateSummaryScopesDb(this.db, parsed.chatId, { allTopics: true, createMain: true, now: at });
+      return {
+        closed: true,
+        alreadyClosed: false,
+        outcome,
+        cardKey,
+        entry: mapOutbox(entry),
+        instanceEntry,
+      };
+    });
+  }
+
+  isCardClosed(cardKey) {
+    this.#assertOpen();
+    parseCardKey(cardKey);
+    return Boolean(this.db.prepare('SELECT 1 AS hit FROM outbox WHERE dedupe_key = ?').get(`${cardKey}:closed`));
   }
 
   createAgentOutboxIntent({ dedupeKey, chatId, msgType, content, attribution = null, origin = null }) {
@@ -1347,6 +2688,132 @@ export class ColleagueStore {
       .map(mapMessage);
   }
 
+  updateInboundMessage(messageId, patch = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    const input = patch !== null && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+    const outcome = resolveUpdateOutcome(input);
+    if (!UPDATE_OUTCOMES.has(outcome)) throw new TypeError(`未知的回源结果分类：${outcome}`);
+    const at = this.now();
+    return this.#transaction(() => {
+      if (outcome === 'deleted') {
+        const result = recallMessageDb(this.db, id, { eventId: optionalString(input.eventId), now: at });
+        const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
+        return {
+          updated: result.messageUpdated,
+          deleted: true,
+          ...(row ? {} : { missing: true }),
+          reason: 'deleted',
+          tombstoneInserted: result.tombstoneInserted,
+          message: row ? mapMessage(row) : null,
+        };
+      }
+      const tombstoned = isTombstonedDb(this.db, id);
+      const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
+      if (!row) {
+        return tombstoned
+          ? { updated: false, missing: true, deleted: true, reason: 'recalled' }
+          : { updated: false, missing: true, reason: 'missing' };
+      }
+      if (tombstoned) return { updated: false, deleted: true, reason: 'recalled', message: mapMessage(row) };
+      if (row.deleted === 1) return { updated: false, deleted: true, reason: 'deleted', message: mapMessage(row) };
+      if (row.purged_at !== null) return { updated: false, deleted: true, reason: 'purged', message: mapMessage(row) };
+
+      const currentTime = Number.isFinite(Number(row.update_time)) && Number(row.update_time) > 0
+        ? Math.trunc(Number(row.update_time))
+        : null;
+      const incomingTime = Number.isFinite(Number(input.updateTime)) && Number(input.updateTime) > 0
+        ? Math.trunc(Number(input.updateTime))
+        : null;
+      const incomingSeq = Number.isFinite(Number(input.seq)) ? Math.trunc(Number(input.seq)) : null;
+      const appliedSeq = this.#appliedFetchSeq.get(id) ?? 0;
+      const isNewerTime = incomingTime !== null && (currentTime === null || incomingTime > currentTime);
+      if (!isNewerTime) {
+        if (currentTime !== null && incomingTime !== null && incomingTime < currentTime) {
+          return { updated: false, stale: true, reason: 'stale_update_time', message: mapMessage(row) };
+        }
+        if (incomingSeq === null || incomingSeq <= appliedSeq) {
+          return { updated: false, stale: true, reason: 'stale_seq', message: mapMessage(row) };
+        }
+      }
+      const advanceSeq = () => {
+        if (incomingSeq === null) return;
+        this.#appliedFetchSeq.set(id, Math.max(appliedSeq, incomingSeq));
+      };
+      if (outcome === 'unexpandable' || outcome === 'parse-error' || outcome === 'unavailable' || outcome === 'forbidden') {
+        advanceSeq();
+        return { updated: false, reason: outcome, message: mapMessage(row) };
+      }
+
+      let effectiveOutcome = outcome;
+      let newText;
+      if (effectiveOutcome === 'readable') {
+        const provided = Object.prototype.hasOwnProperty.call(input, 'contentText')
+          ? (typeof input.contentText === 'string' && input.contentText.trim() !== '' ? input.contentText : null)
+          : row.content_text;
+        if (provided === null) effectiveOutcome = 'confirmed-empty';
+        newText = effectiveOutcome === 'confirmed-empty' ? null : provided;
+      } else {
+        newText = null;
+      }
+      const rawProvided = Object.prototype.hasOwnProperty.call(input, 'rawContent');
+      const newRaw = effectiveOutcome === 'confirmed-empty'
+        ? (rawProvided ? optionalString(input.rawContent) : null)
+        : (rawProvided ? optionalString(input.rawContent) : row.raw_content);
+      let newMentionsJson = row.mentions_json;
+      if (Array.isArray(input.mentions)) newMentionsJson = JSON.stringify(input.mentions);
+      else if (typeof input.mentionsJson === 'string') newMentionsJson = input.mentionsJson;
+      const newAccount = typeof input.mentionedAccount === 'boolean'
+        ? (input.mentionedAccount ? 1 : 0)
+        : row.mentioned_account;
+      const newUpdateTime = incomingTime ?? currentTime;
+      const beforeVersion = computeStoredVersionFromRow(row);
+      const beforeReadable = row.source_readable !== 0;
+      let newSourceVersion;
+      let newSourceReadable;
+      if (effectiveOutcome === 'confirmed-empty') {
+        newSourceVersion = V_EMPTY;
+        newSourceReadable = 0;
+      } else {
+        newSourceVersion = optionalString(input.sourceVersion ?? input.contentVersion)
+          ?? computeContentVersion(row.msg_type, newText, newMentionsJson);
+        newSourceReadable = 1;
+      }
+      const changed = newText !== row.content_text
+        || newRaw !== row.raw_content
+        || newUpdateTime !== row.update_time
+        || newMentionsJson !== row.mentions_json
+        || newAccount !== row.mentioned_account
+        || newSourceVersion !== row.source_version
+        || newSourceReadable !== row.source_readable;
+      if (!changed) {
+        advanceSeq();
+        return { updated: false, reason: 'unchanged', invalidated: false, message: mapMessage(row) };
+      }
+      this.db.prepare(`
+        UPDATE messages
+        SET content_text = ?, raw_content = ?, update_time = ?, mentions_json = ?, mentioned_account = ?,
+            source_version = ?, source_readable = ?
+        WHERE message_id = ?
+      `).run(newText, newRaw, newUpdateTime, newMentionsJson, newAccount, newSourceVersion, newSourceReadable, id);
+      rebuildMessageFtsDb(this.db, id, newText);
+      advanceSeq();
+      const invalidated = beforeVersion !== newSourceVersion || beforeReadable !== (newSourceReadable !== 0);
+      if (invalidated) {
+        markMemoriesStaleBySourceDb(this.db, id, at);
+        invalidateSummariesForMessageRowDb(this.db, row, at);
+      }
+      const updated = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
+      return {
+        updated: true,
+        invalidated,
+        sourceVersion: newSourceVersion,
+        sourceReadable: newSourceReadable !== 0,
+        message: mapMessage(updated),
+      };
+    });
+  }
+
   updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false, updateTime = null } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(messageId, 'messageId');
@@ -1354,16 +2821,36 @@ export class ColleagueStore {
     const raw = typeof rawContent === 'string' && rawContent !== '' ? rawContent : null;
     const nextUpdateTime = Number.isFinite(Number(updateTime)) && Number(updateTime) > 0 ? Math.trunc(Number(updateTime)) : null;
     return this.#transaction(() => {
-      const existing = this.db.prepare('SELECT 1 AS hit FROM messages WHERE message_id = ?').get(id);
+      const existing = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
       if (!existing) return null;
+      if (isTombstonedDb(this.db, id) || existing.deleted === 1 || existing.purged_at !== null) return null;
+      const at = this.now();
+      if (deleted) {
+        this.db.prepare(`
+          UPDATE messages
+          SET content_text = NULL, raw_content = NULL, deleted = 1, purged_at = ?,
+              update_time = COALESCE(?, update_time), source_version = ?, source_readable = 0
+          WHERE message_id = ?
+        `).run(at, nextUpdateTime, V_EMPTY, id);
+        insertTombstoneDb(this.db, id, at);
+        upsertProtectionDb(this.db, id, { deleted: true, purgedAt: at, recalled: true }, at);
+        deleteMessageFtsDb(this.db, id);
+        markMemoriesStaleBySourceDb(this.db, id, at);
+        invalidateSummariesForMessageRowDb(this.db, existing, at);
+        return this.getMessage(id);
+      }
+      const beforeVersion = computeStoredVersionFromRow(existing);
+      const afterVersion = computeContentVersion(existing.msg_type, text, existing.mentions_json);
       this.db.prepare(`
         UPDATE messages
-        SET content_text = ?, raw_content = ?, deleted = ?, purged_at = ?, update_time = COALESCE(?, update_time)
+        SET content_text = ?, raw_content = ?, deleted = 0, purged_at = NULL,
+            update_time = COALESCE(?, update_time), source_version = NULL, source_readable = 1
         WHERE message_id = ?
-      `).run(text, raw, deleted ? 1 : 0, text === null && raw === null ? this.now() : null, nextUpdateTime, id);
-      this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(id);
-      if (!deleted && text !== null) {
-        this.db.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)').run(id, text);
+      `).run(text, raw, nextUpdateTime, id);
+      rebuildMessageFtsDb(this.db, id, text);
+      if (beforeVersion !== afterVersion || existing.source_readable === 0) {
+        markMemoriesStaleBySourceDb(this.db, id, at);
+        invalidateSummariesForMessageRowDb(this.db, existing, at);
       }
       return this.getMessage(id);
     });
@@ -1375,7 +2862,7 @@ export class ColleagueStore {
     if (!Number.isFinite(cutoffAt) || cutoffAt <= 0) throw new TypeError('cutoff 应为毫秒时间戳');
     return this.#transaction(() => {
       const rows = this.db.prepare(`
-        SELECT message_id FROM messages
+        SELECT * FROM messages
         WHERE deleted = 0 AND (content_text IS NOT NULL OR raw_content IS NOT NULL) AND created_at < ?
       `).all(Math.trunc(cutoffAt));
       const at = this.now();
@@ -1384,10 +2871,11 @@ export class ColleagueStore {
         SET content_text = NULL, raw_content = NULL, purged_at = ?
         WHERE message_id = ?
       `);
-      const deleteFts = this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?');
       for (const row of rows) {
-        deleteFts.run(row.message_id);
+        deleteMessageFtsDb(this.db, row.message_id);
         update.run(at, row.message_id);
+        upsertProtectionDb(this.db, row.message_id, { deleted: false, purgedAt: at }, at);
+        invalidateSummariesForMessageRowDb(this.db, row, at);
       }
       return rows.length;
     });
@@ -1397,91 +2885,149 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     const key = typeof threadKey === 'string' ? threadKey : '';
-    return mapChatSummary(this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(id, key));
+    const row = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(id, key);
+    if (!row || row.status !== 'active') return null;
+    return mapChatSummary(row);
+  }
+
+  getChatSummaryState(chatId, threadKey = '') {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const key = typeof threadKey === 'string' ? threadKey : '';
+    const at = this.now();
+    return this.#transaction(() => {
+      this.db.prepare(`
+        INSERT OR IGNORE INTO summary_generations(chat_id, thread_key, generation, updated_at)
+        VALUES (?, ?, 0, ?)
+      `).run(id, key, at);
+      const generationRow = this.db.prepare(`
+        SELECT generation FROM summary_generations WHERE chat_id = ? AND thread_key = ?
+      `).get(id, key);
+      const row = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(id, key);
+      return {
+        chatId: id,
+        threadKey: key,
+        generation: generationRow?.generation ?? 0,
+        hasSummary: Boolean(row),
+        rowExists: Boolean(row),
+        version: row?.version ?? null,
+        status: row?.status ?? null,
+        summary: mapChatSummary(row),
+      };
+    });
   }
 
   saveChatSummary(entry) {
     this.#assertOpen();
-    const chatId = requireNonEmptyString(entry?.chatId, 'summary.chatId');
-    const threadKey = typeof entry?.threadKey === 'string' ? entry.threadKey : '';
-    const summary = requireNonEmptyString(entry?.summary, 'summary.summary');
-    if ([...summary].length > 8000) throw new TypeError('summary.summary 不能超过 8000 字');
-    const status = entry?.status === undefined ? 'active' : entry.status;
-    if (!SUMMARY_STATUSES.has(status)) throw new TypeError(`未知的摘要状态：${status}`);
-    const coveredUntilMessageId = optionalString(entry?.coveredUntilMessageId);
-    const coveredUntilCreatedAt = Number.isFinite(Number(entry?.coveredUntilCreatedAt))
-      && entry?.coveredUntilCreatedAt !== null
-      && entry?.coveredUntilCreatedAt !== undefined
-      ? Math.trunc(Number(entry.coveredUntilCreatedAt))
-      : null;
-    const coveredCount = Math.max(0, Math.trunc(Number(entry?.coveredCount) || 0));
-    const lastError = typeof entry?.lastError === 'string' && entry.lastError.trim() !== ''
-      ? entry.lastError.replace(/\s+/g, ' ').trim().slice(0, 500)
-      : null;
+    const normalized = normalizeChatSummaryEntry(entry);
+    const at = this.now();
     return this.#transaction(() => {
-      const now = this.now();
-      const existing = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(chatId, threadKey);
-      const version = existing ? existing.version + 1 : 1;
-      const createdAt = existing ? existing.created_at : now;
       this.db.prepare(`
-        INSERT INTO chat_summaries(
-          chat_id, thread_key, summary, version, covered_until_message_id, covered_until_created_at,
-          covered_count, status, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(chat_id, thread_key) DO UPDATE SET
-          summary = excluded.summary,
-          version = excluded.version,
-          covered_until_message_id = excluded.covered_until_message_id,
-          covered_until_created_at = excluded.covered_until_created_at,
-          covered_count = excluded.covered_count,
-          status = excluded.status,
-          last_error = excluded.last_error,
-          updated_at = excluded.updated_at
-      `).run(
-        chatId,
-        threadKey,
-        summary,
-        version,
-        coveredUntilMessageId,
-        coveredUntilCreatedAt,
-        coveredCount,
-        status,
-        lastError,
-        createdAt,
-        now,
-      );
-      return this.getChatSummary(chatId, threadKey);
+        INSERT OR IGNORE INTO summary_generations(chat_id, thread_key, generation, updated_at)
+        VALUES (?, ?, 0, ?)
+      `).run(normalized.chatId, normalized.threadKey, at);
+      return mapChatSummary(writeChatSummaryRow(this.db, normalized, at));
+    });
+  }
+
+  saveChatSummaryIfCurrent(entry, expected = {}) {
+    this.#assertOpen();
+    const normalized = normalizeChatSummaryEntry(entry);
+    const frozenSource = entry?.frozenState && typeof entry.frozenState === 'object' ? entry.frozenState : expected;
+    const frozen = frozenSource && typeof frozenSource === 'object' ? frozenSource : {};
+    const frozenGenerationRaw = frozen.generation
+      ?? frozen.inputGeneration
+      ?? entry?.expectedGeneration
+      ?? entry?.expectedInputGeneration;
+    const frozenGeneration = Number(frozenGenerationRaw);
+    if (!Number.isInteger(frozenGeneration) || frozenGeneration < 0) {
+      throw new TypeError('saveChatSummaryIfCurrent 缺少冻结的输入代次');
+    }
+    let frozenHasSummary = frozen.hasSummary ?? frozen.rowExists ?? entry?.expectedHasSummary;
+    const frozenVersion = Object.prototype.hasOwnProperty.call(frozen, 'version')
+      ? frozen.version
+      : (entry?.expectedVersion ?? null);
+    const frozenStatus = Object.prototype.hasOwnProperty.call(frozen, 'status')
+      ? frozen.status
+      : (entry?.expectedStatus ?? null);
+    if (frozenHasSummary === undefined || frozenHasSummary === null) {
+      frozenHasSummary = frozenVersion !== null || frozenStatus !== null;
+    } else {
+      frozenHasSummary = Boolean(frozenHasSummary);
+    }
+    const at = this.now();
+    return this.#transaction(() => {
+      this.db.prepare(`
+        INSERT OR IGNORE INTO summary_generations(chat_id, thread_key, generation, updated_at)
+        VALUES (?, ?, 0, ?)
+      `).run(normalized.chatId, normalized.threadKey, at);
+      const generationRow = this.db.prepare(`
+        SELECT generation FROM summary_generations WHERE chat_id = ? AND thread_key = ?
+      `).get(normalized.chatId, normalized.threadKey);
+      const currentGeneration = generationRow?.generation ?? 0;
+      const row = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?')
+        .get(normalized.chatId, normalized.threadKey);
+      if (currentGeneration !== frozenGeneration) return null;
+      if (Boolean(row) !== frozenHasSummary) return null;
+      if (row) {
+        if (row.version !== frozenVersion || row.status !== frozenStatus) return null;
+      } else if (frozenVersion !== null || frozenStatus !== null) {
+        return null;
+      }
+      return mapChatSummary(writeChatSummaryRow(this.db, normalized, at));
     });
   }
 
   markChatSummaryStale(chatId, threadKey = null) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
-    const now = this.now();
-    if (threadKey === null) {
-      return this.db.prepare(`
+    const at = this.now();
+    return this.#transaction(() => {
+      if (threadKey === null) {
+        const scopes = listRegisteredSummaryScopesDb(this.db, id);
+        const changes = this.db.prepare(`
+          UPDATE chat_summaries SET status = 'stale', updated_at = ?
+          WHERE chat_id = ? AND status IN ('active', 'pending_rebuild')
+        `).run(at, id).changes;
+        for (const key of scopes) bumpSummaryScopeDb(this.db, id, key, at);
+        return changes;
+      }
+      const key = typeof threadKey === 'string' ? threadKey : '';
+      const changes = this.db.prepare(`
         UPDATE chat_summaries SET status = 'stale', updated_at = ?
-        WHERE chat_id = ? AND status IN ('active', 'pending_rebuild')
-      `).run(now, id).changes;
-    }
-    const key = typeof threadKey === 'string' ? threadKey : '';
-    return this.db.prepare(`
-      UPDATE chat_summaries SET status = 'stale', updated_at = ?
-      WHERE chat_id = ? AND thread_key = ? AND status IN ('active', 'pending_rebuild')
-    `).run(now, id, key).changes;
+        WHERE chat_id = ? AND thread_key = ? AND status IN ('active', 'pending_rebuild')
+      `).run(at, id, key).changes;
+      bumpSummaryScopeDb(this.db, id, key, at);
+      return changes;
+    });
   }
 
   deleteChatSummary(chatId, threadKey = '') {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     const key = typeof threadKey === 'string' ? threadKey : '';
-    return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').run(id, key).changes > 0;
+    const at = this.now();
+    return this.#transaction(() => {
+      const hasGeneration = Boolean(this.db.prepare(`
+        SELECT 1 AS hit FROM summary_generations WHERE chat_id = ? AND thread_key = ?
+      `).get(id, key));
+      const hasSummary = Boolean(this.db.prepare(`
+        SELECT 1 AS hit FROM chat_summaries WHERE chat_id = ? AND thread_key = ?
+      `).get(id, key));
+      if (hasGeneration || hasSummary) bumpSummaryScopeDb(this.db, id, key, at);
+      return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').run(id, key).changes > 0;
+    });
   }
 
   deleteChatSummaries(chatId) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
-    return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
+    const at = this.now();
+    return this.#transaction(() => {
+      const scopes = listRegisteredSummaryScopesDb(this.db, id);
+      for (const key of scopes) bumpSummaryScopeDb(this.db, id, key, at);
+      return this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
+    });
   }
 
   listChatSummaries(chatId = null, limit = 100) {
@@ -1499,14 +3045,14 @@ export class ColleagueStore {
     const id = requireNonEmptyString(chatId, 'chatId');
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 500);
     const conditions = [
-      'chat_id = ?',
-      'deleted = 0',
-      'content_text IS NOT NULL',
-      "TRIM(content_text) != ''",
+      'm.chat_id = ?',
+      'm.deleted = 0',
+      'm.content_text IS NOT NULL',
+      "TRIM(m.content_text) != ''",
     ];
     const params = [id];
     if (typeof threadKey === 'string' && threadKey !== '') {
-      conditions.push('(message_id = ? OR root_id = ? OR thread_id = ?)');
+      conditions.push('(m.message_id = ? OR m.root_id = ? OR m.thread_id = ?)');
       params.push(threadKey, threadKey, threadKey);
     }
     const afterAt = Number.isFinite(Number(afterCreatedAt)) && afterCreatedAt !== null && afterCreatedAt !== undefined
@@ -1514,13 +3060,27 @@ export class ColleagueStore {
       : null;
     if (afterAt !== null) {
       const afterId = optionalString(afterMessageId) ?? '';
-      conditions.push('(created_at > ? OR (created_at = ? AND message_id > ?))');
+      conditions.push('(m.created_at > ? OR (m.created_at = ? AND m.message_id > ?))');
       params.push(afterAt, afterAt, afterId);
     }
     const rows = this.db.prepare(`
-      SELECT * FROM messages
+      ${OUTBOX_CLASSIFIED_CTE}
+      SELECT m.* FROM messages m
       WHERE ${conditions.join(' AND ')}
-      ORDER BY created_at ${latest ? 'DESC' : 'ASC'}, message_id ${latest ? 'DESC' : 'ASC'}
+        AND NOT EXISTS (
+          SELECT 1 FROM seen_events ot
+          WHERE ot.event_id = 'recall-tombstone:' || m.message_id AND ot.kind = 'recall_tombstone'
+        )
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM outbox_classified o WHERE o.provider_message_id = m.message_id
+          )
+          OR EXISTS (
+            SELECT 1 FROM outbox_classified o
+            WHERE o.provider_message_id = m.message_id AND ${visibleOutboxCondition('o')}
+          )
+        )
+      ORDER BY m.created_at ${latest ? 'DESC' : 'ASC'}, m.message_id ${latest ? 'DESC' : 'ASC'}
       LIMIT ?
     `).all(...params, bounded);
     return latest ? rows.map(mapMessage).reverse() : rows.map(mapMessage);
@@ -1696,20 +3256,7 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(messageId, 'messageId');
     return this.#transaction(() => {
-      const rows = this.db.prepare(`
-        SELECT * FROM memories
-        WHERE status = 'active' AND source_message_ids LIKE ? ESCAPE '\\'
-      `).all(`%${escapeLike(id)}%`);
-      const update = this.db.prepare("UPDATE memories SET status = 'stale', updated_at = ? WHERE id = ?");
-      const now = this.now();
-      let changed = 0;
-      for (const row of rows) {
-        const sources = parseJsonArray(row.source_message_ids);
-        if (!sources.includes(id)) continue;
-        update.run(now, row.id);
-        changed += 1;
-      }
-      return changed;
+      return markMemoriesStaleBySourceDb(this.db, id, this.now());
     });
   }
 
@@ -1753,6 +3300,9 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
     return this.#transaction(() => {
+      const at = this.now();
+      const scopes = listRegisteredSummaryScopesDb(this.db, id);
+      for (const key of scopes) bumpSummaryScopeDb(this.db, id, key, at);
       const memories = this.db.prepare("DELETE FROM memories WHERE chat_id = ? AND scope IN ('local', 'colleague')").run(id).changes;
       const summaries = this.db.prepare('DELETE FROM chat_summaries WHERE chat_id = ?').run(id).changes;
       return { memories, summaries };

@@ -55,7 +55,7 @@ async function withStore(t, now = () => BASE + 10_000) {
   return store;
 }
 
-test('verifyMessageSource detects edits and deletions, restores purged bodies and respects the TTL', async (t) => {
+test('verifyMessageSource detects edits and deletions, protects purged bodies and respects the TTL', async (t) => {
   const store = await withStore(t);
   store.recordInboundMessage(inbound({ messageId: 'om_1', eventId: 'e1', contentText: '旧内容' }));
   store.recordInboundMessage(inbound({ messageId: 'om_2', eventId: 'e2', contentText: '将被撤回' }));
@@ -101,7 +101,8 @@ test('verifyMessageSource detects edits and deletions, restores purged bodies an
   assert.equal(store.getMessage('om_1').contentText, '新内容');
   assert.equal(store.getMessage('om_1').updateTime, BASE + 500);
   assert.equal(store.getMemory(memory1.id).status, 'stale');
-  assert.equal(store.getChatSummary('oc_a').status, 'stale');
+  assert.equal(store.getChatSummary('oc_a'), null);
+  assert.equal(store.listChatSummaries('oc_a')[0].status, 'stale');
   assert.equal(invalidations.length, 1);
   assert.equal(invalidations[0].chatId, 'oc_a');
   assert.equal(invalidations[0].colleagueId, 'colleague-1');
@@ -125,8 +126,8 @@ test('verifyMessageSource detects edits and deletions, restores purged bodies an
   const restored = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_3' });
   assert.equal(restored.status, 'ok');
   assert.equal(restored.changed, false);
-  assert.equal(store.getMessage('om_3').contentText, '被清理前的正文');
-  assert.equal(store.getMessage('om_3').purgedAt, null);
+  assert.equal(store.getMessage('om_3').contentText, null);
+  assert.equal(store.getMessage('om_3').purgedAt, BASE + 10_000);
   assert.equal(store.getMemory(memory3.id).status, 'active');
   assert.equal(invalidations.length, 2);
 

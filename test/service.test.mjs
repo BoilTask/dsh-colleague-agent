@@ -1642,7 +1642,8 @@ test('recall clears the body, invalidates memories and summaries and resets the 
   assert.equal(store.getMessage('om_1').deleted, true);
   assert.equal(store.getMessage('om_1').contentText, null);
   assert.equal(store.getMemory(memory.id).status, 'stale');
-  assert.equal(store.getChatSummary('oc_g1').status, 'stale');
+  assert.equal(store.getChatSummary('oc_g1'), null);
+  assert.equal(store.listChatSummaries('oc_g1')[0].status, 'stale');
   assert.equal(agentRuntime.resets.length, 1);
   assert.equal(agentRuntime.resets[0].colleagueId, id);
   assert.equal(agentRuntime.resets[0].chatId, 'oc_g1');

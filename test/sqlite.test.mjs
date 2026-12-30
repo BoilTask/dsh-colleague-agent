@@ -704,7 +704,8 @@ test('chat summaries are versioned per chat and conversation stream and can be i
     ['om_t1'],
   );
   assert.equal(store.markChatSummaryStale('oc_a'), 2);
-  assert.equal(store.getChatSummary('oc_a').status, 'stale');
+  assert.equal(store.getChatSummary('oc_a'), null);
+  assert.equal(store.getChatSummaryState('oc_a').status, 'stale');
   assert.equal(store.markChatSummaryStale('oc_a'), 0);
   assert.equal(store.deleteChatSummary('oc_a'), true);
   assert.equal(store.getChatSummary('oc_a'), null);
@@ -725,10 +726,11 @@ test('expired message bodies and indexes are purged while metadata stays', async
   assert.deepEqual(store.searchMessagesInChat('oc_group1', '新消息正文').map((entry) => entry.messageId), ['om_new']);
   assert.deepEqual(store.listChatMessages('oc_group1').map((entry) => entry.messageId), ['om_old', 'om_new']);
   assert.deepEqual(store.getMessagesByIds(['om_old', 'om_missing']).map((entry) => entry.messageId), ['om_old']);
-  const refreshed = store.updateMessageContent('om_old', { contentText: '回源后的新正文', rawContent: '{}' });
-  assert.equal(refreshed.contentText, '回源后的新正文');
-  assert.equal(refreshed.purgedAt, null);
-  assert.deepEqual(store.searchMessagesInChat('oc_group1', '回源后的新正文').map((entry) => entry.messageId), ['om_old']);
+  const refused = store.updateMessageContent('om_old', { contentText: '回源后的新正文', rawContent: '{}' });
+  assert.equal(refused, null);
+  assert.equal(store.getMessage('om_old').contentText, null);
+  assert.equal(store.getMessage('om_old').purgedAt, 1_700_000_300_000);
+  assert.deepEqual(store.searchMessagesInChat('oc_group1', '回源后的新正文'), []);
   store.markMessageDeleted('om_new');
   assert.equal(store.getMessage('om_new').contentText, null);
   assert.equal(store.getMessage('om_new').deleted, true);
@@ -747,7 +749,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     assert.ok(updatedColumns.includes('mentioned_account'));
@@ -776,7 +778,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -795,7 +797,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -865,7 +867,7 @@ test('a version 11 database migrates in place to store suspicious reasons', asyn
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
     const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
     assert.ok(columns.includes('suspicious_reasons'));
     store.saveSessionProvenance('session-1', {
@@ -908,4 +910,1253 @@ test('session provenance is removed when sessions are deleted, replaced or reset
   } finally {
     store.close();
   }
+});
+
+const V14_SCHEMA_SQL = `
+CREATE TABLE seen_events (
+  event_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  message_id TEXT,
+  received_at INTEGER NOT NULL
+);
+CREATE TABLE messages (
+  message_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  chat_type TEXT NOT NULL,
+  thread_id TEXT,
+  root_id TEXT,
+  parent_id TEXT,
+  sender_id TEXT NOT NULL,
+  sender_type TEXT NOT NULL,
+  sender_name TEXT,
+  msg_type TEXT NOT NULL,
+  content_text TEXT,
+  raw_content TEXT,
+  update_time INTEGER,
+  mentions_json TEXT,
+  mentioned_account INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'event',
+  purged_at INTEGER
+);
+CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, content, tokenize = 'trigram');
+CREATE TABLE outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  chat_id TEXT NOT NULL,
+  reply_to_message_id TEXT,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  provider_message_id TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE chat_summaries (
+  chat_id TEXT NOT NULL,
+  thread_key TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  covered_until_message_id TEXT,
+  covered_until_created_at INTEGER,
+  covered_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, thread_key)
+);
+CREATE TABLE memories (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'colleague',
+  share_status TEXT NOT NULL DEFAULT 'none',
+  kind TEXT NOT NULL DEFAULT 'fact',
+  content TEXT NOT NULL,
+  source_message_ids TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT NOT NULL DEFAULT 'agent',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  verified_at INTEGER
+);
+PRAGMA user_version = 14;
+`;
+
+async function createV14Database(dbPath) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(V14_SCHEMA_SQL);
+  return raw;
+}
+
+function insertV14Message(raw, {
+  messageId,
+  chatId = 'oc_g1',
+  contentText = '旧正文',
+  deleted = 0,
+  purgedAt = null,
+  createdAt = 1_700_000_000_000,
+  threadId = null,
+  rootId = null,
+}) {
+  raw.prepare(`
+    INSERT INTO messages(
+      message_id, chat_id, chat_type, thread_id, root_id, parent_id,
+      sender_id, sender_type, sender_name, msg_type, content_text, raw_content, update_time,
+      mentions_json, mentioned_account, created_at, received_at, deleted, source, purged_at
+    ) VALUES (?, ?, 'group', ?, ?, NULL, 'ou_alice', 'user', 'Alice', 'text', ?, ?, ?, '[]', 0, ?, ?, ?, 'event', ?)
+  `).run(
+    messageId,
+    chatId,
+    threadId,
+    rootId,
+    contentText,
+    contentText === null ? null : JSON.stringify({ text: contentText }),
+    createdAt,
+    createdAt,
+    createdAt,
+    deleted,
+    purgedAt,
+  );
+  if (contentText !== null && deleted === 0) {
+    raw.prepare('INSERT INTO messages_fts(message_id, content) VALUES (?, ?)').run(messageId, contentText);
+  }
+}
+
+function sendOutbox(store, dedupeKey, chatId, text, providerMessageId = null) {
+  const created = store.createOutboxIntent({ dedupeKey, chatId, text });
+  assert.equal(created.created, true, `duplicate outbox key in test: ${dedupeKey}`);
+  return store.updateOutboxStatus(created.entry.id, 'sent', { providerMessageId, text });
+}
+
+test('v14 databases migrate to v15, repair stored recalls and refuse revival', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v14-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const raw = await createV14Database(dbPath);
+  raw.exec('PRAGMA user_version = 14');
+  raw.prepare("INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES ('evt_recall_1', 'recall', 'om_recalled', 1000)").run();
+  raw.prepare("INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES ('evt_recall_2', 'recall', 'om_missing', 1000)").run();
+  insertV14Message(raw, { messageId: 'om_recalled', contentText: '已撤回但仍存留的正文', createdAt: 1000 });
+  insertV14Message(raw, { messageId: 'om_normal', contentText: '正常旧消息', createdAt: 2000 });
+  raw.prepare(`
+    INSERT INTO memories(id, chat_id, scope, share_status, kind, content, source_message_ids, created_by, status, created_at, updated_at)
+    VALUES ('mem_recalled', 'oc_g1', 'colleague', 'none', 'fact', '基于已撤回消息的记忆', '["om_recalled"]', 'agent', 'active', 1000, 1000)
+  `).run();
+  raw.prepare(`
+    INSERT INTO chat_summaries(chat_id, thread_key, summary, version, covered_count, status, created_at, updated_at)
+    VALUES ('oc_g1', '', '包含撤回内容的摘要', 1, 1, 'active', 1000, 1000)
+  `).run();
+  raw.close();
+
+  const store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
+    const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    assert.ok(columns.includes('source_version'));
+    assert.ok(columns.includes('source_readable'));
+    const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
+    assert.ok(tables.includes('summary_generations'));
+    assert.ok(tables.includes('protected_messages'));
+
+    assert.equal(store.isMessageTombstoned('om_recalled'), true);
+    assert.equal(store.isMessageTombstoned('om_missing'), true);
+    assert.equal(store.isMessageTombstoned('om_normal'), false);
+    const recalled = store.getMessage('om_recalled');
+    assert.equal(recalled.deleted, true);
+    assert.equal(recalled.contentText, null);
+    assert.equal(recalled.rawContent, null);
+    assert.equal(recalled.sourceReadable, false);
+    assert.equal(recalled.sourceVersion, 'vEmpty');
+    assert.deepEqual(store.searchMessages('已撤回但仍存留'), []);
+    assert.deepEqual(store.searchMessagesInChat('oc_g1', '已撤回但仍存留'), []);
+    assert.equal(store.getMemory('mem_recalled').status, 'stale');
+    assert.equal(store.getChatSummary('oc_g1'), null);
+    assert.equal(store.getChatSummaryState('oc_g1').status, 'stale');
+    assert.ok(store.getChatSummaryState('oc_g1').generation >= 1);
+    assert.equal(store.getMessage('om_normal').contentText, '正常旧消息');
+    assert.equal(store.getMessage('om_normal').sourceReadable, true);
+
+    assert.deepEqual(store.recordInboundMessage(inbound({
+      messageId: 'om_recalled',
+      eventId: 'late_ws_1',
+      chatId: 'oc_g1',
+      contentText: '迟到的撤回消息正文',
+    })), { inserted: false, reason: 'recalled' });
+    assert.deepEqual(store.recordInboundMessage(inbound({
+      messageId: 'om_missing',
+      eventId: 'late_history_1',
+      chatId: 'oc_g1',
+      contentText: '历史补读的撤回消息',
+      source: 'history',
+    })), { inserted: false, reason: 'recalled' });
+    assert.equal(store.getMessage('om_recalled').contentText, null);
+    assert.equal(store.getMessage('om_missing'), null);
+    assert.deepEqual(store.searchMessages('迟到的撤回消息正文'), []);
+    assert.deepEqual(store.searchMessages('历史补读的撤回消息'), []);
+    const rejected = store.updateInboundMessage('om_recalled', {
+      outcome: 'readable',
+      contentText: '回源恢复正文',
+      updateTime: 9_999_999,
+      seq: 99,
+    });
+    assert.equal(rejected.updated, false);
+    assert.equal(rejected.deleted, true);
+    assert.equal(store.getMessage('om_recalled').contentText, null);
+    assert.deepEqual(store.searchMessages('回源恢复正文'), []);
+  } finally {
+    store.close();
+  }
+
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.isMessageTombstoned('om_recalled'), true);
+    assert.equal(reopened.getMessage('om_recalled').deleted, true);
+    assert.deepEqual(reopened.recordInboundMessage(inbound({
+      messageId: 'om_recalled',
+      eventId: 'late_ws_2',
+      chatId: 'oc_g1',
+      contentText: '重开后的迟到正文',
+    })), { inserted: false, reason: 'recalled' });
+    assert.equal(reopened.getMessage('om_recalled').contentText, null);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('downgrade keeps v15 protection and re-upgrade restores irreversible deleted/purged state', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-downgrade-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const raw = await createV14Database(dbPath);
+  raw.prepare("INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES ('evt_recall_d', 'recall', 'om_recalled', 1000)").run();
+  insertV14Message(raw, { messageId: 'om_recalled', contentText: '撤回正文', createdAt: 1000 });
+  insertV14Message(raw, { messageId: 'om_purged', contentText: null, createdAt: 1000, purgedAt: 2000 });
+  insertV14Message(raw, { messageId: 'om_deleted', contentText: null, createdAt: 1000, deleted: 1, purgedAt: 2000 });
+  raw.prepare(`
+    INSERT INTO chat_summaries(chat_id, thread_key, summary, version, covered_count, status, created_at, updated_at)
+    VALUES ('oc_g1', '', '旧摘要', 1, 1, 'active', 1000, 1000)
+  `).run();
+  raw.close();
+
+  let store = openColleagueStore({ dbPath });
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
+  assert.equal(store.getMessage('om_recalled').deleted, true);
+  assert.equal(store.getMessage('om_purged').purgedAt, 2000);
+  const generationAfterUpgrade = store.getChatSummaryState('oc_g1').generation;
+  store.close();
+
+  const { DatabaseSync } = await import('node:sqlite');
+  const downgraded = new DatabaseSync(dbPath);
+  downgraded.exec('PRAGMA user_version = 14');
+  downgraded.exec(`
+    UPDATE messages
+    SET content_text = '旧版本恢复的正文', raw_content = '{"text":"旧版本恢复的正文"}', deleted = 0, purged_at = NULL
+    WHERE message_id IN ('om_recalled', 'om_purged', 'om_deleted')
+  `);
+  downgraded.exec("INSERT INTO messages_fts(message_id, content) VALUES ('om_recalled', '旧版本恢复的正文')");
+  downgraded.exec("INSERT INTO messages_fts(message_id, content) VALUES ('om_purged', '旧版本恢复的正文')");
+  downgraded.exec("INSERT INTO messages_fts(message_id, content) VALUES ('om_deleted', '旧版本恢复的正文')");
+  downgraded.close();
+
+  store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
+    const recalled = store.getMessage('om_recalled');
+    assert.equal(recalled.deleted, true);
+    assert.equal(recalled.contentText, null);
+    assert.equal(recalled.rawContent, null);
+    assert.equal(recalled.sourceVersion, 'vEmpty');
+    const purged = store.getMessage('om_purged');
+    assert.equal(purged.deleted, false);
+    assert.equal(purged.contentText, null);
+    assert.equal(purged.rawContent, null);
+    assert.notEqual(purged.purgedAt, null);
+    const deleted = store.getMessage('om_deleted');
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.contentText, null);
+    assert.equal(deleted.purgedAt, 2000);
+    assert.deepEqual(store.searchMessages('旧版本恢复的正文'), []);
+    assert.equal(store.getChatSummary('oc_g1'), null);
+    assert.equal(store.listChatSummaries('oc_g1')[0].status, 'stale');
+    assert.equal(store.getChatSummaryState('oc_g1').generation, generationAfterUpgrade + 3);
+  } finally {
+    store.close();
+  }
+
+  const readOnlyDowngrade = new DatabaseSync(dbPath);
+  readOnlyDowngrade.exec('PRAGMA user_version = 14');
+  readOnlyDowngrade.close();
+  store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 15);
+    assert.equal(store.getMessage('om_recalled').deleted, true);
+    assert.equal(store.getMessage('om_purged').contentText, null);
+    assert.equal(store.getChatSummaryState('oc_g1').generation, generationAfterUpgrade + 3);
+  } finally {
+    store.close();
+  }
+
+  const futureDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-future-'));
+  t.after(() => rm(futureDir, { recursive: true, force: true }));
+  const futurePath = path.join(futureDir, 'state.sqlite');
+  const futureRaw = new DatabaseSync(futurePath);
+  futureRaw.exec('PRAGMA user_version = 16');
+  futureRaw.close();
+  assert.throws(() => openColleagueStore({ dbPath: futurePath }), /高于支持的版本 15/);
+});
+
+test('recall tombstones and recordMessageRecall transactions are durable and idempotent', async (t) => {
+  const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_000 });
+  assert.equal(store.recordRecallTombstone('om_tomb'), true);
+  assert.equal(store.recordRecallTombstone('om_tomb'), false);
+  assert.equal(store.isMessageTombstoned('om_tomb'), true);
+  assert.equal(store.isMessageTombstoned('om_none'), false);
+  assert.deepEqual(store.recordInboundMessage(inbound({
+    messageId: 'om_tomb',
+    eventId: 'evt_tomb_1',
+    contentText: '撤回后到达的正文',
+  })), { inserted: false, reason: 'recalled' });
+  assert.equal(store.getMessage('om_tomb'), null);
+  assert.deepEqual(store.searchMessages('撤回后到达'), []);
+
+  store.recordInboundMessage(inbound({
+    messageId: 'om_root',
+    eventId: 'evt_root',
+    chatId: 'oc_g1',
+    contentText: '话题根消息',
+    createdAt: 1000,
+  }));
+  store.recordInboundMessage(inbound({
+    messageId: 'om_reply',
+    eventId: 'evt_reply',
+    chatId: 'oc_g1',
+    contentText: '将被撤回的回复',
+    createdAt: 1100,
+    threadId: 'om_root',
+    rootId: 'om_root',
+  }));
+  store.saveChatSummary({ chatId: 'oc_g1', summary: '主摘要' });
+  store.saveChatSummary({ chatId: 'oc_g1', threadKey: 'om_root', summary: '话题摘要' });
+  store.createMemory({ chatId: 'oc_g1', content: '基于回复的记忆', sourceMessageIds: ['om_reply'] });
+  const mainBefore = store.getChatSummaryState('oc_g1').generation;
+  const topicBefore = store.getChatSummaryState('oc_g1', 'om_root').generation;
+
+  const first = store.recordMessageRecall({ eventId: 'evt_recall_reply', messageId: 'om_reply', source: 'ws' });
+  assert.equal(first.recalled, true);
+  assert.equal(first.eventRecorded, true);
+  assert.equal(first.tombstoneInserted, true);
+  assert.equal(first.messageUpdated, true);
+  assert.equal(first.memoriesInvalidated, 1);
+  assert.equal(first.scopesInvalidated, 2);
+  assert.equal(store.getMessage('om_reply').deleted, true);
+  assert.equal(store.getMessage('om_reply').contentText, null);
+  assert.equal(store.getMessage('om_reply').rawContent, null);
+  assert.deepEqual(store.searchMessages('将被撤回的回复'), []);
+  assert.equal(store.getMemory(store.listMemories({ chatId: 'oc_g1' })[0].id).status, 'stale');
+  assert.equal(store.getChatSummary('oc_g1'), null);
+  assert.equal(store.getChatSummary('oc_g1', 'om_root'), null);
+  assert.equal(store.listChatSummaries('oc_g1').every((summary) => summary.status === 'stale'), true);
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 1);
+  assert.equal(store.getChatSummaryState('oc_g1', 'om_root').generation, topicBefore + 1);
+
+  const repeated = store.recordMessageRecall({ eventId: 'evt_recall_reply', messageId: 'om_reply', source: 'ws' });
+  assert.equal(repeated.eventRecorded, false);
+  assert.equal(repeated.tombstoneInserted, false);
+  assert.equal(repeated.messageUpdated, false);
+  assert.equal(repeated.memoriesInvalidated, 0);
+  assert.equal(repeated.scopesInvalidated, 0);
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 1);
+
+  store.recordInboundMessage(inbound({
+    messageId: 'om_repair',
+    eventId: 'evt_repair_msg',
+    chatId: 'oc_g1',
+    contentText: '旧普通撤回事件对应的正文',
+    createdAt: 1200,
+  }));
+  store.recordSimpleEvent({ eventId: 'evt_old_recall', kind: 'recall', messageId: 'om_repair' });
+  const repaired = store.recordMessageRecall({ eventId: 'evt_old_recall', messageId: 'om_repair', source: 'history' });
+  assert.equal(repaired.eventRecorded, false);
+  assert.equal(repaired.tombstoneInserted, true);
+  assert.equal(repaired.messageUpdated, true);
+  assert.equal(store.isMessageTombstoned('om_repair'), true);
+  assert.equal(store.getMessage('om_repair').contentText, null);
+  assert.deepEqual(store.searchMessages('旧普通撤回事件对应的正文'), []);
+
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.isMessageTombstoned('om_tomb'), true);
+    assert.equal(reopened.isMessageTombstoned('om_reply'), true);
+    assert.equal(reopened.getMessage('om_reply').deleted, true);
+    assert.deepEqual(reopened.recordInboundMessage(inbound({
+      messageId: 'om_tomb',
+      eventId: 'evt_tomb_after_reopen',
+      contentText: '重开后仍被拒绝',
+    })), { inserted: false, reason: 'recalled' });
+  } finally {
+    reopened.close();
+  }
+});
+
+test('duplicate inbound messages complete unknown identity once and persist conflicts as untrusted', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_000_000 });
+  assert.deepEqual(store.recordInboundMessage(inbound({
+    messageId: 'om_identity',
+    eventId: 'evt_history_1',
+    senderType: 'unknown',
+    senderId: 'ou_alice',
+    senderName: null,
+    source: 'history',
+  })), { inserted: true });
+  assert.equal(store.getMessage('om_identity').senderType, 'unknown');
+  assert.deepEqual(store.recordInboundMessage(inbound({
+    messageId: 'om_identity',
+    eventId: 'evt_history_2',
+    senderType: 'user',
+    senderId: 'ou_alice',
+    senderName: '历史名字',
+    source: 'history',
+  })), { inserted: false, reason: 'duplicate_message' });
+  assert.equal(store.getMessage('om_identity').senderType, 'unknown');
+
+  store.saveChatSummary({ chatId: 'oc_group1', summary: '身份变化前的摘要' });
+  const generationBefore = store.getChatSummaryState('oc_group1').generation;
+  const completed = store.recordInboundMessage(inbound({
+    messageId: 'om_identity',
+    eventId: 'evt_ws_1',
+    senderType: 'user',
+    senderId: 'ou_alice',
+    senderName: 'Alice',
+  }));
+  assert.deepEqual(completed, { inserted: false, reason: 'duplicate_message', identityCompleted: true });
+  const completedRow = store.getMessage('om_identity');
+  assert.equal(completedRow.senderType, 'user');
+  assert.equal(completedRow.senderName, 'Alice');
+  assert.equal(completedRow.contentText, '部署窗口定在周四下午，发布负责人是小王。');
+  assert.equal(store.getChatSummaryState('oc_group1').generation, generationBefore + 1);
+  assert.equal(store.getChatSummary('oc_group1'), null);
+
+  const repeatConfirmed = store.recordInboundMessage(inbound({
+    messageId: 'om_identity',
+    eventId: 'evt_ws_2',
+    senderType: 'user',
+    senderId: 'ou_alice',
+    senderName: 'Alice',
+  }));
+  assert.deepEqual(repeatConfirmed, { inserted: false, reason: 'duplicate_message' });
+
+  store.recordInboundMessage(inbound({
+    messageId: 'om_conflict',
+    eventId: 'evt_conflict_insert',
+    senderType: 'user',
+    senderId: 'ou_alice',
+    senderName: 'Alice',
+  }));
+  store.createMemory({ chatId: 'oc_group1', content: '基于冲突消息的记忆', sourceMessageIds: ['om_conflict'] });
+  store.saveChatSummary({ chatId: 'oc_group1', summary: '冲突前摘要' });
+  const conflictGenBefore = store.getChatSummaryState('oc_group1').generation;
+  const conflict = store.recordInboundMessage(inbound({
+    messageId: 'om_conflict',
+    eventId: 'evt_conflict_ws',
+    senderType: 'bot',
+    senderId: 'ou_other',
+    senderName: '冒充者',
+  }));
+  assert.deepEqual(conflict, { inserted: false, reason: 'duplicate_message', identityConflict: true });
+  const conflictedRow = store.getMessage('om_conflict');
+  assert.equal(conflictedRow.senderType, 'conflict');
+  assert.equal(conflictedRow.senderId, 'ou_alice');
+  assert.equal(conflictedRow.senderName, 'Alice');
+  assert.equal(store.getMemory(store.listMemories({ chatId: 'oc_group1' })[0].id).status, 'stale');
+  assert.equal(store.getChatSummaryState('oc_group1').generation, conflictGenBefore + 1);
+  assert.equal(store.getChatSummary('oc_group1'), null);
+
+  const repeatedConflict = store.recordInboundMessage(inbound({
+    messageId: 'om_conflict',
+    eventId: 'evt_conflict_ws_2',
+    senderType: 'user',
+    senderId: 'ou_alice',
+  }));
+  assert.deepEqual(repeatedConflict, { inserted: false, reason: 'duplicate_message', identityConflict: true });
+  assert.equal(store.getChatSummaryState('oc_group1').generation, conflictGenBefore + 1);
+});
+
+test('updateInboundMessage enforces monotonic source updates, classifications and derived invalidation', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_000_000 });
+  store.recordInboundMessage(inbound({
+    messageId: 'om_root',
+    eventId: 'e_root',
+    chatId: 'oc_g1',
+    contentText: '话题根消息',
+    createdAt: 1000,
+    updateTime: 1000,
+  }));
+  store.recordInboundMessage(inbound({
+    messageId: 'om_reply',
+    eventId: 'e_reply',
+    chatId: 'oc_g1',
+    contentText: '旧回复内容',
+    rawContent: JSON.stringify({ text: '旧回复内容' }),
+    createdAt: 1100,
+    updateTime: 1000,
+    threadId: 'om_root',
+    rootId: 'om_root',
+  }));
+  store.saveChatSummary({ chatId: 'oc_g1', summary: '主摘要' });
+  store.saveChatSummary({ chatId: 'oc_g1', threadKey: 'om_root', summary: '根话题摘要' });
+  store.saveChatSummary({ chatId: 'oc_g1', threadKey: 'om_other', summary: '无关话题摘要' });
+  store.createMemory({ chatId: 'oc_g1', content: '基于旧回复的记忆', sourceMessageIds: ['om_reply'] });
+  const mainBefore = store.getChatSummaryState('oc_g1').generation;
+  const topicBefore = store.getChatSummaryState('oc_g1', 'om_root').generation;
+  const otherBefore = store.getChatSummaryState('oc_g1', 'om_other').generation;
+
+  assert.deepEqual(store.updateInboundMessage('om_missing', { outcome: 'readable', contentText: 'x', updateTime: 5000, seq: 1 }), {
+    updated: false,
+    missing: true,
+    reason: 'missing',
+  });
+
+  const readable = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '新回复内容',
+    rawContent: JSON.stringify({ text: '新回复内容', style: 'bold' }),
+    updateTime: 2000,
+    seq: 1,
+    mentions: [{ id: 'ou_bob', key: '@_user_1', name: 'Bob' }],
+    mentionedAccount: true,
+    sourceVersion: 'v2',
+  });
+  assert.equal(readable.updated, true);
+  assert.equal(readable.invalidated, true);
+  assert.equal(readable.sourceVersion, 'v2');
+  assert.equal(readable.sourceReadable, true);
+  const updatedRow = store.getMessage('om_reply');
+  assert.equal(updatedRow.contentText, '新回复内容');
+  assert.equal(updatedRow.rawContent, JSON.stringify({ text: '新回复内容', style: 'bold' }));
+  assert.equal(updatedRow.updateTime, 2000);
+  assert.equal(updatedRow.mentionedAccount, true);
+  assert.deepEqual(updatedRow.mentions, [{ id: 'ou_bob', key: '@_user_1', name: 'Bob' }]);
+  assert.equal(updatedRow.senderId, 'ou_alice');
+  assert.equal(updatedRow.senderType, 'user');
+  assert.equal(updatedRow.msgType, 'text');
+  assert.equal(updatedRow.createdAt, 1100);
+  assert.deepEqual(store.searchMessages('旧回复内容'), []);
+  assert.deepEqual(store.searchMessages('新回复内容').map((entry) => entry.messageId), ['om_reply']);
+  assert.equal(store.getMemory(store.listMemories({ chatId: 'oc_g1' })[0].id).status, 'stale');
+  assert.equal(store.getChatSummary('oc_g1'), null);
+  assert.equal(store.getChatSummary('oc_g1', 'om_root'), null);
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 1);
+  assert.equal(store.getChatSummaryState('oc_g1', 'om_root').generation, topicBefore + 1);
+  assert.equal(store.getChatSummaryState('oc_g1', 'om_other').generation, otherBefore);
+  assert.equal(store.getChatSummary('oc_g1', 'om_other').summary, '无关话题摘要');
+
+  const styleOnly = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '新回复内容',
+    rawContent: JSON.stringify({ text: '新回复内容', style: 'italic' }),
+    updateTime: 3000,
+    seq: 2,
+    mentions: [{ id: 'ou_bob', key: '@_user_1', name: 'Bob' }],
+    mentionedAccount: true,
+    sourceVersion: 'v2',
+  });
+  assert.equal(styleOnly.updated, true);
+  assert.equal(styleOnly.invalidated, false);
+  assert.equal(store.getMessage('om_reply').rawContent.includes('italic'), true);
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 1);
+  assert.equal(store.getChatSummaryState('oc_g1', 'om_root').generation, topicBefore + 1);
+
+  const unchanged = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '新回复内容',
+    rawContent: JSON.stringify({ text: '新回复内容', style: 'italic' }),
+    updateTime: 3000,
+    seq: 3,
+    mentions: [{ id: 'ou_bob', key: '@_user_1', name: 'Bob' }],
+    mentionedAccount: true,
+    sourceVersion: 'v2',
+  });
+  assert.equal(unchanged.updated, false);
+  assert.equal(unchanged.reason, 'unchanged');
+  assert.equal(unchanged.invalidated, false);
+
+  const olderTime = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '旧响应内容',
+    updateTime: 1500,
+    seq: 99,
+    sourceVersion: 'v_old',
+  });
+  assert.equal(olderTime.updated, false);
+  assert.equal(olderTime.stale, true);
+  assert.equal(olderTime.reason, 'stale_update_time');
+  assert.equal(store.getMessage('om_reply').contentText, '新回复内容');
+
+  const equalOldSeq = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '相同时间的旧序号',
+    updateTime: 3000,
+    seq: 3,
+    sourceVersion: 'v_seq_old',
+  });
+  assert.equal(equalOldSeq.updated, false);
+  assert.equal(equalOldSeq.reason, 'stale_seq');
+  const missingTimeOldSeq = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '缺少时间的旧序号',
+    seq: 3,
+    sourceVersion: 'v_missing_old',
+  });
+  assert.equal(missingTimeOldSeq.updated, false);
+  assert.equal(missingTimeOldSeq.reason, 'stale_seq');
+  assert.equal(store.getMessage('om_reply').contentText, '新回复内容');
+
+  const equalNewSeq = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '相同时间的新序号内容',
+    updateTime: 3000,
+    seq: 4,
+    sourceVersion: 'v3',
+  });
+  assert.equal(equalNewSeq.updated, true);
+  assert.equal(equalNewSeq.invalidated, true);
+  assert.equal(store.getMessage('om_reply').updateTime, 3000);
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 2);
+
+  store.createMemory({ chatId: 'oc_g1', content: '基于新回复的记忆', sourceMessageIds: ['om_reply'] });
+  const empty = store.updateInboundMessage('om_reply', {
+    outcome: 'confirmed-empty',
+    rawContent: JSON.stringify({ elements: [] }),
+    updateTime: 5000,
+    seq: 5,
+    sourceVersion: 'ignored-version',
+  });
+  assert.equal(empty.updated, true);
+  assert.equal(empty.invalidated, true);
+  assert.equal(empty.sourceVersion, 'vEmpty');
+  assert.equal(empty.sourceReadable, false);
+  const emptyRow = store.getMessage('om_reply');
+  assert.equal(emptyRow.contentText, null);
+  assert.equal(emptyRow.rawContent, JSON.stringify({ elements: [] }));
+  assert.equal(emptyRow.sourceVersion, 'vEmpty');
+  assert.equal(emptyRow.sourceReadable, false);
+  assert.deepEqual(store.searchMessages('相同时间的新序号内容'), []);
+  assert.equal(store.getMemory(store.listMemories({ chatId: 'oc_g1', status: 'stale' })[0].id).status, 'stale');
+  assert.equal(store.getChatSummaryState('oc_g1').generation, mainBefore + 3);
+
+  const genBeforeDegraded = store.getChatSummaryState('oc_g1').generation;
+  const topicGenBeforeDegraded = store.getChatSummaryState('oc_g1', 'om_root').generation;
+  let seq = 6;
+  for (const outcome of ['unexpandable', 'parse-error', 'unavailable', 'forbidden']) {
+    const degraded = store.updateInboundMessage('om_reply', {
+      outcome,
+      contentText: '不应写入的内容',
+      rawContent: '{"bad":true}',
+      updateTime: 9000,
+      seq,
+      sourceVersion: 'v_bad',
+    });
+    assert.equal(degraded.updated, false);
+    assert.equal(degraded.reason, outcome);
+    const row = store.getMessage('om_reply');
+    assert.equal(row.contentText, null);
+    assert.equal(row.rawContent, JSON.stringify({ elements: [] }));
+    assert.equal(row.sourceVersion, 'vEmpty');
+    assert.equal(row.sourceReadable, false);
+    assert.equal(row.updateTime, 5000);
+    seq += 1;
+  }
+  assert.equal(store.getChatSummaryState('oc_g1').generation, genBeforeDegraded);
+  assert.equal(store.getChatSummaryState('oc_g1', 'om_root').generation, topicGenBeforeDegraded);
+
+  const confirmedDeleted = store.updateInboundMessage('om_reply', {
+    outcome: 'deleted',
+    updateTime: 10_000,
+    seq: 20,
+  });
+  assert.equal(confirmedDeleted.deleted, true);
+  assert.equal(confirmedDeleted.updated, true);
+  assert.equal(store.getMessage('om_reply').deleted, true);
+  assert.equal(store.getMessage('om_reply').contentText, null);
+  assert.equal(store.isMessageTombstoned('om_reply'), true);
+  const afterDelete = store.updateInboundMessage('om_reply', {
+    outcome: 'readable',
+    contentText: '删除后复活',
+    updateTime: 20_000,
+    seq: 21,
+    sourceVersion: 'v_resurrect',
+  });
+  assert.equal(afterDelete.updated, false);
+  assert.equal(afterDelete.deleted, true);
+  assert.equal(store.getMessage('om_reply').contentText, null);
+
+  store.recordInboundMessage(inbound({ messageId: 'om_deleted_local', eventId: 'e_del', chatId: 'oc_g1', contentText: '本地删除正文', createdAt: 1200 }));
+  store.markMessageDeleted('om_deleted_local');
+  store.recordInboundMessage(inbound({ messageId: 'om_purged_local', eventId: 'e_purge', chatId: 'oc_g1', contentText: '本地清理正文', createdAt: 1300 }));
+  store.purgeExpiredMessages(1_700_000_000_000);
+  store.recordInboundMessage(inbound({ messageId: 'om_tomb_local', eventId: 'e_tomb', chatId: 'oc_g1', contentText: '永久撤回正文', createdAt: 1400 }));
+  store.recordRecallTombstone('om_tomb_local');
+  for (const messageId of ['om_deleted_local', 'om_purged_local', 'om_tomb_local']) {
+    const result = store.updateInboundMessage(messageId, {
+      outcome: 'readable',
+      contentText: '受保护消息不应复活',
+      updateTime: 30_000,
+      seq: 30,
+      sourceVersion: 'v_protected',
+    });
+    assert.equal(result.updated, false);
+    assert.equal(result.deleted, true);
+    assert.equal(store.getMessage(messageId).contentText, null);
+    assert.deepEqual(store.searchMessages('受保护消息不应复活'), []);
+  }
+});
+
+test('summary generations persist across restarts and gate conditional summary commits', async (t) => {
+  const { store, dbPath } = await withStore(t, { now: () => 1_700_000_000_000 });
+  const initial = store.getChatSummaryState('oc_s', '');
+  assert.equal(initial.generation, 0);
+  assert.equal(initial.hasSummary, false);
+  assert.equal(initial.version, null);
+  assert.equal(initial.status, null);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = ''").get().generation, 0);
+
+  const first = store.saveChatSummaryIfCurrent({
+    chatId: 'oc_s',
+    summary: '第一版摘要',
+    coveredUntilMessageId: 'om_1',
+    coveredUntilCreatedAt: 1000,
+    coveredCount: 1,
+  }, initial);
+  assert.equal(first.version, 1);
+  assert.equal(first.status, 'active');
+  assert.equal(store.getChatSummary('oc_s').summary, '第一版摘要');
+  assert.equal(store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '并发迟到结果' }, initial), null);
+  assert.equal(store.getChatSummary('oc_s').summary, '第一版摘要');
+
+  const activeState = store.getChatSummaryState('oc_s');
+  assert.equal(activeState.hasSummary, true);
+  assert.equal(activeState.version, 1);
+  assert.equal(activeState.status, 'active');
+  const second = store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '第二版摘要', coveredCount: 2 }, activeState);
+  assert.equal(second.version, 2);
+  assert.equal(second.summary, '第二版摘要');
+
+  assert.equal(store.markChatSummaryStale('oc_s'), 1);
+  assert.equal(store.getChatSummary('oc_s'), null);
+  const staleState = store.getChatSummaryState('oc_s');
+  assert.equal(staleState.status, 'stale');
+  assert.equal(staleState.generation, 1);
+  const rebuilt = store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '重建后的摘要', coveredCount: 3 }, staleState);
+  assert.equal(rebuilt.version, 3);
+  assert.equal(rebuilt.status, 'active');
+  assert.equal(store.getChatSummary('oc_s').summary, '重建后的摘要');
+
+  store.recordInboundMessage(inbound({
+    messageId: 'om_s1',
+    eventId: 'e_s1',
+    chatId: 'oc_s',
+    contentText: '摘要聊天消息',
+    createdAt: 2000,
+    updateTime: 2000,
+  }));
+  const frozen = store.getChatSummaryState('oc_s');
+  const changed = store.updateInboundMessage('om_s1', {
+    outcome: 'readable',
+    contentText: '摘要聊天消息已编辑',
+    updateTime: 3000,
+    seq: 1,
+    sourceVersion: 'v2',
+  });
+  assert.equal(changed.invalidated, true);
+  assert.equal(store.getChatSummaryState('oc_s').generation, frozen.generation + 1);
+  assert.equal(store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '编辑期间旧结果', coveredCount: 3 }, frozen), null);
+  assert.equal(store.getChatSummary('oc_s'), null);
+  assert.equal(store.listChatSummaries('oc_s')[0].status, 'stale');
+
+  store.saveChatSummary({ chatId: 'oc_s', threadKey: 'topic_a', summary: '话题 A 摘要' });
+  store.saveChatSummary({ chatId: 'oc_s', threadKey: 'topic_b', summary: '话题 B 摘要' });
+  const mainGenBeforeDelete = store.getChatSummaryState('oc_s').generation;
+  const frozenDelete = store.getChatSummaryState('oc_s');
+  assert.equal(store.deleteChatSummary('oc_s'), true);
+  assert.equal(store.getChatSummary('oc_s'), null);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = ''").get().generation, mainGenBeforeDelete + 1);
+  assert.equal(store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '删除前任务的迟到结果' }, frozenDelete), null);
+  assert.equal(store.listChatSummaries('oc_s').some((summary) => summary.threadKey === ''), false);
+
+  const topicA = store.getChatSummaryState('oc_s', 'topic_a');
+  const topicB = store.getChatSummaryState('oc_s', 'topic_b');
+  const frozenAll = {
+    chatId: 'oc_s',
+    threadKey: 'topic_a',
+    generation: topicA.generation,
+    hasSummary: topicA.hasSummary,
+    version: topicA.version,
+    status: topicA.status,
+  };
+  assert.equal(store.deleteChatSummaries('oc_s'), 2);
+  assert.deepEqual(store.listChatSummaries('oc_s'), []);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = 'topic_a'").get().generation, topicA.generation + 1);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = 'topic_b'").get().generation, topicB.generation + 1);
+  assert.equal(store.saveChatSummaryIfCurrent({ chatId: 'oc_s', threadKey: 'topic_a', summary: '批量删除前迟到结果' }, frozenAll), null);
+
+  store.createMemory({ chatId: 'oc_s', content: '将被清空的记忆' });
+  store.saveChatSummary({ chatId: 'oc_s', summary: '清空前的摘要' });
+  store.saveChatSummary({ chatId: 'oc_s', threadKey: 'topic_a', summary: '清空前的话题摘要' });
+  const beforeClearMain = store.getChatSummaryState('oc_s').generation;
+  const beforeClearTopic = store.getChatSummaryState('oc_s', 'topic_a').generation;
+  const frozenClear = store.getChatSummaryState('oc_s');
+  const cleared = store.clearChatMemory('oc_s');
+  assert.deepEqual(cleared, { memories: 1, summaries: 2 });
+  assert.equal(store.getChatSummary('oc_s'), null);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = ''").get().generation, beforeClearMain + 1);
+  assert.equal(store.db.prepare("SELECT generation FROM summary_generations WHERE chat_id = 'oc_s' AND thread_key = 'topic_a'").get().generation, beforeClearTopic + 1);
+  assert.equal(store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '清空前迟到结果' }, frozenClear), null);
+  assert.equal(store.getChatSummary('oc_s'), null);
+  const afterClear = store.getChatSummaryState('oc_s');
+  const fresh = store.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '清空后新摘要' }, afterClear);
+  assert.equal(fresh.version, 1);
+  assert.equal(store.getChatSummary('oc_s').summary, '清空后新摘要');
+
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    const frozenAcrossRestart = reopened.getChatSummaryState('oc_s');
+    assert.equal(frozenAcrossRestart.generation, afterClear.generation);
+    assert.equal(frozenAcrossRestart.hasSummary, true);
+    reopened.deleteChatSummary('oc_s');
+    assert.equal(reopened.saveChatSummaryIfCurrent({ chatId: 'oc_s', summary: '重开后的迟到结果' }, frozenAcrossRestart), null);
+    assert.equal(reopened.getChatSummary('oc_s'), null);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('answer claim, lease, exposure, delivery budget and final carrier follow ownership rules', async (t) => {
+  let clock = 1_700_000_000_000;
+  const { store } = await withStore(t, { now: () => clock });
+  const base = 'reply:colleague-1:oc_g1:om_1:v1';
+  const lease = 120000;
+  assert.throws(() => store.claimAnswer('reply:bad', 'oc_g1'), /不是合法的版本化回答键/);
+  assert.throws(() => store.claimAnswer(`${base}:closed`, 'oc_g1'), /不是合法的版本化回答键/);
+  assert.throws(() => store.claimAnswer(base, 'oc_other'), /chatId 与回答键不一致/);
+  assert.equal(store.getAnswerState(base).exists, false);
+
+  const first = store.claimAnswer(base, 'oc_g1', lease, clock);
+  assert.deepEqual(first, { claimed: true, attempt: 1 });
+  let answered = store.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${base}:answered`);
+  assert.equal(answered.status, 'sending');
+  assert.equal(answered.attempt, 1);
+  assert.equal(answered.text, '[answer-claim]');
+  assert.equal(answered.last_error, '{"deliveryAttempts":0,"reason":null}');
+  let state = store.getAnswerState(base);
+  assert.equal(state.status, 'sending');
+  assert.equal(state.attempt, 1);
+  assert.equal(state.exposure, 'none');
+  assert.equal(state.deliveryAttempts, 0);
+  assert.equal(state.deliveryStateValid, true);
+  assert.equal(state.finalCarrier, null);
+  assert.deepEqual(store.claimAnswer(base, 'oc_g1', lease, clock + lease - 1), { claimed: false, reason: 'lease_active' });
+  const second = store.claimAnswer(base, 'oc_g1', lease, clock + lease);
+  assert.deepEqual(second, { claimed: true, attempt: 2 });
+  assert.equal(store.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${base}:answered`).attempt, 2);
+  assert.deepEqual(store.renewAnswerLease(base, 1), { renewed: false, reason: 'attempt_mismatch' });
+  const renewed = store.renewAnswerLease(base, 2);
+  assert.equal(renewed.renewed, true);
+  assert.equal(renewed.attempt, 2);
+  assert.equal(renewed.updatedAt, clock);
+  assert.equal(store.setAnswerExposure(base, 'possible', 1).reason, 'attempt_mismatch');
+  assert.equal(store.markAnswerFailed(base, 1, 'old attempt').reason, 'attempt_mismatch');
+
+  const exposureBase = 'reply:colleague-1:oc_g1:om_2:v1';
+  store.claimAnswer(exposureBase, 'oc_g1', lease, clock);
+  assert.equal(store.setAnswerExposure(exposureBase, 'possible', 1).updated, true);
+  assert.equal(store.getAnswerState(exposureBase).exposure, 'possible');
+  assert.equal(store.setAnswerExposure(exposureBase, 'confirmed', 1).updated, true);
+  assert.equal(store.getAnswerState(exposureBase).exposure, 'confirmed');
+  const downgrade = store.setAnswerExposure(exposureBase, 'possible', 1);
+  assert.equal(downgrade.updated, false);
+  assert.equal(downgrade.reason, 'no_downgrade');
+  assert.equal(downgrade.exposure, 'confirmed');
+  assert.equal(store.setAnswerExposure(exposureBase, 'none', 1).exposure, 'confirmed');
+  assert.equal(store.rollbackAnswerExposure(exposureBase, 1).reason, 'confirmed_no_rollback');
+  assert.equal(store.getAnswerState(exposureBase).exposure, 'confirmed');
+  clock += lease;
+  assert.deepEqual(store.claimAnswer(exposureBase, 'oc_g1', lease, clock), { claimed: false, reason: 'exposure_confirmed' });
+
+  const rollbackBase = 'reply:colleague-1:oc_g1:om_3:v1';
+  store.claimAnswer(rollbackBase, 'oc_g1', lease, clock);
+  assert.equal(store.rollbackAnswerExposure(rollbackBase, 1).reason, 'not_possible');
+  store.setAnswerExposure(rollbackBase, 'possible', 1);
+  assert.equal(store.rollbackAnswerExposure(rollbackBase, 1).updated, true);
+  assert.equal(store.getAnswerState(rollbackBase).exposure, 'none');
+  assert.equal(store.getAnswerState(rollbackBase).deliveryAttempts, 0);
+
+  const budgetBase = 'reply:colleague-1:oc_g1:om_4:v1';
+  store.claimAnswer(budgetBase, 'oc_g1', lease, clock);
+  assert.equal(store.setAnswerExposure(budgetBase, 'possible', 1).updated, true);
+  assert.equal(store.renewAnswerLease(budgetBase, 1).renewed, true);
+  assert.equal(store.getAnswerState(budgetBase).deliveryAttempts, 0);
+  const attempt1 = store.incrementAnswerDeliveryAttempt(budgetBase, 1);
+  assert.equal(attempt1.allowed, true);
+  assert.equal(attempt1.deliveryAttempts, 1);
+  const attempt2 = store.incrementAnswerDeliveryAttempt(budgetBase, 1);
+  assert.equal(attempt2.allowed, true);
+  assert.equal(attempt2.deliveryAttempts, 2);
+  const exhausted = store.incrementAnswerDeliveryAttempt(budgetBase, 1);
+  assert.equal(exhausted.allowed, false);
+  assert.equal(exhausted.reason, 'budget_exhausted');
+  assert.equal(exhausted.deliveryAttempts, 2);
+  assert.equal(store.getAnswerState(budgetBase).deliveryAttempts, 2);
+  assert.equal(store.setAnswerExposure(budgetBase, 'confirmed', 1).updated, true);
+  assert.equal(store.getAnswerState(budgetBase).deliveryAttempts, 2);
+  const unknown = store.markAnswerUnknown(budgetBase, 1, 'timeout');
+  assert.equal(unknown.updated, true);
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.exposure, 'confirmed');
+  assert.equal(unknown.deliveryAttempts, 2);
+  assert.equal(unknown.reason, 'timeout');
+  state = store.getAnswerState(budgetBase);
+  assert.equal(state.status, 'unknown');
+  assert.equal(state.exposure, 'confirmed');
+  assert.equal(state.deliveryAttempts, 2);
+  assert.equal(state.reason, 'timeout');
+  assert.deepEqual(store.claimAnswer(budgetBase, 'oc_g1', lease, clock + lease * 2), { claimed: false, reason: 'unknown' });
+
+  const corruptBase = 'reply:colleague-1:oc_g1:om_5:v1';
+  store.claimAnswer(corruptBase, 'oc_g1', lease, clock);
+  store.db.prepare('UPDATE outbox SET last_error = ? WHERE dedupe_key = ?').run('not-json', `${corruptBase}:answered`);
+  assert.equal(store.incrementAnswerDeliveryAttempt(corruptBase, 1).reason, 'delivery_state_unreadable');
+  assert.equal(store.markAnswerFailed(corruptBase, 1, 'x').reason, 'delivery_state_unreadable');
+  assert.equal(store.getAnswerState(corruptBase).deliveryStateValid, false);
+
+  const failedBase = 'reply:colleague-1:oc_g1:om_6:v1';
+  store.claimAnswer(failedBase, 'oc_g1', lease, clock);
+  store.setAnswerExposure(failedBase, 'possible', 1);
+  const failedWhileExposed = store.markAnswerFailed(failedBase, 1, 'rejected');
+  assert.equal(failedWhileExposed.updated, false);
+  assert.equal(failedWhileExposed.reason, 'exposure_possible');
+  store.rollbackAnswerExposure(failedBase, 1);
+  store.incrementAnswerDeliveryAttempt(failedBase, 1);
+  const failed = store.markAnswerFailed(failedBase, 1, 'cancelled:target_recalled');
+  assert.equal(failed.updated, true);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.deliveryAttempts, 1);
+  assert.equal(failed.reason, 'cancelled:target_recalled');
+  state = store.getAnswerState(failedBase);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.exposure, 'none');
+  assert.equal(state.deliveryAttempts, 1);
+  const reclaimed = store.claimAnswer(failedBase, 'oc_g1', lease, clock);
+  assert.deepEqual(reclaimed, { claimed: true, attempt: 2 });
+  assert.equal(store.getAnswerState(failedBase).deliveryAttempts, 0);
+  assert.equal(store.getAnswerState(failedBase).reason, null);
+  assert.equal(store.db.prepare('SELECT text FROM outbox WHERE dedupe_key = ?').get(`${failedBase}:answered`).text, '[answer-claim]');
+
+  const cardBase = 'reply:colleague-1:oc_g1:om_7:v1';
+  const cardKey = `${cardBase}:card`;
+  store.claimAnswer(cardBase, 'oc_g1', lease, clock);
+  store.incrementAnswerDeliveryAttempt(cardBase, 1);
+  store.setAnswerExposure(cardBase, 'possible', 1);
+  const sentCard = store.markAnswerSent(cardBase, 1, {
+    carrierKind: 'card',
+    carrierKey: cardKey,
+    providerMessageId: 'om_card_main',
+  });
+  assert.equal(sentCard.updated, true);
+  assert.equal(sentCard.status, 'sent');
+  assert.equal(sentCard.exposure, 'confirmed');
+  const answeredCard = store.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${cardBase}:answered`);
+  assert.equal(answeredCard.status, 'sent');
+  assert.equal(answeredCard.text, '[answer-claim:exposed]');
+  assert.equal(answeredCard.last_error, '{"deliveryAttempts":1,"reason":null}');
+  const carrier = store.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(`${cardBase}:final-carrier`);
+  assert.equal(carrier.text, `[final-carrier:card:${cardKey}]`);
+  assert.equal(carrier.provider_message_id, 'om_card_main');
+  assert.equal(carrier.status, 'sent');
+  assert.deepEqual(store.getAnswerState(cardBase).finalCarrier, {
+    carrierKind: 'card',
+    carrierKey: cardKey,
+    providerMessageId: 'om_card_main',
+  });
+  assert.deepEqual(store.claimAnswer(cardBase, 'oc_g1', lease, clock + lease * 3), { claimed: false, reason: 'sent' });
+  assert.equal(store.markAnswerFailed(cardBase, 1, 'late').updated, false);
+  assert.equal(store.markAnswerUnknown(cardBase, 1, 'late').updated, false);
+  assert.equal(store.getAnswerState(cardBase).status, 'sent');
+  assert.throws(() => store.markAnswerSent(cardBase, 1, {
+    carrierKind: 'card',
+    carrierKey: `${cardBase}:card:a1:cont:1`,
+    providerMessageId: 'om_bad',
+  }), /不属于当前回答的主载体卡片/);
+
+  const textBase = 'reply:colleague-1:oc_g1:om_8:v1';
+  store.claimAnswer(textBase, 'oc_g1', lease, clock);
+  const sentText = store.markAnswerSent(textBase, 1, { carrierKind: 'text', providerMessageId: 'om_text_main' });
+  assert.equal(sentText.updated, true);
+  assert.deepEqual(store.getAnswerState(textBase).finalCarrier, {
+    carrierKind: 'text',
+    carrierKey: null,
+    providerMessageId: 'om_text_main',
+  });
+  assert.equal(store.db.prepare('SELECT text FROM outbox WHERE dedupe_key = ?').get(`${textBase}:final-carrier`).text, '[final-carrier:text]');
+
+  const lateBase = 'reply:colleague-1:oc_g1:om_9:v1';
+  store.claimAnswer(lateBase, 'oc_g1', lease, clock);
+  clock += lease;
+  store.claimAnswer(lateBase, 'oc_g1', lease, clock);
+  store.markAnswerSent(lateBase, 2, { carrierKind: 'text', providerMessageId: 'om_late_text' });
+  assert.equal(store.markAnswerFailed(lateBase, 1, 'late failure').updated, false);
+  assert.equal(store.markAnswerSent(lateBase, 1, { carrierKind: 'text', providerMessageId: 'om_late_old' }).updated, false);
+  state = store.getAnswerState(lateBase);
+  assert.equal(state.status, 'sent');
+  assert.equal(state.attempt, 2);
+  assert.equal(state.finalCarrier.providerMessageId, 'om_late_text');
+});
+
+test('card instances allocate independently, create intents and close with control rows', async (t) => {
+  const { store } = await withStore(t, { now: () => 1_700_000_000_000 });
+  const base = 'reply:colleague-1:oc_card:om_1:v1';
+  const first = store.allocateCardInstance(base, { chatId: 'oc_card' });
+  assert.deepEqual(first, { instance: 1, cardKey: `${base}:card` });
+  const second = store.allocateCardInstance(base, { chatId: 'oc_card' });
+  assert.deepEqual(second, { instance: 2, cardKey: `${base}:card:i2` });
+  const created = store.createCardOutboxIntent({
+    baseKey: base,
+    chatId: 'oc_card',
+    replyToMessageId: 'om_1',
+    text: '排队中',
+  });
+  assert.equal(created.created, true);
+  assert.equal(created.instance, 3);
+  assert.equal(created.cardKey, `${base}:card:i3`);
+  assert.equal(created.entry.status, 'pending');
+  assert.equal(created.entry.text, '排队中');
+  const duplicate = store.createCardOutboxIntent({
+    baseKey: base,
+    chatId: 'oc_card',
+    text: '不应覆盖',
+    instance: 3,
+  });
+  assert.equal(duplicate.created, false);
+  assert.equal(duplicate.entry.text, '排队中');
+  assert.throws(() => store.allocateCardInstance(base, { chatId: 'oc_other' }), /chatId 与回答键不一致/);
+
+  store.saveChatSummary({ chatId: 'oc_card', summary: '关闭前摘要' });
+  const generationBefore = store.getChatSummaryState('oc_card').generation;
+  const closed = store.closeCardInstance(`${base}:card:i2`, {
+    outcome: 'merged',
+    providerMessageId: 'om_gray_card',
+  });
+  assert.equal(closed.closed, true);
+  assert.equal(closed.alreadyClosed, false);
+  assert.equal(closed.outcome, 'merged');
+  assert.equal(closed.entry.dedupeKey, `${base}:card:i2:closed`);
+  assert.equal(closed.entry.text, '[card-closed:merged]');
+  assert.equal(closed.entry.providerMessageId, 'om_gray_card');
+  assert.equal(closed.entry.status, 'sent');
+  assert.equal(store.isCardClosed(`${base}:card:i2`), true);
+  assert.equal(store.isCardClosed(`${base}:card:i3`), false);
+  assert.equal(store.getChatSummaryState('oc_card').generation, generationBefore + 1);
+  assert.equal(store.getChatSummary('oc_card'), null);
+  const repeatClose = store.closeCardInstance(`${base}:card:i2`, { outcome: 'silent' });
+  assert.equal(repeatClose.closed, false);
+  assert.equal(repeatClose.alreadyClosed, true);
+  assert.equal(store.db.prepare('SELECT text FROM outbox WHERE dedupe_key = ?').get(`${base}:card:i2:closed`).text, '[card-closed:merged]');
+  assert.throws(() => store.closeCardInstance(`${base}:card:i2`, { outcome: 'invented' }), /未知的卡片关闭结局/);
+  assert.throws(() => store.closeCardInstance('bad-key'), /不是合法的卡片实例键/);
+
+  const pendingClose = store.closeCardInstance(`${base}:card:i3`, { outcome: 'cancelled' });
+  assert.equal(pendingClose.instanceEntry.status, 'failed');
+  assert.equal(pendingClose.instanceEntry.lastError, 'card-closed:cancelled');
+  assert.equal(store.getOutbox(created.entry.id).status, 'failed');
+
+  const contKey = `${base}:card:a1:cont:1`;
+  const contCreated = store.createCardOutboxIntent({
+    baseKey: base,
+    chatId: 'oc_card',
+    text: '续卡',
+    instance: 4,
+  });
+  assert.equal(contCreated.cardKey, `${base}:card:i4`);
+  sendOutbox(store, contKey, 'oc_card', '续卡内容', 'om_cont_1');
+  const contClosed = store.closeCardInstance(contKey, { outcome: 'cancelled', providerMessageId: 'om_cont_1' });
+  assert.equal(contClosed.closed, true);
+  assert.equal(contClosed.entry.dedupeKey, `${contKey}:closed`);
+  assert.equal(store.isCardClosed(contKey), true);
+});
+
+test('listSentOutbox filters control rows and non-final carriers before LIMIT and applies recall veto', async (t) => {
+  let clock = 1_700_000_000_000;
+  const { store, dbPath } = await withStore(t, { now: () => clock });
+  const chat = 'oc_vis';
+  const base = `reply:colleague-1:${chat}:om_1:v1`;
+  const mainCardKey = `${base}:card`;
+  store.claimAnswer(base, chat, 120000, clock);
+  sendOutbox(store, mainCardKey, chat, '最终回答正文', 'om_card_main');
+  store.markAnswerSent(base, 1, { carrierKind: 'card', carrierKey: mainCardKey, providerMessageId: 'om_card_main' });
+
+  clock += 10;
+  sendOutbox(store, `${base}:card:i2`, chat, '非最终思考卡', 'om_thinking_card');
+  clock += 10;
+  sendOutbox(store, `${base}:card:i3`, chat, '灰卡内容', 'om_gray_card');
+  store.closeCardInstance(`${base}:card:i3`, { outcome: 'cancelled', providerMessageId: 'om_gray_card' });
+  clock += 10;
+  sendOutbox(store, `${mainCardKey}:a1:cont:1`, chat, '续卡内容', 'om_cont_1');
+  clock += 10;
+  sendOutbox(store, `${base}:card:a1:cont:2`, chat, '已关闭续卡', 'om_cont_2');
+  store.closeCardInstance(`${base}:card:a1:cont:2`, { outcome: 'cancelled', providerMessageId: 'om_cont_2' });
+  clock += 10;
+  sendOutbox(store, `${base}:a1:text:1`, chat, '直接文本续段一', 'om_text_1');
+  clock += 10;
+  sendOutbox(store, `${base}:a1:text:2`, chat, '直接文本续段二', 'om_text_2');
+  clock += 10;
+  sendOutbox(store, `${mainCardKey}:a1:cont:1:a1:text:0`, chat, '续卡回退文本', 'om_fallback_text');
+  clock += 10;
+  sendOutbox(store, `${mainCardKey}:a1:text:0`, chat, '卡内文本', 'om_card_main');
+  clock += 10;
+  sendOutbox(store, `attachment:colleague-1:${chat}:om_1:v1:a1:i1:0:报告.pdf`, chat, '附件说明', 'om_attachment');
+  clock += 10;
+  sendOutbox(store, `${base}:a1:i1:notice:0`, chat, '附件通知', 'om_notice');
+  clock += 10;
+  store.createOutboxIntent({ dedupeKey: `${base}:card:i4`, chatId: chat, text: '活动排队卡' });
+  clock += 10;
+  sendOutbox(store, `${base}:a1:text:3`, chat, '[answer-claim] 真实回答文本', 'om_real_control_like');
+  clock += 10;
+  sendOutbox(store, 'legacy:thinking', chat, '正在处理…', 'om_legacy_thinking');
+  sendOutbox(store, 'legacy:queued', chat, '已排队', 'om_legacy_queued');
+  sendOutbox(store, 'legacy:answer', chat, '旧版真实回答', 'om_legacy_answer');
+
+  const all = store.listSentOutbox(chat, 100);
+  const texts = all.map((entry) => entry.text);
+  assert.deepEqual(texts.sort(), [
+    '[answer-claim] 真实回答文本',
+    '续卡内容',
+    '续卡回退文本',
+    '旧版真实回答',
+    '最终回答正文',
+    '直接文本续段一',
+    '直接文本续段二',
+    '附件说明',
+    '附件通知',
+  ].sort());
+  assert.equal(texts.includes('最终回答正文'), true);
+  assert.equal(texts.includes('非最终思考卡'), false);
+  assert.equal(texts.includes('灰卡内容'), false);
+  assert.equal(texts.includes('已关闭续卡'), false);
+  assert.equal(texts.includes('卡内文本'), false);
+  assert.equal(texts.includes('活动排队卡'), false);
+  assert.equal(texts.includes('正在处理…'), false);
+  assert.equal(texts.includes('已排队'), false);
+  assert.equal(texts.includes('[card-closed:cancelled]'), false);
+  assert.equal(texts.includes('[final-carrier:card:' + mainCardKey + ']'), false);
+  assert.equal(all.some((entry) => entry.dedupeKey.endsWith(':answered')), false);
+  assert.equal(all.some((entry) => entry.dedupeKey.endsWith(':closed')), false);
+  assert.equal(all.some((entry) => entry.dedupeKey.endsWith(':final-carrier')), false);
+
+  const limited = store.listSentOutbox(chat, 9);
+  assert.deepEqual(limited.map((entry) => entry.text).sort(), texts.sort());
+  const limitedTwo = store.listSentOutbox(chat, 2);
+  assert.deepEqual(limitedTwo.map((entry) => entry.text), ['[answer-claim] 真实回答文本', '旧版真实回答']);
+
+  store.recordRecallTombstone('om_cont_1');
+  const afterContRecall = store.listSentOutbox(chat, 100);
+  assert.equal(afterContRecall.some((entry) => entry.text === '续卡内容'), false);
+  assert.equal(afterContRecall.some((entry) => entry.text === '续卡回退文本'), true);
+  assert.equal(afterContRecall.some((entry) => entry.text === '最终回答正文'), true);
+  assert.deepEqual(store.claimAnswer(base, chat, 120000, clock + 200000), { claimed: false, reason: 'sent' });
+  store.recordInboundMessage(inbound({ messageId: 'om_text_2', eventId: 'e_vis_1', chatId: chat, contentText: '直接文本续段二', createdAt: 5000 }));
+  store.db.prepare('UPDATE messages SET deleted = 1 WHERE message_id = ?').run('om_text_2');
+  const afterDeletedComponent = store.listSentOutbox(chat, 100);
+  assert.equal(afterDeletedComponent.some((entry) => entry.text === '直接文本续段二'), false);
+  assert.equal(afterDeletedComponent.some((entry) => entry.text === '直接文本续段一'), true);
+
+  store.recordRecallTombstone('om_card_main');
+  const afterMainRecall = store.listSentOutbox(chat, 100);
+  assert.equal(afterMainRecall.some((entry) => entry.text === '最终回答正文'), false);
+  assert.equal(afterMainRecall.some((entry) => entry.text === '卡内文本'), false);
+  assert.deepEqual(store.claimAnswer(base, chat, 120000, clock + 400000), { claimed: false, reason: 'sent' });
+
+  store.close();
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.equal(reopened.listSentOutbox(chat, 100).some((entry) => entry.text === '最终回答正文'), false);
+    assert.equal(reopened.listSentOutbox(chat, 100).some((entry) => entry.text === '续卡内容'), false);
+    assert.equal(reopened.listSentOutbox(chat, 100).some((entry) => entry.text === '续卡回退文本'), true);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('listMessagesForSummary hides non-final colleague carriers before LIMIT and honors recall veto', async (t) => {
+  let clock = 1_700_000_000_000;
+  const { store } = await withStore(t, { now: () => clock });
+  const chat = 'oc_sum';
+  const base = `reply:colleague-1:${chat}:om_1:v1`;
+  const mainCardKey = `${base}:card`;
+  store.claimAnswer(base, chat, 120000, clock);
+  sendOutbox(store, mainCardKey, chat, '最终卡内容', 'om_sum_card');
+  store.markAnswerSent(base, 1, { carrierKind: 'card', carrierKey: mainCardKey, providerMessageId: 'om_sum_card' });
+
+  const recordSummaryMessage = (messageId, contentText, createdAt) => {
+    store.recordInboundMessage(inbound({
+      messageId,
+      eventId: `evt_${messageId}`,
+      chatId: chat,
+      senderType: 'app',
+      senderId: 'cli_bot',
+      senderName: '小同',
+      contentText,
+      createdAt,
+      updateTime: createdAt,
+    }));
+  };
+  recordSummaryMessage('om_sum_card', '最终卡内容', 100);
+  sendOutbox(store, `${base}:card:i2`, chat, '非最终思考卡', 'om_sum_thinking');
+  recordSummaryMessage('om_sum_thinking', '非最终思考卡', 200);
+  sendOutbox(store, `${base}:card:i3`, chat, '灰卡内容', 'om_sum_closed');
+  store.closeCardInstance(`${base}:card:i3`, { outcome: 'cancelled', providerMessageId: 'om_sum_closed' });
+  recordSummaryMessage('om_sum_closed', '灰卡内容', 300);
+  sendOutbox(store, `${mainCardKey}:a1:cont:1`, chat, '续卡内容', 'om_sum_cont');
+  recordSummaryMessage('om_sum_cont', '续卡内容', 400);
+  sendOutbox(store, `${mainCardKey}:a1:text:0`, chat, '卡内文本', 'om_sum_inner');
+  recordSummaryMessage('om_sum_inner', '卡内文本', 450);
+  store.recordInboundMessage(inbound({
+    messageId: 'om_sum_human',
+    eventId: 'evt_human',
+    chatId: chat,
+    contentText: '真人消息',
+    createdAt: 500,
+    updateTime: 500,
+  }));
+  sendOutbox(store, `${base}:card:i4`, chat, '迟到非最终卡', 'om_sum_hidden_late');
+  recordSummaryMessage('om_sum_hidden_late', '迟到非最终卡', 600);
+  store.recordInboundMessage(inbound({
+    messageId: 'om_sum_human2',
+    eventId: 'evt_human2',
+    chatId: chat,
+    contentText: '第二条真人消息',
+    createdAt: 550,
+    updateTime: 550,
+  }));
+
+  const all = store.listMessagesForSummary(chat, { limit: 100 }).map((entry) => entry.messageId);
+  assert.deepEqual(all, ['om_sum_card', 'om_sum_cont', 'om_sum_human', 'om_sum_human2']);
+  const latestTwo = store.listMessagesForSummary(chat, { latest: true, limit: 2 }).map((entry) => entry.messageId);
+  assert.deepEqual(latestTwo, ['om_sum_human', 'om_sum_human2']);
+  const latestThree = store.listMessagesForSummary(chat, { latest: true, limit: 3 }).map((entry) => entry.messageId);
+  assert.deepEqual(latestThree, ['om_sum_cont', 'om_sum_human', 'om_sum_human2']);
+
+  store.recordRecallTombstone('om_sum_cont');
+  const afterRecall = store.listMessagesForSummary(chat, { limit: 100 }).map((entry) => entry.messageId);
+  assert.equal(afterRecall.includes('om_sum_cont'), false);
+  assert.equal(afterRecall.includes('om_sum_card'), true);
+  assert.equal(afterRecall.includes('om_sum_human'), true);
+
+  const threadMessages = store.listMessagesForSummary(chat, { threadKey: 'om_sum_human', limit: 100 });
+  assert.deepEqual(threadMessages.map((entry) => entry.messageId), ['om_sum_human']);
 });
