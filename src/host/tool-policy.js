@@ -261,3 +261,129 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   }
   return { kind: 'deny', reason: `工具 ${name || '未知'} 未在授权范围内` };
 }
+
+const PROTECTED_DSH_PATH_REASON = '该路径属于 DSH 配置或凭据目录，同事 Agent 禁止访问';
+const PROTECTED_DSH_WRITE_REASON = '写入内容涉及 DSH 配置或凭据目录，同事 Agent 禁止修改';
+const PROTECTED_DSH_COMMAND_REASON = '命令涉及 DSH 配置或凭据目录，同事 Agent 禁止访问';
+
+function normalizedPathText(text) {
+  return String(text ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').toLowerCase();
+}
+
+function dshHomeVariants() {
+  const configured = path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'));
+  return [...new Set([configured, realResolve(configured)].map((item) => normalizedPathText(item).replace(/\/+$/, '')))];
+}
+
+function resolveWorkspaceRoots({ workspace = null, workspaceRoots = null, cwd = null } = {}) {
+  const inputs = (Array.isArray(workspaceRoots) && workspaceRoots.length > 0 ? workspaceRoots : [workspace ?? cwd])
+    .filter((root) => typeof root === 'string' && root.trim() !== '');
+  const reals = [];
+  const normalized = [];
+  for (const root of inputs) {
+    const real = realResolve(path.resolve(root.trim()));
+    if (!reals.includes(real)) reals.push(real);
+    const text = normalizedPathText(real).replace(/\/+$/, '');
+    if (text !== '' && !normalized.includes(text)) normalized.push(text);
+  }
+  return { reals, normalized };
+}
+
+function stripWorkspaceRoots(normalizedText, workspaceRootTexts) {
+  let text = normalizedText;
+  for (const root of workspaceRootTexts) text = text.split(root).join('');
+  return text;
+}
+
+function isInsideDshHome(targetPath, cwd, workspaceRootReals = []) {
+  if (typeof targetPath !== 'string' || targetPath.trim() === '') return false;
+  const resolved = realResolve(path.resolve(cwd, targetPath.trim()));
+  if (workspaceRootReals.some((root) => isInside(root, resolved))) return false;
+  const dshHome = realResolve(path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh')));
+  return isInside(dshHome, resolved);
+}
+
+function mentionsDshHomePath(text, workspaceRootTexts = []) {
+  if (typeof text !== 'string' || text === '') return false;
+  const normalized = stripWorkspaceRoots(normalizedPathText(text), workspaceRootTexts);
+  return dshHomeVariants().some((root) => normalized.includes(root));
+}
+
+// 命令与 CUA 代码可能用 ~、环境变量或相对片段拼出配置路径，因此比路径参数检查更宽。
+function mentionsDshLocation(text, workspaceRootTexts = []) {
+  if (typeof text !== 'string' || text === '') return false;
+  if (mentionsDshHomePath(text, workspaceRootTexts)) return true;
+  const normalized = stripWorkspaceRoots(normalizedPathText(text), workspaceRootTexts);
+  if (/(?:^|[\s'"=:(/])\.dsh(?:\/|\b)/.test(normalized)) return true;
+  if (normalized.includes('dsh_home')) return true;
+  return normalized.includes('integrations/colleague-agent');
+}
+
+// 写入内容只拦截明确的配置/凭据目标，避免同事在文档里写到插件目录或 .dsh 就被误伤。
+function mentionsProtectedDshTarget(text, workspaceRootTexts = []) {
+  if (typeof text !== 'string' || text === '') return false;
+  if (mentionsDshHomePath(text, workspaceRootTexts)) return true;
+  const normalized = stripWorkspaceRoots(normalizedPathText(text), workspaceRootTexts);
+  return /integrations\/colleague-agent\/(?:config\.json|credentials|state\.sqlite)/.test(normalized);
+}
+
+function collectStringValues(value, out = []) {
+  if (typeof value === 'string') {
+    out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringValues(item, out);
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) collectStringValues(item, out);
+  }
+  return out;
+}
+
+// 全权限模式下仍保留的最小硬保护：只拒绝访问 DSH 配置与凭据目录，其他工具调用原样放行。
+// 工作区根目录优先放行，避免工作区本身位于 DSH_HOME 下（例如 DSH 自带的工作区）时被整段拦掉。
+export function evaluateUnrestrictedGuard(exec, { cwd = null, workspace = null, workspaceRoots = null } = {}) {
+  const name = typeof exec?.name === 'string' ? exec.name : '';
+  const args = exec?.arguments !== null && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
+    ? exec.arguments
+    : {};
+  const cwdPath = typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
+  const roots = resolveWorkspaceRoots({ workspace, workspaceRoots, cwd: cwdPath });
+  const targetPaths = [];
+  if (name === 'read' || name === 'read_image' || name === 'write' || name === 'edit') {
+    if (typeof args.file_path === 'string' && args.file_path.trim() !== '') targetPaths.push(args.file_path.trim());
+  } else if (name === 'glob' || name === 'grep') {
+    targetPaths.push(typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '.');
+  } else if (name === 'apply_patch') {
+    targetPaths.push(...extractPatchPaths(args.input));
+  }
+  if (targetPaths.some((target) => isInsideDshHome(target, cwdPath, roots.reals))) {
+    return { kind: 'deny', reason: PROTECTED_DSH_PATH_REASON };
+  }
+  if (name === 'write' && mentionsProtectedDshTarget(args.content, roots.normalized)) {
+    return { kind: 'deny', reason: PROTECTED_DSH_WRITE_REASON };
+  }
+  if (name === 'edit' && (mentionsProtectedDshTarget(args.new_string, roots.normalized)
+    || mentionsProtectedDshTarget(args.old_string, roots.normalized))) {
+    return { kind: 'deny', reason: PROTECTED_DSH_WRITE_REASON };
+  }
+  if (name === 'apply_patch' && mentionsProtectedDshTarget(args.input, roots.normalized)) {
+    return { kind: 'deny', reason: PROTECTED_DSH_WRITE_REASON };
+  }
+  if (name === 'pwsh' || name === 'bash') {
+    if (mentionsDshLocation(args.command, roots.normalized)) return { kind: 'deny', reason: PROTECTED_DSH_COMMAND_REASON };
+    return { kind: 'allow' };
+  }
+  if (CUA_TOOL_NAMES.includes(name)) {
+    if (mentionsDshLocation(args.code, roots.normalized) || mentionsDshLocation(args.description, roots.normalized)) {
+      return { kind: 'deny', reason: PROTECTED_DSH_COMMAND_REASON };
+    }
+    return { kind: 'allow' };
+  }
+  if (targetPaths.length === 0 && collectStringValues(args).some((text) => mentionsDshHomePath(text, roots.normalized))) {
+    return { kind: 'deny', reason: PROTECTED_DSH_PATH_REASON };
+  }
+  return { kind: 'allow' };
+}

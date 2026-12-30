@@ -264,6 +264,31 @@ test('agent session mappings upsert, delete and survive reopen', async (t) => {
   }
 });
 
+test('conversation session lookup matches across workspaces and isolates topics', async (t) => {
+  const { store } = await withStore(t);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1'), false);
+  store.setAgentSession('colleague-1:oc_g1:ws-ss', 'session-1');
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1'), true);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g2'), false);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1', 'thread-a'), false);
+  store.setAgentSession('colleague-1:oc_g1:ws-ss:thread:thread-a', 'session-2');
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1', 'thread-a'), true);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1', 'thread-b'), false);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_g1'), true);
+  store.setAgentSession('colleague-1:oc_other:thread:thread-a', 'session-3');
+  store.setAgentSession('colleague-1:oc_other', 'session-4');
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_other'), true);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_other', 'thread-a'), true);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_other', 'thread-b'), false);
+  store.setAgentSession('colleague-1:oc_legacy', 'session-5');
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_legacy'), true);
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_legacy', 'thread-z'), false);
+  store.setAgentSession('colleague-1:oc_legacy:thread:thread-z', 'session-6');
+  assert.equal(store.hasAgentSessionForConversation('colleague-1', 'oc_legacy', 'thread-z'), true);
+  assert.throws(() => store.hasAgentSessionForConversation('', 'oc_g1'), /colleagueId/);
+  assert.throws(() => store.hasAgentSessionForConversation('colleague-1', ''), /chatId/);
+});
+
 test('a version 1 database migrates in place and gains agent_sessions', async (t) => {
   const { DatabaseSync } = await import('node:sqlite');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-'));

@@ -12,6 +12,7 @@ import {
   CUA_TOOL_NAMES,
   PRESET_TOOL_NAMES,
   evaluateToolPolicy,
+  evaluateUnrestrictedGuard,
   extractPatchPaths,
   summarizeToolCall,
 } from '../src/host/tool-policy.js';
@@ -147,6 +148,58 @@ test('relative paths resolve against the session cwd and all workspace environme
   assert.equal(evaluate('read', { file_path: '../../../outside.txt' }).kind, 'ask');
   assert.equal(evaluate('read', { file_path: path.join(dir, 'other-workspace', 'secret.txt') }).kind, 'deny');
   assert.equal(evaluate('colleague_switch_workspace', { workspace: 'SS', subdir: 'Projects/main' }).kind, 'allow');
+});
+
+test('unrestricted guard only denies the DSH config and credential directory', async (t) => {
+  const { dir, workspace } = await withWorkspace(t);
+  const dshHome = path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'));
+  const guard = (name, args) => evaluateUnrestrictedGuard({ name, arguments: args }, { cwd: workspace });
+
+  assert.deepEqual(guard('read', { file_path: 'notes.txt' }), { kind: 'allow' });
+  assert.deepEqual(guard('write', { file_path: path.join(workspace, 'out.md'), content: '提到 ~/.dsh 与 integrations/colleague-agent 的文档' }), { kind: 'allow' });
+  assert.deepEqual(guard('edit', { file_path: 'notes.md', old_string: 'a', new_string: 'b' }), { kind: 'allow' });
+  assert.deepEqual(guard('glob', {}), { kind: 'allow' });
+  assert.deepEqual(guard('pwsh', { command: 'npm test' }), { kind: 'allow' });
+  assert.deepEqual(guard('pwsh', { command: 'Get-ChildItem C:\\work\\colleague-agent' }), { kind: 'allow' });
+  assert.deepEqual(guard('cua_run_code', { description: '查看浏览器', code: 'const app = await cua.getApp("chrome");' }), { kind: 'allow' });
+  assert.deepEqual(guard('mcp__dbx__dbx_list_tables', { database: 'app' }), { kind: 'allow' });
+
+  const configPath = path.join(dshHome, 'integrations', 'colleague-agent', 'config.json');
+  for (const name of ['read', 'read_image', 'write', 'edit']) {
+    const decision = guard(name, { file_path: configPath, content: '{}', new_string: 'x' });
+    assert.equal(decision.kind, 'deny', name);
+    assert.match(decision.reason, /DSH 配置或凭据目录/);
+  }
+  assert.equal(guard('glob', { path: dshHome }).kind, 'deny');
+  assert.equal(guard('grep', { path: path.join(dshHome, 'integrations') }).kind, 'deny');
+  assert.equal(guard('write', { file_path: 'apply-config.mjs', content: `const target = ${JSON.stringify(configPath)};` }).kind, 'deny');
+  const relativeConfig = 'integrations/colleague-agent/config.json';
+  assert.equal(guard('write', { file_path: 'script.mjs', content: `const p = "${relativeConfig}";` }).kind, 'deny');
+  const patch = `*** Begin Patch\n*** Update File: ${configPath}\n@@\n-a\n+b\n*** End Patch`;
+  assert.equal(guard('apply_patch', { input: patch }).kind, 'deny');
+  assert.equal(guard('write', { file_path: 'notes.md', content: `*** Update File: ${configPath}` }).kind, 'deny');
+  assert.equal(guard('pwsh', { command: `Get-Content ${configPath}` }).kind, 'deny');
+  assert.equal(guard('pwsh', { command: 'Get-Content "$env:DSH_HOME/integrations/colleague-agent/config.json"' }).kind, 'deny');
+  assert.equal(guard('pwsh', { command: 'Get-ChildItem ~/.dsh' }).kind, 'deny');
+  assert.equal(guard('pwsh', { command: 'node apply-config.mjs && Get-Content ../../.dsh/config.json' }).kind, 'deny');
+  assert.equal(guard('cua_run_code', { code: `await fs.readFile(${JSON.stringify(configPath)});` }).kind, 'deny');
+  assert.equal(guard('document_read', { path: path.join(dir, 'out.docx'), note: configPath }).kind, 'deny');
+
+  // 工作区本身位于 DSH_HOME 下（如 DSH 自带工作区）时，工作区内的正常操作不被拦截。
+  const botWorkspace = path.join(dshHome, 'bot', 'workspace');
+  const inBotWorkspace = (name, args) => evaluateUnrestrictedGuard({ name, arguments: args }, {
+    cwd: botWorkspace,
+    workspace: botWorkspace,
+    workspaceRoots: [botWorkspace],
+  });
+  assert.deepEqual(inBotWorkspace('read', { file_path: path.join(botWorkspace, 'notes.txt') }), { kind: 'allow' });
+  assert.deepEqual(inBotWorkspace('write', {
+    file_path: path.join(botWorkspace, 'script.mjs'),
+    content: `const p = ${JSON.stringify(path.join(botWorkspace, 'notes.txt'))};`,
+  }), { kind: 'allow' });
+  assert.deepEqual(inBotWorkspace('pwsh', { command: `Get-ChildItem ${botWorkspace}` }), { kind: 'allow' });
+  assert.equal(inBotWorkspace('read', { file_path: configPath }).kind, 'deny');
+  assert.equal(inBotWorkspace('pwsh', { command: `Get-Content ${configPath}` }).kind, 'deny');
 });
 
 test('summarizeToolCall produces short safe action summaries', () => {

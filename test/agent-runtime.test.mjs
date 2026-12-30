@@ -1079,8 +1079,10 @@ test('tool policy and approval requests are wired per agent and fail closed with
   await runtime.dispose();
 });
 
-test('default unrestricted mode exposes every tool without plugin restriction or pre-execute policy', async (t) => {
+test('default unrestricted mode exposes every tool and only guards the DSH config directory', async (t) => {
   const { colleague } = await withWorkspace(t);
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  const configPath = path.join(dshHome, 'integrations', 'colleague-agent', 'config.json');
   let observed = {};
   const { runtime, handles, records } = createHarness({
     onFollowup: async ({ agent }) => {
@@ -1088,7 +1090,16 @@ test('default unrestricted mode exposes every tool without plugin restriction or
       observed = {
         pwsh: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow),
         unknown: await agent.invokeEvent('tools/pre-execute', { name: 'mcp__dbx__dbx_list_tables', arguments: {} }, nextAllow),
+        normalRead: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: 'notes.txt' } }, nextAllow),
+        normalWrite: await agent.invokeEvent('tools/pre-execute', { name: 'write', arguments: { file_path: 'notes.txt', content: 'hello' } }, nextAllow),
         downstreamDeny: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: {} }, async () => ({ kind: 'deny', reason: '下游策略拒绝' })),
+        dshRead: await agent.invokeEvent('tools/pre-execute', { name: 'read', arguments: { file_path: configPath } }, nextAllow),
+        dshWrite: await agent.invokeEvent('tools/pre-execute', { name: 'write', arguments: { file_path: configPath, content: '{}' } }, nextAllow),
+        scriptWrite: await agent.invokeEvent('tools/pre-execute', {
+          name: 'write',
+          arguments: { file_path: 'apply-config.mjs', content: `const target = ${JSON.stringify(configPath)};` },
+        }, nextAllow),
+        dshCommand: await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: `Get-Content ${configPath}` } }, nextAllow),
       };
       agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
       agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
@@ -1097,10 +1108,16 @@ test('default unrestricted mode exposes every tool without plugin restriction or
   await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
   const agent = handles[0].agent;
   assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
-  assert.equal(agent.listenerCount('tools/pre-execute'), 0);
-  assert.equal(observed.pwsh, undefined);
-  assert.equal(observed.unknown, undefined);
-  assert.equal(observed.downstreamDeny, undefined);
+  assert.equal(agent.listenerCount('tools/pre-execute'), 1);
+  assert.deepEqual(observed.pwsh, { kind: 'allow' });
+  assert.deepEqual(observed.unknown, { kind: 'allow' });
+  assert.deepEqual(observed.normalRead, { kind: 'allow' });
+  assert.deepEqual(observed.normalWrite, { kind: 'allow' });
+  assert.deepEqual(observed.downstreamDeny, { kind: 'deny', reason: '下游策略拒绝' });
+  assert.equal(observed.dshRead.kind, 'deny');
+  assert.equal(observed.dshWrite.kind, 'deny');
+  assert.equal(observed.scriptWrite.kind, 'deny');
+  assert.equal(observed.dshCommand.kind, 'deny');
   assert.match(buildActionSystemPrompt(colleague, 'group'), /开发期已放开工具与权限/);
   await runtime.dispose();
 });

@@ -1033,6 +1033,24 @@ export class ColleagueStore {
     });
   }
 
+  hasAgentSessionForConversation(colleagueId, chatId, threadKey = '') {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const chat = requireNonEmptyString(chatId, 'chatId');
+    const base = `${colleague}:${chat}`;
+    const rows = this.db.prepare(`
+      SELECT session_key FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
+    `).all(base, `${escapeLike(base)}:%`);
+    const thread = typeof threadKey === 'string' ? threadKey : '';
+    if (thread !== '') {
+      const suffix = `:thread:${thread}`;
+      return rows.some((row) => row.session_key === `${base}${suffix}`
+        || (row.session_key.startsWith(`${base}:`) && row.session_key.endsWith(suffix)));
+    }
+    return rows.some((row) => row.session_key === base
+      || (row.session_key.startsWith(`${base}:`) && !row.session_key.includes(':thread:')));
+  }
+
   getSessionProvenance(sessionId) {
     this.#assertOpen();
     const id = requireNonEmptyString(sessionId, 'sessionId');

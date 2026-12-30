@@ -81,6 +81,15 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     getAgentSession(key) { return store.sessions.get(key) ?? null; },
     setAgentSession(key, sessionId) { store.sessions.set(key, sessionId); },
     deleteAgentSession(key) { return store.sessions.delete(key); },
+    hasAgentSessionForConversation(colleagueId, chatId, threadKey = '') {
+      const base = `${colleagueId}:${chatId}`;
+      const keys = [...store.sessions.keys()].filter((key) => key === base || key.startsWith(`${base}:`));
+      if (threadKey) {
+        const suffix = `:thread:${threadKey}`;
+        return keys.some((key) => key === `${base}${suffix}` || key.endsWith(suffix));
+      }
+      return keys.some((key) => key === base || !key.includes(':thread:'));
+    },
     getChatWorkspace(key) { return store.chatWorkspaces.get(key) ?? null; },
     setChatWorkspace(key, workspaceId, configBinding) {
       store.chatWorkspaces.set(key, { workspaceId, configBinding });
@@ -512,9 +521,11 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
   assert.match(legacyContext, /「Other」id: ws-other/);
   assert.match(legacyContext, /colleague_switch_workspace/);
   assert.match(legacyContext, /正在讨论的内容明显属于另一个允许的工作区/);
+  assert.match(legacyContext, /这是本对话的第一次有效交互/);
   assert.equal(legacyContext.includes('Only Other'), false);
   const rerunContext = workspaceBySession.get('1:session-2') ?? '';
   assert.match(rerunContext, /已根据你的判断切换到工作区「Other」/);
+  assert.equal(rerunContext.includes('这是本对话的第一次有效交互'), false);
 
   phase = 2;
   const second = await harness.runtime.runAction({
@@ -798,4 +809,100 @@ test('resuming a stored session notifies the session-change callback', async (t)
   await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '继续' });
   assert.equal(harness.resumes.length, 1);
   assert.equal(harness.sessionChanges(), before + 1);
+});
+
+test('first interaction in a plugin default workspace asks for a concrete workspace and topics are judged separately', async (t) => {
+  const legacyColleague = {
+    id: 'colleague-1',
+    label: '小同',
+    workspace: 'C:/legacy-placeholder',
+    workspaceId: '',
+    switchableWorkspaceIds: [],
+    groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: {} },
+  };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const contexts = [];
+  const harness = await createHarness(t, {
+    colleague: legacyColleague,
+    others: [other],
+    behavior: ({ agent }) => {
+      contexts.push(harness.sections.get('colleague:workspace')?.text() ?? '');
+      finish(agent, `完成-${agent.id}`);
+    },
+  });
+  legacyColleague.workspace = harness.dirs.legacyDir;
+
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', store: harness.store, prompt: '帮我看看代码' });
+  const first = contexts.at(-1);
+  assert.match(first, /配置默认工作区：「默认工作区」（插件默认工作区）/);
+  assert.match(first, /这是本对话的第一次有效交互/);
+  assert.match(first, /先主动问用户想用哪个具体工作区/);
+  assert.match(first, /用户不知道有哪些工作区、或表示不指定时，就留在当前默认工作区继续/);
+  assert.match(first, /纯闲聊或不需要访问具体项目的问答不必先问/);
+  assert.match(first, /其他对话的回忆只作知识参考/);
+  assert.match(first, /不要主动提及其他对话的工作区、群名或原话/);
+  assert.match(first, /“把默认工作区设为 X”.*意思是把当前对话切换到 X/);
+  assert.match(first, /只能在 DSH 设置页由管理员修改/);
+  assert.match(first, /若 X 不在可用工作区列表里/);
+  assert.match(first, /用户明确说开始新对话或换个话题时/);
+
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', store: harness.store, prompt: '继续' });
+  const second = contexts.at(-1);
+  assert.equal(second.includes('这是本对话的第一次有效交互'), false);
+  assert.match(second, /切换规则：/);
+
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g2', store: harness.store, prompt: '新群' });
+  assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
+
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '新话题' });
+  assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '同话题继续' });
+  assert.equal(contexts.at(-1).includes('这是本对话的第一次有效交互'), false);
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-b', store: harness.store, prompt: '另一个新话题' });
+  assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
+  await harness.runtime.dispose();
+});
+
+test('a concrete default workspace skips the first-interaction question', async (t) => {
+  const colleague = { ...baseColleague, groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: { oc_g2: 'ws-other' } } };
+  const contexts = [];
+  const harness = await createHarness(t, {
+    colleague,
+    behavior: ({ agent }) => {
+      contexts.push(harness.sections.get('colleague:workspace')?.text() ?? '');
+      finish(agent, `完成-${agent.id}`);
+    },
+  });
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '看看 SS' });
+  const bound = contexts.at(-1);
+  assert.match(bound, /当前工作区：「SS」（id: ws-ss）/);
+  assert.match(bound, /配置默认工作区：「SS」（id: ws-ss）/);
+  assert.equal(bound.includes('这是本对话的第一次有效交互'), false);
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store: harness.store, prompt: '看看 Other' });
+  const override = contexts.at(-1);
+  assert.match(override, /当前工作区：「Other」（id: ws-other）/);
+  assert.match(override, /配置默认工作区：「Other」（id: ws-other）/);
+  assert.equal(override.includes('这是本对话的第一次有效交互'), false);
+  await harness.runtime.dispose();
+
+  const legacyColleague = {
+    id: 'colleague-3',
+    label: '小蓝',
+    workspace: 'C:/legacy-placeholder',
+    workspaceId: '',
+    switchableWorkspaceIds: [],
+    groups: { allow: ['oc_g3'], workspaceOverrides: { oc_g3: 'ws-other' } },
+  };
+  const overrideContexts = [];
+  const second = await createHarness(t, {
+    colleague: legacyColleague,
+    behavior: ({ agent }) => {
+      overrideContexts.push(second.sections.get('colleague:workspace')?.text() ?? '');
+      finish(agent, `完成-${agent.id}`);
+    },
+  });
+  await second.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g3', store: second.store, prompt: '看看 Other' });
+  assert.match(overrideContexts.at(-1), /当前工作区：「Other」（id: ws-other）/);
+  assert.equal(overrideContexts.at(-1).includes('这是本对话的第一次有效交互'), false);
+  await second.runtime.dispose();
 });
