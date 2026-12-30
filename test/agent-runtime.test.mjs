@@ -1163,6 +1163,14 @@ test('administrator-triggered batches bypass approval while hard denies and non-
     replyInThread: false,
     requesterName: '管理员',
     triggerers: [{ id: 'ou_admin', name: '管理员' }],
+    allTrustedHuman: true,
+    hasBotInput: false,
+    recheckAdminBypass: () => ({
+      valid: true,
+      allTrustedHuman: true,
+      hasBotInput: false,
+      triggerers: [{ id: 'ou_admin', name: '管理员' }],
+    }),
   };
   await runtime.runAction({ colleague: adminColleague, chatId: 'oc_g1', store, prompt: '管理员请求', approvalContext });
   assert.deepEqual(observed.adminPwsh, { kind: 'allow' });

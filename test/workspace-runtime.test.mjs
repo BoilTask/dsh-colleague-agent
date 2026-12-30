@@ -762,6 +762,14 @@ test('colleague_send_attachment queues readable files from any workspace and rej
       replyToMessageId: 'om_1',
       requesterName: 'Admin',
       triggerers: [{ id: 'ou_admin', name: 'Admin' }],
+      allTrustedHuman: true,
+      hasBotInput: false,
+      recheckAdminBypass: () => ({
+        valid: true,
+        allTrustedHuman: true,
+        hasBotInput: false,
+        triggerers: [{ id: 'ou_admin', name: 'Admin' }],
+      }),
     },
   });
   assert.equal(result.text, '已生成附件');

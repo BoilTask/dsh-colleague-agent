@@ -676,8 +676,65 @@ export class DshAgentRuntime {
     return false;
   }
 
+  #checkAdminBypass(context) {
+    if (context?.allTrustedHuman !== true || context?.hasBotInput === true) {
+      return { allowed: false, reason: '最终批次不是全部已验证真人' };
+    }
+    if (!isAdminBatchTriggered(context.colleague, context.triggerers)) {
+      return { allowed: false, reason: '触发者不全为管理员白名单成员' };
+    }
+    if (typeof context.recheckAdminBypass !== 'function') {
+      return { allowed: false, reason: '缺少管理员免审批复核回调' };
+    }
+    let snapshot;
+    try {
+      snapshot = context.recheckAdminBypass();
+    } catch (error) {
+      return { allowed: false, reason: `复核回调异常：${safeMessage(error)}` };
+    }
+    if (!snapshot || typeof snapshot !== 'object' || snapshot.valid !== true) {
+      return { allowed: false, reason: '授权缓存已失效' };
+    }
+    if (snapshot.allTrustedHuman !== true || snapshot.hasBotInput === true) {
+      return { allowed: false, reason: '当前批次含机器人或身份未确认成员' };
+    }
+    if (!Array.isArray(snapshot.triggerers) || snapshot.triggerers.length === 0
+      || !isAdminBatchTriggered(context.colleague, snapshot.triggerers)) {
+      return { allowed: false, reason: '当前批次成员不全为管理员白名单成员' };
+    }
+    return { allowed: true, reason: '' };
+  }
+
+  #resolveAdminBypass(context) {
+    if (context?.allTrustedHuman !== true || context?.hasBotInput === true) {
+      if (isAdminBatchTriggered(context?.colleague, context?.triggerers)) {
+        this.logger.warn?.(`[colleague-agent] 管理员触发批次缺少可信真人授权快照，按不免审批处理：${context?.colleague?.id ?? '未知同事'} / ${context?.chatId ?? '未知聊天'}`);
+      }
+      return false;
+    }
+    const verdict = this.#checkAdminBypass(context);
+    if (!verdict.allowed) {
+      if (isAdminBatchTriggered(context?.colleague, context?.triggerers)) {
+        this.logger.warn?.(`[colleague-agent] 管理员免审批复核未通过，按不免审批处理：${context?.colleague?.id ?? '未知同事'} / ${context?.chatId ?? '未知聊天'} / ${verdict.reason}`);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  #adminBypassAllowed(context) {
+    if (!context || context.adminBypass !== true) return false;
+    const verdict = this.#checkAdminBypass(context);
+    if (verdict.allowed) return true;
+    context.adminBypass = false;
+    context.adminBypassRevokedReason = verdict.reason;
+    if (context.authorizationState) context.authorizationState.adminBypassRevoked = true;
+    this.logger.warn?.(`[colleague-agent] 管理员免审批复核未通过，已拒绝免审批：${context.colleague?.id ?? '未知同事'} / ${context.chatId ?? '未知聊天'} / ${verdict.reason}`);
+    return false;
+  }
+
   async #resolveApproval(agent, req, context) {
-    if (context?.adminBypass === true) return 'allowed-once';
+    if (this.#adminBypassAllowed(context)) return 'allowed-once';
     if (!context?.approvalBroker) return 'rejected';
     try {
       const toolCall = await findToolCall(agent, req?.callId);
@@ -1079,7 +1136,7 @@ export class DshAgentRuntime {
     const category = typeof input.category === 'string' ? input.category.trim() : '';
     const purpose = typeof input.purpose === 'string' ? input.purpose.trim() : '';
     if (category === '' || purpose === '') throw new Error('需要说明要分享的内容类别和用途');
-    if (context.adminBypass === true) {
+    if (this.#adminBypassAllowed(context)) {
       return { approved: true, message: '本次由管理员发起，可以直接说明与请求相关的内容；仍不要包含凭据、密钥或超出请求范围的信息。' };
     }
     const approvalBroker = context.approvalBroker;
@@ -1339,34 +1396,75 @@ export class DshAgentRuntime {
       throw new Error(`读取待发送文件失败：${safeMessage(error)}`);
     }
     let notice = null;
-    const noticeGateway = context.gateway ?? context.approvalBroker?.gateway ?? null;
+    const noticeController = this.#noticeController(context);
+    const noticeIndex = pending.length;
+    const buildNoticeCard = (status, reviewId = '') => buildAttachmentReviewCard({
+      label: context.colleague.label,
+      fileName: name,
+      status,
+      ...(reviewId !== '' ? { reviewId } : {}),
+    });
     const showNotice = async (reviewId = '') => {
-      if (notice || !noticeGateway || typeof noticeGateway.replyCard !== 'function') return;
+      if (notice) return;
+      if (!noticeController) {
+        this.logger.warn?.(`[colleague-agent] 附件检查通知接口不可用，跳过检查卡片：${context.colleague.id} / ${name}`);
+        return;
+      }
       if (typeof context.replyToMessageId !== 'string' || context.replyToMessageId === '') return;
       try {
-        const sent = await noticeGateway.replyCard(
-          context.colleague.id,
-          context.replyToMessageId,
-          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status: 'checking', reviewId }),
-          { replyInThread: context.replyInThread === true },
-        );
-        if (typeof sent?.providerMessageId === 'string' && sent.providerMessageId !== '') {
-          notice = { gateway: noticeGateway, messageId: sent.providerMessageId };
+        const opened = await noticeController.open({
+          index: noticeIndex,
+          fileName: name,
+          card: buildNoticeCard('checking', reviewId),
+          reviewId,
+        });
+        if (typeof opened?.noticeKey === 'string' && opened.noticeKey !== '') {
+          notice = {
+            controller: noticeController,
+            key: opened.noticeKey,
+            messageId: typeof opened.providerMessageId === 'string' ? opened.providerMessageId : '',
+            active: true,
+          };
+        } else {
+          this.logger.warn?.(`[colleague-agent] 附件检查通知未获准创建：${context.colleague.id} / ${name}`);
         }
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 发送附件检查卡片失败：${safeMessage(error)}`);
       }
     };
     const updateNotice = async (status) => {
-      if (!notice || typeof notice.gateway.updateCard !== 'function') return;
+      if (!notice || !notice.active) return;
       try {
-        await notice.gateway.updateCard(
-          context.colleague.id,
-          notice.messageId,
-          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status }),
-        );
+        const updated = await notice.controller.update({
+          noticeKey: notice.key,
+          index: noticeIndex,
+          fileName: name,
+          status,
+          card: buildNoticeCard(status),
+        });
+        if (updated !== true) {
+          notice.active = false;
+          this.logger.info?.(`[colleague-agent] 附件检查通知未更新（守门拒绝或实例已失效）：${context.colleague.id} / ${name} / ${status}`);
+        }
       } catch (error) {
+        notice.active = false;
         this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${safeMessage(error)}`);
+      }
+    };
+    const failNotice = async () => {
+      if (!notice) return;
+      const target = notice;
+      notice = null;
+      target.active = false;
+      try {
+        await target.controller.fail({
+          noticeKey: target.key,
+          index: noticeIndex,
+          fileName: name,
+          card: buildNoticeCard('failed'),
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理附件检查卡片失败：${context.colleague.id} / ${target.key} / ${safeMessage(error)}`);
       }
     };
     try {
@@ -1417,7 +1515,7 @@ export class DshAgentRuntime {
         writtenByKnownTool,
         suspiciousSource,
       };
-      if (context.adminBypass !== true) {
+      if (!this.#adminBypassAllowed(context)) {
         let approvalReason = '';
         let reviewAttempted = false;
         const runReview = async ({ text, minConfidence }) => {
@@ -1524,10 +1622,11 @@ export class DshAgentRuntime {
         bytes: snapshot.bytes,
         sha256: snapshot.sha256,
         cleanupDir: snapshot.cleanupDir,
+        ...(notice ? { noticeKey: notice.key } : {}),
         ...(notice?.messageId ? { noticeMessageId: notice.messageId } : {}),
       });
     } catch (error) {
-      await updateNotice('failed');
+      await failNotice();
       await rm(snapshot.cleanupDir, { recursive: true, force: true }).catch(() => {
         // 清理快照失败不影响已确定的拒绝结果。
       });
@@ -1557,6 +1656,15 @@ export class DshAgentRuntime {
       bytes: data.length,
       sha256: createHash('sha256').update(data).digest('hex'),
     };
+  }
+
+  #noticeController(context) {
+    const notice = context?.notice;
+    if (!notice || typeof notice !== 'object') return null;
+    if (typeof notice.open !== 'function' || typeof notice.update !== 'function' || typeof notice.fail !== 'function') {
+      return null;
+    }
+    return notice;
   }
 
   #bindApprovalFallback(agent) {
@@ -1600,7 +1708,7 @@ export class DshAgentRuntime {
             otherWorkspaces: context.otherWorkspaces ?? [],
           });
           if (decision.kind === 'ask') {
-            if (context.adminBypass === true) {
+            if (this.#adminBypassAllowed(context)) {
               this.logger.info?.(`[colleague-agent] 管理员触发，自动放行需审批操作：${agent.id} / ${exec?.name ?? '工具'}`);
               return await next();
             }
@@ -2062,6 +2170,7 @@ export class DshAgentRuntime {
       this.logger.warn?.(`[colleague-agent] 判断是否首次对话失败（${colleague.id} / ${chatId}）：${safeMessage(error)}`);
     }
     const pendingAttachments = [];
+    const authorizationState = { adminBypassRevoked: false };
     let runProvenance = null;
     let provenancePrepared = false;
     let returned = false;
@@ -2077,7 +2186,21 @@ export class DshAgentRuntime {
       const workspaceState = { ...workspace, cwd };
       const otherWorkspaces = this.#otherWorkspacesFor(colleague) ?? approvalContext?.otherWorkspaces ?? [];
       const triggerers = Array.isArray(approvalContext?.triggerers) ? approvalContext.triggerers : [];
-      const adminBypass = isAdminBatchTriggered(colleague, triggerers);
+      const bypassContext = {
+        ...(approvalContext ?? {}),
+        colleague,
+        chatId,
+        triggerers,
+      };
+      let adminBypass = false;
+      if (!authorizationState.adminBypassRevoked) {
+        adminBypass = this.#resolveAdminBypass(bypassContext);
+        if (!adminBypass && bypassContext.allTrustedHuman === true
+          && bypassContext.hasBotInput !== true
+          && isAdminBatchTriggered(colleague, triggerers)) {
+          authorizationState.adminBypassRevoked = true;
+        }
+      }
       const runContext = {
         ...(approvalContext ?? {}),
         colleague,
@@ -2088,6 +2211,7 @@ export class DshAgentRuntime {
         triggerers,
         signal,
         adminBypass,
+        authorizationState,
         workspace: workspaceState,
         otherWorkspaces,
         switchCount,
@@ -2342,18 +2466,18 @@ export class DshAgentRuntime {
     } finally {
       if (runProvenance) this.#finishSessionProvenance(runProvenance);
       if (!returned) {
-        const noticeGateway = approvalContext?.gateway ?? approvalContext?.approvalBroker?.gateway ?? null;
+        const noticeController = this.#noticeController(approvalContext);
         await Promise.allSettled(pendingAttachments.map(async (item) => {
-          if (typeof item?.noticeMessageId === 'string' && item.noticeMessageId !== ''
-            && typeof noticeGateway?.updateCard === 'function') {
+          if (noticeController && typeof item?.noticeKey === 'string' && item.noticeKey !== '') {
             try {
-              await noticeGateway.updateCard(
-                colleague.id,
-                item.noticeMessageId,
-                buildAttachmentReviewCard({ label: colleague.label, fileName: item.name, status: 'failed' }),
-              );
+              await noticeController.fail({
+                noticeKey: item.noticeKey,
+                index: pendingAttachments.indexOf(item),
+                fileName: item.name,
+                card: buildAttachmentReviewCard({ label: colleague.label, fileName: item.name, status: 'failed' }),
+              });
             } catch (error) {
-              this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${colleague.id} / ${item.noticeMessageId} / ${safeMessage(error)}`);
+              this.logger.warn?.(`[colleague-agent] 清理附件检查卡片失败：${colleague.id} / ${item.noticeKey} / ${safeMessage(error)}`);
             }
           }
           if (item?.cleanupDir) await rm(item.cleanupDir, { recursive: true, force: true });

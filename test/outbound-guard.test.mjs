@@ -69,6 +69,35 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
   };
   const broker = new ApprovalBroker({ gateway, logger: quietLogger });
   t.after(() => broker.dispose());
+  const notices = {
+    opens: [],
+    updates: [],
+    fails: [],
+    closed: new Set(),
+    async open({ index, fileName, card }) {
+      const sent = await gateway.replyCard(colleague.id, 'om_trigger', card, { replyInThread: false });
+      const noticeKey = `notice:oc_g1:om_trigger:${index}:${notices.opens.length}`;
+      notices.opens.push({ noticeKey, index, fileName, messageId: sent.providerMessageId });
+      return { noticeKey, providerMessageId: sent.providerMessageId };
+    },
+    async update({ noticeKey, index, fileName, status, card }) {
+      if (notices.closed.has(noticeKey)) return false;
+      const entry = notices.opens.find((item) => item.noticeKey === noticeKey);
+      if (!entry) return false;
+      await gateway.updateCard(colleague.id, entry.messageId, card);
+      notices.updates.push({ noticeKey, index, fileName, status });
+      return true;
+    },
+    async fail({ noticeKey, index, fileName, card }) {
+      if (notices.closed.has(noticeKey)) return false;
+      const entry = notices.opens.find((item) => item.noticeKey === noticeKey);
+      if (!entry) return false;
+      notices.closed.add(noticeKey);
+      await gateway.updateCard(colleague.id, entry.messageId, card);
+      notices.fails.push({ noticeKey, index, fileName });
+      return true;
+    },
+  };
 
   const tools = new Map();
   const listeners = new Map();
@@ -160,13 +189,24 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     setAgentSession() {},
     deleteAgentSession() {},
   };
-  const runAction = (triggerers, requesterName = triggerers[0]?.name ?? '访客', { onProgress = null } = {}) => runtime.runAction({
+  const authorizationFor = (triggerers) => ({
+    allTrustedHuman: true,
+    hasBotInput: false,
+    recheckAdminBypass: () => ({
+      valid: true,
+      allTrustedHuman: true,
+      hasBotInput: false,
+      triggerers,
+    }),
+  });
+  const runAction = (triggerers, requesterName = triggerers[0]?.name ?? '访客', { onProgress = null, authorization = null } = {}) => runtime.runAction({
     colleague,
     chatId: 'oc_g1',
     store,
     prompt: '请发送文件',
     approvalContext: {
       approvalBroker: broker,
+      notice: notices,
       colleague,
       chatId: 'oc_g1',
       chatType: 'group',
@@ -174,10 +214,11 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
       replyInThread: false,
       requesterName,
       triggerers,
+      ...(authorization ?? authorizationFor(triggerers)),
     },
     ...(onProgress ? { onProgress } : {}),
   });
-  return { runtime, gateway, broker, colleague, workspace, tools, runAction };
+  return { runtime, gateway, broker, colleague, workspace, tools, runAction, notices };
 }
 
 async function cleanupAttachments(result) {
