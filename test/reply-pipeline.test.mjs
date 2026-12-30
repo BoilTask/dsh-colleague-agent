@@ -3603,6 +3603,7 @@ test('CardKit progress retries a transient answer element failure in streaming m
   assert.deepEqual(operations, operations.map((_, index) => index + 1));
   assert.equal(ctx.store.entries()[0].text, '最终回答');
   assert.equal(ctx.store.entries()[0].status, 'sent');
+  assert.ok(ctx.store.entries().some((entry) => entry.purpose === 'card' && entry.kind === 'card'));
 });
 
 test('CardKit progress retries transient full-card update failures instead of stopping', async (t) => {
@@ -4365,6 +4366,11 @@ test('attachments with empty agent text still send a short fallback reply and re
   const attachmentEntry = store.entries().find((entry) => entry.dedupeKey.startsWith('attachment:'));
   assert.equal(attachmentEntry.status, 'failed');
   assert.match(attachmentEntry.lastError, /上传文件失败/);
+  assert.equal(attachmentEntry.purpose, 'attachment');
+  assert.equal(attachmentEntry.kind, 'file');
+  const noticeEntry = store.entries().find((entry) => entry.text.startsWith('附件发送失败'));
+  assert.equal(noticeEntry.purpose, 'notice');
+  assert.equal(noticeEntry.kind, 'text');
   await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_fail'));
   assert.match(cardText(pipelineGateway.updates.find((item) => item.messageId === 'om_notice_fail').card), /附件未发送/);
 });

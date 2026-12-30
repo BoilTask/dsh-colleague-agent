@@ -441,6 +441,8 @@ class MemoryAnswerAdapter {
       chatId,
       replyToMessageId,
       text,
+      purpose: 'card',
+      kind: 'card',
     });
     if (result.created) {
       created = true;
@@ -4824,6 +4826,8 @@ export class ReplyPipeline {
             chatId: answer.chatId,
             replyToMessageId: replyTarget.messageId,
             text: `[附件检查] ${fileName ?? ''}`,
+            purpose: 'attachment_notice',
+            kind: 'card',
           });
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 记录附件检查通知意图失败：${safeMessage(error)}`);
@@ -5167,6 +5171,9 @@ export class ReplyPipeline {
         chatId: answer.chatId,
         replyToMessageId: replyTarget.messageId,
         text: chunk,
+        purpose: 'answer_text',
+        kind: 'text',
+        isFinal: true,
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 记录回复发送意图失败：${safeMessage(error)}`);
@@ -5280,6 +5287,9 @@ export class ReplyPipeline {
           chatId: answer.chatId,
           replyToMessageId: replyTarget.messageId,
           text: chunk,
+          purpose: 'answer_text',
+          kind: 'text',
+          isFinal: true,
         });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 记录回复发送意图失败：${safeMessage(error)}`);
@@ -5422,6 +5432,8 @@ export class ReplyPipeline {
         chatId: answer.chatId,
         replyToMessageId: message.messageId,
         text: part,
+        purpose: 'continuation_card',
+        kind: 'card',
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 记录续卡发送意图失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
@@ -5470,6 +5482,9 @@ export class ReplyPipeline {
             chatId: answer.chatId,
             replyToMessageId: message.messageId,
             text: chunk,
+            purpose: 'continuation_text',
+            kind: 'text',
+            isFinal: true,
           });
         } catch {
           break;
@@ -5952,6 +5967,8 @@ export class ReplyPipeline {
           chatId: message.chatId,
           replyToMessageId: message.messageId,
           text: noticeText,
+          purpose: 'notice',
+          kind: 'text',
         });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 记录附件失败提示意图失败：${safeMessage(error)}`);
