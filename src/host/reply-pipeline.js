@@ -4303,7 +4303,7 @@ export class ReplyPipeline {
   async #finishProgressCard({ progress, colleague, store, card, text, outcomeKind = null, closeInstance = true }) {
     if (!progress || progress.mode !== 'card') return false;
     if (progress.finished) return false;
-    if (closeInstance && !this.#canCleanupCard(progress, store)) {
+    if (closeInstance && !this.#outboundGuard('CLEANUP', { progress, store })) {
       progress.finished = true;
       return false;
     }
@@ -4386,6 +4386,7 @@ export class ReplyPipeline {
             answer,
             run,
             store,
+            progress,
             target: answer?.target ?? null,
             includesAnswer,
             execute: () => this.#callGateway('updateCard', [colleague.id, progress.messageId, card]),
@@ -4515,6 +4516,7 @@ export class ReplyPipeline {
         answer,
         run,
         store,
+        progress,
         target: answer?.target ?? null,
         includesAnswer,
         execute,
@@ -4953,6 +4955,63 @@ export class ReplyPipeline {
     return Boolean(state && state.status === 'sent' && state.attempt === answer.attempt);
   }
 
+  // 认领前的非正文展示（排队/思考/工具步骤卡）权限：队列项/run 仍有效、实例归属本项/run、目标有效、实例未关闭。
+  #displayOutboundAllowed({ run = null, store = null, progress = null } = {}) {
+    if (this.#lifecycle === 'interrupted') return false;
+    if (!run) return false;
+    if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+    if (run.controller?.signal?.aborted) return false;
+    if (progress?.finished === true) return false;
+    if (progress?.cardKey && store && this.#isCardClosed(store, progress.cardKey)) return false;
+    if (progress?.cardKey && progress?.answerBaseKey && store) {
+      try {
+        const state = this.#answerAdapter(store)?.getAnswerState?.(progress.answerBaseKey);
+        if (state?.status === 'sending' && state.attempt && progress.answerAttempt !== state.attempt) return false;
+        if (state?.status === 'sent' && state.finalCarrier?.carrierKey === progress.cardKey) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 出站守门唯一入口：显式传入五类操作 DISPLAY / GENERATING / SETTLE / FOLLOW_UP / CLEANUP（见方案 5.1）。
+  #outboundGuard(category, { answer = null, run = null, target = null, progress = null, store = null } = {}) {
+    switch (category) {
+      case 'DISPLAY': {
+        if (answer?.attempt) {
+          let state = null;
+          try {
+            state = answer.adapter.getAnswerState(answer.base);
+          } catch {
+            return false;
+          }
+          if (state?.status === 'sent') return this.#canFollowUpBase(answer, run);
+          return this.#canGenerateOutbound(answer, run, { target });
+        }
+        return this.#displayOutboundAllowed({ run, store, progress });
+      }
+      case 'GENERATING':
+        return this.#canGenerateOutbound(answer, run, { target });
+      case 'SETTLE': {
+        if (!answer?.attempt) return false;
+        let state = null;
+        try {
+          state = answer.adapter.getAnswerState(answer.base);
+        } catch {
+          return false;
+        }
+        return Boolean(state && state.status === 'sending' && state.attempt === answer.attempt);
+      }
+      case 'FOLLOW_UP':
+        return this.#canFollowUpBase(answer, run);
+      case 'CLEANUP':
+        return this.#canCleanupCard(progress, store);
+      default:
+        return false;
+    }
+  }
+
   async #verifyBatchForOutbound(run, store) {
     if (!run) return true;
     if (this.#lifecycle === 'interrupted') return false;
@@ -4990,9 +5049,9 @@ export class ReplyPipeline {
     return true;
   }
 
-  async #streamRequest({ answer, run, store, target = null, includesAnswer = false, execute }) {
+  async #streamRequest({ answer, run, store, target = null, includesAnswer = false, execute, progress = null }) {
     if (answer?.attempt) {
-      if (!this.#canGenerateOutbound(answer, run, { target })) {
+      if (!this.#outboundGuard('GENERATING', { answer, run, target })) {
         return { status: 'cancelled', reasonKind: 'pre-send-local', operation: null, value: null, error: abortError() };
       }
       if (includesAnswer) {
@@ -5005,6 +5064,9 @@ export class ReplyPipeline {
         answer.streamBeforeExposure = before;
         this.#markExposurePossible(answer);
       }
+    } else if (!this.#outboundGuard('DISPLAY', { run, store, progress })) {
+      // 认领前的非正文展示更新同样受统一守门约束：失效/取消/实例已关闭后不再刷新卡片。
+      return { status: 'cancelled', reasonKind: 'pre-send-local', operation: null, value: null, error: abortError() };
     }
     const result = await execute();
     if (answer?.attempt && includesAnswer) {
@@ -5310,7 +5372,7 @@ export class ReplyPipeline {
   }
 
   async #deliverMainCard({ answer, run, colleague, store, progress, card, text, state, message, replyInThread }) {
-    if (!this.#canGenerateOutbound(answer, run, { target: message })) {
+    if (!this.#outboundGuard('GENERATING', { answer, run, target: message })) {
       const st = answer.adapter.getAnswerState(answer.base);
       return { sent: false, status: st?.exposure && st.exposure !== 'none' ? 'unknown' : 'cancelled', exposure: st?.exposure ?? 'none' };
     }
@@ -5330,7 +5392,7 @@ export class ReplyPipeline {
       }
     }
     answer.exposure = beforeExposure === 'confirmed' ? 'confirmed' : 'possible';
-    if (!this.#canGenerateOutbound(answer, run, { target: message })) {
+    if (!this.#outboundGuard('GENERATING', { answer, run, target: message })) {
       return { sent: false, status: 'cancelled', exposure: answer.exposure };
     }
     let result;
@@ -5439,7 +5501,7 @@ export class ReplyPipeline {
         return { sent: false, status: 'pending', exposure: answer.exposure };
       }
     }
-    if (!this.#canGenerateOutbound(answer, run, { target: replyTarget })) {
+    if (!this.#outboundGuard('GENERATING', { answer, run, target: replyTarget })) {
       const st = answer.adapter.getAnswerState(answer.base);
       return { sent: false, status: st?.exposure && st.exposure !== 'none' ? 'unknown' : 'cancelled', exposure: st?.exposure ?? 'none' };
     }
@@ -5455,7 +5517,7 @@ export class ReplyPipeline {
       answer.adapter.setAnswerExposure(answer.base, 'possible', answer.attempt);
     }
     answer.exposure = beforeExposure === 'confirmed' ? 'confirmed' : 'possible';
-    if (!this.#canGenerateOutbound(answer, run, { target: replyTarget })) {
+    if (!this.#outboundGuard('GENERATING', { answer, run, target: replyTarget })) {
       return { sent: false, status: 'cancelled', exposure: answer.exposure };
     }
     try {
@@ -5515,7 +5577,7 @@ export class ReplyPipeline {
   async #deliverFollowUpChunks({ answer, run, colleague, store, chunks, startIndex = 1, mentionNames, replyInThread, replyTarget }) {
     let sentAny = false;
     for (let index = startIndex; index < chunks.length; index += 1) {
-      if (!this.#canFollowUpBase(answer, run)) break;
+      if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) break;
       if (!(await this.#verifyBatchForOutbound(run, store))) break;
       const chunk = formatMentionsForText(chunks[index], mentionNames);
       const key = directTextKey(answer.base, answer.attempt, index);
@@ -5542,7 +5604,7 @@ export class ReplyPipeline {
         if (intent.entry?.status === 'unknown') break;
         if (intent.entry?.status === 'pending' || intent.entry?.status === 'sending') break;
       }
-      if (!this.#canFollowUpBase(answer, run)) break;
+      if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) break;
       try {
         store.updateOutboxStatus(intent.entry.id, 'sending');
       } catch {
@@ -5641,7 +5703,7 @@ export class ReplyPipeline {
   }
 
   #canFollowUpContinuation(answer, run, store) {
-    if (!this.#canFollowUpBase(answer, run)) return false;
+    if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) return false;
     let state = null;
     try {
       state = answer.adapter.getAnswerState(answer.base);
@@ -5877,7 +5939,7 @@ export class ReplyPipeline {
         }
       } else {
         for (let index = 1; index < parts.length; index += 1) {
-          if (!this.#canFollowUpBase(answer, run)) break;
+          if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) break;
           const usedTitle = titleState.current;
           const card = buildCardFor(parts[index], { index, total });
           const result = await this.#deliverContinuationCard({
@@ -6101,7 +6163,7 @@ export class ReplyPipeline {
       const noticeKey = noticeCtx?.noticeKeyForProvider(noticeId) ?? null;
       const card = buildAttachmentReviewCard({ label: colleague.label, fileName: attachment.name, status });
       if (!noticeKey) {
-        if (this.#canFollowUpBase(answer, run)) {
+        if (this.#outboundGuard('FOLLOW_UP', { answer, run })) {
           await this.#callGateway('updateCard', [colleague.id, noticeId, card]);
         }
         return;
@@ -6114,7 +6176,7 @@ export class ReplyPipeline {
     };
     const instance = answer.cardInstance ?? 0;
     for (let index = 0; index < attachments.length; index += 1) {
-      if (!this.#canFollowUpBase(answer, run)) {
+      if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) {
         failures.push({ name: attachments[index].name, error: '回答已取消或失效' });
         break;
       }
@@ -6196,7 +6258,7 @@ export class ReplyPipeline {
       await finishNotice(attachment, 'failed');
       if (result.status !== 'rejected') break;
     }
-    if (failures.length > 0 && this.#canFollowUpBase(answer, run) && (await this.#verifyBatchForOutbound(run, store))) {
+    if (failures.length > 0 && this.#outboundGuard('FOLLOW_UP', { answer, run }) && (await this.#verifyBatchForOutbound(run, store))) {
       const noticeText = `附件发送失败：${failures.map((item) => `「${item.name}」${item.error}`).join('；')}`.slice(0, 3800);
       const noticeKey = noticeKeyFor(answer.base, answer.attempt, instance, 'fail');
       let notice;
