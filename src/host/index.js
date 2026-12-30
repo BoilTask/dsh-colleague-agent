@@ -33,6 +33,7 @@ import { Gate } from './gate.js';
 import { InterruptDetector } from './interrupt-intent.js';
 import { installCardMappingObserver } from './card-mapping-observer.js';
 import { ReplyMapping } from './reply-mapping.js';
+import { CatchupScanner } from './catchup-scanner.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -48,6 +49,7 @@ const RECENT_MESSAGE_LIMIT = 5;
 const PREVIEW_LENGTH = 160;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const MEMORY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CATCHUP_SWEEP_INTERVAL_MS = 15 * 1000;
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
 const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
 const CHAT_INFO_CACHE_LIMIT = 500;
@@ -129,6 +131,8 @@ export class FeishuColleagueService {
   #chatInfoFailures = new Map();
   #activityWrite = Promise.resolve();
   #memorySweepTimer = null;
+  #catchupTimer = null;
+  #catchupScanners = new Map();
   #lifecycle = 'running';
 
   constructor({
@@ -212,6 +216,12 @@ export class FeishuColleagueService {
       }
     }, MEMORY_SWEEP_INTERVAL_MS);
     this.#memorySweepTimer?.unref?.();
+    this.#catchupTimer = this.setIntervalFn(() => {
+      void this.#runCatchupScans().catch((error) => {
+        this.logger.warn?.(`[colleague-agent] 补拉扫描失败（已忽略）：${safeLogMessage(error)}`);
+      });
+    }, CATCHUP_SWEEP_INTERVAL_MS);
+    this.#catchupTimer?.unref?.();
     const config = this.configStore.snapshot();
     for (const colleague of config.colleagues) {
       if (colleague.enabled) this.#scheduleConnection(colleague);
@@ -259,6 +269,11 @@ export class FeishuColleagueService {
       }
       this.#memorySweepTimer = null;
     }
+    if (this.#catchupTimer !== null) {
+      try { this.clearIntervalFn(this.#catchupTimer); } catch { /* ignore */ }
+      this.#catchupTimer = null;
+    }
+    this.#catchupScanners.clear();
     // 先让回复管道在宽限期内自然收尾在途任务；此时审批/提问与长连接仍可用。
     await this.pipeline?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
@@ -633,6 +648,7 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
+    this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
     for (const chatId of latest.groups?.allow ?? []) {
@@ -769,6 +785,48 @@ export class FeishuColleagueService {
         }
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 自动启用待启用群失败（${colleagueId} / ${group.chatId}）：${safeLogMessage(error)}`);
+      }
+    }
+  }
+
+  async #runCatchupFor(colleague) {
+    if (this.disposed || !colleague || !colleague.enabled) return;
+    let status = null;
+    try { status = this.gateway.getStatus?.(colleague.id) ?? null; } catch { status = null; }
+    if (!status || status.state !== 'connected') return;
+    const store = this.#tryStore(colleague.id);
+    if (!store || !store.db) return;
+    let entry = this.#catchupScanners.get(colleague.id);
+    if (!entry || entry.store !== store) {
+      const scanner = new CatchupScanner({
+        db: store.db,
+        colleagueId: colleague.id,
+        gateway: this.gateway,
+        store,
+        allowedGroups: () => this.configStore.findColleague(colleague.id)?.groups?.allow ?? [],
+        logger: this.logger,
+        now: this.now,
+        onEligible: (message) => {
+          const latest = this.configStore.findColleague(colleague.id) ?? colleague;
+          if (!latest.enabled) return;
+          this.pipeline?.accept?.(latest, message, store);
+        },
+      });
+      entry = { store, scanner };
+      this.#catchupScanners.set(colleague.id, entry);
+    }
+    return await entry.scanner.tick();
+  }
+
+  async #runCatchupScans() {
+    if (this.disposed) return;
+    const config = this.configStore.snapshot();
+    for (const colleague of config.colleagues ?? []) {
+      if (!colleague.enabled) continue;
+      try {
+        await this.#runCatchupFor(colleague);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 补拉扫描异常（${colleague.id}）：${safeLogMessage(error)}`);
       }
     }
   }

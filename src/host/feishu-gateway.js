@@ -1289,6 +1289,58 @@ export class FeishuGateway {
     return collected.slice(0, bounded);
   }
 
+  async listChatMessagesWindow(colleagueId, chatId, {
+    startTime, endTime, pageToken = '', pageSize = 50, timeoutMs = null, signal = null,
+  } = {}) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      const error = new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
+      error.protocol = true;
+      throw error;
+    }
+    if (!Number.isFinite(Number(startTime)) || !Number.isFinite(Number(endTime))) {
+      const error = new FeishuGatewayError('补拉扫描时间范围无效', { outcome: 'failed' });
+      error.protocol = true;
+      throw error;
+    }
+    const params = {
+      container_id_type: 'chat',
+      container_id: chatId,
+      sort_type: 'ByCreateTimeAsc',
+      start_time: String(Math.max(0, Math.floor(Number(startTime) / 1000))),
+      end_time: String(Math.max(0, Math.ceil(Number(endTime) / 1000))),
+      page_size: Math.min(50, Math.max(1, Math.trunc(Number(pageSize) || 50))),
+      ...(typeof pageToken === 'string' && pageToken !== '' ? { page_token: pageToken } : {}),
+    };
+    let response;
+    try {
+      response = await entry.client.im.v1.message.list({ params });
+    } catch (error) {
+      throw new FeishuGatewayError(`补拉扫描读取消息失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown', cause: error,
+      });
+    }
+    if (!response || (response.code !== undefined && response.code !== 0)) {
+      const code = response?.code ?? 'unknown';
+      const error = new FeishuGatewayError(`补拉扫描读取消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+        outcome: 'failed', code: typeof code === 'number' ? code : null,
+      });
+      error.protocol = true;
+      throw error;
+    }
+    const data = response.data;
+    if (!data || !Array.isArray(data.items) || typeof data.has_more !== 'boolean') {
+      const error = new FeishuGatewayError('补拉扫描响应结构非法：items/has_more 缺失或类型错误', { outcome: 'failed' });
+      error.protocol = true;
+      throw error;
+    }
+    return {
+      items: data.items,
+      hasMore: data.has_more,
+      pageToken: typeof data.page_token === 'string' ? data.page_token : '',
+    };
+  }
+
   #messageKey(colleagueId, messageId) {
     return `${colleagueId}:${messageId}`;
   }

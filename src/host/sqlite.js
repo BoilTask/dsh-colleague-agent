@@ -4,8 +4,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureReplyMappingSchema } from './reply-mapping.js';
 import { ensureReactionSchema } from './reaction-ledger.js';
+import { ensureCatchupSchema } from './catchup-scanner.js';
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1233,6 +1234,7 @@ function migrate(db, dbPath) {
     ensureReplyMappingSchema(db);
     verifyReplyMappingV16(db);
     ensureReactionSchema(db);
+    ensureCatchupSchema(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

@@ -1572,8 +1572,9 @@ test('service purges expired original messages per colleague retention and sched
     await rm(dataDir, { recursive: true, force: true });
   });
   await service.start();
-  assert.equal(intervals.length, 1);
+  assert.equal(intervals.length, 2);
   assert.equal(intervals[0].delay, 6 * 60 * 60 * 1000);
+  assert.equal(intervals[1].delay, 15 * 1000);
   await service.saveColleague({
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_retention' },
