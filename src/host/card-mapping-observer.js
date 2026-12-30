@@ -266,12 +266,22 @@ export function installCardMappingObserver({
   if (originalAccept) {
     pipeline.accept = (colleague, message, store) => {
       try {
-        if (colleague && message && message.chatType !== 'p2p' && message.senderType !== 'bot' && message.senderType !== 'app' && store?.db) {
-          const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: colleague.id, now });
-          const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
-          if (!verdict.allowed) {
-            logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
+        if (colleague && message && message.senderType !== 'bot' && message.senderType !== 'app' && store?.db) {
+          const created = Number(message.createdAt);
+          const identityFrom = typeof store.getMeta === 'function'
+            ? Number(store.getMeta('identity_eligible_from', '0')) || 0
+            : 0;
+          if (identityFrom > 0 && Number.isFinite(created) && created < identityFrom) {
+            logger.info?.(`[colleague-agent] 跳过身份变更前创建的旧消息（${colleague.id} / ${message.messageId}）`);
             return;
+          }
+          if (message.chatType !== 'p2p') {
+            const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: colleague.id, now });
+            const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
+            if (!verdict.allowed) {
+              logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
+              return;
+            }
           }
         }
       } catch (error) {

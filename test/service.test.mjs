@@ -2205,3 +2205,56 @@ test('service reconciles in-flight outbox rows to unknown on first store open', 
   assert.equal(row.status, 'unknown');
   assert.match(row.lastError, /结果未知/);
 });
+
+test('identity changes bump identity epoch and set the eligibility window', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-identity-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  let clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_id1' }, appSecret: 'secret-1',
+  });
+  const id = created.colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  assert.equal(store.getMeta('identity_epoch'), '1');
+  assert.equal(store.getMeta('identity_eligible_from'), String(clock));
+  assert.equal(store.getMeta('identity_change_reason'), 'create');
+
+  await service.saveColleague({ id, persona: '新的人设' });
+  assert.equal(store.getMeta('identity_epoch'), '1', '仅修改运行配置不递增身份代次');
+
+  clock += 1000;
+  await service.toggleColleague({ id, enabled: false });
+  assert.equal(store.getMeta('identity_epoch'), '2');
+  assert.equal(store.getMeta('identity_eligible_from'), String(clock));
+  assert.equal(store.getMeta('identity_change_reason'), 'disable');
+
+  clock += 1000;
+  await service.toggleColleague({ id, enabled: true });
+  assert.equal(store.getMeta('identity_epoch'), '3');
+  assert.equal(store.getMeta('identity_change_reason'), 'enable');
+
+  clock += 1000;
+  await service.saveColleague({ id, appSecret: 'secret-2' });
+  assert.equal(store.getMeta('identity_epoch'), '4');
+  assert.equal(store.getMeta('identity_eligible_from'), String(clock));
+  assert.equal(store.getMeta('identity_change_reason'), 'credential');
+});

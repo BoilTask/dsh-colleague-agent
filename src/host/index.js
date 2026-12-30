@@ -437,6 +437,22 @@ export class FeishuColleagueService {
     }
   }
 
+  #bumpIdentityEpoch(colleagueId, { reason = '', now = this.now() } = {}) {
+    try {
+      const store = this.#tryStore(colleagueId);
+      if (!store?.db) return null;
+      const current = Number(store.getMeta('identity_epoch', '0')) || 0;
+      const next = current + 1;
+      store.setMeta('identity_epoch', String(next));
+      store.setMeta('identity_eligible_from', String(Math.trunc(Number(now) || 0)));
+      if (reason) store.setMeta('identity_change_reason', reason);
+      return next;
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 更新身份代次失败（${colleagueId}）：${safeLogMessage(error)}`);
+      return null;
+    }
+  }
+
   #existingStore(colleagueId) {
     const dbPath = path.join(this.dataDir, 'colleagues', colleagueId, 'state.sqlite');
     if (!existsSync(dbPath)) return null;
@@ -1258,6 +1274,16 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 同步聊天授权状态失败（${normalized.id}）：${safeLogMessage(error)}`);
     }
+    const identityEpochChanged = !existing
+      || existing.enabled !== normalized.enabled
+      || existing.feishu?.appId !== normalized.feishu?.appId
+      || existing.feishu?.brand !== normalized.feishu?.brand
+      || secretInput !== '';
+    if (identityEpochChanged) {
+      this.#bumpIdentityEpoch(normalized.id, {
+        reason: !existing ? 'create' : (secretInput !== '' ? 'credential' : 'identity'),
+      });
+    }
 
     const workspaceBindingChanged = Boolean(existing) && (
       existing.workspace !== normalized.workspace
@@ -1298,6 +1324,9 @@ export class FeishuColleagueService {
     } catch (error) {
       if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
       throw error;
+    }
+    if (existing.enabled !== normalized.enabled) {
+      this.#bumpIdentityEpoch(normalized.id, { reason: normalized.enabled ? 'enable' : 'disable' });
     }
     if (!normalized.enabled) {
       await this.approvalBroker?.cancelColleague?.(normalized.id);
@@ -1710,6 +1739,7 @@ export class FeishuColleagueService {
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 登记旧凭据退役义务失败（${colleague.id}）：${safeLogMessage(error)}`);
         }
+        this.#bumpIdentityEpoch(colleague.id, { reason: 'credential' });
         secretUpdated = true;
       }
     } catch (error) {

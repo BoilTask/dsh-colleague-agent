@@ -232,4 +232,17 @@ test('group messages outside chat authorization or eligibility window are droppe
   await waitFor(() => store.getAnswerState(baseKeyFor(fresh, 'colleague-test')).status === 'sent');
   assert.equal(actions.calls.length, 1);
   assert.ok(gateway.cardCalls.length >= 1);
+
+  store.setMeta('identity_eligible_from', String(NOW + 20_000));
+  const oldIdentity = humanMessage({ messageId: 'om_auth_3', createdAt: NOW + 15_000, updateTime: NOW + 15_000 });
+  recordRows(store, [oldIdentity]);
+  ctx.pipeline.accept(ctx.state.colleague, oldIdentity, store);
+  await ctx.scheduler.runPending();
+  assert.equal(actions.calls.length, 1, '身份变更前创建的旧消息不处理');
+  const newIdentity = humanMessage({ messageId: 'om_auth_4', createdAt: NOW + 20_000, updateTime: NOW + 20_000 });
+  recordRows(store, [newIdentity]);
+  ctx.pipeline.accept(ctx.state.colleague, newIdentity, store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => store.getAnswerState(baseKeyFor(newIdentity, 'colleague-test')).status === 'sent');
+  assert.equal(actions.calls.length, 2);
 });
