@@ -39,6 +39,7 @@ import {
   isMessageVisibleForModel,
   isTombstonedMessage,
   memoryHasForbiddenSource,
+  ownProviderVisibility,
 } from './memory-tools.js';
 import {
   THINKING_TEXT,
@@ -91,6 +92,7 @@ const BOT_GET_MESSAGE_TIMEOUT_MS = 3000;
 const ANSWER_RENEW_INTERVAL_MS = 60000;
 const STATE_SWEEP_INTERVAL_MS = 60000;
 const MAX_DISPLAY_PROVIDER_IDS = 5000;
+const MAX_DELIVERY_STATES = 1000;
 const GATE_ROUND_LIMIT_REASON = '连续机器人轮次达到上限，强制沉默';
 const GATE_ROUND_LIMIT_REASON_PLAN = '连续机器人轮次达到上限，强制沉默';
 const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
@@ -1362,9 +1364,18 @@ export class ReplyPipeline {
 
   #deliveryState(conversationKey) {
     let state = this.#deliveryStates.get(conversationKey);
-    if (!state) {
-      state = { sessionId: null, deliveredIds: new Set(), mentions: new Map() };
+    if (state) {
+      // LRU：刷新最近使用顺序，避免按群回复条数/话题键无限增长。
+      this.#deliveryStates.delete(conversationKey);
       this.#deliveryStates.set(conversationKey, state);
+      return state;
+    }
+    state = { sessionId: null, deliveredIds: new Set(), mentions: new Map() };
+    this.#deliveryStates.set(conversationKey, state);
+    while (this.#deliveryStates.size > MAX_DELIVERY_STATES) {
+      const oldest = this.#deliveryStates.keys().next().value;
+      if (oldest === undefined || oldest === conversationKey) break;
+      this.#deliveryStates.delete(oldest);
     }
     return state;
   }
@@ -1590,6 +1601,9 @@ export class ReplyPipeline {
 
   #mergeMessageRecord(previous, next) {
     const merged = { ...previous, ...next };
+    // 旧对象上的不可判断标记只属于旧内容；新记录可判断时必须清除，否则空卡恢复可读后会被永久拦截。
+    if (next?.unjudgeable === true) merged.unjudgeable = true;
+    else delete merged.unjudgeable;
     if (previous?.__receivedAt !== undefined) merged.__receivedAt = previous.__receivedAt;
     if (previous?.__firstReceivedAt !== undefined) merged.__firstReceivedAt = previous.__firstReceivedAt;
     return merged;
@@ -1828,22 +1842,33 @@ export class ReplyPipeline {
     const stateKey = this.#messageStateKey(colleagueId, messageId);
     if (this.#botRechecks.has(stateKey)) return;
     if (this.#locateMessage(colleagueId, messageId)) return;
+    // 先在途回源 flight 仍占用 seq 状态时保留本地版本状态，由 sweepIdleState 周期重试回收，
+    // 避免网关状态残留而本地已遗忘、后续释放时未同步重置 SQLite 已应用序号。
+    if (!this.#releaseGatewayMessageState(colleagueId, messageId)) return;
     this.#botSubmittedVersions.delete(stateKey);
     this.#botDeferredVersions.delete(stateKey);
     this.#messageChangeGen.delete(stateKey);
-    this.#releaseGatewayMessageState(colleagueId, messageId);
   }
 
   #releaseGatewayMessageState(colleagueId, messageId, store = null) {
     try {
-      const released = this.gateway?.releaseMessageState?.(colleagueId, messageId);
+      const release = this.gateway?.releaseMessageState;
+      if (typeof release !== 'function') return true;
+      const seq = typeof this.gateway.getMessageSeq === 'function'
+        ? this.gateway.getMessageSeq(colleagueId, messageId)
+        : null;
+      const hasState = Boolean(seq && ((seq.seq ?? 0) > 0 || (seq.appliedSeq ?? 0) > 0));
+      const released = release.call(this.gateway, colleagueId, messageId);
+      if (released !== true && hasState) return false;
       if (released === true) {
         // 网关 seq 状态回收后，下一次回源 seq 从 1 重新开始；同步重置存储层的已应用序号，避免合法更新被误判为旧响应。
         const targetStore = store ?? this.storeFor(colleagueId);
         targetStore?.resetFetchSequence?.(messageId);
       }
+      return true;
     } catch {
       // 回源层状态回收失败不影响主流程；下次 lifecycle 清理会再次尝试。
+      return false;
     }
   }
 
@@ -2987,6 +3012,14 @@ export class ReplyPipeline {
   #isKnownForbiddenSelfId(store, colleagueId, chatId, messageId) {
     if (this.#displayProviderIds.has(`${colleagueId}:${messageId}`)) return true;
     try {
+      // 不依赖最近 100 条 outbox 窗口：按 provider_message_id 结构化判定是否为本同事出站载体。
+      const visibility = ownProviderVisibility(store, messageId, chatId);
+      if (visibility === 'hidden' || visibility === 'visible') return true;
+      if (visibility === 'none') return false;
+    } catch {
+      // 判定失败回退下面的历史窗口检查。
+    }
+    try {
       const entries = typeof store.listOutbox === 'function'
         ? store.listOutbox(100)
         : (typeof store.entries === 'function' ? store.entries() : []);
@@ -3157,10 +3190,14 @@ export class ReplyPipeline {
       parentId: row.parentId ?? previous.parentId ?? null,
       sourceVersion: typeof row.sourceVersion === 'string' ? row.sourceVersion : null,
       sourceReadable: row.sourceReadable !== false && row.source_readable !== 0,
+      deleted: row.deleted === true,
+      purgedAt: row.purgedAt ?? row.purged_at ?? null,
+      purged: row.purged === true || (row.purgedAt ?? row.purged_at ?? null) !== null,
       contentVersion: version,
     };
     if (row.identityConflict === true || row.senderType === 'conflict') message.identityConflict = true;
     if (isMessageUnjudgeable(row)) message.unjudgeable = true;
+    else delete message.unjudgeable;
     return message;
   }
 
@@ -3261,13 +3298,14 @@ export class ReplyPipeline {
         priority,
         timeoutMs,
         deadline,
-        recheck: () => this.#lifecycle !== 'interrupted',
+        recheck: () => this.#lifecycle === 'running',
       });
     } catch (error) {
       this.logger.info?.(`[colleague-agent] 回源机器人消息失败，降级本地内容：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
       return { failed: true };
     }
-    if (this.#lifecycle === 'interrupted') return { skipped: true };
+    // draining/interrupted 期间不写库、不失效宽限期内的有效 run（重查交付在进入 draining 后一律忽略）。
+    if (this.#lifecycle !== 'running') return { skipped: true };
     const stillActive = this.#activeColleague(colleagueId, chatId, 'group');
     if (!stillActive) return { skipped: true };
     if (!result || typeof result !== 'object') return { failed: true };
@@ -6090,8 +6128,20 @@ export class ReplyPipeline {
     }
   }
 
-  async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false, store = null }) {
+  async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false, store = null, answer = null, run = null }) {
     const fileType = attachment.kind === 'image' ? 'image' : (attachment.kind === 'video' ? 'mp4' : 'stream');
+    const ensureStillAllowed = async () => {
+      if (!answer && !run) return true;
+      if (!this.#outboundGuard('FOLLOW_UP', { answer, run })) return false;
+      if (run) {
+        try {
+          if (!(await this.#verifyBatchForOutbound(run, store))) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
     const fingerprint = this.#attachmentFingerprint(attachment.path);
     const ledger = fingerprint ? this.#uploadLedger(store) : null;
     const cached = ledger
@@ -6121,6 +6171,10 @@ export class ReplyPipeline {
             this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
           }
         }
+      }
+      // 上传/复用缓存可能耗时，平台请求前再次按 FOLLOW_UP 权限与批次有效性复查。
+      if (!(await ensureStillAllowed())) {
+        return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
       }
       return await this.#callGateway('replyMedia', [colleagueId, messageId, {
         msgType: 'image',
@@ -6152,6 +6206,9 @@ export class ReplyPipeline {
           this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
         }
       }
+    }
+    if (!(await ensureStillAllowed())) {
+      return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
     }
     return await this.#callGateway('replyMedia', [colleagueId, messageId, {
       msgType: attachment.kind === 'video' ? 'media' : 'file',
@@ -6241,6 +6298,8 @@ export class ReplyPipeline {
         attachment,
         replyInThread,
         store,
+        answer,
+        run,
       });
       if (result.status === 'sent') {
         const providerId = result.value?.providerMessageId ?? null;
@@ -6506,9 +6565,11 @@ export class ReplyPipeline {
     const last = messages[messages.length - 1];
     for (const message of messages) {
       const stateKey = this.#messageStateKey(colleagueId, message.messageId);
-      if (this.#botSubmittedVersions.get(stateKey) === undefined) {
-        this.#botSubmittedVersions.set(stateKey, effectiveMessageVersion(message));
-      }
+      const version = effectiveMessageVersion(message);
+      // 无条件把本次真正提交给 Gate/Action 的版本记为已交付版本（含从 DB 同步的外部新版本），
+      // 否则后续同版本重查会误认为尚未交付而再次失效/重判。
+      this.#botSubmittedVersions.set(stateKey, version);
+      if (this.#botDeferredVersions.get(stateKey) === version) this.#botDeferredVersions.delete(stateKey);
     }
     run.messages = [...messages];
     run.triggerMessageId = last.messageId;
@@ -7598,7 +7659,8 @@ export class ReplyPipeline {
 
   async stopColleague(colleagueId) {
     const prefix = `${colleagueId}:`;
-    const gatewayStates = this.#trackedGatewayMessageKeys();
+    // 只释放/中止目标同事的回源状态，避免停用 A 时打断同事 B 的在途回源。
+    const gatewayStates = new Map([...this.#trackedGatewayMessageKeys()].filter(([id]) => id === colleagueId));
     const abandoned = [];
     for (const key of [...this.#titleWatchers.keys()]) {
       if (key.startsWith(prefix)) this.#stopTitleWatcher(key);

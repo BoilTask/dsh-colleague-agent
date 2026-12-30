@@ -253,3 +253,54 @@ test('external DB edit to v2 is delivered once even when the recheck write repor
   const delivered = gate.calls.filter((call) => call.batch.some((item) => item.contentText === newer));
   assert.equal(delivered.length, 1);
 });
+
+test('external v2 judged after a failed refresh advances submittedVersion so the next same-version recheck does not cancel or re-gate', async (t) => {
+  const store = await createRealStore(t);
+  const first = botMessage({ messageId: 'om_bot_v2_refresh_fail', contentText: '旧内容' });
+  recordRows(store, [first]);
+  let failFetches = 0;
+  const gateway = createCardGateway();
+  gateway.getStatus = () => ({ botOpenId: 'cli_self', appId: 'cli_app' });
+  gateway.getMessage = async (colleagueId, messageId, options) => {
+    failFetches += 1;
+    return { status: 'unavailable', found: false, deleted: false, subtype: null, reason: 'timeout', seq: failFetches, messageId, colleagueId };
+  };
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确请求', closeBotThread: false, waitForMore: false });
+  const actions = createActions({ text: '已按新版本处理。' });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: 1_700_000_000_000 });
+  ctx.pipeline.admitBotMessage(ctx.state.colleague, first, store);
+
+  // 外部工具在 pending 期间把 DB 改为 v2（不通知管线）；随后前台刷新失败（unavailable/timeout），
+  // processBatch 用 DB 最终记录 v2 调 Gate 并回复，此时 submittedVersion 必须前移到 v2。
+  const newer = '外部新版本内容';
+  const written = store.updateInboundMessage('om_bot_v2_refresh_fail', {
+    outcome: 'readable',
+    contentText: newer,
+    updateTime: first.updateTime + 3000,
+    seq: 999,
+  });
+  assert.equal(written.updated, true);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await waitFor(() => store.getAnswerState(baseKeyFor({ ...first, contentText: newer })).status === 'sent');
+  await settle();
+  assert.equal(gate.calls[0].batch.some((entry) => entry.contentText === newer), true);
+  assert.equal(ctx.pipeline.getStateStats().pending, 0);
+
+  // 15/45s 重查返回与 DB 相同的 v2（updateInboundMessage 返回 updated=false/unchanged）：
+  // 不应再次失效、重新入队或二次调用 Gate。
+  const fetchBase = failFetches + 2000;
+  gateway.getMessage = async (colleagueId, messageId) => fetchedTextItem({
+    messageId,
+    content: newer,
+    updateTime: first.updateTime + 3000,
+    seq: fetchBase + 1,
+  });
+  ctx.state.now = first.createdAt + 45_000;
+  await ctx.scheduler.runPending();
+  await settle();
+  await settle();
+  assert.equal(gate.calls.length, 1, '同版本重查不得再次调用 Gate');
+  assert.equal(ctx.pipeline.getStateStats().pending, 0, '同版本重查不得重新入队');
+  assert.equal(ctx.pipeline.getStateStats().changeGen, 0, '无有效变化的重查不得递增变更代次');
+});
