@@ -6,8 +6,9 @@ import { ensureReplyMappingSchema } from './reply-mapping.js';
 import { ensureReactionSchema } from './reaction-ledger.js';
 import { ensureCatchupSchema } from './catchup-scanner.js';
 import { ensureCredentialRetirementsSchema } from './credential-retirements.js';
+import { ensureAttachmentUploadSchema } from './attachment-uploads.js';
 
-const SCHEMA_VERSION = 21;
+const SCHEMA_VERSION = 22;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1254,6 +1255,7 @@ function migrate(db, dbPath) {
     ensureReactionSchema(db);
     ensureCatchupSchema(db);
     ensureCredentialRetirementsSchema(db);
+    ensureAttachmentUploadSchema(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

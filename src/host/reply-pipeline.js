@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FeishuGatewayError } from './feishu-gateway.js';
+import { AttachmentUploadLedger } from './attachment-uploads.js';
 import {
   formatMessageForPrompt,
   hasActionableDirectMention,
@@ -5748,19 +5749,56 @@ export class ReplyPipeline {
     return { sent: false, status: 'unknown' };
   }
 
-  async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false }) {
+  #uploadLedger(store) {
+    if (!store?.db) return null;
+    try {
+      return new AttachmentUploadLedger({ db: store.db, now: this.now });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 打开附件上传账本失败：${safeMessage(error)}`);
+      return null;
+    }
+  }
+
+  #attachmentFingerprint(filePath) {
+    try {
+      const data = readFileSync(filePath);
+      return { sha256: createHash('sha256').update(data).digest('hex'), size: data.length };
+    } catch {
+      return null;
+    }
+  }
+
+  async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false, store = null }) {
+    const fileType = attachment.kind === 'image' ? 'image' : (attachment.kind === 'video' ? 'mp4' : 'stream');
+    const fingerprint = this.#attachmentFingerprint(attachment.path);
+    const ledger = fingerprint ? this.#uploadLedger(store) : null;
+    const cached = ledger
+      ? ledger.find({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType })
+      : null;
     if (attachment.kind === 'image') {
       if (typeof this.gateway.uploadImage !== 'function' || typeof this.gateway.replyMedia !== 'function') {
         return { status: 'rejected', error: new Error('飞书网关不支持发送图片附件') };
       }
       let uploaded;
-      try {
-        uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
-      } catch (error) {
-        return {
-          status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
-          error,
-        };
+      if (cached) {
+        uploaded = { imageKey: cached.uploadKey };
+        try { ledger.touch({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType }); } catch { /* 仅更新使用时间 */ }
+      } else {
+        try {
+          uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
+        } catch (error) {
+          return {
+            status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+            error,
+          };
+        }
+        if (ledger && uploaded?.imageKey) {
+          try {
+            ledger.record({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType, uploadKey: uploaded.imageKey, name: attachment.name });
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
+          }
+        }
       }
       return await this.#callGateway('replyMedia', [colleagueId, messageId, {
         msgType: 'image',
@@ -5771,15 +5809,27 @@ export class ReplyPipeline {
       return { status: 'rejected', error: new Error('飞书网关不支持发送文件附件') };
     }
     let uploaded;
-    try {
-      uploaded = attachment.kind === 'video'
-        ? await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'mp4', fileName: attachment.name })
-        : await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'stream', fileName: attachment.name });
-    } catch (error) {
-      return {
-        status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
-        error,
-      };
+    if (cached) {
+      uploaded = { fileKey: cached.uploadKey };
+      try { ledger.touch({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType }); } catch { /* 仅更新使用时间 */ }
+    } else {
+      try {
+        uploaded = attachment.kind === 'video'
+          ? await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'mp4', fileName: attachment.name })
+          : await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'stream', fileName: attachment.name });
+      } catch (error) {
+        return {
+          status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+          error,
+        };
+      }
+      if (ledger && uploaded?.fileKey) {
+        try {
+          ledger.record({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType, uploadKey: uploaded.fileKey, name: attachment.name });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
+        }
+      }
     }
     return await this.#callGateway('replyMedia', [colleagueId, messageId, {
       msgType: attachment.kind === 'video' ? 'media' : 'file',
@@ -5865,6 +5915,7 @@ export class ReplyPipeline {
         messageId: message.messageId,
         attachment,
         replyInThread,
+        store,
       });
       if (result.status === 'sent') {
         const providerId = result.value?.providerMessageId ?? null;

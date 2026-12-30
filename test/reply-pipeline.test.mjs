@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT } from '../src/host/cards.js';
@@ -4357,6 +4358,51 @@ test('attachments with empty agent text still send a short fallback reply and re
   assert.match(attachmentEntry.lastError, /上传文件失败/);
   await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_fail'));
   assert.match(cardText(pipelineGateway.updates.find((item) => item.messageId === 'om_notice_fail').card), /附件未发送/);
+});
+
+test('repeated attachment sends reuse the recorded upload key for identical file content', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-upload-ledger-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const htmlPath = path.join(directory, 'report.html');
+  await writeFile(htmlPath, '<h1>报告</h1>');
+  const gateway = createGateway();
+  gateway.mediaReplies = [];
+  let uploads = 0;
+  gateway.uploadFile = async () => {
+    uploads += 1;
+    return { fileKey: 'file_shared' };
+  };
+  gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
+    gateway.mediaReplies.push({ replyTo, payload, options });
+    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+  };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const actions = createActions(() => ({
+    text: `回答 ${actions.calls.length}`,
+    sessionId: 'session-upload',
+    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12 }],
+  }));
+  const store = new FakeStore();
+  store.db = new DatabaseSync(':memory:');
+  const { pipeline, scheduler, state } = setup(t, { gateway, colleague, actions, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_att_1', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.mediaReplies.length === 1);
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_att_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.mediaReplies.length === 2);
+  assert.equal(uploads, 1, '相同内容附件只上传一次');
+  assert.deepEqual(gateway.mediaReplies.map((item) => item.payload.content), [
+    { file_key: 'file_shared' },
+    { file_key: 'file_shared' },
+  ]);
+  const rows = store.db.prepare('SELECT * FROM attachment_uploads').all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].upload_key, 'file_shared');
+  assert.equal(rows[0].file_type, 'stream');
+  assert.match(rows[0].sha256, /^[0-9a-f]{64}$/);
 });
 
 test('explicit user interrupt aborts the in-flight reply and continues with the new message', async (t) => {
