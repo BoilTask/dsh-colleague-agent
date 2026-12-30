@@ -332,6 +332,42 @@ test('a version 1 database migrates in place and gains agent_sessions', async (t
   }
 });
 
+test('startup outbox reconciliation marks in-flight sends unknown without resending', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-outbox-reconcile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'state.sqlite');
+  let store = openColleagueStore({ dbPath });
+  const pending = store.createOutboxIntent({ dedupeKey: 'k1', chatId: 'oc_g1', text: 'a' });
+  store.updateOutboxStatus(pending.entry.id, 'sending');
+  const sent = store.createOutboxIntent({ dedupeKey: 'k2', chatId: 'oc_g1', text: 'b' });
+  store.updateOutboxStatus(sent.entry.id, 'sending');
+  store.updateOutboxStatus(sent.entry.id, 'sent', { providerMessageId: 'om_1' });
+  const agent = store.createAgentOutboxIntent({ dedupeKey: 'a1', chatId: 'oc_g1', msgType: 'text', content: 'x' });
+  store.updateAgentOutboxStatus(agent.entry.id, 'sending');
+  const key = 'reply:colleague-1:oc_g1:om_9:v1';
+  assert.equal(store.claimAnswer(key, 'oc_g1').claimed, true);
+  store.close();
+
+  store = openColleagueStore({ dbPath });
+  try {
+    const result = store.reconcileOutboxOnStartup({ now: 5000 });
+    assert.equal(result.outbox, 2, 'sending 普通出站与回答认领行转未知');
+    assert.equal(result.agentOutbox, 1);
+    const rows = store.listOutbox(100);
+    assert.equal(rows.find((row) => row.dedupeKey === 'k1').status, 'unknown');
+    assert.equal(rows.find((row) => row.dedupeKey === 'k2').status, 'sent');
+    assert.equal(rows.find((row) => row.dedupeKey === `${key}:answered`).status, 'unknown');
+    assert.equal(store.getAnswerState(key).status, 'unknown');
+    assert.equal(store.getAnswerState(key).deliveryStateValid, true);
+    assert.equal(store.claimAnswer(key, 'oc_g1').claimed, false);
+    assert.equal(store.claimAnswer(key, 'oc_g1').reason, 'unknown');
+    assert.equal(store.listAgentOutbox(10)[0].status, 'unknown');
+    assert.equal(store.reconcileOutboxOnStartup({ now: 6000 }).outbox, 0);
+  } finally {
+    store.close();
+  }
+});
+
 test('a version 2 database migrates pending_groups to store the operator who added the bot', async (t) => {
   const { DatabaseSync } = await import('node:sqlite');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v2-'));

@@ -349,6 +349,11 @@ export class FeishuColleagueService {
         dbPath: path.join(this.dataDir, 'colleagues', colleagueId, 'state.sqlite'),
       });
       this.stores.set(colleagueId, store);
+      try {
+        store.reconcileOutboxOnStartup({ now: this.now() });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 启动对账遗留出站记录失败（${colleagueId}）：${safeLogMessage(error)}`);
+      }
     }
     return store;
   }

@@ -1826,6 +1826,23 @@ export class ColleagueStore {
     return this.db.prepare('SELECT * FROM outbox ORDER BY id DESC LIMIT ?').all(bounded).map(mapOutbox);
   }
 
+  reconcileOutboxOnStartup({ now = Date.now() } = {}) {
+    this.#assertOpen();
+    const at = Math.trunc(Number(now));
+    if (!Number.isFinite(at)) throw new TypeError('now 应为毫秒时间戳');
+    const outbox = this.db.prepare(`
+      UPDATE outbox
+      SET status = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
+      WHERE status = 'sending'
+    `).run(at).changes;
+    const agentOutbox = this.db.prepare(`
+      UPDATE agent_outbox
+      SET status = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
+      WHERE status = 'sending'
+    `).run(at).changes;
+    return { outbox, agentOutbox };
+  }
+
   listSentOutbox(chatId, limit = 50) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');

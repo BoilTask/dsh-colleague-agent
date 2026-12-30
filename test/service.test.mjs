@@ -2166,3 +2166,42 @@ test('membership events update chat authorization versions and eligibility windo
   assert.equal(row.authEpoch, 5);
   assert.equal(row.eligibleFrom, clock);
 });
+
+test('service reconciles in-flight outbox rows to unknown on first store open', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-outbox-reconcile-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const makeService = () => new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => 1_800_000_000_000,
+  });
+  const first = makeService();
+  await first.start();
+  const created = await first.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_ob1' }, appSecret: 'secret-ob',
+  });
+  const id = created.colleagues[0].id;
+  const store = first.getColleagueStore(id);
+  const intent = store.createOutboxIntent({ dedupeKey: 'svc:k1', chatId: 'oc_g1', text: 'x' });
+  store.updateOutboxStatus(intent.entry.id, 'sending');
+  await first.dispose();
+  const second = makeService();
+  t.after(async () => {
+    await second.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await second.start();
+  const reopened = second.getColleagueStore(id);
+  const row = reopened.listOutbox(20).find((entry) => entry.dedupeKey === 'svc:k1');
+  assert.equal(row.status, 'unknown');
+  assert.match(row.lastError, /结果未知/);
+});
