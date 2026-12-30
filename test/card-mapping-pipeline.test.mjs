@@ -78,6 +78,8 @@ test('real pipeline reply is mapped to a final card and run', async (t) => {
   assert.ok(run);
   assert.equal(run.sessionId, 'session-map-1');
   assert.match(run.answerExcerpt, /可以，部署正常/);
+  assert.equal(store.getMessage('om_map_1').replyState, 'replied');
+  assert.equal(store.getMessage('om_map_1').replyRunId, runId);
   const cards = mapping.listCardsForRun(runId);
   const primary = cards.find((card) => card.kind === 'progress');
   assert.ok(primary);
@@ -220,6 +222,7 @@ test('group messages outside chat authorization or eligibility window are droppe
   await ctx.scheduler.runPending();
   assert.equal(actions.calls.length, 0);
   assert.equal(gateway.calls.length, 0);
+  assert.equal(store.getMessage('om_auth_1').replyState, 'skipped');
 
   auth.setAllowedConfig({ chatId: 'oc_g1', allowed: true, now: NOW + 10_000 });
   ctx.pipeline.accept(ctx.state.colleague, first, store);

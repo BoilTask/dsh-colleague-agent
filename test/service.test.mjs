@@ -11,6 +11,7 @@ import { CleanupRegistry, configFingerprint } from '../src/host/cleanup-registry
 import { ChatAuthStore } from '../src/host/chat-auth.js';
 import { ConfigChangeLedger } from '../src/host/config-changes.js';
 import { EnableIntentLedger } from '../src/host/enable-intents.js';
+import { ReplyMapping } from '../src/host/reply-mapping.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -2505,4 +2506,74 @@ test('startup reconciliation completes active enable intents for authorized chat
   const expiredIntent = rows.find((row) => row.chatId === 'oc_other');
   assert.equal(expiredIntent.status, 'cancelled');
   assert.equal(expiredIntent.reason, 'expired');
+});
+
+test('startup recovery re-feeds accepted messages without a reply run and skips others', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-msg-recovery-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const clock = 1_800_000_000_000;
+  const makeService = (pipeline) => new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    pipeline,
+    now: () => clock,
+  });
+  const firstAccepted = [];
+  const first = makeService({
+    accept(colleague, message) { firstAccepted.push(message.messageId); },
+    stopColleague() {},
+    async dispose() {},
+  });
+  await first.start();
+  const created = await first.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_recmsg' }, appSecret: 'secret-msg',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  const store = first.getColleagueStore(id);
+  const base = {
+    chatType: 'group', senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
+    rawContent: '{"text":"hi"}', mentions: [], mentionedAccount: true, createdAt: clock,
+  };
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec1', messageId: 'om_rec1', chatId: 'oc_group1', contentText: '请回答' });
+  store.updateMessageReplyState('om_rec1', { replyState: 'accepted', phase: 'accepted' });
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec2', messageId: 'om_rec2', chatId: 'oc_other', contentText: '不在允许群', mentionedAccount: false });
+  store.updateMessageReplyState('om_rec2', { replyState: 'accepted', phase: 'accepted' });
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec3', messageId: 'om_rec3', chatId: 'oc_group1', contentText: '已有任务' });
+  store.updateMessageReplyState('om_rec3', { replyState: 'accepted', phase: 'accepted' });
+  const mapping = new ReplyMapping({ db: store.db, now: () => clock });
+  const recRun = mapping.startRun({
+    colleagueId: id, chatId: 'oc_group1', chatType: 'group', triggerMessageId: 'om_rec3', requestExcerpt: '已有任务', now: clock,
+  });
+  await first.dispose();
+
+  const accepted = [];
+  const second = makeService({
+    accept(colleague, message) { accepted.push(message.messageId); },
+    stopColleague() {},
+    async dispose() {},
+  });
+  t.after(async () => {
+    await second.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await second.start();
+  await waitFor(() => accepted.length >= 1);
+  assert.deepEqual(accepted, ['om_rec1']);
+  const reopened = second.getColleagueStore(id);
+  assert.equal(reopened.getMessage('om_rec1').replyState, 'recovered');
+  assert.equal(reopened.getMessage('om_rec1').inboundPhase, 'recovered');
+  assert.equal(reopened.getMessage('om_rec2').replyState, 'skipped');
+  assert.equal(reopened.getMessage('om_rec2').inboundPhase, 'recovered_unauthorized');
+  assert.equal(reopened.getMessage('om_rec3').replyState, 'planning');
+  assert.equal(reopened.getMessage('om_rec3').replyRunId, recRun.run.id);
 });

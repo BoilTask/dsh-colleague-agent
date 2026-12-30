@@ -58,6 +58,7 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const MEMORY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CATCHUP_SWEEP_INTERVAL_MS = 15 * 1000;
 const CREDENTIAL_RETIRE_DELAY_MS = 7 * 24 * 60 * 60 * 1000;
+const ACCEPTED_MESSAGE_RECOVERY_TTL_MS = 30 * 60 * 1000;
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
 const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
 const CHAT_INFO_CACHE_LIMIT = 500;
@@ -1010,6 +1011,11 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 启动成员核验失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
+    try {
+      await this.#recoverAcceptedMessages(colleague.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复待处理消息失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
     this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
@@ -1211,6 +1217,47 @@ export class FeishuColleagueService {
       this.#catchupScanners.set(colleague.id, entry);
     }
     return await entry.scanner.tick();
+  }
+
+  async #recoverAcceptedMessages(colleagueId, store = null) {
+    if (this.disposed) return 0;
+    const target = store ?? this.#tryStore(colleagueId);
+    if (!target || typeof target.listAcceptedMessages !== 'function') return 0;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return 0;
+    let messages = [];
+    try {
+      messages = target.listAcceptedMessages({ since: this.now() - ACCEPTED_MESSAGE_RECOVERY_TTL_MS, limit: 50 });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取待恢复入站消息失败（${colleagueId}）：${safeLogMessage(error)}`);
+      return 0;
+    }
+    let recovered = 0;
+    for (const message of messages) {
+      if (this.disposed) break;
+      try {
+        if (target.getMessage(message.messageId)?.deleted) continue;
+        const run = target.db.prepare('SELECT id FROM reply_runs WHERE colleague_id = ? AND trigger_message_id = ? LIMIT 1')
+          .get(colleagueId, message.messageId);
+        if (run) {
+          target.updateMessageReplyState(message.messageId, { replyState: 'planning', phase: 'planning', runId: run.id });
+          continue;
+        }
+        if (message.chatType !== 'p2p' && !colleague.groups?.allow?.includes(message.chatId)) {
+          target.updateMessageReplyState(message.messageId, { replyState: 'skipped', phase: 'recovered_unauthorized' });
+          continue;
+        }
+        this.pipeline?.accept?.(colleague, message, target);
+        target.updateMessageReplyState(message.messageId, { replyState: 'recovered', phase: 'recovered' });
+        recovered += 1;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 恢复已接收消息失败（${colleagueId} / ${message.messageId}）：${safeLogMessage(error)}`);
+      }
+    }
+    if (recovered > 0) {
+      this.logger.info?.(`[colleague-agent] 已重新送入 ${recovered} 条待处理消息（${colleagueId}）`);
+    }
+    return recovered;
   }
 
   async #runMembershipAudits(colleagueId) {

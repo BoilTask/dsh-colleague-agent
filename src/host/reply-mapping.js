@@ -825,6 +825,14 @@ export class ReplyMapping {
     });
   }
 
+  listStartupInterruptedRuns(colleagueId) {
+    return this.db.prepare(`
+      SELECT * FROM reply_runs
+      WHERE colleague_id = ? AND interrupt_reason = 'startup_recovery' AND state IN ('interrupted', 'failed')
+      ORDER BY updated_at DESC
+    `).all(colleagueId).map(mapRun);
+  }
+
   purge(cutoff, now = this.now()) {
     const cutoffAt = Math.trunc(Number(cutoff));
     if (!Number.isFinite(cutoffAt) || cutoffAt <= 0) throw new TypeError('cutoff 应为毫秒时间戳');

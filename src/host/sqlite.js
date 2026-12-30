@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 29;
+const SCHEMA_VERSION = 30;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -77,7 +77,10 @@ CREATE TABLE IF NOT EXISTS messages (
   source TEXT NOT NULL DEFAULT 'event',
   purged_at INTEGER,
   source_version TEXT,
-  source_readable INTEGER NOT NULL DEFAULT 1
+  source_readable INTEGER NOT NULL DEFAULT 1,
+  reply_state TEXT NOT NULL DEFAULT 'new',
+  inbound_phase TEXT NOT NULL DEFAULT 'received',
+  reply_run_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS messages_chat_created_idx ON messages(chat_id, created_at DESC);
@@ -346,6 +349,9 @@ function mapMessage(row) {
     purgedAt: row.purged_at ?? null,
     sourceVersion: row.source_version ?? null,
     sourceReadable: row.source_readable !== 0,
+    replyState: row.reply_state ?? 'new',
+    inboundPhase: row.inbound_phase ?? 'received',
+    replyRunId: row.reply_run_id ?? null,
   };
 }
 
@@ -1319,6 +1325,15 @@ function migrate(db, dbPath) {
     if (!messageColumns.includes('source_readable')) {
       db.exec('ALTER TABLE messages ADD COLUMN source_readable INTEGER NOT NULL DEFAULT 1');
     }
+    if (!messageColumns.includes('reply_state')) {
+      db.exec("ALTER TABLE messages ADD COLUMN reply_state TEXT NOT NULL DEFAULT 'new'");
+    }
+    if (!messageColumns.includes('inbound_phase')) {
+      db.exec("ALTER TABLE messages ADD COLUMN inbound_phase TEXT NOT NULL DEFAULT 'received'");
+    }
+    if (!messageColumns.includes('reply_run_id')) {
+      db.exec('ALTER TABLE messages ADD COLUMN reply_run_id TEXT');
+    }
     const now = Date.now();
     db.prepare(`
       INSERT OR IGNORE INTO summary_generations(chat_id, thread_key, generation, updated_at)
@@ -1671,6 +1686,39 @@ export class ColleagueStore {
   getMessage(messageId) {
     this.#assertOpen();
     return mapMessage(this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId));
+  }
+
+  updateMessageReplyState(messageId, { replyState = null, phase = null, runId = undefined, now = this.now() } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    const sets = [];
+    const values = [];
+    if (typeof replyState === 'string' && replyState !== '') {
+      sets.push('reply_state = ?');
+      values.push(replyState);
+    }
+    if (typeof phase === 'string' && phase !== '') {
+      sets.push('inbound_phase = ?');
+      values.push(phase);
+    }
+    if (runId !== undefined) {
+      sets.push('reply_run_id = ?');
+      values.push(optionalString(runId));
+    }
+    if (sets.length === 0) return false;
+    values.push(id);
+    return this.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE message_id = ?`).run(...values).changes > 0;
+  }
+
+  listAcceptedMessages({ since = 0, limit = 50 } = {}) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
+    return this.db.prepare(`
+      SELECT * FROM messages
+      WHERE reply_state = 'accepted' AND sender_type = 'user' AND deleted = 0 AND purged_at IS NULL AND created_at >= ?
+      ORDER BY created_at ASC, received_at ASC
+      LIMIT ?
+    `).all(Math.trunc(Number(since) || 0), bounded).map(mapMessage);
   }
 
   listRecentMessages(limit = 5) {

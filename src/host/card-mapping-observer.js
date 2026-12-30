@@ -90,6 +90,7 @@ export function installCardMappingObserver({
   const originalActions = pipeline.actions;
   const originalAccept = typeof pipeline.accept === 'function' ? pipeline.accept.bind(pipeline) : null;
   const mappings = new WeakMap();
+  const mappingStores = new WeakMap();
   const ledgers = new WeakMap();
   const reconcilingStores = new WeakSet();
   const pendingFinalRuns = new Set();
@@ -101,6 +102,15 @@ export function installCardMappingObserver({
   const setLlm = (value) => {
     llmRef = value ?? null;
     judge.llm = value && typeof value.complete === 'function' ? value : null;
+  };
+
+  const markMessageState = (store, messageId, patch) => {
+    if (!store || typeof store.updateMessageReplyState !== 'function' || typeof messageId !== 'string' || messageId === '') return;
+    try {
+      store.updateMessageReplyState(messageId, patch);
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 记录消息回复状态失败（${messageId}）：${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const clearSettleTimer = (runId) => {
@@ -126,6 +136,7 @@ export function installCardMappingObserver({
         if (unknown || run.deliveryUnknown) return;
         mapping.updateRun(runId, { state: 'replied', finishedAt: now() }, now());
         pendingFinalRuns.delete(runId);
+        markMessageState(mappingStores.get(mapping), run.triggerMessageId, { replyState: 'replied', phase: 'replied' });
       } catch (error) {
         logger.warn?.(`[colleague-agent] 结算接续运行状态失败：${error instanceof Error ? error.message : String(error)}`);
       }
@@ -140,6 +151,7 @@ export function installCardMappingObserver({
     if (!mapping) {
       mapping = new ReplyMapping({ db: store.db, now, logger });
       mappings.set(store, mapping);
+      mappingStores.set(mapping, store);
       try {
         mapping.recoverInterrupted({ now: now() });
         const ledger = ledgerFor(store);
@@ -273,12 +285,14 @@ export function installCardMappingObserver({
             : 0;
           if (identityFrom > 0 && Number.isFinite(created) && created < identityFrom) {
             logger.info?.(`[colleague-agent] 跳过身份变更前创建的旧消息（${colleague.id} / ${message.messageId}）`);
+            markMessageState(store, message.messageId, { replyState: 'skipped', phase: 'filtered' });
             return;
           }
           if (typeof store.db.prepare === 'function') {
             const pending = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? LIMIT 1').get(colleague.id);
             if (pending) {
               logger.warn?.(`[colleague-agent] 配置变更待恢复，暂时冻结并跳过消息（${colleague.id} / ${message.messageId}）`);
+              markMessageState(store, message.messageId, { replyState: 'skipped', phase: 'frozen' });
               return;
             }
           }
@@ -287,6 +301,7 @@ export function installCardMappingObserver({
             const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
             if (!verdict.allowed) {
               logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
+              markMessageState(store, message.messageId, { replyState: 'skipped', phase: 'unauthorized' });
               return;
             }
           }
@@ -359,7 +374,11 @@ export function installCardMappingObserver({
       } catch (error) {
         logger.warn?.(`[colleague-agent] 接续预分类失败（按正常消息处理）：${error instanceof Error ? error.message : String(error)}`);
       }
-      return originalAccept(colleague, message, store);
+      const accepted = originalAccept(colleague, message, store);
+      if (colleague && message && message.senderType !== 'bot' && message.senderType !== 'app' && typeof store?.updateMessageReplyState === 'function') {
+        markMessageState(store, message.messageId, { replyState: 'accepted', phase: 'accepted' });
+      }
+      return accepted;
     };
   }
 
@@ -421,6 +440,7 @@ export function installCardMappingObserver({
       return { injectedContext, blocked: null };
     }
     const newRun = ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
+    markMessageState(store, triggerMessageId, { replyState: 'planning', phase: 'planning', runId: newRun.id });
     const claim = mapping.claimContinuation(oldRun.id, newRun.id, 'natural', now(), targetCard.id);
     if (!claim.claimed) {
       if (claim.reason === 'delivery_unknown') return { injectedContext, blocked: UNKNOWN_NOTICE_TEXT };
@@ -463,6 +483,7 @@ export function installCardMappingObserver({
             const text = messageTextOf(message);
             const threadKey = typeof input.threadKey === 'string' ? input.threadKey : '';
             const run = ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
+            markMessageState(store, triggerMessageId, { replyState: 'planning', phase: 'planning', runId: run.id });
             if (run.threadKey !== threadKey) {
               mapping.updateRun(run.id, { threadKey }, now());
               for (const card of mapping.listCardsForRun(run.id)) {
@@ -997,6 +1018,15 @@ export function installCardMappingObserver({
       for (const colleague of colleagues) {
         const { store, mapping } = mappingContext(colleague.id);
         if (mapping) mapping.recoverInterrupted({ colleagueId: colleague.id, now: now() });
+        if (mapping) {
+          for (const run of mapping.listStartupInterruptedRuns(colleague.id)) {
+            markMessageState(store, run.triggerMessageId, {
+              replyState: run.state === 'failed' ? 'failed' : 'interrupted',
+              phase: 'recovered',
+              runId: run.id,
+            });
+          }
+        }
         const ledger = ledgerFor(store);
         if (ledger) await reconcileStore(store, ledger);
         if (mapping) await closeOpenCardkitStreams(colleague.id, mapping);
