@@ -23,6 +23,7 @@ import {
   buildCardKitQueuedCard,
   buildCardKitProgressCard,
   buildApprovalCard,
+  buildAttachmentReviewCard,
   ProgressState,
 } from '../src/host/cards.js';
 
@@ -922,4 +923,17 @@ test('subagent and team task tools use readable action names and targets', () =>
   assert.match(content, /\*\*创建团队任务\*\* · 整理测试结果/);
   assert.match(content, /\*\*更新团队任务\*\* · `task-12` （完成）/);
   assert.equal(content.includes('expected_revision'), false);
+});
+
+test('attachment review card shows checking and passed states', () => {
+  const checking = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'checking' });
+  assert.equal(checking.header.template, 'wathet');
+  assert.match(cardText(checking), /正在检查附件/);
+  assert.match(cardText(checking), /report\.html/);
+  const passed = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'passed' });
+  assert.equal(passed.header.template, 'green');
+  assert.match(cardText(passed), /附件检查通过/);
+  assert.match(cardText(passed), /本轮回复后发出/);
+  const fallback = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'unknown' });
+  assert.match(cardText(fallback), /正在检查附件/);
 });

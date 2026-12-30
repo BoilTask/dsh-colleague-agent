@@ -656,7 +656,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
@@ -684,7 +684,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -703,7 +703,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 11);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -724,6 +724,7 @@ test('session provenance persists across reopen, bounds stored fields, and expir
     store.saveSessionProvenance('session-1', {
       suspiciousSource: true,
       suspiciousAt: clock - 4000,
+      suspiciousReasons: ['pwsh 命令涉及敏感路径或凭据', 'pwsh 命令涉及敏感路径或凭据', '', 42, 'x'.repeat(300)],
       writtenPaths: ['a'.repeat(64), 'a'.repeat(64), '', 42],
       turnWindows: [
         { startedAt, endedAt: startedAt + 1000, hasFileChangingStep: true },
@@ -734,6 +735,7 @@ test('session provenance persists across reopen, bounds stored fields, and expir
     const saved = store.getSessionProvenance('session-1');
     assert.equal(saved.suspiciousSource, true);
     assert.equal(saved.suspiciousAt, clock - 4000);
+    assert.deepEqual(saved.suspiciousReasons, ['pwsh 命令涉及敏感路径或凭据', 'x'.repeat(160)]);
     assert.deepEqual(saved.writtenPaths, ['a'.repeat(64)]);
     assert.deepEqual(saved.turnWindows, [
       { startedAt, endedAt: startedAt + 1000, hasFileChangingStep: true },
@@ -748,6 +750,37 @@ test('session provenance persists across reopen, bounds stored fields, and expir
     assert.equal(store.getSessionProvenance('session-1'), null);
     assert.equal(store.getSessionProvenance('session-2').suspiciousSource, false);
     assert.equal(store.getSessionProvenance('session-2').suspiciousAt, null);
+  } finally {
+    store.close();
+  }
+});
+
+test('a version 11 database migrates in place to store suspicious reasons', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-migrate-v11-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`CREATE TABLE session_provenance (
+    session_id TEXT PRIMARY KEY,
+    suspicious_source INTEGER NOT NULL DEFAULT 0,
+    suspicious_at INTEGER,
+    written_paths TEXT NOT NULL DEFAULT '[]',
+    turn_windows TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  )`);
+  raw.exec('PRAGMA user_version = 11');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
+    const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
+    assert.ok(columns.includes('suspicious_reasons'));
+    store.saveSessionProvenance('session-1', {
+      suspiciousSource: true,
+      suspiciousReasons: ['pwsh 命令涉及敏感路径或凭据'],
+    });
+    assert.deepEqual(store.getSessionProvenance('session-1').suspiciousReasons, ['pwsh 命令涉及敏感路径或凭据']);
   } finally {
     store.close();
   }

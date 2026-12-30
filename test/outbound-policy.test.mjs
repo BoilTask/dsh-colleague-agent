@@ -68,13 +68,16 @@ test('credential-like file names are recognized while examples and reports stay 
 test('readAttachmentContent extracts bounded text and rejects binary or oversized files', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-policy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const longText = 'a'.repeat(REVIEW_EXCERPT_CHARS + 20);
+  const longText = `开头${'a'.repeat(REVIEW_EXCERPT_CHARS + 20)}结尾`;
   const textPath = path.join(dir, 'notes.md');
   await writeFile(textPath, longText);
   const text = await readAttachmentContent(textPath);
   assert.equal(text.extractable, true);
   assert.equal(text.truncated, true);
-  assert.equal(text.excerpt.length, REVIEW_EXCERPT_CHARS);
+  assert.ok(text.excerpt.length <= REVIEW_EXCERPT_CHARS);
+  assert.equal(text.excerpt.startsWith('开头'), true);
+  assert.equal(text.excerpt.endsWith('结尾'), true);
+  assert.match(text.excerpt, /中间省略/);
   assert.equal(text.text.length, longText.length);
 
   const binaryPath = path.join(dir, 'photo.png');

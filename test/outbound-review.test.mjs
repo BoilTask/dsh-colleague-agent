@@ -151,3 +151,40 @@ test('AttachmentReviewer refuses context-only approval when provenance is marked
   assert.match(result.reason, /敏感或工作区外路径/);
   assert.equal(llm.calls.length, 0);
 });
+
+test('AttachmentReviewer reviews suspicious-source content with suspicious evidence in the prompt', async () => {
+  const llm = fakeLlm(async () => '{"sensitive":false,"confidence":0.86,"categories":[],"reason":"普通说明文档"}');
+  const reviewer = new AttachmentReviewer({ llm, logger: quietLogger });
+  const provenance = {
+    requestText: '把排查报告发出来',
+    toolSteps: ['读取文件 notes.md', '运行命令：dir C:\\Users\\example\\.dsh\\bot'],
+    generatedByAgent: true,
+    writtenByKnownTool: true,
+    suspiciousSource: true,
+    suspiciousReasons: ['pwsh 命令涉及敏感路径或凭据'],
+  };
+  const allowed = await reviewer.review({
+    fileName: 'notes.md',
+    chatType: 'group',
+    excerpt: '# 普通说明',
+    provenance,
+    minConfidence: 0.85,
+  });
+  assert.equal(allowed.decision, 'allow');
+  assert.equal(llm.calls.length, 1);
+  assert.match(llm.calls[0].system, /来源可疑不等于内容敏感/);
+  assert.match(llm.calls[0].prompt, /来源标记：/);
+  assert.match(llm.calls[0].prompt, /可疑来源证据/);
+  assert.match(llm.calls[0].prompt, /pwsh 命令涉及敏感路径或凭据/);
+  assert.match(llm.calls[0].prompt, /# 普通说明/);
+
+  const strict = await reviewer.review({
+    fileName: 'notes.md',
+    chatType: 'group',
+    excerpt: '# 普通说明',
+    provenance,
+    minConfidence: 0.9,
+  });
+  assert.equal(strict.decision, 'approve');
+  assert.match(strict.reason, /把握不足/);
+});

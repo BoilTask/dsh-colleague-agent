@@ -21,7 +21,8 @@ import {
   readAttachmentContent,
   redactSensitiveText,
 } from './outbound-policy.js';
-import { AttachmentReviewer } from './outbound-review.js';
+import { AttachmentReviewer, SUSPICIOUS_SOURCE_MIN_CONFIDENCE } from './outbound-review.js';
+import { buildAttachmentReviewCard } from './cards.js';
 
 const PERSONA_SECTION = 'colleague:persona';
 const CHAT_CONTEXT_SECTION = 'colleague:chat';
@@ -37,6 +38,7 @@ const DELEGATED_CONTEXT_SUBAGENT_ORDER = 900;
 const CANCEL_SETTLE_TIMEOUT_MS = 10_000;
 const CONTEXT_SUMMARY_MAX_CHARS = 120;
 const PROVENANCE_MAX_STEPS = 20;
+const PROVENANCE_MAX_SUSPICIOUS_REASONS = 6;
 const PROVENANCE_REQUEST_MAX_CHARS = 800;
 const PROVENANCE_SUSPICIOUS_COMMAND = /(?:\.ssh\b|id_(?:rsa|ed25519|ecdsa|dsa)\b|\.env(?:\.[\w-]+)?\b|DSH_HOME|\.dsh[\\/]|credentials(?:\.json)?\b|\bsecrets?\.[a-z]+\b)/i;
 const READ_ONLY_TOOL_NAMES = new Set([
@@ -1056,6 +1058,7 @@ export class DshAgentRuntime {
         writtenPaths: new Set(),
         suspiciousSource: false,
         suspiciousAt: null,
+        suspiciousReasons: [],
         turnHasFileChangingStep: false,
         turnWindows: [],
       };
@@ -1067,6 +1070,9 @@ export class DshAgentRuntime {
           if (saved) {
             ledger.suspiciousSource = saved.suspiciousSource === true;
             ledger.suspiciousAt = Number.isFinite(saved.suspiciousAt) ? saved.suspiciousAt : null;
+            ledger.suspiciousReasons = Array.isArray(saved.suspiciousReasons)
+              ? saved.suspiciousReasons.filter((item) => typeof item === 'string' && item.trim() !== '').slice(-PROVENANCE_MAX_SUSPICIOUS_REASONS)
+              : [];
             ledger.writtenPaths = new Set(Array.isArray(saved.writtenPaths) ? saved.writtenPaths : []);
             ledger.turnWindows = Array.isArray(saved.turnWindows) ? saved.turnWindows.slice(-8) : [];
           }
@@ -1120,6 +1126,7 @@ export class DshAgentRuntime {
       ledger.store.saveSessionProvenance(ledger.sessionId, {
         suspiciousSource: ledger.suspiciousSource === true,
         suspiciousAt: ledger.suspiciousAt ?? null,
+        suspiciousReasons: Array.isArray(ledger.suspiciousReasons) ? ledger.suspiciousReasons : [],
         writtenPaths: [...(ledger.writtenPaths ?? [])],
         turnWindows: ledger.turnWindows ?? [],
       });
@@ -1151,16 +1158,23 @@ export class DshAgentRuntime {
       otherWorkspaces: runContext?.otherWorkspaces ?? [],
     };
     let suspiciousChanged = false;
-    const markSuspicious = () => {
+    const markSuspicious = (reason) => {
       if (provenance.suspiciousSource !== true) suspiciousChanged = true;
       provenance.suspiciousSource = true;
       if (!Number.isFinite(provenance.suspiciousAt)) provenance.suspiciousAt = Date.now();
+      const text = typeof reason === 'string' ? reason.trim().slice(0, 160) : '';
+      if (text === '') return;
+      if (!Array.isArray(provenance.suspiciousReasons)) provenance.suspiciousReasons = [];
+      if (provenance.suspiciousReasons.includes(text)) return;
+      provenance.suspiciousReasons.push(text);
+      if (provenance.suspiciousReasons.length > PROVENANCE_MAX_SUSPICIOUS_REASONS) provenance.suspiciousReasons.shift();
+      suspiciousChanged = true;
     };
     const markOutside = (target) => {
       const value = typeof target === 'string' ? target.trim() : '';
       if (value === '') return;
       const decision = classifyWorkspacePath(value, pathOptions);
-      if (decision.kind !== 'inside') markSuspicious();
+      if (decision.kind !== 'inside') markSuspicious(`${name || '工具'} 访问了当前工作区之外的路径`);
     };
     const writtenPaths = [];
     if (name === 'write' || name === 'edit') {
@@ -1180,9 +1194,9 @@ export class DshAgentRuntime {
       markOutside(target);
     } else if (name === 'pwsh') {
       const command = typeof args.command === 'string' ? args.command : '';
-      if (PROVENANCE_SUSPICIOUS_COMMAND.test(command)) markSuspicious();
+      if (PROVENANCE_SUSPICIOUS_COMMAND.test(command)) markSuspicious('pwsh 命令涉及敏感路径或凭据');
     } else if (name === 'cua_run_code' || name === 'cua') {
-      markSuspicious();
+      markSuspicious('使用了桌面控制（CUA）');
     }
     if (writtenPaths.length > 0) {
       provenance.hasFileChangingStep = true;
@@ -1256,6 +1270,48 @@ export class DshAgentRuntime {
     } catch (error) {
       throw new Error(`读取待发送文件失败：${safeMessage(error)}`);
     }
+    let notice = null;
+    const noticeGateway = context.gateway ?? context.approvalBroker?.gateway ?? null;
+    const showNotice = async () => {
+      if (notice || !noticeGateway || typeof noticeGateway.replyCard !== 'function') return;
+      if (typeof context.replyToMessageId !== 'string' || context.replyToMessageId === '') return;
+      try {
+        const sent = await noticeGateway.replyCard(
+          context.colleague.id,
+          context.replyToMessageId,
+          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status: 'checking' }),
+          { replyInThread: context.replyInThread === true },
+        );
+        if (typeof sent?.providerMessageId === 'string' && sent.providerMessageId !== '') {
+          notice = { gateway: noticeGateway, messageId: sent.providerMessageId };
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 发送附件检查卡片失败：${safeMessage(error)}`);
+      }
+    };
+    const updateNotice = async (status) => {
+      if (!notice || typeof notice.gateway.updateCard !== 'function') return;
+      try {
+        await notice.gateway.updateCard(
+          context.colleague.id,
+          notice.messageId,
+          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status }),
+        );
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${safeMessage(error)}`);
+      }
+    };
+    const recallNotice = async () => {
+      if (!notice) return;
+      const { gateway: cardGateway, messageId } = notice;
+      notice = null;
+      if (typeof cardGateway.recallMessage !== 'function') return;
+      try {
+        await cardGateway.recallMessage(context.colleague.id, messageId);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 撤回附件检查卡片失败：${safeMessage(error)}`);
+      }
+    };
     try {
       const knownSecrets = loadKnownSecretValues();
       const content = await readAttachmentContent(snapshot.path, { size: snapshot.bytes });
@@ -1297,42 +1353,49 @@ export class DshAgentRuntime {
         toolSteps: Array.isArray(provenance?.steps)
           ? provenance.steps.map((step) => redactSensitiveText(String(step), knownSecrets).text.slice(0, 160)).slice(-PROVENANCE_MAX_STEPS)
           : [],
+        suspiciousReasons: Array.isArray(provenance?.suspiciousReasons)
+          ? provenance.suspiciousReasons.map((reason) => redactSensitiveText(String(reason), knownSecrets).text.slice(0, 160)).slice(-PROVENANCE_MAX_SUSPICIOUS_REASONS)
+          : [],
         generatedByAgent,
         writtenByKnownTool,
         suspiciousSource,
       };
       if (context.adminBypass !== true) {
         let approvalReason = '';
+        let reviewAttempted = false;
+        const runReview = async ({ excerpt, truncated, minConfidence }) => {
+          reviewAttempted = true;
+          await showNotice();
+          return await this.#runAttachmentReview({
+            fileName: name,
+            chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
+            excerpt,
+            truncated,
+            provenance: provenanceForReview,
+            minConfidence,
+          });
+        };
         if (classification.kind === 'outside') {
           approvalReason = '文件在当前聊天工作区之外，需要管理员确认是否发送';
-        } else if (suspiciousSource) {
-          approvalReason = '本轮工具步骤涉及工作区外或敏感来源，需要管理员确认是否发送';
         } else if (!content.extractable) {
-          if (!generatedByAgent) {
-            approvalReason = `无法自动审核附件内容（${content.reason || '非文本内容'}），且文件不是本轮生成或来源未知，需要管理员确认是否发送`;
+          if (!generatedByAgent || suspiciousSource) {
+            approvalReason = suspiciousSource
+              ? `无法自动审核附件内容（${content.reason || '非文本内容'}），且来源涉及工作区外或敏感路径，需要管理员确认是否发送`
+              : `无法自动审核附件内容（${content.reason || '非文本内容'}），且文件不是本轮生成或来源未知，需要管理员确认是否发送`;
           } else {
-            const review = await this.#runAttachmentReview({
-              fileName: name,
-              chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
-              excerpt: '',
-              truncated: false,
-              provenance: provenanceForReview,
-              minConfidence: 0.9,
-            });
+            const review = await runReview({ excerpt: '', truncated: false, minConfidence: 0.9 });
             if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
           }
         } else {
-          const review = await this.#runAttachmentReview({
-            fileName: name,
-            chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
-            excerpt: content.excerpt,
-            truncated: content.truncated,
-            provenance: provenanceForReview,
-            minConfidence: generatedByAgent ? 0.7 : 0.8,
-          });
+          const minConfidence = suspiciousSource
+            ? SUSPICIOUS_SOURCE_MIN_CONFIDENCE
+            : (generatedByAgent ? 0.7 : 0.8);
+          const review = await runReview({ excerpt: content.excerpt, truncated: content.truncated, minConfidence });
           if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
         }
+        if (reviewAttempted && !approvalReason) await updateNotice('passed');
         if (approvalReason) {
+          await recallNotice();
           const approvalBroker = context.approvalBroker;
           if (!approvalBroker || typeof approvalBroker.request !== 'function'
             || typeof context.replyToMessageId !== 'string' || context.replyToMessageId === '') {
@@ -1363,8 +1426,10 @@ export class DshAgentRuntime {
         bytes: snapshot.bytes,
         sha256: snapshot.sha256,
         cleanupDir: snapshot.cleanupDir,
+        ...(notice?.messageId ? { noticeMessageId: notice.messageId } : {}),
       });
     } catch (error) {
+      await recallNotice();
       await rm(snapshot.cleanupDir, { recursive: true, force: true }).catch(() => {
         // 清理快照失败不影响已确定的拒绝结果。
       });
@@ -2131,9 +2196,18 @@ export class DshAgentRuntime {
     } finally {
       if (runProvenance) this.#finishSessionProvenance(runProvenance);
       if (!returned) {
-        await Promise.allSettled(pendingAttachments.map((item) => (
-          item?.cleanupDir ? rm(item.cleanupDir, { recursive: true, force: true }) : Promise.resolve()
-        )));
+        const noticeGateway = approvalContext?.gateway ?? approvalContext?.approvalBroker?.gateway ?? null;
+        await Promise.allSettled(pendingAttachments.map(async (item) => {
+          if (typeof item?.noticeMessageId === 'string' && item.noticeMessageId !== ''
+            && typeof noticeGateway?.recallMessage === 'function') {
+            try {
+              await noticeGateway.recallMessage(colleague.id, item.noticeMessageId);
+            } catch (error) {
+              this.logger.warn?.(`[colleague-agent] 撤回附件检查卡片失败：${colleague.id} / ${item.noticeMessageId} / ${safeMessage(error)}`);
+            }
+          }
+          if (item?.cleanupDir) await rm(item.cleanupDir, { recursive: true, force: true });
+        }));
       }
     }
   }

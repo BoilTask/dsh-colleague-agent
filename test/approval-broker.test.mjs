@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ApprovalBroker } from '../src/host/approval-broker.js';
+import { ApprovalBroker, APPROVAL_TIMEOUT_MS } from '../src/host/approval-broker.js';
 
 const colleague = {
   id: 'colleague-1',
@@ -59,7 +59,7 @@ function createBroker(overrides = {}) {
     now: overrides.now ?? (() => 1_700_000_000_000),
     setTimeoutFn: timers.setTimeoutFn,
     clearTimeoutFn: timers.clearTimeoutFn,
-    timeoutMs: overrides.timeoutMs ?? 120000,
+    timeoutMs: overrides.timeoutMs ?? APPROVAL_TIMEOUT_MS,
     ...(overrides.storeFor ? { storeFor: overrides.storeFor } : {}),
   });
   return { broker, gateway, timers, logs };
@@ -148,7 +148,8 @@ test('request sends an approval card and only a whitelisted card click grants on
   const { code, approvalId } = approvalInfo(card);
   assert.ok(code && approvalId);
   assert.equal(timers.timers.length, 1);
-  assert.equal(timers.timers[0].ms, 120000);
+  assert.equal(APPROVAL_TIMEOUT_MS, 600000);
+  assert.equal(timers.timers[0].ms, 600000);
   assert.equal(broker.pendingCount('colleague-1'), 1);
 
   const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));

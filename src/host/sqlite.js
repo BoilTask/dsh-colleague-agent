@@ -3,10 +3,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
+const SESSION_PROVENANCE_MAX_REASONS = 6;
 const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
 const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
 const MEMORY_SCOPES = new Set(['local', 'colleague', 'shared']);
@@ -84,6 +85,7 @@ CREATE TABLE IF NOT EXISTS session_provenance (
   session_id TEXT PRIMARY KEY,
   suspicious_source INTEGER NOT NULL DEFAULT 0,
   suspicious_at INTEGER,
+  suspicious_reasons TEXT NOT NULL DEFAULT '[]',
   written_paths TEXT NOT NULL DEFAULT '[]',
   turn_windows TEXT NOT NULL DEFAULT '[]',
   updated_at INTEGER NOT NULL
@@ -354,6 +356,18 @@ function normalizeProvenanceWindows(value) {
   return windows.slice(-SESSION_PROVENANCE_MAX_WINDOWS);
 }
 
+function normalizeProvenanceReasons(value) {
+  const reasons = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    if (typeof item !== 'string') continue;
+    const normalized = item.trim().slice(0, 160);
+    if (normalized === '' || reasons.includes(normalized)) continue;
+    reasons.push(normalized);
+    if (reasons.length >= SESSION_PROVENANCE_MAX_REASONS) break;
+  }
+  return reasons;
+}
+
 function exactFtsPhrase(query) {
   return `"${query.replaceAll('"', '""')}"`;
 }
@@ -393,6 +407,12 @@ function migrate(db, dbPath) {
     if (version < 10) {
       db.exec("UPDATE memories SET scope = 'shared' WHERE scope = 'global' OR share_status = 'shared'");
       db.exec("UPDATE memories SET scope = 'colleague' WHERE scope = 'chat'");
+    }
+    if (version < 12) {
+      const provenanceColumns = db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
+      if (!provenanceColumns.includes('suspicious_reasons')) {
+        db.exec("ALTER TABLE session_provenance ADD COLUMN suspicious_reasons TEXT NOT NULL DEFAULT '[]'");
+      }
     }
     const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     if (!messageColumns.includes('purged_at')) {
@@ -923,13 +943,14 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(sessionId, 'sessionId');
     const row = this.db.prepare(`
-      SELECT suspicious_source, suspicious_at, written_paths, turn_windows, updated_at
+      SELECT suspicious_source, suspicious_at, suspicious_reasons, written_paths, turn_windows, updated_at
       FROM session_provenance WHERE session_id = ?
     `).get(id);
     if (!row) return null;
     return {
       suspiciousSource: row.suspicious_source === 1,
       suspiciousAt: Number.isFinite(row.suspicious_at) ? row.suspicious_at : null,
+      suspiciousReasons: normalizeProvenanceReasons(parseJsonArray(row.suspicious_reasons)),
       writtenPaths: normalizeProvenancePaths(parseJsonArray(row.written_paths)),
       turnWindows: normalizeProvenanceWindows(parseJsonArray(row.turn_windows)),
       updatedAt: row.updated_at,
@@ -939,6 +960,7 @@ export class ColleagueStore {
   saveSessionProvenance(sessionId, {
     suspiciousSource = false,
     suspiciousAt = null,
+    suspiciousReasons = [],
     writtenPaths = [],
     turnWindows = [],
   } = {}) {
@@ -949,20 +971,22 @@ export class ColleagueStore {
     const suspiciousTime = suspicious
       ? (Number.isFinite(suspiciousAt) ? Math.trunc(suspiciousAt) : at)
       : null;
+    const reasons = normalizeProvenanceReasons(suspiciousReasons);
     const paths = normalizeProvenancePaths(writtenPaths);
     const windows = normalizeProvenanceWindows(turnWindows);
     this.db.prepare(`
       INSERT INTO session_provenance(
-        session_id, suspicious_source, suspicious_at, written_paths, turn_windows, updated_at
+        session_id, suspicious_source, suspicious_at, suspicious_reasons, written_paths, turn_windows, updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         suspicious_source = excluded.suspicious_source,
         suspicious_at = excluded.suspicious_at,
+        suspicious_reasons = excluded.suspicious_reasons,
         written_paths = excluded.written_paths,
         turn_windows = excluded.turn_windows,
         updated_at = excluded.updated_at
-    `).run(id, suspicious ? 1 : 0, suspiciousTime, JSON.stringify(paths), JSON.stringify(windows), at);
+    `).run(id, suspicious ? 1 : 0, suspiciousTime, JSON.stringify(reasons), JSON.stringify(paths), JSON.stringify(windows), at);
     this.db.prepare('DELETE FROM session_provenance WHERE updated_at < ?')
       .run(at - SESSION_PROVENANCE_RETENTION_MS);
   }

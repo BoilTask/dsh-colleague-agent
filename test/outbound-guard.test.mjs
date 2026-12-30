@@ -22,6 +22,14 @@ function cardText(card) {
   return card.body.elements.map((element) => element.content ?? '').join('\n');
 }
 
+function approvalCards(gateway) {
+  return gateway.cardReplies.filter((entry) => extractApprovalCode(entry.card) !== null);
+}
+
+function noticeCards(gateway) {
+  return gateway.cardReplies.filter((entry) => /正在检查附件|附件检查通过/.test(cardText(entry.card)));
+}
+
 function finish(agent, text) {
   agent.append('turn/start', { turn: 1 });
   agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } });
@@ -43,6 +51,7 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     cardReplies: [],
     cardUpdates: [],
     textReplies: [],
+    recalls: [],
     onCard: null,
     async replyCard(colleagueId, replyTo, card, options) {
       const messageId = `om_card_${gateway.cardReplies.length + 1}`;
@@ -52,6 +61,10 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     },
     async updateCard(colleagueId, messageId, card) {
       gateway.cardUpdates.push({ colleagueId, messageId, card });
+      return { messageId };
+    },
+    async recallMessage(colleagueId, messageId) {
+      gateway.recalls.push({ colleagueId, messageId });
       return { messageId };
     },
     async replyText(colleagueId, replyTo, text, options) {
@@ -201,11 +214,74 @@ test('a guest attachment judged non-sensitive by auto review is queued without a
   assert.match(reviews[0].excerpt, /公开的项目说明/);
   assert.equal(reviews[0].fileName, 'report.md');
   assert.equal(reviews[0].chatType, 'group');
-  assert.equal(harness.gateway.cardReplies.length, 0);
+  const notices = noticeCards(harness.gateway);
+  assert.equal(notices.length, 1);
+  assert.equal(approvalCards(harness.gateway).length, 0);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === notices[0].messageId && /附件检查通过/.test(cardText(entry.card))),
+    true,
+  );
   assert.equal(result.attachments.length, 1);
+  assert.equal(result.attachments[0].noticeMessageId, notices[0].messageId);
   assert.notEqual(result.attachments[0].path, reportPath);
   assert.equal(await readFile(result.attachments[0].path, 'utf8'), '# 周报\n本周完成了公开的项目说明。');
   await cleanupAttachments(result);
+});
+
+test('attachment review notice card is sent before the review resolves and updated to passed', async (t) => {
+  let releaseReview;
+  const reviewGate = new Promise((resolve) => { releaseReview = resolve; });
+  let markReviewStarted;
+  const reviewStarted = new Promise((resolve) => { markReviewStarted = resolve; });
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review() {
+        markReviewStarted();
+        await reviewGate;
+        return { decision: 'allow', sensitive: false, confidence: 0.95, categories: [], reason: '公开资料' };
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      const task = tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'report.md' });
+      await reviewStarted;
+      const notices = noticeCards(harness.gateway);
+      assert.equal(notices.length, 1);
+      assert.match(cardText(notices[0].card), /正在检查附件/);
+      assert.equal(harness.gateway.cardUpdates.length, 0);
+      releaseReview();
+      toolResults.push(await task);
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'report.md'), '# 周报\n公开内容');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  const notices = noticeCards(harness.gateway);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === notices[0].messageId && /附件检查通过/.test(cardText(entry.card))),
+    true,
+  );
+  await cleanupAttachments(result);
+});
+
+test('a queued attachment notice card is recalled when the run fails before returning', async (t) => {
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review() {
+        return { decision: 'allow', sensitive: false, confidence: 0.95, categories: [], reason: '公开资料' };
+      },
+    },
+    behavior: async ({ tools }) => {
+      await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'report.md' });
+      throw new Error('模型回合失败');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'report.md'), '# 周报\n公开内容');
+  await assert.rejects(() => harness.runAction(guestTriggerer), /模型回合失败/);
+  const notices = noticeCards(harness.gateway);
+  assert.equal(notices.length, 1);
+  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === notices[0].messageId), true);
 });
 
 test('auto review asking for approval posts a same-chat admin-only card where only the admin can approve', async (t) => {
@@ -224,7 +300,7 @@ test('auto review asking for approval posts a same-chat admin-only card where on
   const cardCodes = [];
   harness.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
-    assert.ok(code);
+    if (!code) return;
     cardCodes.push(code);
     setImmediate(async () => {
       await harness.broker.handleTextCommand(harness.colleague, {
@@ -242,8 +318,11 @@ test('auto review asking for approval posts a same-chat admin-only card where on
   await writeFile(path.join(harness.workspace, 'budget.md'), '# 预算\n内部财务明细');
   const result = await harness.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
-  assert.equal(harness.gateway.cardReplies.length, 1);
-  const text = cardText(harness.gateway.cardReplies[0].card);
+  const approval = approvalCards(harness.gateway);
+  assert.equal(approval.length, 1);
+  assert.equal(noticeCards(harness.gateway).length, 1);
+  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === noticeCards(harness.gateway)[0].messageId), true);
+  const text = cardText(approval[0].card);
   assert.match(text, /仅管理员可审批/);
   assert.match(text, /仅管理员可操作/);
   assert.match(text, /发送文件「budget\.md」/);
@@ -274,6 +353,7 @@ test('a non-text attachment bypasses semantic review and a denial prevents queue
   });
   harness.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
+    if (!code) return;
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `拒绝 ${code}`,
@@ -286,9 +366,11 @@ test('a non-text attachment bypasses semantic review and a denial prevents queue
   const result = await harness.runAction(guestTriggerer);
   assert.match(toolError?.message ?? '', /管理员未批准发送该附件/);
   assert.equal(reviews.length, 0);
-  assert.equal(harness.gateway.cardReplies.length, 1);
-  assert.match(cardText(harness.gateway.cardReplies[0].card), /无法自动审核附件内容/);
-  assert.match(cardText(harness.gateway.cardReplies[0].card), /不是本轮生成或来源未知/);
+  assert.equal(noticeCards(harness.gateway).length, 0);
+  const approval = approvalCards(harness.gateway);
+  assert.equal(approval.length, 1);
+  assert.match(cardText(approval[0].card), /无法自动审核附件内容/);
+  assert.match(cardText(approval[0].card), /不是本轮生成或来源未知/);
   assert.equal(result.attachments, undefined);
 });
 
@@ -323,7 +405,9 @@ test('a text attachment generated in this turn uses provenance context and the r
   assert.equal(reviews[0].provenance.writtenByKnownTool, true);
   assert.match(reviews[0].provenance.requestText, /请发送文件/);
   assert.match(reviews[0].provenance.toolSteps.join('\n'), /summary\.md/);
-  assert.equal(harness.gateway.cardReplies.length, 0);
+  assert.equal(noticeCards(harness.gateway).length, 1);
+  assert.equal(approvalCards(harness.gateway).length, 0);
+  assert.equal(result.attachments[0].noticeMessageId, noticeCards(harness.gateway)[0].messageId);
   await cleanupAttachments(result);
 });
 
@@ -348,6 +432,7 @@ test('an older text attachment needs a higher confidence and otherwise goes to a
   await utimes(legacyPath, past, past);
   harness.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
+    if (!code) return;
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
@@ -361,7 +446,8 @@ test('an older text attachment needs a higher confidence and otherwise goes to a
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].minConfidence, 0.8);
   assert.equal(reviews[0].provenance.generatedByAgent, false);
-  assert.equal(harness.gateway.cardReplies.length, 1);
+  assert.equal(approvalCards(harness.gateway).length, 1);
+  assert.equal(noticeCards(harness.gateway).length, 1);
   await cleanupAttachments(result);
 });
 
@@ -389,18 +475,19 @@ test('a non-text artifact generated in this turn passes context review without a
   assert.equal(reviews[0].minConfidence, 0.9);
   assert.equal(reviews[0].provenance.generatedByAgent, true);
   assert.match(reviews[0].provenance.toolSteps.join('\n'), /python plot\.py/);
-  assert.equal(harness.gateway.cardReplies.length, 0);
+  assert.equal(noticeCards(harness.gateway).length, 1);
+  assert.equal(approvalCards(harness.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
-test('suspicious provenance sends any attachment to admin approval without calling the reviewer', async (t) => {
+test('suspicious provenance reviews extractable content with the suspicious-source threshold', async (t) => {
   const reviews = [];
   const toolResults = [];
   const harness = await createHarness(t, {
     reviewer: {
       async review(input) {
         reviews.push(input);
-        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+        return { decision: 'allow', sensitive: false, confidence: 0.9, categories: [], reason: '正文为普通说明' };
       },
     },
     behavior: async ({ agent, tools, finish }) => {
@@ -410,8 +497,44 @@ test('suspicious provenance sends any attachment to admin approval without calli
     },
   });
   await writeFile(path.join(harness.workspace, 'notes.md'), '# 普通说明\n没有凭据模式');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].provenance.suspiciousSource, true);
+  assert.equal(reviews[0].minConfidence, 0.85);
+  assert.match(reviews[0].provenance.suspiciousReasons.join('\n'), /敏感路径或凭据/);
+  assert.equal(approvalCards(harness.gateway).length, 0);
+  assert.equal(noticeCards(harness.gateway).length, 1);
+  assert.equal(result.attachments[0].noticeMessageId, noticeCards(harness.gateway)[0].messageId);
+  await cleanupAttachments(result);
+});
+
+test('suspicious provenance still goes to admin approval when content review cannot clear it', async (t) => {
+  const reviews = [];
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        reviews.push(input);
+        return {
+          decision: 'approve',
+          sensitive: true,
+          confidence: 0.9,
+          categories: ['内部资料'],
+          reason: '自动审核判定可能包含敏感内容（内部资料），需要管理员审批',
+        };
+      },
+    },
+    behavior: async ({ agent, tools, finish }) => {
+      agent.recordToolCall('read', { file_path: path.join(os.tmpdir(), 'outside-secret.txt') });
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'notes.md' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'notes.md'), '# 内部资料\n内容');
   harness.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
+    if (!code) return;
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
@@ -422,9 +545,53 @@ test('suspicious provenance sends any attachment to admin approval without calli
   };
   const result = await harness.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
-  assert.equal(reviews.length, 0);
-  assert.equal(harness.gateway.cardReplies.length, 1);
-  assert.match(cardText(harness.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].provenance.suspiciousSource, true);
+  assert.equal(reviews[0].minConfidence, 0.85);
+  const approval = approvalCards(harness.gateway);
+  assert.equal(approval.length, 1);
+  assert.match(cardText(approval[0].card), /内部资料/);
+  const notices = noticeCards(harness.gateway);
+  assert.equal(notices.length, 1);
+  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === notices[0].messageId), true);
+  await cleanupAttachments(result);
+});
+
+test('a suspicious-source non-text attachment still goes to admin approval without calling the reviewer', async (t) => {
+  let reviewCalls = 0;
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review() {
+        reviewCalls += 1;
+        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+      },
+    },
+    behavior: async ({ agent, tools, finish }) => {
+      agent.recordToolCall('cua_run_code', { code: 'print("desktop")' });
+      toolResults.push(await tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'chart.png' }));
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'chart.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  harness.gateway.onCard = (card) => {
+    const code = extractApprovalCode(card);
+    if (!code) return;
+    setImmediate(() => {
+      void harness.broker.handleTextCommand(harness.colleague, {
+        contentText: `批准 ${code}`,
+        chatId: 'oc_g1',
+        senderId: 'ou_admin',
+      });
+    });
+  };
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(reviewCalls, 0);
+  const approval = approvalCards(harness.gateway);
+  assert.equal(approval.length, 1);
+  assert.match(cardText(approval[0].card), /来源涉及工作区外或敏感路径/);
+  assert.equal(noticeCards(harness.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
@@ -460,19 +627,20 @@ test('provenance survives across turns in the same session, including shell-gene
   assert.equal(reviews[0].provenance.generatedByAgent, true);
   assert.equal(reviews[0].provenance.previousRequests.length, 1);
   assert.match(reviews[0].provenance.toolSteps.join('\n'), /python plot\.py/);
-  assert.equal(harness.gateway.cardReplies.length, 0);
+  assert.equal(noticeCards(harness.gateway).length, 1);
+  assert.equal(approvalCards(harness.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
-test('a sensitive source read in an earlier turn keeps later attachments in admin approval', async (t) => {
-  let reviewCalls = 0;
+test('a sensitive source read in an earlier turn keeps the suspicious-source threshold for later attachments', async (t) => {
+  const reviews = [];
   const toolResults = [];
   let turn = 0;
   const harness = await createHarness(t, {
     reviewer: {
-      async review() {
-        reviewCalls += 1;
-        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.9, categories: [], reason: '正文为普通说明' };
       },
     },
     behavior: async ({ agent, tools, finish }) => {
@@ -487,22 +655,14 @@ test('a sensitive source read in an earlier turn keeps later attachments in admi
     },
   });
   await writeFile(path.join(harness.workspace, 'note.md'), '# 普通说明\n没有凭据模式');
-  harness.gateway.onCard = (card) => {
-    const code = extractApprovalCode(card);
-    setImmediate(() => {
-      void harness.broker.handleTextCommand(harness.colleague, {
-        contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
-        senderId: 'ou_admin',
-      });
-    });
-  };
   await harness.runAction(guestTriggerer);
   const result = await harness.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
-  assert.equal(reviewCalls, 0);
-  assert.equal(harness.gateway.cardReplies.length, 1);
-  assert.match(cardText(harness.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].provenance.suspiciousSource, true);
+  assert.equal(reviews[0].minConfidence, 0.85);
+  assert.match(reviews[0].provenance.suspiciousReasons.join('\n'), /访问了当前工作区之外的路径/);
+  assert.equal(approvalCards(harness.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
@@ -550,11 +710,12 @@ test('persisted provenance lets a new runtime keep using cross-turn artifact ori
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].minConfidence, 0.9);
   assert.equal(reviews[0].provenance.generatedByAgent, true);
-  assert.equal(second.gateway.cardReplies.length, 0);
+  assert.equal(noticeCards(second.gateway).length, 1);
+  assert.equal(approvalCards(second.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
-test('persisted suspicious source taint survives a runtime restart and forces admin approval', async (t) => {
+test('persisted suspicious source taint and reasons survive a runtime restart for content review', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-provenance-taint-'));
   const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
   t.after(() => store.close());
@@ -572,16 +733,17 @@ test('persisted suspicious source taint survives a runtime restart and forces ad
   assert.ok(persisted);
   assert.equal(persisted.suspiciousSource, true);
   assert.equal(Number.isFinite(persisted.suspiciousAt), true);
+  assert.match(persisted.suspiciousReasons.join('\n'), /访问了当前工作区之外的路径/);
   await first.runtime.dispose();
 
-  let reviewCalls = 0;
+  const reviews = [];
   const toolResults = [];
   const second = await createHarness(t, {
     store,
     reviewer: {
-      async review() {
-        reviewCalls += 1;
-        return { decision: 'allow', sensitive: false, confidence: 0.99, categories: [], reason: '不应调用' };
+      async review(input) {
+        reviews.push(input);
+        return { decision: 'allow', sensitive: false, confidence: 0.9, categories: [], reason: '正文为普通说明' };
       },
     },
     behavior: async ({ tools, finish }) => {
@@ -590,21 +752,13 @@ test('persisted suspicious source taint survives a runtime restart and forces ad
     },
   });
   await writeFile(path.join(second.workspace, 'note.md'), '# 普通说明\n没有凭据模式');
-  second.gateway.onCard = (card) => {
-    const code = extractApprovalCode(card);
-    setImmediate(() => {
-      void second.broker.handleTextCommand(second.colleague, {
-        contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
-        senderId: 'ou_admin',
-      });
-    });
-  };
   const result = await second.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
-  assert.equal(reviewCalls, 0);
-  assert.equal(second.gateway.cardReplies.length, 1);
-  assert.match(cardText(second.gateway.cardReplies[0].card), /涉及工作区外或敏感来源/);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].provenance.suspiciousSource, true);
+  assert.equal(reviews[0].minConfidence, 0.85);
+  assert.match(reviews[0].provenance.suspiciousReasons.join('\n'), /访问了当前工作区之外的路径/);
+  assert.equal(approvalCards(second.gateway).length, 0);
   await cleanupAttachments(result);
 });
 
@@ -635,6 +789,7 @@ test('admin-triggered attachment sends skip review and approval, but mixed guest
   });
   mixed.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
+    if (!code) return;
     setImmediate(() => {
       void mixed.broker.handleTextCommand(mixed.colleague, {
         contentText: `批准 ${code}`,
@@ -646,7 +801,7 @@ test('admin-triggered attachment sends skip review and approval, but mixed guest
   await writeFile(path.join(mixed.workspace, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   const mixedResult = await mixed.runAction([...adminTriggerer, ...guestTriggerer]);
   assert.equal(mixedResults[0].queued, true);
-  assert.equal(mixed.gateway.cardReplies.length, 1);
+  assert.equal(approvalCards(mixed.gateway).length, 1);
   await cleanupAttachments(mixedResult);
 });
 
@@ -689,6 +844,7 @@ test('the sensitive share tool asks the same-chat admin approval and returns app
   let cardIndex = 0;
   harness.gateway.onCard = (card) => {
     const code = extractApprovalCode(card);
+    if (!code) return;
     const approved = cardIndex === 0;
     cardIndex += 1;
     setImmediate(() => {

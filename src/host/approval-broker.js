@@ -3,6 +3,8 @@ import { buildApprovalCard } from './cards.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
 import { messageThreadKey } from './topic.js';
 
+export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
+
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
   message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
@@ -29,7 +31,7 @@ export class ApprovalBroker {
     now = Date.now,
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
-    timeoutMs = 120000,
+    timeoutMs = APPROVAL_TIMEOUT_MS,
     storeFor = null,
   } = {}) {
     if (!gateway || typeof gateway.replyCard !== 'function' || typeof gateway.updateCard !== 'function') {

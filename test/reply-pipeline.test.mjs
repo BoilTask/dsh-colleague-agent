@@ -3831,6 +3831,11 @@ test('agent attachments are delivered after the text reply with the right Feishu
   gateway.uploadedImages = [];
   gateway.uploadedFiles = [];
   gateway.mediaReplies = [];
+  gateway.recalls = [];
+  gateway.recallMessage = async (colleagueId, messageId) => {
+    gateway.recalls.push({ colleagueId, messageId });
+    return { messageId };
+  };
   gateway.uploadImage = async (colleagueId, filePath) => {
     gateway.uploadedImages.push({ colleagueId, filePath });
     return { imageKey: 'img_key_1' };
@@ -3849,7 +3854,7 @@ test('agent attachments are delivered after the text reply with the right Feishu
     sessionId: 'session-1',
     attachments: [
       { path: files.png, name: 'chart.png', kind: 'image', fileType: 'image', bytes: 12 },
-      { path: files.html, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 20 },
+      { path: files.html, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 20, noticeMessageId: 'om_notice_1' },
       { path: files.mp4, name: 'clip.mp4', kind: 'video', fileType: 'mp4', bytes: 10 },
     ],
   });
@@ -3868,6 +3873,9 @@ test('agent attachments are delivered after the text reply with the right Feishu
     ['stream', 'report.html'],
     ['mp4', 'clip.mp4'],
   ]);
+  await waitFor(() => pipelineGateway.recalls.length === 1);
+  assert.equal(pipelineGateway.recalls[0].messageId, 'om_notice_1');
+  assert.equal(pipelineGateway.recalls[0].colleagueId, baseColleague.id);
 });
 
 test('attachments with empty agent text still send a short fallback reply and report upload failures', async (t) => {
@@ -3876,6 +3884,11 @@ test('attachments with empty agent text still send a short fallback reply and re
   const htmlPath = path.join(directory, 'report.html');
   await writeFile(htmlPath, '<h1>报告</h1>');
   const gateway = createGateway();
+  gateway.recalls = [];
+  gateway.recallMessage = async (colleagueId, messageId) => {
+    gateway.recalls.push({ colleagueId, messageId });
+    return { messageId };
+  };
   gateway.uploadFile = async () => {
     throw new FeishuGatewayError('上传文件失败（code 234006）：文件过大', { outcome: 'failed', code: 234006 });
   };
@@ -3884,7 +3897,7 @@ test('attachments with empty agent text still send a short fallback reply and re
   const actions = createActions({
     text: '',
     sessionId: 'session-1',
-    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12 }],
+    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12, noticeMessageId: 'om_notice_fail' }],
   });
   const { pipeline, scheduler, gateway: pipelineGateway, store, state } = setup(t, { gateway, colleague, actions });
   pipeline.accept(state.colleague, message({ messageId: 'om_fail', mentionedAccount: true }), null);
@@ -3895,6 +3908,8 @@ test('attachments with empty agent text still send a short fallback reply and re
   const attachmentEntry = store.entries().find((entry) => entry.dedupeKey.startsWith('attachment:'));
   assert.equal(attachmentEntry.status, 'failed');
   assert.match(attachmentEntry.lastError, /上传文件失败/);
+  await waitFor(() => pipelineGateway.recalls.length === 1);
+  assert.equal(pipelineGateway.recalls[0].messageId, 'om_notice_fail');
 });
 
 test('explicit user interrupt aborts the in-flight reply and continues with the new message', async (t) => {

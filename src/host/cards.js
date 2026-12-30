@@ -1176,3 +1176,33 @@ export function buildQuestionCard({
     template: QUESTION_TEMPLATES[status] ?? 'orange',
   });
 }
+
+const ATTACHMENT_REVIEW_STATES = Object.freeze({
+  checking: {
+    title: '正在检查附件',
+    detail: '正在检查附件是否包含敏感信息，可能需要一点时间；检查通过后会随回复发出。',
+    subtitle: '附件检查中',
+    template: 'wathet',
+  },
+  passed: {
+    title: '附件检查通过',
+    detail: '检查通过，附件会在本轮回复后发出。',
+    subtitle: '附件检查通过',
+    template: 'green',
+  },
+});
+
+export function buildAttachmentReviewCard({ label, fileName = '', status = 'checking' } = {}) {
+  const colleagueLabel = safeInline(label || 'AI 同事', 60);
+  const name = safeInline(fileName || '未命名文件', 120);
+  const state = ATTACHMENT_REVIEW_STATES[status] ?? ATTACHMENT_REVIEW_STATES.checking;
+  return buildCardWithElements({
+    label: colleagueLabel,
+    subtitle: state.subtitle,
+    elements: [{
+      tag: 'markdown',
+      content: `**${state.title}**：「${name}」\n<font color='grey'>${state.detail}</font>`,
+    }],
+    template: state.template,
+  });
+}
