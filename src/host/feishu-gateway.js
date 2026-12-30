@@ -1722,6 +1722,79 @@ export class FeishuGateway {
     });
   }
 
+  async createCleanupClient(colleague, appSecret) {
+    if (!colleague || typeof colleague.feishu?.appId !== 'string' || colleague.feishu.appId === '') {
+      throw new FeishuGatewayError('清理客户端缺少 App ID', { outcome: 'failed' });
+    }
+    if (typeof appSecret !== 'string' || appSecret.trim() === '') {
+      throw new FeishuGatewayError('App Secret 未配置', { outcome: 'failed' });
+    }
+    const sdkDomain = colleague.feishu.brand === 'lark' ? this.sdk.Domain.Lark : this.sdk.Domain.Feishu;
+    const loggerLevel = this.sdk.LoggerLevel?.warn;
+    const client = new this.sdk.Client({
+      appId: colleague.feishu.appId,
+      appSecret,
+      domain: sdkDomain,
+      ...(loggerLevel === undefined ? {} : { loggerLevel }),
+    });
+    const assertOk = (response, label) => {
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`${label}（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+    };
+    return {
+      async updateCard(messageId, card) {
+        if (typeof messageId !== 'string' || messageId.trim() === '') {
+          throw new FeishuGatewayError('待更新的卡片消息 ID 为空', { outcome: 'failed' });
+        }
+        let response;
+        try {
+          response = await client.im.v1.message.patch({ path: { message_id: messageId }, data: { content: serializeCard(card) } });
+        } catch (error) {
+          throw new FeishuGatewayError(`清理客户端更新卡片失败：${sanitizeText(error, appSecret)}`, { outcome: 'unknown', cause: error });
+        }
+        assertOk(response, '清理客户端更新卡片失败');
+        return { messageId };
+      },
+      async closeStreaming(cardId, sequence) {
+        if (typeof cardId !== 'string' || cardId.trim() === '') {
+          throw new FeishuGatewayError('待关闭的卡片实体 ID 为空', { outcome: 'failed' });
+        }
+        if (!Number.isInteger(sequence) || sequence < 1) {
+          throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
+        }
+        let response;
+        try {
+          response = await client.cardkit.v1.card.settings({
+            path: { card_id: cardId },
+            data: { settings: JSON.stringify({ config: { streaming_mode: false } }), sequence },
+          });
+        } catch (error) {
+          throw new FeishuGatewayError(`清理客户端关闭流式失败：${sanitizeText(error, appSecret)}`, { outcome: 'unknown', cause: error });
+        }
+        assertOk(response, '清理客户端关闭流式失败');
+        return { cardId };
+      },
+      async removeReaction(messageId, reactionId) {
+        if (typeof messageId !== 'string' || messageId.trim() === '' || typeof reactionId !== 'string' || reactionId.trim() === '') {
+          throw new FeishuGatewayError('删除表情回复的参数不完整', { outcome: 'failed' });
+        }
+        let response;
+        try {
+          response = await client.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } });
+        } catch (error) {
+          throw new FeishuGatewayError(`清理客户端删除表情失败：${sanitizeText(error, appSecret)}`, { outcome: 'unknown', cause: error });
+        }
+        assertOk(response, '清理客户端删除表情失败');
+        return { removed: true };
+      },
+    };
+  }
+
   async isInChat(colleagueId, chatId) {
     const entry = this.#requireEntry(colleagueId);
     if (typeof chatId !== 'string' || chatId.trim() === '') {

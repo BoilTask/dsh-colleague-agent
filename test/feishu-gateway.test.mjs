@@ -599,6 +599,35 @@ test('isInChat reports bot membership and classifies malformed or failed respons
   await assert.rejects(() => gateway.isInChat('xiaotong', ''), /chat_id 为空/);
 });
 
+test('cleanup client only exposes card patch, streaming close and reaction removal without opening a long connection', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  const cleanup = await gateway.createCleanupClient(testColleague(), 'secret-value');
+  assert.equal(state.clients.length, 1);
+  assert.equal(state.websockets.length, 0, '清理客户端不建立长连接');
+  const client = state.clients[0];
+  await cleanup.updateCard('om_card_1', { schema: '2.0', header: {}, body: { elements: [] } });
+  const patchCall = client.calls.find((call) => call[0] === 'patch');
+  assert.equal(patchCall[1].path.message_id, 'om_card_1');
+  assert.ok(patchCall[1].data.content.includes('"schema"'));
+  await cleanup.closeStreaming('cardkit_1', 3);
+  const settingsCall = client.calls.find((call) => call[0] === 'cardSettings');
+  assert.equal(settingsCall[1].path.card_id, 'cardkit_1');
+  assert.equal(settingsCall[1].data.sequence, 3);
+  assert.deepEqual(JSON.parse(settingsCall[1].data.settings), { config: { streaming_mode: false } });
+  await cleanup.removeReaction('om_card_1', 'reaction_1');
+  const reactionCall = client.calls.find((call) => call[0] === 'reactionDelete');
+  assert.deepEqual(reactionCall[1].path, { message_id: 'om_card_1', reaction_id: 'reaction_1' });
+  await assert.rejects(() => cleanup.updateCard('', {}), /卡片消息 ID 为空/);
+  await assert.rejects(() => cleanup.closeStreaming('cardkit_1', 0), /序号无效/);
+  await assert.rejects(() => cleanup.removeReaction('om_card_1', ''), /参数不完整/);
+  await assert.rejects(() => gateway.createCleanupClient(testColleague(), ''), /App Secret 未配置/);
+  assert.equal('replyText' in cleanup, false);
+  assert.equal('replyCard' in cleanup, false);
+  assert.equal('createCardEntity' in cleanup, false);
+});
+
 test('CardKit methods create, reply, update, stream text and close streaming with sequence', async (t) => {
   const { sdk, state } = createFakeSdk();
   const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });

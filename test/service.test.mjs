@@ -12,6 +12,7 @@ import { ChatAuthStore } from '../src/host/chat-auth.js';
 import { ConfigChangeLedger } from '../src/host/config-changes.js';
 import { EnableIntentLedger } from '../src/host/enable-intents.js';
 import { ReplyMapping } from '../src/host/reply-mapping.js';
+import { ReactionLedger } from '../src/host/reaction-ledger.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -89,6 +90,7 @@ class FakeGateway {
     this.chatInfoHandler = null;
     this.membershipCalls = [];
     this.isInChatHandler = null;
+    this.cleanupClients = [];
   }
   getStatus(id) {
     return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
@@ -165,6 +167,15 @@ class FakeGateway {
     this.membershipCalls.push({ colleagueId, chatId });
     if (typeof this.isInChatHandler === 'function') return await this.isInChatHandler(colleagueId, chatId);
     return true;
+  }
+  async createCleanupClient(colleague, secret) {
+    const calls = [];
+    this.cleanupClients.push({ colleague, secret, calls });
+    return {
+      updateCard: async (messageId) => { calls.push(['updateCard', messageId]); return { messageId }; },
+      closeStreaming: async (cardId, sequence) => { calls.push(['closeStreaming', cardId, sequence]); return { cardId }; },
+      removeReaction: async (messageId, reactionId) => { calls.push(['removeReaction', messageId, reactionId]); return { removed: true }; },
+    };
   }
 }
 
@@ -2576,4 +2587,58 @@ test('startup recovery re-feeds accepted messages without a reply run and skips 
   assert.equal(reopened.getMessage('om_rec2').inboundPhase, 'recovered_unauthorized');
   assert.equal(reopened.getMessage('om_rec3').replyState, 'planning');
   assert.equal(reopened.getMessage('om_rec3').replyRunId, recRun.run.id);
+});
+
+test('deleting a colleague closes leftover CardKit streams and removes reactions with a cleanup client before purging', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-cleanup-client-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_clean1' }, appSecret: 'secret-clean',
+  });
+  const id = created.colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  const mapping = new ReplyMapping({ db: store.db, now: () => clock });
+  const run = mapping.startRun({
+    colleagueId: id, chatId: 'oc_g1', chatType: 'group', triggerMessageId: 'om_1', requestExcerpt: '任务', now: clock,
+  });
+  const card = mapping.createCard({
+    dedupeKey: 'outbound:cleanup:1', runId: run.run.id, colleagueId: id, chatId: 'oc_g1', chatType: 'group',
+    triggerMessageId: 'om_1', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_del',
+    messageState: 'sending', state: 'active', now: clock,
+  }).card;
+  mapping.markCardSent(card.id, { messageId: 'om_card_del', now: clock });
+  mapping.updateCard(card.id, { cardkitSequence: 4 }, clock);
+  const reactions = new ReactionLedger({ db: store.db, now: () => clock, logger: silentLogger });
+  const begin = reactions.beginAdd({ colleagueId: id, messageId: 'om_1', emojiType: 'OnIt', now: clock });
+  reactions.markAddSuccess(begin.row.id, { reactionId: 'reaction_del', now: clock });
+  await service.removeColleague({ id });
+  assert.equal(gateway.cleanupClients.length, 1);
+  assert.equal(gateway.cleanupClients[0].colleague.feishu.appId, 'cli_clean1');
+  assert.equal(gateway.cleanupClients[0].secret, 'secret-clean');
+  const calls = gateway.cleanupClients[0].calls;
+  assert.ok(calls.some((call) => call[0] === 'closeStreaming' && call[1] === 'cardkit_del' && call[2] === 5));
+  assert.ok(calls.some((call) => call[0] === 'removeReaction' && call[1] === 'om_1' && call[2] === 'reaction_del'));
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM reply_cards').get().n, 0);
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM message_reactions').get().n, 0);
 });

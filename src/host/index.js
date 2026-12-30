@@ -35,6 +35,7 @@ import { Gate } from './gate.js';
 import { InterruptDetector } from './interrupt-intent.js';
 import { installCardMappingObserver } from './card-mapping-observer.js';
 import { ReplyMapping } from './reply-mapping.js';
+import { ReactionLedger } from './reaction-ledger.js';
 import { CatchupScanner } from './catchup-scanner.js';
 import { CredentialRetirementLedger } from './credential-retirements.js';
 import { CleanupRegistry, configFingerprint } from './cleanup-registry.js';
@@ -494,13 +495,62 @@ export class FeishuColleagueService {
     await registry.remove(entry.changeId);
   }
 
+  async #runCleanupClientTasks(entry, store) {
+    if (typeof this.gateway.createCleanupClient !== 'function') return;
+    let secret;
+    try {
+      secret = await this.credentials.resolve(entry.credentialRef);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取清理凭据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+      return;
+    }
+    if (!secret) return;
+    let cleanup;
+    try {
+      cleanup = await this.gateway.createCleanupClient(
+        { id: entry.colleagueId, label: '', feishu: { appId: entry.appId, brand: entry.brand || 'feishu' } },
+        secret,
+      );
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 创建清理客户端失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+      return;
+    }
+    try {
+      const mapping = new ReplyMapping({ db: store.db, now: this.now, logger: this.logger });
+      for (const card of mapping.listOpenCardkitCards(entry.colleagueId)) {
+        const nextSequence = (Number(card.cardkitSequence) || 0) + 1;
+        try {
+          await cleanup.closeStreaming(card.cardkitCardId, nextSequence);
+          mapping.updateCard(card.id, { streamingClosed: true, cardkitSequence: nextSequence }, this.now());
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 清理客户端关闭遗留流式失败（${entry.colleagueId} / ${card.cardkitCardId}）：${safeLogMessage(error)}`);
+        }
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取待清理卡片失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+    }
+    try {
+      const ledger = new ReactionLedger({ db: store.db, now: this.now, logger: this.logger });
+      await ledger.reconcile({
+        colleagueId: entry.colleagueId,
+        remove: (colleagueId, messageId, reactionId) => cleanup.removeReaction(messageId, reactionId),
+        now: this.now(),
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理客户端删除遗留表情失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+    }
+  }
+
   async #finishCleanupEntry(entry, registry) {
+    const store = this.#existingStore(entry.colleagueId);
+    if (store?.db) {
+      await this.#runCleanupClientTasks(entry, store);
+    }
     try {
       await this.credentials.remove(entry.credentialRef);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 移除凭据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
     }
-    const store = this.#existingStore(entry.colleagueId);
     if (store?.db) {
       try {
         const ledger = new CredentialRetirementLedger({ db: store.db, now: this.now });
