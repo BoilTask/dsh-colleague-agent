@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt, buildDelegatedContextText } from '../src/host/agent-runtime.js';
-import { CONFIG_TOOL_NAMES } from '../src/host/config-tools.js';
+import { COLLEAGUE_DENIED_TOOL_NAMES } from '../src/host/config-tools.js';
 
 function sectionText(records, name) {
   const section = [...records.sections].reverse().find((entry) => entry.name === name);
@@ -376,7 +376,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(harness.presets.calls.length, 1);
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);
-  assert.deepEqual(records.restricts, [{ deny: [...CONFIG_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(runtime.isManagedAgent(handles[0].agent), true);
   assert.equal(runtime.isManagedAgent({
     id: 'child-1',
@@ -459,7 +459,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(typeof agents.resumes[0].setup, 'function');
   assert.equal(records.sections.length, 5);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
-  assert.deepEqual(records.restricts, [{ deny: [...CONFIG_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
   assert.deepEqual(store.setCalls, []);
   await runtime.dispose();
@@ -1018,7 +1018,7 @@ test('default unrestricted mode exposes every tool without plugin restriction or
   });
   await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
   const agent = handles[0].agent;
-  assert.deepEqual(records.restricts, [{ deny: [...CONFIG_TOOL_NAMES] }]);
+  assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(agent.listenerCount('tools/pre-execute'), 0);
   assert.equal(observed.pwsh, undefined);
   assert.equal(observed.unknown, undefined);

@@ -13,7 +13,7 @@ import {
 import { isAdminBatchTriggered } from './interaction-auth.js';
 import { MAX_OUTBOUND_ATTACHMENTS, classifyOutboundAttachment, sniffImageMediaType } from './attachments.js';
 import { registerMemoryTools } from './memory-tools.js';
-import { CONFIG_TOOL_NAMES } from './config-tools.js';
+import { COLLEAGUE_DENIED_TOOL_NAMES } from './config-tools.js';
 import {
   SENSITIVE_SHARE_TOOL_NAME,
   isCredentialLikeFileName,
@@ -766,7 +766,7 @@ export class DshAgentRuntime {
         agentCtx.tools.restrict({ allow: [...PRESET_TOOL_NAMES] });
       }
       if (agentCtx?.tools && typeof agentCtx.tools.restrict === 'function') {
-        agentCtx.tools.restrict({ deny: [...CONFIG_TOOL_NAMES] });
+    agentCtx.tools.restrict({ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] });
       }
     };
   }

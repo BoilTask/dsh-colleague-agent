@@ -72,6 +72,7 @@ class FakeGateway {
     this.calls = [];
     this.replyCalls = [];
     this.sendCalls = [];
+    this.cardSends = [];
     this.cardReplyCalls = [];
     this.cardUpdates = [];
     this.reactionsAdded = [];
@@ -121,6 +122,10 @@ class FakeGateway {
   async sendText(colleagueId, chatId, text) {
     this.sendCalls.push({ colleagueId, chatId, text });
     return { providerMessageId: 'om_sent_1' };
+  }
+  async sendCard(colleagueId, chatId, card) {
+    this.cardSends.push({ colleagueId, chatId, card });
+    return { providerMessageId: 'om_card_sent_1' };
   }
   async replyCard(colleagueId, replyTo, card, options) {
     this.cardReplyCalls.push({ colleagueId, replyTo, card, options });

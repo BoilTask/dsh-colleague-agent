@@ -950,6 +950,42 @@ export class FeishuGateway {
     }
   }
 
+  async sendCard(colleagueId, chatId, card) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      throw new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
+    }
+    const content = serializeCard(card);
+    try {
+      const response = await entry.client.im.v1.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content,
+        },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        const code = response?.code ?? 'unknown';
+        throw new FeishuGatewayError(`发送卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+          outcome: 'failed',
+          code: typeof code === 'number' ? code : null,
+        });
+      }
+      const providerMessageId = response.data?.message_id ?? null;
+      if (!providerMessageId) {
+        throw new FeishuGatewayError('飞书已响应，但未返回卡片消息的 message_id', { outcome: 'unknown' });
+      }
+      return { providerMessageId };
+    } catch (error) {
+      if (error instanceof FeishuGatewayError) throw error;
+      throw new FeishuGatewayError(`发送卡片失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+  }
+
   async listChatMessages(colleagueId, chatId, { max = 100 } = {}) {
     const entry = this.#requireEntry(colleagueId);
     if (typeof chatId !== 'string' || chatId.trim() === '') {

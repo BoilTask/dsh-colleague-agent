@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
@@ -67,6 +67,22 @@ CREATE TABLE IF NOT EXISTS outbox (
   chat_id TEXT NOT NULL,
   reply_to_message_id TEXT,
   text TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  provider_message_id TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  chat_id TEXT NOT NULL,
+  msg_type TEXT NOT NULL,
+  content TEXT NOT NULL,
+  attribution TEXT,
+  origin TEXT,
   status TEXT NOT NULL,
   attempt INTEGER NOT NULL DEFAULT 0,
   provider_message_id TEXT,
@@ -308,6 +324,25 @@ function mapOutbox(row) {
     chatId: row.chat_id,
     replyToMessageId: row.reply_to_message_id ?? null,
     text: row.text,
+    status: row.status,
+    attempt: row.attempt,
+    providerMessageId: row.provider_message_id ?? null,
+    lastError: row.last_error ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapAgentOutbox(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    dedupeKey: row.dedupe_key,
+    chatId: row.chat_id,
+    msgType: row.msg_type,
+    content: row.content,
+    attribution: row.attribution ?? null,
+    origin: row.origin ?? null,
     status: row.status,
     attempt: row.attempt,
     providerMessageId: row.provider_message_id ?? null,
@@ -880,6 +915,65 @@ export class ColleagueStore {
       ORDER BY updated_at DESC, id DESC
       LIMIT ?
     `).all(id, bounded).map(mapOutbox).reverse();
+  }
+
+  createAgentOutboxIntent({ dedupeKey, chatId, msgType, content, attribution = null, origin = null }) {
+    const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
+    const targetChatId = requireNonEmptyString(chatId, 'chatId');
+    const kind = requireNonEmptyString(msgType, 'msgType');
+    const body = requireNonEmptyString(content, 'content');
+    return this.#transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM agent_outbox WHERE dedupe_key = ?').get(key);
+      if (existing) return { created: false, entry: mapAgentOutbox(existing) };
+      const at = this.now();
+      const result = this.db.prepare(`
+        INSERT INTO agent_outbox(dedupe_key, chat_id, msg_type, content, attribution, origin, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      `).run(
+        key,
+        targetChatId,
+        kind,
+        body,
+        optionalString(attribution),
+        optionalString(origin),
+        at,
+        at,
+      );
+      const entry = this.db.prepare('SELECT * FROM agent_outbox WHERE id = ?').get(Number(result.lastInsertRowid));
+      return { created: true, entry: mapAgentOutbox(entry) };
+    });
+  }
+
+  getAgentOutbox(id) {
+    this.#assertOpen();
+    return mapAgentOutbox(this.db.prepare('SELECT * FROM agent_outbox WHERE id = ?').get(id));
+  }
+
+  getAgentOutboxByDedupeKey(dedupeKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
+    return mapAgentOutbox(this.db.prepare('SELECT * FROM agent_outbox WHERE dedupe_key = ?').get(key));
+  }
+
+  updateAgentOutboxStatus(id, status, { providerMessageId = null, error = null } = {}) {
+    this.#assertOpen();
+    if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
+    const at = this.now();
+    const attempt = status === 'sending' ? 1 : 0;
+    const result = this.db.prepare(`
+      UPDATE agent_outbox
+      SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
+          last_error = ?, updated_at = ?
+      WHERE id = ?
+    `).run(status, attempt, providerMessageId, error, at, id);
+    if (result.changes === 0) throw new Error(`找不到 Agent 代发记录 ${id}`);
+    return this.getAgentOutbox(id);
+  }
+
+  listAgentOutbox(limit = 20) {
+    this.#assertOpen();
+    const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
+    return this.db.prepare('SELECT * FROM agent_outbox ORDER BY id DESC LIMIT ?').all(bounded).map(mapAgentOutbox);
   }
 
   getAgentSession(sessionKey) {

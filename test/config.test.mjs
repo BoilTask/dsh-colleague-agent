@@ -71,6 +71,16 @@ test('normalizeColleague keeps requireAddedByToEnable off and rejects non-boolea
   assert.equal(normalizeColleague(merged).groups.requireAddedByToEnable, false);
 });
 
+test('normalizeColleague defaults allowAgentSend off and keeps explicit enabling across patches', () => {
+  const off = normalizeColleague(baseColleague());
+  assert.equal(off.allowAgentSend, false);
+  const on = normalizeColleague(baseColleague({ allowAgentSend: true }));
+  assert.equal(on.allowAgentSend, true);
+  assert.throws(() => normalizeColleague(baseColleague({ allowAgentSend: 'yes' })), /allowAgentSend/);
+  const merged = mergeColleaguePatch(on, { persona: '新的人设' });
+  assert.equal(normalizeColleague(merged).allowAgentSend, true);
+});
+
 test('normalizeColleague applies the default workspace and never trusts a supplied secret ref', () => {
   const raw = baseColleague({ feishu: { appId: 'cli_abc123', appSecretRef: 'OTHER_SECRET' } });
   delete raw.workspace;

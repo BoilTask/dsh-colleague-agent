@@ -4,8 +4,10 @@ import { REGISTRATION_QR_PATH } from './admin-api.js';
 
 const CONFIG_TOOL_NAME = 'colleague_config';
 const REGISTER_TOOL_NAME = 'colleague_register_app';
+export const AGENT_SEND_TOOL_NAME = 'colleague_send_message';
 
 export const CONFIG_TOOL_NAMES = Object.freeze([CONFIG_TOOL_NAME, REGISTER_TOOL_NAME]);
+export const COLLEAGUE_DENIED_TOOL_NAMES = Object.freeze([...CONFIG_TOOL_NAMES, AGENT_SEND_TOOL_NAME]);
 
 const QR_READY_WAIT_MS = 12_000;
 const REGISTRATION_POLL_MS = 120;
@@ -103,6 +105,7 @@ const CONFIG_PARAMETERS = {
     },
     enabled: { type: 'boolean', description: 'update 可选：启用或暂停同事连接。' },
     diagnosticEcho: { type: 'boolean', description: 'update 可选：是否开启诊断回声。' },
+    allowAgentSend: { type: 'boolean', description: 'update 可选：是否允许其他 DSH Agent 通过 colleague_send_message 以该同事机器人身份代发消息（默认关闭）。' },
     chatId: {
       type: 'string',
       description: 'set_group_allowed 必填：群 chatId（oc_ 开头），可来自 state 返回的 pendingGroups[].chatId 或用户提供。',
@@ -141,6 +144,44 @@ const REGISTER_PARAMETERS = {
     },
   },
   required: ['action'],
+  additionalProperties: false,
+};
+
+const SEND_MESSAGE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    colleague: {
+      type: 'string',
+      description: '同事 id 或显示名（如 colleague-demo01 或 小同的机器人）。',
+    },
+    chatId: {
+      type: 'string',
+      description: '目标群 chat_id（oc_ 开头），必须在该同事的 groups.allow 中。',
+    },
+    kind: {
+      type: 'string',
+      enum: ['text', 'card'],
+      description: '代发内容类型：text 或 card。',
+    },
+    text: {
+      type: 'string',
+      description: 'kind=text 时必填，调用方写好的纯文本（最多 4000 字，含来源标注）。',
+    },
+    card: {
+      type: 'object',
+      additionalProperties: true,
+      description: 'kind=card 时必填，飞书互动卡片 JSON 对象（原始卡片结构，最多 30KB）。',
+    },
+    attribution: {
+      type: 'string',
+      description: '可选来源标注，如“由 Lead Agent 代发”；text 会追加“—— 来源”，Card 2.0 会追加一行灰色小字。',
+    },
+    idempotencyKey: {
+      type: 'string',
+      description: '可选幂等键（最多 100 字符）；相同键重试时已发送则返回原 message_id，不重复发送。',
+    },
+  },
+  required: ['colleague', 'chatId', 'kind'],
   additionalProperties: false,
 };
 
@@ -253,6 +294,7 @@ function sanitizeColleague(colleague) {
       originalRetentionDays: context.originalRetentionDays ?? null,
     },
     diagnosticEcho: colleague.diagnosticEcho === true,
+    allowAgentSend: colleague.allowAgentSend === true,
     pendingGroups: pendingGroups.map((group) => ({
       chatId: group?.chatId ?? '',
       addedBy: group?.addedBy ?? null,
@@ -298,7 +340,7 @@ function buildUpdatePayload(args, state) {
   const payload = { id };
   let changed = false;
 
-  for (const field of ['label', 'persona', 'methodology', 'enabled', 'diagnosticEcho']) {
+  for (const field of ['label', 'persona', 'methodology', 'enabled', 'diagnosticEcho', 'allowAgentSend']) {
     if (has(args, field)) {
       payload[field] = args[field];
       changed = true;
@@ -446,6 +488,9 @@ export function createConfigToolDefinitions({
   const ensureAgentAllowed = (exec) => {
     if (isBlockedAgent(exec?.agent)) throw new Error('飞书同事会话不能读取或修改插件配置');
   };
+  const ensureSenderAllowed = (exec) => {
+    if (isBlockedAgent(exec?.agent)) throw new Error('飞书同事会话不能调用代发工具，避免以同事身份自我触发');
+  };
   const originOf = () => {
     try {
       const value = getOrigin();
@@ -546,6 +591,14 @@ export function createConfigToolDefinitions({
     return { ok: true, message: `已取消当前扫码流程（状态：${registration?.state ?? 'idle'}）。` };
   }
 
+  async function handleSendMessage(args, exec) {
+    ensureSenderAllowed(exec);
+    const agentId = exec?.agent?.id;
+    const origin = typeof agentId === 'string' || typeof agentId === 'number' ? `agent:${agentId}` : 'agent';
+    const result = await callService('代发消息失败', () => service.sendAsColleague({ ...args, origin }));
+    return { ok: true, message: result.message };
+  }
+
   return [
     {
       name: CONFIG_TOOL_NAME,
@@ -566,6 +619,13 @@ export function createConfigToolDefinitions({
         ensureAgentAllowed(exec);
         return handleRegister(isRecord(args) ? args : {});
       },
+    },
+    {
+      name: AGENT_SEND_TOOL_NAME,
+      description: '以指定 AI 同事（飞书机器人）身份，向该同事已允许的群代发一条文本或互动卡片。只需提供调用方已经写好的内容：同事 AI 不参与生成，代发内容不进入同事的对话上下文，也不会触发它的 Gate/回复流程。代发前该同事必须已开启 allowAgentSend（可用 colleague_config 的 state/update 查询和开启）；目标群必须在 groups.allow 中。发送成功返回 message_id；这是外部副作用，重试时请复用同一个 idempotencyKey。',
+      parameters: SEND_MESSAGE_PARAMETERS,
+      output: textOutput('已处理 AI 同事代发请求。'),
+      execute: async (args, exec) => handleSendMessage(isRecord(args) ? args : {}, exec),
     },
   ];
 }

@@ -261,6 +261,27 @@ test('replyText and sendText call the expected SDK methods with JSON text conten
   assert.equal(gateway.getStatus('unknown').state, 'stopped');
 });
 
+test('sendCard creates an interactive message with serialized card content', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '结论' }] } };
+
+  const sent = await gateway.sendCard('xiaotong', 'oc_group1', card);
+  assert.deepEqual(sent, { providerMessageId: 'om_sent_1' });
+  assert.equal(client.calls[0][0], 'create');
+  assert.deepEqual(client.calls[0][1], {
+    params: { receive_id_type: 'chat_id' },
+    data: { receive_id: 'oc_group1', msg_type: 'interactive', content: JSON.stringify(card) },
+  });
+  await assert.rejects(() => gateway.sendCard('missing', 'oc_group1', card), /尚未连接/);
+  await assert.rejects(() => gateway.sendCard('xiaotong', '', card), /目标群 chat_id 为空/);
+  await assert.rejects(() => gateway.sendCard('xiaotong', 'oc_group1', null), /卡片内容应为对象/);
+  await assert.rejects(() => gateway.sendCard('xiaotong', 'oc_group1', { text: 'x'.repeat(30001) }), /超过 30KB/);
+});
+
 test('downloadMessageResource passes the resource type and returns the readable stream', async (t) => {
   const { sdk, state } = createFakeSdk();
   const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });

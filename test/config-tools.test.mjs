@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  AGENT_SEND_TOOL_NAME,
   CONFIG_TOOL_NAMES,
   createConfigToolDefinitions,
   installConfigTools,
@@ -72,6 +73,7 @@ function registration(overrides = {}) {
 function createService({ state = baseState(), currentRegistration = registration() } = {}) {
   const calls = {
     saveColleague: [],
+    sendAsColleague: [],
     setGroupAllowed: [],
     testColleague: [],
     startRegistration: [],
@@ -126,6 +128,10 @@ function createService({ state = baseState(), currentRegistration = registration
       calls.testColleague.push(payload);
       return currentState;
     },
+    async sendAsColleague(payload) {
+      calls.sendAsColleague.push(payload);
+      return { ok: true, message: `已代发：${payload.colleague}` };
+    },
     startRegistration(payload) {
       calls.startRegistration.push(payload);
       current = { ...current, state: 'starting', qrSvg: null };
@@ -173,7 +179,7 @@ function parseMessage(result) {
 test('config tools expose the expected names, actions, and rendered text', async () => {
   const service = createService();
   const definitions = definitionsFor(service);
-  assert.deepEqual(definitions.map((definition) => definition.name), [...CONFIG_TOOL_NAMES]);
+  assert.deepEqual(definitions.map((definition) => definition.name), [...CONFIG_TOOL_NAMES, AGENT_SEND_TOOL_NAME]);
   assert.deepEqual(definitions[0].parameters.properties.action.enum, ['state', 'update', 'set_group_allowed', 'test']);
   assert.deepEqual(definitions[1].parameters.properties.action.enum, ['start', 'status', 'cancel']);
   assert.equal(definitions[0].parameters.additionalProperties, false);
@@ -342,14 +348,20 @@ test('set_group_allowed and test delegate to the service and report readable res
   assert.match(paused.message, /已暂停，凭据验证通过，未建立长连接/);
 });
 
-test('managed Feishu colleague agents are blocked from both config tools', async () => {
+test('managed Feishu colleague agents are blocked from config tools and agent send', async () => {
   const service = createService();
   const definitions = definitionsFor(service, { isBlockedAgent: (agent) => agent?.managed === true });
   for (const definition of definitions) {
-    const action = definition.name === 'colleague_config' ? 'state' : 'status';
+    const args = definition.name === 'colleague_config'
+      ? { action: 'state' }
+      : definition.name === 'colleague_register_app'
+        ? { action: 'status' }
+        : { colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' };
     await assert.rejects(
-      () => definition.execute({ action }, { agent: { id: 'managed-1', managed: true } }),
-      /飞书同事会话不能读取或修改插件配置/,
+      () => definition.execute(args, { agent: { id: 'managed-1', managed: true } }),
+      definition.name === AGENT_SEND_TOOL_NAME
+        ? /飞书同事会话不能调用代发工具/
+        : /飞书同事会话不能读取或修改插件配置/,
     );
   }
   const allowed = await definitions[0].execute({ action: 'state' }, { agent: { id: 'user-agent' } });
@@ -470,7 +482,7 @@ test('registration cancel and missing-origin fallback produce actionable message
   await assert.rejects(() => registerTool.execute({ action: 'unknown' }, {}), /action 只能是/);
 });
 
-test('installConfigTools registers both tools on the tools service and wires managed-agent checks', async () => {
+test('installConfigTools registers all tools on the tools service and wires managed-agent checks', async () => {
   const service = createService();
   const registered = [];
   const disposers = [];
@@ -498,14 +510,62 @@ test('installConfigTools registers both tools on the tools service and wires man
     logger: silentLogger,
     agentRuntime: { isManagedAgent: (agent) => agent?.managed === true },
   });
-  assert.deepEqual(registered.map((definition) => definition.name), [...CONFIG_TOOL_NAMES]);
-  assert.equal(disposers.length, 2);
+  assert.deepEqual(registered.map((definition) => definition.name), [...CONFIG_TOOL_NAMES, AGENT_SEND_TOOL_NAME]);
+  assert.equal(disposers.length, 3);
   await assert.rejects(
     () => registered[0].execute({ action: 'state' }, { agent: { managed: true } }),
     /飞书同事会话不能读取或修改插件配置/,
   );
   const ok = await registered[0].execute({ action: 'state' }, { agent: { managed: false } });
   assert.equal(ok.ok, true);
+  await assert.rejects(
+    () => registered[2].execute({ colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' }, { agent: { managed: true } }),
+    /飞书同事会话不能调用代发工具/,
+  );
+});
+
+test('colleague_send_message forwards caller-authored content and rejects colleague sessions', async () => {
+  const service = createService();
+  const definitions = definitionsFor(service, {
+    isBlockedAgent: (agent) => agent?.managed === true,
+  });
+  const sendTool = definitions.find((definition) => definition.name === AGENT_SEND_TOOL_NAME);
+  assert.ok(sendTool);
+  assert.deepEqual(sendTool.parameters.required, ['colleague', 'chatId', 'kind']);
+  const card = { schema: '2.0', body: { elements: [] } };
+  const result = await sendTool.execute(
+    { colleague: '小同', chatId: 'oc_g1', kind: 'card', card, idempotencyKey: 'k1' },
+    { agent: { id: 'lead-1', managed: false } },
+  );
+  assert.equal(result.ok, true);
+  assert.match(result.message, /已代发：小同/);
+  assert.equal(service.calls.sendAsColleague.length, 1);
+  assert.deepEqual(service.calls.sendAsColleague[0], {
+    colleague: '小同',
+    chatId: 'oc_g1',
+    kind: 'card',
+    card,
+    idempotencyKey: 'k1',
+    origin: 'agent:lead-1',
+  });
+  await assert.rejects(
+    () => sendTool.execute(
+      { colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' },
+      { agent: { id: 'colleague-session', managed: true } },
+    ),
+    /飞书同事会话不能调用代发工具/,
+  );
+});
+
+test('update accepts allowAgentSend and state exposes it', async () => {
+  const service = createService();
+  const definitions = definitionsFor(service);
+  const stateResult = await definitions[0].execute({ action: 'state' }, {});
+  const view = parseMessage(stateResult);
+  assert.equal(view.colleagues[0].allowAgentSend, false);
+  const result = await definitions[0].execute({ action: 'update', id: 'colleague-1', allowAgentSend: true }, {});
+  assert.equal(result.ok, true);
+  assert.equal(service.calls.saveColleague.at(-1).allowAgentSend, true);
 });
 
 test('sanitizeConfigState tolerates sparse state payloads', () => {

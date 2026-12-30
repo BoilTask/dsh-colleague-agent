@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import {
   COLLEAGUE_ID_PATTERN,
@@ -34,6 +35,7 @@ import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { openColleagueStore } from './sqlite.js';
+import { loadKnownSecretValues, redactSensitiveText } from './outbound-policy.js';
 import { messageThreadKey } from './topic.js';
 import { WorkspaceResolver, workspaceChatKey } from './workspace-resolver.js';
 
@@ -46,6 +48,9 @@ const MEMORY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
 const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
 const CHAT_INFO_CACHE_LIMIT = 500;
+const AGENT_SEND_MIN_INTERVAL_MS = 3000;
+const AGENT_SEND_MAX_TEXT_LENGTH = 4000;
+const AGENT_SEND_MAX_ATTRIBUTION_LENGTH = 120;
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -90,6 +95,27 @@ function chatInfoResult(entry) {
     chatMode: typeof entry?.chatMode === 'string' ? entry.chatMode : '',
     groupMessageType: typeof entry?.groupMessageType === 'string' ? entry.groupMessageType : '',
   };
+}
+
+function redactCardStrings(value, knownSecrets) {
+  if (typeof value === 'string') return redactSensitiveText(value, knownSecrets).text;
+  if (Array.isArray(value)) return value.map((item) => redactCardStrings(item, knownSecrets));
+  if (isRecord(value)) {
+    const result = {};
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = redactCardStrings(item, knownSecrets);
+    }
+    return result;
+  }
+  return value;
+}
+
+function escapeAttributionText(text) {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll("'", '&#39;');
 }
 
 export class FeishuColleagueService {
@@ -158,6 +184,7 @@ export class FeishuColleagueService {
     this.memory = memory;
     this.workspaceResolver = workspaceResolver;
     this.stores = new Map();
+    this.agentSendLastAt = new Map();
     this.disposed = false;
     this.started = false;
   }
@@ -994,6 +1021,142 @@ export class FeishuColleagueService {
       throw error;
     }
     return this.getState();
+  }
+
+  async sendAsColleague(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('agentSend', '应为对象');
+    const reference = typeof input.colleague === 'string' ? input.colleague.trim() : '';
+    if (reference === '') throw new ConfigValidationError('colleague', '需要提供同事 id 或显示名');
+    const config = this.configStore.snapshot();
+    const byId = config.colleagues.find((entry) => entry.id === reference);
+    const matches = byId ? [byId] : config.colleagues.filter((entry) => entry.label === reference);
+    if (matches.length === 0) throw new ConfigValidationError('colleague', `找不到同事：${reference}`);
+    if (matches.length > 1) throw new ConfigValidationError('colleague', `显示名「${reference}」对应多位同事，请改用 id`);
+    const colleague = matches[0];
+    if (!colleague.enabled) throw new ConfigValidationError('colleague', `同事「${colleague.label}」已暂停`);
+    if (colleague.allowAgentSend !== true) {
+      throw new ConfigValidationError('colleague', `同事「${colleague.label}」未开启 Agent 代发（allowAgentSend）`);
+    }
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
+    if (!colleague.groups.allow.includes(chatId)) {
+      throw new ConfigValidationError('chatId', `群 ${chatId} 不在同事「${colleague.label}」的允许列表中`);
+    }
+    const kind = input.kind === 'card' ? 'card' : input.kind === 'text' ? 'text' : '';
+    if (kind === '') throw new ConfigValidationError('kind', '只能是 text 或 card');
+    const attribution = typeof input.attribution === 'string' ? input.attribution.trim() : '';
+    if (attribution.length > AGENT_SEND_MAX_ATTRIBUTION_LENGTH) {
+      throw new ConfigValidationError('attribution', `长度不能超过 ${AGENT_SEND_MAX_ATTRIBUTION_LENGTH}`);
+    }
+
+    const knownSecrets = loadKnownSecretValues();
+    let text = '';
+    let card = null;
+    if (kind === 'text') {
+      if (typeof input.text !== 'string' || input.text.trim() === '') {
+        throw new ConfigValidationError('text', 'kind=text 时需要提供非空 text');
+      }
+      text = attribution === '' ? input.text : `${input.text}\n\n—— ${attribution}`;
+      if (text.length > AGENT_SEND_MAX_TEXT_LENGTH) {
+        throw new ConfigValidationError('text', `长度不能超过 ${AGENT_SEND_MAX_TEXT_LENGTH}（含来源标注）`);
+      }
+      text = redactSensitiveText(text, knownSecrets).text;
+    } else {
+      let parsedCard;
+      try {
+        parsedCard = JSON.parse(JSON.stringify(input.card));
+      } catch {
+        throw new ConfigValidationError('card', '应为可序列化的对象');
+      }
+      if (!isRecord(parsedCard)) throw new ConfigValidationError('card', '应为对象');
+      if (attribution !== '') {
+        const elements = parsedCard.body?.elements;
+        if (parsedCard.schema !== '2.0' || !Array.isArray(elements)) {
+          throw new ConfigValidationError('card', '附加 attribution 需要 Card 2.0 且含 body.elements；请自行在卡片中标注来源，或省略 attribution');
+        }
+        elements.push({
+          tag: 'markdown',
+          text_size: 'notation',
+          content: `<font color='grey'>—— ${escapeAttributionText(attribution)}</font>`,
+        });
+      }
+      card = redactCardStrings(parsedCard, knownSecrets);
+    }
+
+    const dedupeKeyInput = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+    if (dedupeKeyInput.length > 100) throw new ConfigValidationError('idempotencyKey', '长度不能超过 100');
+    const dedupeKey = dedupeKeyInput === '' ? randomUUID() : dedupeKeyInput;
+    const origin = typeof input.origin === 'string' ? input.origin.trim().slice(0, 160) : '';
+    const store = this.getColleagueStore(colleague.id);
+
+    const existing = store.getAgentOutboxByDedupeKey(dedupeKey);
+    if (existing) {
+      if (existing.status === 'sent' && existing.providerMessageId) {
+        return {
+          ok: true,
+          messageId: existing.providerMessageId,
+          colleagueId: colleague.id,
+          chatId,
+          duplicate: true,
+          message: `相同的 idempotencyKey 已发送过（message_id=${existing.providerMessageId}），未重复发送。`,
+        };
+      }
+      throw new Error(`相同 idempotencyKey 已有记录（状态：${existing.status}），不会自动重试；请换新的 idempotencyKey 或先人工确认`);
+    }
+
+    const rateKey = `${colleague.id}:${chatId}`;
+    const now = this.now();
+    const last = this.agentSendLastAt.get(rateKey);
+    if (last !== undefined && now - last < AGENT_SEND_MIN_INTERVAL_MS) {
+      throw new ApiError(429, `代发过于频繁：同一同事在同一群至少间隔 ${AGENT_SEND_MIN_INTERVAL_MS} 毫秒`);
+    }
+    this.agentSendLastAt.set(rateKey, now);
+
+    const intent = store.createAgentOutboxIntent({
+      dedupeKey,
+      chatId,
+      msgType: kind,
+      content: kind === 'text' ? text : JSON.stringify(card),
+      attribution: attribution === '' ? null : attribution,
+      origin: origin === '' ? null : origin,
+    });
+    if (!intent.created) {
+      if (intent.entry.status === 'sent' && intent.entry.providerMessageId) {
+        return {
+          ok: true,
+          messageId: intent.entry.providerMessageId,
+          colleagueId: colleague.id,
+          chatId,
+          duplicate: true,
+          message: `相同的 idempotencyKey 已发送过（message_id=${intent.entry.providerMessageId}），未重复发送。`,
+        };
+      }
+      throw new Error(`相同 idempotencyKey 已有记录（状态：${intent.entry.status}），不会自动重试；请换新的 idempotencyKey 或先人工确认`);
+    }
+
+    store.updateAgentOutboxStatus(intent.entry.id, 'sending');
+    try {
+      const sent = kind === 'text'
+        ? await this.gateway.sendText(colleague.id, chatId, text)
+        : await this.gateway.sendCard(colleague.id, chatId, card);
+      store.updateAgentOutboxStatus(intent.entry.id, 'sent', { providerMessageId: sent.providerMessageId });
+      this.logger.info?.(`[colleague-agent] Agent 代发成功：${colleague.id} chat=${chatId} type=${kind} message=${sent.providerMessageId}`);
+      return {
+        ok: true,
+        messageId: sent.providerMessageId,
+        colleagueId: colleague.id,
+        chatId,
+        duplicate: false,
+        message: `已以同事「${colleague.label}」向群 ${chatId} 代发${kind === 'text' ? '文本' : '互动卡片'}（message_id=${sent.providerMessageId}）。`,
+      };
+    } catch (error) {
+      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      store.updateAgentOutboxStatus(intent.entry.id, outcome === 'unknown' ? 'unknown' : 'failed', {
+        error: safeLogMessage(error),
+      });
+      this.logger.warn?.(`[colleague-agent] Agent 代发失败：${colleague.id} chat=${chatId} type=${kind} outcome=${outcome}：${safeLogMessage(error)}`);
+      throw error;
+    }
   }
 
   async setGroupAllowed(input) {

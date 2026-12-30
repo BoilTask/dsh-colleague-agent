@@ -270,6 +270,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
       ),
     },
     diagnosticEcho: booleanValue(input.diagnosticEcho, 'diagnosticEcho', false),
+    allowAgentSend: booleanValue(input.allowAgentSend, 'allowAgentSend', false),
   };
 }
 

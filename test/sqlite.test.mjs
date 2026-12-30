@@ -148,6 +148,49 @@ test('pending groups, simple event dedupe and outbox state machine work', async 
   assert.throws(() => store.updateOutboxStatus(999999, 'sent'), /找不到出站记录/);
 });
 
+test('agent outbox records dedupe, status transitions and lookup', async (t) => {
+  const { store } = await withStore(t);
+  const first = store.createAgentOutboxIntent({
+    dedupeKey: 'agent:job-1',
+    chatId: 'oc_group1',
+    msgType: 'card',
+    content: '{"schema":"2.0"}',
+    attribution: 'Lead Agent',
+    origin: 'agent:lead-1',
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.entry.status, 'pending');
+  assert.equal(first.entry.msgType, 'card');
+  assert.equal(first.entry.attribution, 'Lead Agent');
+  assert.equal(first.entry.origin, 'agent:lead-1');
+
+  const duplicate = store.createAgentOutboxIntent({
+    dedupeKey: 'agent:job-1',
+    chatId: 'oc_group1',
+    msgType: 'text',
+    content: '另一条不应覆盖',
+  });
+  assert.equal(duplicate.created, false);
+  assert.equal(duplicate.entry.id, first.entry.id);
+  assert.equal(duplicate.entry.content, '{"schema":"2.0"}');
+
+  const sending = store.updateAgentOutboxStatus(first.entry.id, 'sending');
+  assert.equal(sending.status, 'sending');
+  assert.equal(sending.attempt, 1);
+  const sent = store.updateAgentOutboxStatus(first.entry.id, 'sent', { providerMessageId: 'om_card_1' });
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.providerMessageId, 'om_card_1');
+  assert.equal(store.getAgentOutboxByDedupeKey('agent:job-1').providerMessageId, 'om_card_1');
+  assert.equal(store.listAgentOutbox().length, 1);
+
+  assert.throws(
+    () => store.createAgentOutboxIntent({ dedupeKey: '', chatId: 'oc_group1', msgType: 'text', content: 'x' }),
+    /dedupeKey/,
+  );
+  assert.throws(() => store.updateAgentOutboxStatus(first.entry.id, 'invented'), /未知的出站状态/);
+  assert.throws(() => store.updateAgentOutboxStatus(999999, 'sent'), /找不到 Agent 代发记录/);
+});
+
 test('database survives reopen and rejects use after close', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-reopen-'));
   const dbPath = path.join(dir, 'state.sqlite');
@@ -656,7 +699,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
@@ -684,7 +727,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -703,7 +746,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -773,7 +816,7 @@ test('a version 11 database migrates in place to store suspicious reasons', asyn
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 12);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
     const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
     assert.ok(columns.includes('suspicious_reasons'));
     store.saveSessionProvenance('session-1', {
