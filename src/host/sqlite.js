@@ -2109,6 +2109,11 @@ export class ColleagueStore {
     this.#assertOpen();
     const at = Math.trunc(Number(now));
     if (!Number.isFinite(at)) throw new TypeError('now 应为毫秒时间戳');
+    const expired = this.db.prepare(`
+      UPDATE outbox
+      SET status = 'expired', stage = 'expired', last_error = COALESCE(last_error, '超过有效期未发送'), updated_at = ?
+      WHERE status IN ('pending', 'sending') AND expires_at IS NOT NULL AND expires_at <= ?
+    `).run(at, at).changes;
     const outbox = this.db.prepare(`
       UPDATE outbox
       SET status = 'unknown', stage = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
@@ -2119,7 +2124,7 @@ export class ColleagueStore {
       SET status = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
       WHERE status = 'sending'
     `).run(at).changes;
-    return { outbox, agentOutbox };
+    return { outbox, expired, agentOutbox };
   }
 
   listSentOutbox(chatId, limit = 50) {

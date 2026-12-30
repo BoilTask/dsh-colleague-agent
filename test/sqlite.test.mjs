@@ -2494,3 +2494,28 @@ test('message reply state updates and accepted-message recovery query filters by
     store.close();
   }
 });
+
+test('startup outbox reconciliation expires rows past their expiry instead of marking unknown', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-outbox-expire-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
+  try {
+    const expired = store.createOutboxIntent({ dedupeKey: 'exp:1', chatId: 'oc_g1', text: 'x', expiresAt: 4000 });
+    store.updateOutboxStatus(expired.entry.id, 'sending', { bootId: 'boot-1' });
+    const pendingExpired = store.createOutboxIntent({ dedupeKey: 'exp:2', chatId: 'oc_g1', text: 'y', expiresAt: 4000 });
+    assert.equal(pendingExpired.created, true);
+    const stillValid = store.createOutboxIntent({ dedupeKey: 'exp:3', chatId: 'oc_g1', text: 'z', expiresAt: 9000 });
+    store.updateOutboxStatus(stillValid.entry.id, 'sending');
+    const result = store.reconcileOutboxOnStartup({ now: 5000 });
+    assert.equal(result.expired, 2);
+    assert.equal(result.outbox, 1);
+    const rows = store.listOutbox(20);
+    assert.equal(rows.find((row) => row.dedupeKey === 'exp:1').status, 'expired');
+    assert.equal(rows.find((row) => row.dedupeKey === 'exp:1').stage, 'expired');
+    assert.equal(rows.find((row) => row.dedupeKey === 'exp:2').status, 'expired');
+    assert.equal(rows.find((row) => row.dedupeKey === 'exp:3').status, 'unknown');
+    assert.equal(store.reconcileOutboxOnStartup({ now: 6000 }).expired, 0);
+  } finally {
+    store.close();
+  }
+});
