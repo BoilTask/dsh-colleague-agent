@@ -372,7 +372,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(records.sections[2].interpolate, false);
   assert.match(sectionText(records, 'colleague:chat'), /飞书群：oc_g1/);
   assert.equal(sectionText(records, 'colleague:mentions'), '');
-  assert.equal(sectionText(records, 'colleague:workspace'), '');
+  assert.match(sectionText(records, 'colleague:workspace'), /当前工作区：「默认工作区」（插件默认工作区）/);
   assert.equal(harness.presets.calls.length, 1);
   assert.equal(harness.presets.calls[0].id, 'standard');
   assert.equal(harness.presets.calls[0].agentCtx, harness.ctx);

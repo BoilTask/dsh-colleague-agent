@@ -216,16 +216,12 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     label: '群 ID ',
   });
   const workspaceId = optionalString(input.workspaceId, 'workspaceId', { max: 128, pattern: WORKSPACE_ID_PATTERN });
-  const switchableWorkspaceIds = workspaceId === ''
-    ? []
-    : normalizedIdList(input.switchableWorkspaceIds, 'switchableWorkspaceIds', {
-      maxItems: MAX_SWITCHABLE_WORKSPACES,
-      pattern: WORKSPACE_ID_PATTERN,
-      label: '工作区 ID ',
-    }).filter((id) => id !== workspaceId);
-  const workspaceOverrides = workspaceId === ''
-    ? {}
-    : normalizedWorkspaceOverrides(groups.workspaceOverrides, allow, 'groups.workspaceOverrides');
+  const switchableWorkspaceIds = normalizedIdList(input.switchableWorkspaceIds, 'switchableWorkspaceIds', {
+    maxItems: MAX_SWITCHABLE_WORKSPACES,
+    pattern: WORKSPACE_ID_PATTERN,
+    label: '工作区 ID ',
+  }).filter((id) => id !== workspaceId);
+  const workspaceOverrides = normalizedWorkspaceOverrides(groups.workspaceOverrides, allow, 'groups.workspaceOverrides');
 
   const historyMode = context.historyMode === undefined ? 'on-demand' : context.historyMode;
   if (historyMode !== 'on-demand') {

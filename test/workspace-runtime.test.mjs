@@ -22,6 +22,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
   const otherDir = await makeDir('Other');
   const otherSubdir = await makeDir('Other', 'sub');
   const onlyOtherDir = await makeDir('OnlyOther');
+  const legacyDir = await makeDir('Legacy');
 
   const workspaces = new Map();
   const environments = new Map();
@@ -55,7 +56,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
       mainDirectory: (id) => environments.get(id)?.resources?.[0]?.path,
     },
   };
-  const dirs = { ssDir, ssSubdir, otherDir, otherSubdir, onlyOtherDir };
+  const dirs = { ssDir, ssSubdir, otherDir, otherSubdir, onlyOtherDir, legacyDir };
   const resumeSeeds = typeof resumeSessions === 'function' ? resumeSessions({ dirs }) : resumeSessions;
 
   const cwdByAgent = new Map();
@@ -84,6 +85,7 @@ async function createHarness(t, { colleague, others = [], behavior, resumeSessio
     setChatWorkspace(key, workspaceId, configBinding) {
       store.chatWorkspaces.set(key, { workspaceId, configBinding });
     },
+    deleteChatWorkspace(key) { return store.chatWorkspaces.delete(key); },
   };
 
   const handles = [];
@@ -408,8 +410,10 @@ test('colleague_switch_workspace to another allowed workspace starts a new attac
 
 test('colleague_switch_workspace rejects targets outside the allowlist and subdirectories outside the workspace', async (t) => {
   const errors = [];
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
   const harness = await createHarness(t, {
     colleague: baseColleague,
+    others: [other],
     behavior: async ({ agent, tools }) => {
       agent.append('turn/start', { turn: 1 });
       const tool = tools.get('colleague_switch_workspace');
@@ -436,6 +440,126 @@ test('colleague_switch_workspace rejects targets outside the allowlist and subdi
   assert.match(errors[2], /不存在/);
   assert.match(errors[3], /需要提供/);
   assert.equal(harness.creates.length, 1);
+  await harness.runtime.dispose();
+});
+
+test('plugin default workspace switches a chat to a DSH workspace and back', async (t) => {
+  let phase = 1;
+  const workspaceBySession = new Map();
+  const legacyColleague = {
+    id: 'colleague-1',
+    label: '小同',
+    workspace: 'C:/legacy-placeholder',
+    workspaceId: '',
+    switchableWorkspaceIds: [],
+    groups: { allow: ['oc_g1'], workspaceOverrides: {} },
+  };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const harness = await createHarness(t, {
+    colleague: legacyColleague,
+    others: [other],
+    behavior: async ({ agent, tools }) => {
+      workspaceBySession.set(`${phase}:${agent.id}`, harness.sections.get('colleague:workspace')?.text() ?? '');
+      if (phase === 1) {
+        if (agent.id === 'session-1') {
+          agent.append('turn/start', { turn: 1 });
+          const tool = tools.get('colleague_switch_workspace');
+          assert.ok(tool, '应注册 colleague_switch_workspace 工具');
+          await tool.execute({ workspace: 'Other', reason: '用户要在 Other 讨论' }, { signal: undefined });
+          agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+          return;
+        }
+        finish(agent, '已在 Other 完成');
+        return;
+      }
+      if (agent.id === 'session-2') {
+        agent.append('turn/start', { turn: 1 });
+        const tool = tools.get('colleague_switch_workspace');
+        await tool.execute({ workspace: '默认工作区', reason: '回到插件默认工作区' }, { signal: undefined });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      finish(agent, '已回到默认工作区');
+    },
+  });
+  legacyColleague.workspace = harness.dirs.legacyDir;
+
+  const first = await harness.runtime.runAction({
+    colleague: legacyColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '去 Other 讨论',
+  });
+  assert.deepEqual(first, {
+    text: '已在 Other 完成',
+    sessionId: 'session-2',
+    workspaceId: 'ws-other',
+    workspaceTitle: 'Other',
+    cwd: harness.dirs.otherDir,
+  });
+  assert.equal(harness.creates[0].meta.cwd, harness.dirs.legacyDir);
+  assert.equal(harness.creates[1].meta.cwd, harness.dirs.otherDir);
+  assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-other', configBinding: 'legacy' });
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  const legacyContext = workspaceBySession.get('1:session-1') ?? '';
+  assert.match(legacyContext, /当前工作区：「默认工作区」（插件默认工作区）/);
+  assert.match(legacyContext, /允许的工作区：/);
+  assert.match(legacyContext, /「Other」id: ws-other/);
+  assert.match(legacyContext, /colleague_switch_workspace/);
+  assert.equal(legacyContext.includes('Only Other'), false);
+  const rerunContext = workspaceBySession.get('1:session-2') ?? '';
+  assert.match(rerunContext, /已根据你的判断切换到工作区「Other」/);
+
+  phase = 2;
+  const second = await harness.runtime.runAction({
+    colleague: legacyColleague,
+    chatId: 'oc_g1',
+    store: harness.store,
+    prompt: '回默认工作区',
+  });
+  assert.deepEqual(second, {
+    text: '已回到默认工作区',
+    sessionId: 'session-1',
+  });
+  assert.equal(harness.store.chatWorkspaces.has('colleague-1:oc_g1'), false);
+  assert.deepEqual(harness.workingDirectory.setCalls, [
+    { agentId: 'session-2', target: harness.dirs.otherDir },
+    { agentId: 'session-1', target: harness.dirs.legacyDir },
+  ]);
+  await harness.runtime.dispose();
+});
+
+test('bound default workspace can switch to an available workspace not listed in switchableWorkspaceIds', async (t) => {
+  let switched = null;
+  const colleague = {
+    id: 'colleague-1',
+    label: '小同',
+    workspace: 'C:/legacy-placeholder',
+    workspaceId: 'ws-ss',
+    switchableWorkspaceIds: [],
+    groups: { allow: ['oc_g1'], workspaceOverrides: {} },
+  };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const harness = await createHarness(t, {
+    colleague,
+    others: [other],
+    behavior: async ({ agent, tools }) => {
+      if (agent.id === 'session-1') {
+        agent.append('turn/start', { turn: 1 });
+        const tool = tools.get('colleague_switch_workspace');
+        switched = await tool.execute({ workspace: 'Other' }, { signal: undefined });
+        agent.append('turn/end', { turn: 1, reason: { kind: 'aborted' } });
+        return;
+      }
+      finish(agent, '已切换');
+    },
+  });
+  const result = await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '切到 Other' });
+  assert.equal(switched.workspaceId, 'ws-other');
+  assert.equal(result.workspaceId, 'ws-other');
+  assert.equal(result.cwd, harness.dirs.otherDir);
   await harness.runtime.dispose();
 });
 

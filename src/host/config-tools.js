@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { REGISTRATION_QR_PATH } from './admin-api.js';
 
 const CONFIG_TOOL_NAME = 'colleague_config';
@@ -30,12 +32,12 @@ const CONFIG_PARAMETERS = {
     methodology: { type: 'string', description: 'update 可选：工作方法，最多 12000 字；传空字符串清空。' },
     workspaceId: {
       type: 'string',
-      description: 'update 可选：默认 DSH 工作区 id，从 state 返回的 dshWorkspaces 中 available=true 的项选择。',
+      description: 'update 可选：默认 DSH 工作区 id，从 state 返回的 dshWorkspaces 中 available=true 的项选择；传空字符串改用插件默认工作区 dsh-colleagues/<id>。',
     },
     switchableWorkspaceIds: {
       type: 'array',
       items: { type: 'string' },
-      description: 'update 可选：允许同事切换的其他工作区 id 列表（不含默认工作区）。',
+      description: 'update 可选：额外显式允许切换的工作区 id 列表。所有可用 DSH 工作区默认都允许切换（其他同事独占的除外），通常无需填写；其他同事独占的工作区需在这里显式允许。',
     },
     groups: {
       type: 'object',
@@ -306,14 +308,16 @@ function buildUpdatePayload(args, state) {
   if (has(args, 'workspaceId')) {
     const workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId.trim() : '';
     if (workspaceId === '') {
-      throw new Error('workspaceId 不能为空；请从 state 返回的 dshWorkspaces 里选择可用工作区');
+      payload.workspaceId = '';
+      payload.workspace = path.join(os.homedir(), 'dsh-colleagues', id);
+    } else {
+      const workspaces = Array.isArray(state?.dshWorkspaces) ? state.dshWorkspaces : [];
+      const workspace = workspaces.find((item) => item.id === workspaceId);
+      if (!workspace) throw new Error(`找不到 DSH 工作区 ${workspaceId}；可用工作区见 state 返回的 dshWorkspaces`);
+      if (workspace.available !== true) throw new Error(`工作区「${workspace.title ?? workspaceId}」的主目录不可用，不能绑定`);
+      payload.workspaceId = workspaceId;
+      payload.workspace = workspace.mainDirectory;
     }
-    const workspaces = Array.isArray(state?.dshWorkspaces) ? state.dshWorkspaces : [];
-    const workspace = workspaces.find((item) => item.id === workspaceId);
-    if (!workspace) throw new Error(`找不到 DSH 工作区 ${workspaceId}；可用工作区见 state 返回的 dshWorkspaces`);
-    if (workspace.available !== true) throw new Error(`工作区「${workspace.title ?? workspaceId}」的主目录不可用，不能绑定`);
-    payload.workspaceId = workspaceId;
-    payload.workspace = workspace.mainDirectory;
     changed = true;
   }
 
@@ -356,16 +360,6 @@ function buildUpdatePayload(args, state) {
     if (Object.keys(picked).length > 0) {
       payload[field] = picked;
       changed = true;
-    }
-  }
-
-  const effectiveWorkspaceId = payload.workspaceId ?? existing.workspaceId ?? '';
-  if (effectiveWorkspaceId === '') {
-    const wantsSwitchable = Array.isArray(payload.switchableWorkspaceIds) && payload.switchableWorkspaceIds.length > 0;
-    const wantsOverrides = isRecord(payload.groups?.workspaceOverrides)
-      && Object.keys(payload.groups.workspaceOverrides).length > 0;
-    if (wantsSwitchable || wantsOverrides) {
-      throw new Error('请先为同事设置默认 DSH 工作区（workspaceId），再配置可切换工作区或群工作区覆盖');
     }
   }
 

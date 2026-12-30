@@ -812,7 +812,9 @@ export class FeishuColleagueService {
   }
 
   #validateWorkspaceConfig(colleague) {
-    if (!colleague.workspaceId) return;
+    const switchableIds = colleague.switchableWorkspaceIds ?? [];
+    const overrideIds = Object.values(colleague.groups?.workspaceOverrides ?? {});
+    if (!colleague.workspaceId && switchableIds.length === 0 && overrideIds.length === 0) return;
     if (!this.workspaceResolver?.available) {
       throw new ApiError(400, '当前 DSH 没有可用的工作区列表，无法绑定工作区');
     }
@@ -823,8 +825,8 @@ export class FeishuColleagueService {
         throw new ApiError(400, `${field} 指向的工作区主目录不可用：${workspace.title}（${workspace.mainDirectory || '未配置目录'}）`);
       }
     };
-    check(colleague.workspaceId, '默认工作区');
-    for (const workspaceId of colleague.switchableWorkspaceIds ?? []) {
+    if (colleague.workspaceId) check(colleague.workspaceId, '默认工作区');
+    for (const workspaceId of switchableIds) {
       check(workspaceId, '可切换工作区');
     }
     for (const [chatId, workspaceId] of Object.entries(colleague.groups?.workspaceOverrides ?? {})) {
@@ -1491,7 +1493,7 @@ export function apply(ctx) {
       } catch {
         // 读取聊天工作区失败时按默认工作区解析，后续运行时仍会重新校验并记录日志。
       }
-      return workspaceResolver.resolveChat(colleague, chatId, activeRecord);
+      return workspaceResolver.resolveChat(colleague, chatId, activeRecord, service.configStore.snapshot().colleagues);
     },
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),

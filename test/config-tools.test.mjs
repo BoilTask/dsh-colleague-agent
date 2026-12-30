@@ -285,20 +285,26 @@ test('update rejects invalid targets, missing fields, and unsafe group edits', a
   await assert.rejects(() => run({ id: 'colleague-1', groups: { allow: ['oc_g1'] } }), /set_group_allowed/);
   await assert.rejects(() => run({ id: 'colleague-1', workspaceId: 'ws-unknown' }), /找不到 DSH 工作区/);
   await assert.rejects(() => run({ id: 'colleague-1', workspaceId: 'ws-missing' }), /主目录不可用/);
-  await assert.rejects(() => run({ id: 'colleague-1', workspaceId: '' }), /workspaceId 不能为空/);
   await assert.rejects(() => run({ id: 'colleague-1', switchableWorkspaceIds: 'ws-1' }), /应为工作区 id 数组/);
   await assert.rejects(() => run({ id: 'colleague-1', replyGuard: { unknown: 1 } }), /replyGuard 不支持字段/);
   await assert.rejects(() => run({ id: 'colleague-1', context: 'x' }), /context 应为对象/);
 
+  const cleared = await run({ id: 'colleague-1', workspaceId: '' });
+  assert.equal(cleared.ok, true);
+  const clearedPayload = service.calls.saveColleague.at(-1);
+  assert.equal(clearedPayload.workspaceId, '');
+  assert.match(clearedPayload.workspace, /dsh-colleagues[\\/]colleague-1$/);
+
   service.setState(baseState({ colleagues: [baseColleague({ workspaceId: '', switchableWorkspaceIds: [] })] }));
-  await assert.rejects(
-    () => run({ id: 'colleague-1', switchableWorkspaceIds: ['ws-1'] }),
-    /请先为同事设置默认 DSH 工作区/,
-  );
-  await assert.rejects(
-    () => run({ id: 'colleague-1', groups: { workspaceOverrides: { oc_g1: 'ws-1' } } }),
-    /请先为同事设置默认 DSH 工作区/,
-  );
+  const legacySaved = await run({
+    id: 'colleague-1',
+    switchableWorkspaceIds: ['ws-1'],
+    groups: { workspaceOverrides: { oc_g1: 'ws-1' } },
+  });
+  assert.equal(legacySaved.ok, true);
+  const legacyPayload = service.calls.saveColleague.at(-1);
+  assert.deepEqual(legacyPayload.switchableWorkspaceIds, ['ws-1']);
+  assert.deepEqual(legacyPayload.groups.workspaceOverrides, { oc_g1: 'ws-1' });
   service.setState(baseState());
 
   service.saveColleague = async () => {

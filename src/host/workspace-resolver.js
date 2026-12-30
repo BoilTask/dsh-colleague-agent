@@ -1,6 +1,9 @@
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+const LEGACY_CONFIG_BINDING = 'legacy';
+const LEGACY_WORKSPACE_TITLE = '默认工作区';
+
 export class WorkspaceBindingError extends Error {
   constructor(message) {
     super(message);
@@ -27,6 +30,18 @@ function realDirectory(target) {
   } catch {
     return null;
   }
+}
+
+function legacyWorkspaceOf(colleague) {
+  const root = typeof colleague?.workspace === 'string' ? colleague.workspace : '';
+  return {
+    id: '',
+    title: LEGACY_WORKSPACE_TITLE,
+    mainDirectory: root,
+    directories: root ? [root] : [],
+    available: root !== '',
+    legacy: true,
+  };
 }
 
 export class WorkspaceResolver {
@@ -97,62 +112,94 @@ export class WorkspaceResolver {
   }
 
   allowedWorkspaceIds(colleague) {
-    if (!colleague || typeof colleague.workspaceId !== 'string' || colleague.workspaceId === '') return [];
-    const ids = [colleague.workspaceId];
+    if (!colleague) return [];
+    const ids = [];
+    if (typeof colleague.workspaceId === 'string' && colleague.workspaceId !== '') ids.push(colleague.workspaceId);
     if (Array.isArray(colleague.switchableWorkspaceIds)) ids.push(...colleague.switchableWorkspaceIds);
     for (const id of Object.values(colleague.groups?.workspaceOverrides ?? {})) ids.push(id);
     return [...new Set(ids.filter((id) => typeof id === 'string' && id !== ''))];
   }
 
   configuredWorkspaceId(colleague, chatId) {
-    if (!colleague || typeof colleague.workspaceId !== 'string' || colleague.workspaceId === '') return '';
+    if (!colleague) return '';
     const override = colleague.groups?.workspaceOverrides?.[chatId];
-    return typeof override === 'string' && override !== '' ? override : colleague.workspaceId;
+    if (typeof override === 'string' && override !== '') return override;
+    return typeof colleague.workspaceId === 'string' ? colleague.workspaceId : '';
   }
 
-  resolveChat(colleague, chatId, activeRecord = null) {
+  otherExclusiveWorkspaceIds(currentColleague, allColleagues) {
+    const own = new Set(this.allowedWorkspaceIds(currentColleague));
+    const exclusive = new Set();
+    if (!Array.isArray(allColleagues)) return exclusive;
+    for (const other of allColleagues) {
+      if (!other || other.id === currentColleague?.id) continue;
+      for (const id of this.allowedWorkspaceIds(other)) {
+        if (!own.has(id)) exclusive.add(id);
+      }
+    }
+    return exclusive;
+  }
+
+  resolveChat(colleague, chatId, activeRecord = null, allColleagues = []) {
     const chatKey = `${colleague?.id ?? ''}:${chatId}`;
-    if (!colleague || typeof colleague.workspaceId !== 'string' || colleague.workspaceId === '') {
-      const root = typeof colleague?.workspace === 'string' ? colleague.workspace : '';
-      const legacy = { id: '', title: '默认工作区', mainDirectory: root, directories: root ? [root] : [], available: root !== '' };
+    if (!this.available) {
+      if (typeof colleague?.workspaceId === 'string' && colleague.workspaceId !== '') {
+        throw new WorkspaceBindingError('DSH 工作区服务不可用，无法解析已绑定的工作区');
+      }
+      const legacy = legacyWorkspaceOf(colleague);
       return {
         mode: 'legacy',
         workspaceId: '',
         title: legacy.title,
-        mainDirectory: root,
-        directories: root ? [root] : [],
+        mainDirectory: legacy.mainDirectory,
+        directories: legacy.directories,
         active: legacy,
-        configured: null,
+        configured: legacy,
         allowed: [],
         allowedIds: [],
         configuredWorkspaceId: '',
-        configBinding: '',
+        configBinding: LEGACY_CONFIG_BINDING,
         chatKey,
       };
     }
-    if (!this.available) throw new WorkspaceBindingError('DSH 工作区服务不可用，无法解析已绑定的工作区');
     const configuredWorkspaceId = this.configuredWorkspaceId(colleague, chatId);
-    const allowedIds = this.allowedWorkspaceIds(colleague);
-    const allowed = [];
-    for (const id of allowedIds) {
-      const workspace = this.getWorkspace(id);
-      if (workspace && workspace.available) allowed.push(workspace);
-    }
-    const configured = allowed.find((workspace) => workspace.id === configuredWorkspaceId);
-    if (!configured) {
+    let configured;
+    if (configuredWorkspaceId === '') {
+      configured = legacyWorkspaceOf(colleague);
+    } else {
       const raw = this.getWorkspace(configuredWorkspaceId);
       if (!raw) throw new WorkspaceBindingError(`工作区不存在：${configuredWorkspaceId}`);
-      if (!raw.available) throw new WorkspaceBindingError(`工作区主目录不可用：${raw.title}（${raw.mainDirectory || '未配置目录'}）`);
-      throw new WorkspaceBindingError(`工作区不在同事允许范围内：${configuredWorkspaceId}`);
+      if (!raw.available) {
+        throw new WorkspaceBindingError(`工作区主目录不可用：${raw.title}（${raw.mainDirectory || '未配置目录'}）`);
+      }
+      configured = raw;
     }
+    const configuredIsLegacy = configured.legacy === true;
+    const configBinding = configuredIsLegacy ? LEGACY_CONFIG_BINDING : configured.id;
+    const allowedById = new Map();
+    if (configuredIsLegacy) allowedById.set('', configured);
+    for (const id of this.allowedWorkspaceIds(colleague)) {
+      const workspace = this.getWorkspace(id);
+      if (workspace && workspace.available) allowedById.set(id, workspace);
+    }
+    const exclusiveIds = this.otherExclusiveWorkspaceIds(colleague, allColleagues);
+    for (const workspace of this.listWorkspaces()) {
+      if (!workspace.available) continue;
+      if (allowedById.has(workspace.id)) continue;
+      if (exclusiveIds.has(workspace.id)) continue;
+      allowedById.set(workspace.id, workspace);
+    }
+    const allowed = [...allowedById.values()];
+    const allowedIds = allowed.map((item) => item.id);
     const active = activeRecord
-      && activeRecord.configBinding === configuredWorkspaceId
-      && allowedIds.includes(activeRecord.workspaceId)
-      ? (allowed.find((workspace) => workspace.id === activeRecord.workspaceId) ?? configured)
+      && activeRecord.configBinding === configBinding
+      && allowedById.has(activeRecord.workspaceId)
+      ? allowedById.get(activeRecord.workspaceId)
       : configured;
+    const activeIsLegacy = active.legacy === true;
     return {
-      mode: 'dsh',
-      workspaceId: active.id,
+      mode: activeIsLegacy ? 'legacy' : 'dsh',
+      workspaceId: activeIsLegacy ? '' : active.id,
       title: active.title,
       mainDirectory: active.mainDirectory,
       directories: active.directories,
@@ -161,7 +208,7 @@ export class WorkspaceResolver {
       allowed,
       allowedIds,
       configuredWorkspaceId,
-      configBinding: configuredWorkspaceId,
+      configBinding,
       chatKey,
     };
   }

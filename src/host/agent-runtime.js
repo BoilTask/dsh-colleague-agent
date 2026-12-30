@@ -181,20 +181,18 @@ export function buildWorkspacePrompt({ workspace, cwd, switchAvailable = false, 
   const lines = [];
   if (note) lines.push(note, '');
   lines.push('## 工作区');
-  lines.push(`当前工作区：「${workspace.title}」${workspace.mode === 'dsh' ? `（id: ${workspace.workspaceId}）` : ''}`);
+  lines.push(`当前工作区：「${workspace.title}」${workspace.mode === 'dsh' ? `（id: ${workspace.workspaceId}）` : '（插件默认工作区）'}`);
   lines.push(`主目录：${workspace.mainDirectory}`);
   lines.push(`当前工作目录：${cwd || workspace.mainDirectory}`);
-  if (workspace.mode === 'dsh') {
-    const allowed = Array.isArray(workspace.allowed) ? workspace.allowed : [];
-    if (allowed.length > 0) {
-      lines.push('允许的工作区：');
-      for (const item of allowed) {
-        lines.push(`- ${item.id === workspace.workspaceId ? '【当前】' : ''}「${item.title}」id: ${item.id}；主目录：${item.mainDirectory}`);
-      }
+  const allowed = Array.isArray(workspace.allowed) ? workspace.allowed : [];
+  if (allowed.length > 0) {
+    lines.push('允许的工作区：');
+    for (const item of allowed) {
+      lines.push(`- ${item.id === workspace.workspaceId ? '【当前】' : ''}「${item.title}」${item.id ? `id: ${item.id}；` : ''}主目录：${item.mainDirectory}`);
     }
-    if (switchAvailable) {
-      lines.push('当用户请求明显属于另一个允许的工作区，或需要进入当前工作区的子目录时，先调用 `colleague_switch_workspace` 工具切换，再开始操作；只能使用上面列出的工作区和它们内部的真实子目录，不要猜未列出的路径。切换后请在回复里简要说明切到了哪里。');
-    }
+  }
+  if (switchAvailable) {
+    lines.push('当用户明确要求把对话切换到某个工作区，或需要进入当前工作区的子目录时，先调用 `colleague_switch_workspace` 工具切换，再开始操作；只能使用上面列出的工作区和它们内部的真实子目录，不要猜未列出的路径。切换后请在回复里简要说明切到了哪里。');
   }
   return lines.join('\n');
 }
@@ -830,11 +828,11 @@ export class DshAgentRuntime {
     }
     const tool = {
       name: SWITCH_TOOL_NAME,
-      description: '切换当前会话的工作区或工作目录。仅在用户请求明显属于另一个允许的工作区，或需要进入当前工作区的子目录时调用。跨工作区切换会开启或恢复该工作区下的会话。',
+      description: '切换当前会话的工作区或工作目录。当用户明确要求把对话切换到某个工作区，或需要进入当前工作区的子目录时调用。跨工作区切换会开启或恢复该工作区下的会话。',
       parameters: {
         type: 'object',
         properties: {
-          workspace: { type: 'string', description: '目标工作区的 id 或标题；省略时保持在当前工作区。' },
+          workspace: { type: 'string', description: '目标工作区的 id 或标题；省略时保持在当前工作区。可用工作区见工作区上下文。' },
           subdir: { type: 'string', description: '可选。目标工作区内的子目录（相对主目录，或工作区内的绝对路径）；不填则使用工作区主目录。' },
           reason: { type: 'string', description: '可选。为什么切换到该工作区或子目录。' },
         },
@@ -869,9 +867,7 @@ export class DshAgentRuntime {
 
   async #handleSwitchTool(agent, args, exec) {
     const context = this.#runContexts.get(agent.id);
-    if (!context?.workspace || context.workspace.mode !== 'dsh') {
-      throw new Error('当前会话未绑定 DSH 工作区，不能切换工作区');
-    }
+    if (!context?.workspace) throw new Error('当前没有可用的飞书回复上下文，无法切换工作区');
     if ((context.switchCount ?? 0) >= MAX_WORKSPACE_SWITCHES) {
       throw new Error(`本轮切换工作区次数已达上限（${MAX_WORKSPACE_SWITCHES}）`);
     }
@@ -1585,7 +1581,7 @@ export class DshAgentRuntime {
     if (!this.workspaceResolver) {
       if (colleague.workspaceId) throw new Error('DSH 工作区服务不可用，无法解析已绑定的工作区');
       const root = typeof colleague.workspace === 'string' ? colleague.workspace : '';
-      const legacy = { id: '', title: '默认工作区', mainDirectory: root, directories: root ? [root] : [], available: root !== '' };
+      const legacy = { id: '', title: '默认工作区', mainDirectory: root, directories: root ? [root] : [], available: root !== '', legacy: true };
       return {
         mode: 'legacy',
         workspaceId: '',
@@ -1593,11 +1589,11 @@ export class DshAgentRuntime {
         mainDirectory: root,
         directories: root ? [root] : [],
         active: legacy,
-        configured: null,
+        configured: legacy,
         allowed: [],
         allowedIds: [],
         configuredWorkspaceId: '',
-        configBinding: '',
+        configBinding: 'legacy',
         chatKey,
       };
     }
@@ -1607,7 +1603,15 @@ export class DshAgentRuntime {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 读取聊天工作区失败（${chatKey}）：${safeMessage(error)}`);
     }
-    const workspace = this.workspaceResolver.resolveChat(colleague, chatId, activeRecord);
+    const allColleagues = typeof this.getColleagues === 'function' ? (this.getColleagues() ?? []) : [];
+    const workspace = this.workspaceResolver.resolveChat(colleague, chatId, activeRecord, allColleagues);
+    if (workspace.mode !== 'dsh' && activeRecord) {
+      try {
+        store.deleteChatWorkspace?.(chatKey);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理失效的聊天工作区失败（${chatKey}）：${safeMessage(error)}`);
+      }
+    }
     if (workspace.mode === 'dsh'
       && (!activeRecord || activeRecord.workspaceId !== workspace.workspaceId || activeRecord.configBinding !== workspace.configBinding)) {
       try {
@@ -1707,6 +1711,10 @@ export class DshAgentRuntime {
         return typeof resolved === 'string' && resolved !== '' ? resolved : forcedCwd;
       }
       return await this.workingDirectory.ensure(agent, signal);
+    }
+    if (forcedCwd && this.workingDirectory && typeof this.workingDirectory.set === 'function') {
+      const resolved = await this.workingDirectory.set(agent, forcedCwd, signal);
+      return typeof resolved === 'string' && resolved !== '' ? resolved : forcedCwd;
     }
     if (this.workingDirectory && typeof this.workingDirectory.ensure === 'function') {
       try {
@@ -2126,9 +2134,7 @@ export class DshAgentRuntime {
         if (emit && initialTitle !== '') emit({ type: 'session-title', title: initialTitle, sessionId: agent.id });
         beforeSeq = agent.session.seq;
         const switchAvailable = this.#switchToolAgents.has(agent);
-        const workspacePrompt = workspace.mode === 'dsh'
-          ? buildWorkspacePrompt({ workspace: workspaceState, cwd, switchAvailable, note })
-          : note;
+        const workspacePrompt = buildWorkspacePrompt({ workspace: workspaceState, cwd, switchAvailable, note });
         promptState.chat = chatContextText;
         promptState.mentions = mentionsContextText;
         promptState.workspace = workspacePrompt;
@@ -2187,14 +2193,15 @@ export class DshAgentRuntime {
       if (pending) {
         if (switchCount >= MAX_WORKSPACE_SWITCHES) throw new Error(`本轮切换工作区次数超过上限（${MAX_WORKSPACE_SWITCHES}）`);
         try {
-          store.setChatWorkspace?.(workspace.chatKey, pending.workspaceId, workspace.configBinding);
+          if (pending.workspaceId === '') store.deleteChatWorkspace?.(workspace.chatKey);
+          else store.setChatWorkspace?.(workspace.chatKey, pending.workspaceId, workspace.configBinding);
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 保存切换后的聊天工作区失败（${workspace.chatKey}）：${safeMessage(error)}`);
         }
         switchCount += 1;
         forcedCwd = pending.cwd;
         note = `已根据你的判断切换到工作区「${pending.title}」（${pending.cwd}）。请继续完成用户请求。`;
-        this.logger.info?.(`[colleague-agent] 会话切换工作区：${workspace.chatKey} / ${workspace.workspaceId || 'legacy'} -> ${pending.workspaceId}${pending.reason ? ` / ${pending.reason}` : ''}`);
+        this.logger.info?.(`[colleague-agent] 会话切换工作区：${workspace.chatKey} / ${workspace.workspaceId || 'legacy'} -> ${pending.workspaceId || 'legacy'}${pending.reason ? ` / ${pending.reason}` : ''}`);
         if (typeof onProgress === 'function') {
           try {
             onProgress({
@@ -2231,8 +2238,8 @@ export class DshAgentRuntime {
         result.workspaceTitle = workspace.title;
         result.cwd = runContext.workspace.cwd || cwd;
       }
-        returned = true;
-        return result;
+      returned = true;
+      return result;
       }
     } finally {
       if (runProvenance) this.#finishSessionProvenance(runProvenance);

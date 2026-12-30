@@ -113,14 +113,14 @@ test('normalizeColleague supports DSH workspace binding, switchable workspaces a
   assert.deepEqual(colleague.groups.workspaceOverrides, { oc_group1: 'ws-b', oc_group2: 'ws-c' });
 });
 
-test('legacy path mode drops DSH workspace extras and invalid workspace ids are rejected', () => {
+test('legacy path mode keeps switchable workspaces and group overrides, and invalid workspace ids are rejected', () => {
   const legacy = normalizeColleague(baseColleague({
     switchableWorkspaceIds: ['ws-b'],
     groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'ws-b' } },
   }));
   assert.equal(legacy.workspaceId, '');
-  assert.deepEqual(legacy.switchableWorkspaceIds, []);
-  assert.deepEqual(legacy.groups.workspaceOverrides, {});
+  assert.deepEqual(legacy.switchableWorkspaceIds, ['ws-b']);
+  assert.deepEqual(legacy.groups.workspaceOverrides, { oc_group1: 'ws-b' });
   assert.throws(() => normalizeColleague(baseColleague({ workspaceId: 'bad id' })), /workspaceId/);
   assert.throws(() => normalizeColleague(baseColleague({
     workspaceId: 'ws-a',
