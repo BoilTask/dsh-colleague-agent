@@ -145,7 +145,7 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
 }
 
 export function normalizeRecallEvent(payload) {
-  const { body, eventType, eventId } = unwrap(payload);
+  const { body, header, eventType, eventId } = unwrap(payload);
   if (eventType && eventType !== 'im.message.recalled_v1') {
     throw new EventNormalizationError(`不是撤回消息事件：${eventType}`);
   }
@@ -167,18 +167,23 @@ export function normalizeBotMembershipEvent(payload, { kind }) {
   const expectedType = kind === 'bot_removed'
     ? 'im.chat.member.bot.deleted_v1'
     : 'im.chat.member.bot.added_v1';
-  const { body, eventType, eventId } = unwrap(payload);
+  const { body, header, eventType, eventId } = unwrap(payload);
   if (eventType && eventType !== expectedType) {
     throw new EventNormalizationError(`不是预期的机器人成员事件：${eventType}`);
   }
   const chatId = identifier(body.chat_id);
   if (!chatId) throw new EventNormalizationError('机器人成员事件缺少 chat_id');
+  const rawTime = Number(body.create_time ?? header?.create_time);
+  const eventTime = Number.isFinite(rawTime) && rawTime > 0
+    ? (rawTime < 1e11 ? Math.trunc(rawTime * 1000) : Math.trunc(rawTime))
+    : null;
   return {
     kind: kind === 'bot_removed' ? 'bot_removed' : 'bot_added',
     eventId: eventId ?? `${expectedType}:${chatId}`,
     eventType: eventType ?? expectedType,
     chatId,
     operatorId: identifier(body.operator_id?.open_id) ?? identifier(body.operator_id),
+    ...(eventTime !== null ? { eventTime } : {}),
   };
 }
 

@@ -13,6 +13,7 @@ import {
   waitFor,
 } from './reply-pipeline-test-helpers.mjs';
 import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
+import { ChatAuthStore } from '../src/host/chat-auth.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -199,4 +200,36 @@ test('real pipeline failure card is not recorded as a completed final answer', a
   const card = mapping.listCardsForRun(runId).find((item) => item.kind === 'progress');
   assert.notEqual(card.finalWriteState, 'confirmed');
   assert.notEqual(card.state, 'final');
+});
+
+test('group messages outside chat authorization or eligibility window are dropped before pipeline', async (t) => {
+  const store = await createRealStore(t);
+  const first = humanMessage({ messageId: 'om_auth_1' });
+  recordRows(store, [first]);
+  const gateway = addOutbound(createCardGateway());
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
+  const actions = createActions({ text: '可以，部署正常。', sessionId: 'session-auth-1' });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
+  installCardMappingObserver({
+    pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
+  });
+  const auth = new ChatAuthStore({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
+  auth.setAllowedConfig({ chatId: 'oc_g1', allowed: false, now: NOW });
+  ctx.pipeline.accept(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  assert.equal(actions.calls.length, 0);
+  assert.equal(gateway.calls.length, 0);
+
+  auth.setAllowedConfig({ chatId: 'oc_g1', allowed: true, now: NOW + 10_000 });
+  ctx.pipeline.accept(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  assert.equal(actions.calls.length, 0, '重新允许前创建的消息不处理');
+
+  const fresh = humanMessage({ messageId: 'om_auth_2', createdAt: NOW + 10_000, updateTime: NOW + 10_000 });
+  recordRows(store, [fresh]);
+  ctx.pipeline.accept(ctx.state.colleague, fresh, store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => store.getAnswerState(baseKeyFor(fresh, 'colleague-test')).status === 'sent');
+  assert.equal(actions.calls.length, 1);
+  assert.ok(gateway.cardCalls.length >= 1);
 });

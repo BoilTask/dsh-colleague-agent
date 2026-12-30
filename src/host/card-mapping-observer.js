@@ -14,6 +14,7 @@ import { CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT, INTERRUPTED_BY_USER_TEX
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { messageThreadKey } from './topic.js';
 import { ReactionLedger } from './reaction-ledger.js';
+import { ChatAuthStore } from './chat-auth.js';
 
 const UNKNOWN_NOTICE_TEXT = '上次的回复结果尚未确认，为避免重复发送我没有自动重试；如确认要重新生成请明确说明。';
 const CONFLICT_NOTICE_TEXT = '这个未完成任务已经在另一条消息里接续处理，本次没有重复执行。';
@@ -264,6 +265,18 @@ export function installCardMappingObserver({
 
   if (originalAccept) {
     pipeline.accept = (colleague, message, store) => {
+      try {
+        if (colleague && message && message.chatType !== 'p2p' && message.senderType !== 'bot' && message.senderType !== 'app' && store?.db) {
+          const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: colleague.id, now });
+          const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
+          if (!verdict.allowed) {
+            logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
+            return;
+          }
+        }
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 聊天授权状态校验失败（按正常消息处理）：${error instanceof Error ? error.message : String(error)}`);
+      }
       try {
         if (colleague && message && message.senderType !== 'bot' && message.senderType !== 'app') {
           const mapping = mappingFor(store);

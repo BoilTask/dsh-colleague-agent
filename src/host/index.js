@@ -38,6 +38,7 @@ import { ReplyMapping } from './reply-mapping.js';
 import { CatchupScanner } from './catchup-scanner.js';
 import { CredentialRetirementLedger } from './credential-retirements.js';
 import { CleanupRegistry, configFingerprint } from './cleanup-registry.js';
+import { ChatAuthStore } from './chat-auth.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -418,6 +419,17 @@ export class FeishuColleagueService {
       });
     }
     return this.#cleanupRegistryInstance;
+  }
+
+  #chatAuth(colleagueId, store = null) {
+    const target = store ?? this.#tryStore(colleagueId);
+    if (!target?.db) return null;
+    try {
+      return new ChatAuthStore({ db: target.db, colleagueId, now: this.now });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 打开聊天授权状态失败（${colleagueId}）：${safeLogMessage(error)}`);
+      return null;
+    }
   }
 
   #existingStore(colleagueId) {
@@ -825,6 +837,17 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
+    const chatAuth = this.#chatAuth(colleague.id);
+    if (chatAuth) {
+      const latestForAuth = this.configStore.findColleague(colleague.id) ?? colleague;
+      for (const chatId of latestForAuth.groups?.allow ?? []) {
+        try {
+          chatAuth.syncFromConfig({ chatId, allowed: true, now: this.now() });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 同步聊天授权状态失败（${colleague.id} / ${chatId}）：${safeLogMessage(error)}`);
+        }
+      }
+    }
     this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
@@ -1215,6 +1238,21 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 登记旧凭据退役义务失败（${normalized.id}）：${safeLogMessage(error)}`);
       }
     }
+    try {
+      const chatAuth = this.#chatAuth(normalized.id);
+      if (chatAuth) {
+        const previousAllow = new Set(existing?.groups?.allow ?? []);
+        const nextAllow = new Set(normalized.groups?.allow ?? []);
+        for (const chatId of previousAllow) {
+          if (!nextAllow.has(chatId)) chatAuth.setAllowedConfig({ chatId, allowed: false, now: this.now() });
+        }
+        for (const chatId of nextAllow) {
+          chatAuth.syncFromConfig({ chatId, allowed: true, now: this.now() });
+        }
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 同步聊天授权状态失败（${normalized.id}）：${safeLogMessage(error)}`);
+    }
 
     const workspaceBindingChanged = Boolean(existing) && (
       existing.workspace !== normalized.workspace
@@ -1549,6 +1587,14 @@ export class FeishuColleagueService {
     if (store) {
       store.deletePendingGroup(chatId);
       if (!allowed) store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
+    }
+    const chatAuth = this.#chatAuth(existing.id);
+    if (chatAuth) {
+      try {
+        chatAuth.setAllowedConfig({ chatId, allowed, chatType: 'group', now: this.now() });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新聊天授权状态失败（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
+      }
     }
     if (allowed) {
       this.#track(this.#backfillGroupHistory(existing.id, chatId), `backfill:${existing.id}:${chatId}`);
@@ -1942,6 +1988,19 @@ export class FeishuColleagueService {
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_added' })) return;
+    const chatAuth = this.#chatAuth(colleagueId, store);
+    if (chatAuth) {
+      try {
+        const outcome = chatAuth.applyMemberEvent({
+          chatId: membership.chatId, kind: 'bot_added', eventTime: membership.eventTime ?? null, now: this.now(),
+        });
+        if (!outcome.applied && outcome.reason !== 'missing_time') {
+          this.logger.warn?.(`[colleague-agent] 入群事件时间不可直接应用，已按待核验处理（${colleagueId} / ${membership.chatId}）：${outcome.reason}`);
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新入群授权状态失败（${colleagueId} / ${membership.chatId}）：${safeLogMessage(error)}`);
+      }
+    }
     if (!colleague.groups.allow.includes(membership.chatId)) {
       if (colleague.groups?.requireAddedByToEnable === false) {
         try {
@@ -1983,6 +2042,19 @@ export class FeishuColleagueService {
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_removed' })) return;
+    const chatAuth = this.#chatAuth(colleagueId, store);
+    if (chatAuth) {
+      try {
+        const outcome = chatAuth.applyMemberEvent({
+          chatId: membership.chatId, kind: 'bot_removed', eventTime: membership.eventTime ?? null, now: this.now(),
+        });
+        if (!outcome.applied && outcome.reason !== 'missing_time') {
+          this.logger.warn?.(`[colleague-agent] 离群事件时间不可直接应用，已按待核验处理（${colleagueId} / ${membership.chatId}）：${outcome.reason}`);
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新离群授权状态失败（${colleagueId} / ${membership.chatId}）：${safeLogMessage(error)}`);
+      }
+    }
     if (!colleague.groups.allow.includes(membership.chatId)) store.deletePendingGroup(membership.chatId);
     this.logger.info?.(`[colleague-agent] 机器人离开群聊：${colleagueId} / ${membership.chatId}`);
   }

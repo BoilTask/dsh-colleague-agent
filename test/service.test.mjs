@@ -8,6 +8,7 @@ import { REGISTRATION_SCOPES } from '../src/host/registration.js';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { isBotMessageTrigger } from '../src/host/event-normalizer.js';
 import { CleanupRegistry, configFingerprint } from '../src/host/cleanup-registry.js';
+import { ChatAuthStore } from '../src/host/chat-auth.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -2091,4 +2092,77 @@ test('startup reconciliation finishes committed deletions and rolls back uncommi
   assert.equal(secrets.has(colleagueB.feishu.appSecretRef), true);
   const config = await restarted.getState();
   assert.deepEqual(config.colleagues.map((colleague) => colleague.id), [idB]);
+});
+
+test('membership events update chat authorization versions and eligibility windows', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-auth-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  let clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_auth1' },
+    appSecret: 'secret-auth',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  let row = chatAuth.getChat('oc_group1');
+  assert.equal(row.allowedConfig, true);
+  assert.equal(row.authorized, true);
+  assert.equal(row.authEpoch, 1);
+  assert.equal(row.memberVersion, 1);
+
+  await service.handleBotRemovedEvent(id, { event_id: 'evt_rm1', chat_id: 'oc_group1', create_time: '1800000000' });
+  row = chatAuth.getChat('oc_group1');
+  assert.equal(row.inGroup, false);
+  assert.equal(row.authorized, false);
+  assert.equal(row.authEpoch, 2);
+  assert.equal(row.memberVersion, 2);
+  assert.equal(row.eligibleFrom, 0);
+  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
+
+  clock = 1_800_000_002_000;
+  await service.handleBotAddedEvent(id, { event_id: 'evt_add1', chat_id: 'oc_group1', create_time: '1800000002' });
+  row = chatAuth.getChat('oc_group1');
+  assert.equal(row.inGroup, true);
+  assert.equal(row.authorized, true);
+  assert.equal(row.authEpoch, 3);
+  assert.equal(row.memberVersion, 3);
+  assert.equal(row.eligibleFrom, clock);
+  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock - 1 }).reason, 'before_eligible');
+  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock }).allowed, true);
+
+  clock = 1_800_000_010_000;
+  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false });
+  row = chatAuth.getChat('oc_group1');
+  assert.equal(row.allowedConfig, false);
+  assert.equal(row.authorized, false);
+  assert.equal(row.authEpoch, 4);
+  clock = 1_800_000_020_000;
+  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: true });
+  row = chatAuth.getChat('oc_group1');
+  assert.equal(row.allowedConfig, true);
+  assert.equal(row.authorized, true);
+  assert.equal(row.authEpoch, 5);
+  assert.equal(row.eligibleFrom, clock);
 });

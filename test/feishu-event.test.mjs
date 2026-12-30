@@ -331,6 +331,15 @@ test('normalizeBotMembershipEvent normalizes added and removed events', () => {
   assert.equal(removed.operatorId, null);
   assert.equal(normalizeBotMembershipEvent({ chat_id: 'oc_group9' }, { kind: 'bot_added' }).eventId,
     'im.chat.member.bot.added_v1:oc_group9');
+  const timed = normalizeBotMembershipEvent({
+    event_id: 'evt_timed', chat_id: 'oc_group9', create_time: '1700000000',
+  }, { kind: 'bot_added' });
+  assert.equal(timed.eventTime, 1_700_000_000_000);
+  const timedMs = normalizeBotMembershipEvent({
+    header: { event_type: 'im.chat.member.bot.deleted_v1', event_id: 'evt_timed_ms', create_time: 1700000000123 },
+    event: { chat_id: 'oc_group9' },
+  }, { kind: 'bot_removed' });
+  assert.equal(timedMs.eventTime, 1_700_000_000_123);
   assert.throws(() => normalizeBotMembershipEvent({
     header: { event_type: 'im.chat.member.bot.added_v1', event_id: 'evt_wrong' },
     event: { chat_id: 'oc_group9' },
