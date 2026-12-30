@@ -2754,6 +2754,20 @@ test('saving a colleague with group allow changes uses pending CAS and reconcile
   assert.equal(ledger.getPending(), null);
   assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
   assert.equal(chatAuth.getChat('oc_group2').authorized, true);
+
+  const epochBefore = Number(store.getMeta('identity_epoch', '0')) || 0;
+  const currentAfter = service.configStore.findColleague(id);
+  ledger.begin({
+    scope: 'colleague',
+    oldFingerprint: 'old-fp',
+    newFingerprint: configFingerprint(currentAfter),
+    operation: { type: 'save_colleague', allowChanges: [], identityChanged: true },
+    now: clock,
+  });
+  const identityResult = await service.reconcileConfigChanges();
+  assert.equal(identityResult.recovered, 1);
+  assert.equal(store.getMeta('identity_epoch'), String(epochBefore + 1), '对账确认时补递增身份代次');
+  assert.equal(ledger.getPending(), null);
 });
 
 test('saving a colleague with both secret rotation and group allow changes uses pending CAS', async (t) => {

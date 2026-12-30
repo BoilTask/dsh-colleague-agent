@@ -670,7 +670,12 @@ export class FeishuColleagueService {
           }
         };
         if (currentFingerprint === pending.newFingerprint) {
-          if (operation.type === 'save_colleague' && Array.isArray(operation.allowChanges)) applyAllowChanges('newAllowed');
+          if (operation.type === 'save_colleague') {
+            if (Array.isArray(operation.allowChanges)) applyAllowChanges('newAllowed');
+            if (operation.identityChanged === true) {
+              this.#bumpIdentityEpoch(colleague.id, { reason: 'config_recovery' });
+            }
+          }
           ledger.confirm(pending.changeId);
           recovered += 1;
           continue;
@@ -1611,7 +1616,14 @@ export class FeishuColleagueService {
             scope: 'colleague',
             oldFingerprint: oldConfigFingerprint,
             newFingerprint: configFingerprint(normalized),
-            operation: { type: 'save_colleague', allowChanges },
+            operation: {
+              type: 'save_colleague',
+              allowChanges,
+              identityChanged: existing.enabled !== normalized.enabled
+                || existing.feishu?.appId !== normalized.feishu?.appId
+                || existing.feishu?.brand !== normalized.feishu?.brand
+                || newSecretRef !== null,
+            },
           });
         } catch (error) {
           throw new ApiError(409, `登记配置变更失败：${safeLogMessage(error)}`);
