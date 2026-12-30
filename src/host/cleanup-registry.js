@@ -23,7 +23,20 @@ async function writeJsonAtomic(filePath, data) {
   await mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  await rename(tempPath, filePath);
+  let renamed = false;
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await rename(tempPath, filePath);
+      renamed = true;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  if (!renamed) throw lastError;
 }
 
 function assertChangeId(changeId) {

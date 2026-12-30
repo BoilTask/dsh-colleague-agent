@@ -5886,6 +5886,9 @@ export class ReplyPipeline {
           chatId: message.chatId,
           replyToMessageId: message.messageId,
           text: `[附件] ${attachment.name}`,
+          purpose: 'attachment',
+          kind: attachment.kind === 'image' ? 'image' : (attachment.kind === 'video' ? 'media' : 'file'),
+          orderIndex: index,
         });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 记录附件发送意图失败：${safeMessage(error)}`);

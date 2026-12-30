@@ -2183,6 +2183,8 @@ export class FeishuColleagueService {
         chatId,
         replyToMessageId,
         text,
+        purpose: 'notice',
+        kind: 'text',
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 记录${logLabel}失败：${safeLogMessage(error)}`);

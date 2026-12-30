@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 28;
+const SCHEMA_VERSION = 29;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -39,7 +39,7 @@ const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
 const SESSION_PROVENANCE_MAX_REASONS = 6;
-const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown']);
+const OUTBOX_STATUSES = new Set(['pending', 'sending', 'sent', 'failed', 'unknown', 'cancelled', 'superseded', 'expired']);
 const MEMORY_KINDS = new Set(['fact', 'preference', 'decision', 'todo', 'other']);
 const MEMORY_SCOPES = new Set(['local', 'colleague', 'shared']);
 const MEMORY_SHARE_STATUSES = new Set(['none', 'candidate', 'shared']);
@@ -112,7 +112,16 @@ CREATE TABLE IF NOT EXISTS outbox (
   provider_message_id TEXT,
   last_error TEXT,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'text',
+  kind TEXT NOT NULL DEFAULT 'text',
+  stage TEXT NOT NULL DEFAULT 'intent',
+  order_index INTEGER NOT NULL DEFAULT 0,
+  boot_id TEXT,
+  next_attempt_at INTEGER,
+  expires_at INTEGER,
+  is_final INTEGER NOT NULL DEFAULT 0,
+  payload_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS agent_outbox (
@@ -489,6 +498,14 @@ function memoryScore(content, terms) {
 
 function mapOutbox(row) {
   if (!row) return null;
+  let payload = null;
+  if (typeof row.payload_json === 'string' && row.payload_json !== '') {
+    try {
+      payload = JSON.parse(row.payload_json);
+    } catch {
+      payload = null;
+    }
+  }
   return {
     id: row.id,
     dedupeKey: row.dedupe_key,
@@ -501,6 +518,15 @@ function mapOutbox(row) {
     lastError: row.last_error ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    purpose: row.purpose ?? 'text',
+    kind: row.kind ?? 'text',
+    stage: row.stage ?? 'intent',
+    orderIndex: Number(row.order_index) || 0,
+    bootId: row.boot_id ?? null,
+    nextAttemptAt: row.next_attempt_at ?? null,
+    expiresAt: row.expires_at ?? null,
+    isFinal: row.is_final === 1,
+    payload,
   };
 }
 
@@ -1250,6 +1276,23 @@ function migrate(db, dbPath) {
         db.exec(`ALTER TABLE pending_groups ADD COLUMN ${column} ${definition}`);
       }
     }
+    const outboxColumns = db.prepare('PRAGMA table_info(outbox)').all().map((row) => row.name);
+    const outboxAdditions = [
+      ['purpose', "TEXT NOT NULL DEFAULT 'text'"],
+      ['kind', "TEXT NOT NULL DEFAULT 'text'"],
+      ['stage', "TEXT NOT NULL DEFAULT 'intent'"],
+      ['order_index', 'INTEGER NOT NULL DEFAULT 0'],
+      ['boot_id', 'TEXT'],
+      ['next_attempt_at', 'INTEGER'],
+      ['expires_at', 'INTEGER'],
+      ['is_final', 'INTEGER NOT NULL DEFAULT 0'],
+      ['payload_json', 'TEXT'],
+    ];
+    for (const [column, definition] of outboxAdditions) {
+      if (!outboxColumns.includes(column)) {
+        db.exec(`ALTER TABLE outbox ADD COLUMN ${column} ${definition}`);
+      }
+    }
     if (version < 10) {
       db.exec("UPDATE memories SET scope = 'shared' WHERE scope = 'global' OR share_status = 'shared'");
       db.exec("UPDATE memories SET scope = 'colleague' WHERE scope = 'chat'");
@@ -1850,7 +1893,10 @@ export class ColleagueStore {
     `).all(bounded).map(mapPendingGroupRow);
   }
 
-  createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {
+  createOutboxIntent({
+    dedupeKey, chatId, replyToMessageId = null, text,
+    purpose = 'text', kind = 'text', orderIndex = 0, isFinal = false, expiresAt = null, payload = null,
+  }) {
     const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
     const targetChatId = requireNonEmptyString(chatId, 'chatId');
     const body = requireNonEmptyString(text, 'text');
@@ -1859,9 +1905,18 @@ export class ColleagueStore {
       if (existing) return { created: false, entry: mapOutbox(existing) };
       const at = this.now();
       const result = this.db.prepare(`
-        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'pending', ?, ?)
-      `).run(key, targetChatId, optionalString(replyToMessageId), body, at, at);
+        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, created_at, updated_at,
+          purpose, kind, stage, order_index, expires_at, is_final, payload_json)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, 'intent', ?, ?, ?, ?)
+      `).run(
+        key, targetChatId, optionalString(replyToMessageId), body, at, at,
+        typeof purpose === 'string' && purpose !== '' ? purpose : 'text',
+        typeof kind === 'string' && kind !== '' ? kind : 'text',
+        Math.max(0, Math.trunc(Number(orderIndex) || 0)),
+        expiresAt === null || expiresAt === undefined ? null : Math.trunc(Number(expiresAt)),
+        isFinal === true || isFinal === 1 ? 1 : 0,
+        payload === null || payload === undefined ? null : JSON.stringify(payload),
+      );
       const entry = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(Number(result.lastInsertRowid));
       if (isControlOutboxKey(key)) {
         invalidateSummaryScopesDb(this.db, targetChatId, { allTopics: true, createMain: true, now: at });
@@ -1875,7 +1930,10 @@ export class ColleagueStore {
     return mapOutbox(this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id));
   }
 
-  updateOutboxStatus(id, status, { providerMessageId = null, error = null, text = null } = {}) {
+  updateOutboxStatus(id, status, {
+    providerMessageId = null, error = null, text = null,
+    bootId = null, nextAttemptAt = null, expiresAt = null, payload = null,
+  } = {}) {
     this.#assertOpen();
     if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
     const at = this.now();
@@ -1885,10 +1943,18 @@ export class ColleagueStore {
       if (!before) throw new Error(`找不到出站记录 ${id}`);
       this.db.prepare(`
         UPDATE outbox
-        SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
-            text = COALESCE(?, text), last_error = ?, updated_at = ?
+        SET status = ?, stage = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
+            text = COALESCE(?, text), last_error = ?, boot_id = COALESCE(?, boot_id),
+            next_attempt_at = COALESCE(?, next_attempt_at), expires_at = COALESCE(?, expires_at),
+            payload_json = COALESCE(?, payload_json), updated_at = ?
         WHERE id = ?
-      `).run(status, attempt, providerMessageId, text, error, at, id);
+      `).run(
+        status, status, attempt, providerMessageId, text, error, bootId,
+        nextAttemptAt === null || nextAttemptAt === undefined ? null : Math.trunc(Number(nextAttemptAt)),
+        expiresAt === null || expiresAt === undefined ? null : Math.trunc(Number(expiresAt)),
+        payload === null || payload === undefined ? null : JSON.stringify(payload),
+        at, id,
+      );
       const after = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
       const visibilityChanged = before.status !== after.status
         || before.text !== after.text
@@ -1912,7 +1978,7 @@ export class ColleagueStore {
     if (!Number.isFinite(at)) throw new TypeError('now 应为毫秒时间戳');
     const outbox = this.db.prepare(`
       UPDATE outbox
-      SET status = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
+      SET status = 'unknown', stage = 'unknown', last_error = COALESCE(last_error, '进程重启前发送中，结果未知'), updated_at = ?
       WHERE status = 'sending'
     `).run(at).changes;
     const agentOutbox = this.db.prepare(`

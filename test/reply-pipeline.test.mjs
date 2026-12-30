@@ -147,10 +147,11 @@ class FakeStore {
   listSentOutbox(chatId, limit = 50) {
     return this.sentOutbox.filter((entry) => entry.chatId === chatId).slice(-limit);
   }
-  createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {
+  createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text, purpose = 'text', kind = 'text', orderIndex = 0, isFinal = false }) {
     if (this.outbox.has(dedupeKey)) return { created: false, entry: { ...this.outbox.get(dedupeKey) } };
     const entry = {
       id: this.nextId++, dedupeKey, chatId, replyToMessageId, text,
+      purpose, kind, orderIndex, isFinal,
       status: 'pending', attempt: 0, providerMessageId: null, lastError: null,
     };
     this.outbox.set(dedupeKey, entry);
@@ -4305,7 +4306,7 @@ test('agent attachments are delivered after the text reply with the right Feishu
       { path: files.mp4, name: 'clip.mp4', kind: 'video', fileType: 'mp4', bytes: 10 },
     ],
   });
-  const { pipeline, scheduler, gateway: pipelineGateway, state } = setup(t, { gateway, colleague, actions });
+  const { pipeline, scheduler, gateway: pipelineGateway, state, store } = setup(t, { gateway, colleague, actions });
   pipeline.accept(state.colleague, message({ messageId: 'om_out', mentionedAccount: true }), null);
   await scheduler.runPending();
   await waitFor(() => pipelineGateway.mediaReplies.length === 3);
@@ -4324,6 +4325,14 @@ test('agent attachments are delivered after the text reply with the right Feishu
   const noticeUpdate = pipelineGateway.updates.find((item) => item.messageId === 'om_notice_1');
   assert.equal(noticeUpdate.colleagueId, baseColleague.id);
   assert.match(cardText(noticeUpdate.card), /附件已发出/);
+  const attachmentEntries = store.entries()
+    .filter((entry) => entry.dedupeKey.startsWith('attachment:'))
+    .sort((left, right) => left.orderIndex - right.orderIndex);
+  assert.deepEqual(attachmentEntries.map((entry) => [entry.purpose, entry.kind, entry.orderIndex]), [
+    ['attachment', 'image', 0],
+    ['attachment', 'file', 1],
+    ['attachment', 'media', 2],
+  ]);
 });
 
 test('attachments with empty agent text still send a short fallback reply and report upload failures', async (t) => {

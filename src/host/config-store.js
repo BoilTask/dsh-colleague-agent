@@ -238,7 +238,20 @@ export class ConfigStore {
     const temporary = path.join(directory, `.config-${process.pid}-${randomUUID()}.tmp`);
     try {
       await writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-      await rename(temporary, this.filePath);
+      let renamed = false;
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await rename(temporary, this.filePath);
+          renamed = true;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+      }
+      if (!renamed) throw lastError;
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => {});
       throw new ConfigStoreError(`无法保存配置文件 ${this.filePath}：${errorMessage(error)}`);
