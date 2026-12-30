@@ -29,6 +29,7 @@ function createHarness({
   unrestrictedAccess,
   subagents = null,
   agentTeams = null,
+  getDefaults = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
@@ -202,6 +203,7 @@ function createHarness({
     approval,
     agentPresets: noPresets ? null : presets,
     sessionTitle,
+    getDefaults,
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     logger,
   });
@@ -277,6 +279,46 @@ test('buildActionSystemPrompt includes configured methodology and generic skill 
 
   const direct = buildActionSystemPrompt({ label: '小同', methodology: '默认先澄清' }, 'p2p');
   assert.match(direct, /默认先澄清/);
+});
+
+test('buildActionSystemPrompt layers plugin default methodology before colleague methodology', () => {
+  const defaultOnly = buildActionSystemPrompt({ label: '小同' }, 'group', { defaultMethodology: '  团队默认：先澄清再动手。  ' });
+  assert.match(defaultOnly, /团队默认工作方法/);
+  assert.match(defaultOnly, /团队默认：先澄清再动手。/);
+  assert.equal(defaultOnly.includes('这位同事的专属工作方法（与上方团队默认冲突时以本段为准'), false);
+
+  const both = buildActionSystemPrompt({
+    label: '小同',
+    methodology: '同事专属：先给结论。',
+  }, 'group', { defaultMethodology: '团队默认：先澄清再动手。' });
+  assert.match(both, /团队默认工作方法/);
+  assert.match(both, /这位同事的专属工作方法/);
+  assert.match(both, /冲突时以本段为准/);
+  assert.ok(both.indexOf('团队默认：先澄清再动手。') < both.indexOf('同事专属：先给结论。'));
+
+  const colleagueOnly = buildActionSystemPrompt({ label: '小同', methodology: '同事专属：先给结论。' }, 'group', { defaultMethodology: '   ' });
+  assert.match(colleagueOnly, /配置者为你约定的工作方法/);
+  assert.equal(colleagueOnly.includes('团队默认工作方法'), false);
+  assert.match(colleagueOnly, /只能调整语气、语言、篇幅等非硬性表达方式/);
+});
+
+test('runAction reads plugin default methodology on each new agent setup', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const defaults = { methodology: '团队默认：先澄清再动手。' };
+  const { runtime, records } = createHarness({ getDefaults: () => defaults });
+  const store = createStore();
+  await runtime.runAction({
+    colleague: { ...colleague, methodology: '同事专属：先给结论。' },
+    chatId: 'oc_g1',
+    store,
+    prompt: '你好',
+  });
+  const persona = sectionText(records, 'colleague:persona');
+  assert.match(persona, /团队默认工作方法/);
+  assert.match(persona, /团队默认：先澄清再动手。/);
+  assert.match(persona, /这位同事的专属工作方法/);
+  assert.match(persona, /同事专属：先给结论。/);
+  await runtime.dispose();
 });
 
 test('buildActionSystemPrompt includes chat names and topic guidance', () => {

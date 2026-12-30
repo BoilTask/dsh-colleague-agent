@@ -80,6 +80,9 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.match(registeredLocales[0].dicts.en['aiConfig.prompt'], /Never ask me to send the App Secret/);
   assert.match(registeredLocales[0].dicts.zh['qr.updateNote'], /不能删除已有权限/);
   assert.match(registeredLocales[0].dicts.en['qr.updateNote'], /cannot remove existing/);
+  assert.equal(registeredLocales[0].dicts.zh['defaults.title'], '插件默认工作方法（所有同事共用）');
+  assert.match(registeredLocales[0].dicts.zh['defaults.hint'], /同事级为准/);
+  assert.match(registeredLocales[0].dicts.en['defaults.hint'], /colleague section wins/);
   assert.equal(registeredLocales[0].dicts.zh['form.methodology'], '工作方法（可选）');
   assert.match(registeredLocales[0].dicts.zh['form.methodologyHint'], /任何对话者/);
   assert.match(registeredLocales[0].dicts.en['form.methodologyHint'], /every conversation/);

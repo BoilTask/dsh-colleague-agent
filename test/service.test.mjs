@@ -1734,3 +1734,62 @@ test('admin memory management confirms candidates, promotes and clears chat memo
   await assert.rejects(() => service.saveSharedKnowledge({ title: '', content: '缺少标题' }), /sharedKnowledge\[0\]\.title/);
   await assert.rejects(() => service.saveMemory({ id, memoryId: 'mem_missing', content: '不存在' }), /找不到记忆/);
 });
+
+test('service saves plugin default methodology and releases colleague sessions only when it changes', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-prompt-defaults-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const stopped = [];
+  const released = [];
+  const pipeline = {
+    accept() {},
+    stopColleague(id) { stopped.push(id); },
+    async dispose() {},
+  };
+  const agentRuntime = {
+    async releaseColleague(id) { released.push(id); },
+    async dispose() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    pipeline,
+    agentRuntime,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.saveColleague({ label: '小同', feishu: { brand: 'feishu', appId: 'cli_defaults1' }, appSecret: 'secret-1' });
+  await service.saveColleague({ label: '小蓝', feishu: { brand: 'feishu', appId: 'cli_defaults2' }, appSecret: 'secret-2' });
+  const initial = await service.getState();
+  assert.deepEqual(initial.defaults, { methodology: '' });
+  const ids = initial.colleagues.map((entry) => entry.id).sort();
+  stopped.length = 0;
+  released.length = 0;
+
+  const saved = await service.saveDefaults({ methodology: '  团队默认：先澄清再动手。  ' });
+  assert.equal(saved.defaults.methodology, '团队默认：先澄清再动手。');
+  assert.deepEqual([...stopped].sort(), ids);
+  assert.deepEqual([...released].sort(), ids);
+
+  const unchanged = await service.saveDefaults({ methodology: '团队默认：先澄清再动手。' });
+  assert.equal(unchanged.defaults.methodology, '团队默认：先澄清再动手。');
+  assert.equal(stopped.length, ids.length);
+  assert.equal(released.length, ids.length);
+
+  const cleared = await service.saveDefaults({ methodology: '   ' });
+  assert.equal(cleared.defaults.methodology, '');
+  assert.equal(stopped.length, ids.length * 2);
+  assert.equal(released.length, ids.length * 2);
+  await assert.rejects(() => service.saveDefaults({ methodology: 123 }), /defaults\.methodology/);
+});

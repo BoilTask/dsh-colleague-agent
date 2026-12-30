@@ -528,6 +528,29 @@ export class FeishuColleagueService {
     return { removed: true, id, sharedKnowledge: this.configStore.snapshot().sharedKnowledge ?? [] };
   }
 
+  async saveDefaults(input) {
+    if (!isRecord(input)) throw new ConfigValidationError('defaults', '应为对象');
+    const before = this.configStore.snapshot();
+    let saved;
+    try {
+      saved = await this.configStore.upsertDefaults({ methodology: input.methodology });
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    const changed = (before.defaults?.methodology ?? '') !== saved.methodology;
+    if (changed) {
+      for (const colleague of before.colleagues) {
+        await this.approvalBroker?.cancelColleague?.(colleague.id);
+        await this.questionBroker?.cancelColleague?.(colleague.id);
+        await this.pipeline?.stopColleague?.(colleague.id);
+        await this.agentRuntime?.releaseColleague?.(colleague.id);
+      }
+    }
+    this.logger.info?.(`[colleague-agent] 保存插件默认工作方法（${changed ? '已更新' : '未变化'}，长度 ${saved.methodology.length}）`);
+    return this.getState();
+  }
+
   #tryStore(colleagueId) {
     try {
       return this.#store(colleagueId);
@@ -782,6 +805,7 @@ export class FeishuColleagueService {
       loadError: this.configStore.loadError,
       activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
+      defaults: { methodology: config.defaults?.methodology ?? '' },
       sharedKnowledge: config.sharedKnowledge ?? [],
       colleagues,
     };
@@ -1427,6 +1451,7 @@ export function apply(ctx) {
     sessionTitle: ctx.sessionTitle,
     getColleagues: () => service.configStore.snapshot().colleagues,
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
+    getDefaults: () => service.configStore.snapshot().defaults ?? {},
     llm,
     logger,
   });

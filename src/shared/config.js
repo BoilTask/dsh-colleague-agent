@@ -4,6 +4,7 @@ export const MAX_GROUPS_PER_COLLEAGUE = 200;
 export const MAX_APPROVERS_PER_COLLEAGUE = 200;
 export const MAX_SWITCHABLE_WORKSPACES = 50;
 export const MAX_SHARED_KNOWLEDGE = 100;
+const MAX_METHODOLOGY_LENGTH = 12000;
 
 export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
@@ -175,6 +176,14 @@ export function normalizeSharedKnowledge(raw) {
   return result;
 }
 
+function normalizeDefaults(raw) {
+  if (raw === undefined || raw === null) return { methodology: '' };
+  if (!isRecord(raw)) throw new ConfigValidationError('defaults', '应为对象');
+  return {
+    methodology: optionalString(raw.methodology, 'defaults.methodology', { max: MAX_METHODOLOGY_LENGTH }),
+  };
+}
+
 export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const input = requireRecord(raw, 'colleague');
   const id = optionalString(input.id, 'id', { max: 32, pattern: COLLEAGUE_ID_PATTERN })
@@ -233,7 +242,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
       appSecretRef: makeAppSecretRef(id),
     },
     persona: optionalString(input.persona, 'persona', { max: 6000 }),
-    methodology: optionalString(input.methodology, 'methodology', { max: 12000 }),
+    methodology: optionalString(input.methodology, 'methodology', { max: MAX_METHODOLOGY_LENGTH }),
     workspace,
     workspaceId,
     switchableWorkspaceIds,
@@ -329,7 +338,9 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
     return normalized;
   });
   const sharedKnowledge = normalizeSharedKnowledge(raw.sharedKnowledge);
+  const defaults = normalizeDefaults(raw.defaults);
   const config = { version: CONFIG_VERSION, colleagues };
+  if (defaults.methodology !== '') config.defaults = defaults;
   if (sharedKnowledge.length > 0) config.sharedKnowledge = sharedKnowledge;
   return config;
 }

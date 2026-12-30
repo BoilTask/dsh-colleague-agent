@@ -63,6 +63,7 @@ export function buildAdminRoutes(service, log = console, { getClientRevision = (
     ['/memory/verify', 'POST', (body) => service.verifyMemory(body)],
     ['/shared-knowledge/save', 'POST', (body) => service.saveSharedKnowledge(body)],
     ['/shared-knowledge/remove', 'POST', (body) => service.removeSharedKnowledge(body)],
+    ['/defaults/save', 'POST', (body) => service.saveDefaults(body)],
     ['/registration/start', 'POST', (body) => service.startRegistration(body)],
     ['/registration/status', 'GET', () => service.getRegistration()],
     ['/registration/cancel', 'POST', () => service.cancelRegistration()],

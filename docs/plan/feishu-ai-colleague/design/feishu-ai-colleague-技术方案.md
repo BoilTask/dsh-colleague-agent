@@ -73,6 +73,8 @@ defaults:
   replyGuard: { debounceMs: 5000, minIntervalMs: 30000 }
   approvals: { ttlSeconds: 120, singleUse: true }
   context: { initialBackfill: 100, historyMode: on-demand }
+defaults:
+  methodology: 默认先给结论再给依据；与当前工作区规则或同事专属要求冲突时，以更具体的一层为准   # 插件级默认，所有同事共用
 colleagues:
   - id: xiaotong
     enabled: true
@@ -82,7 +84,7 @@ colleagues:
       appId: cli_xxx
       appSecretRef: DSH_COLLEAGUE_XIAOTONG_APP_SECRET   # 由同事 id 自动生成，后台无需填写
     persona: 团队项目协作同事；先判断是否在找你，再决定是否发言；简洁、有依据、不确定就明说
-    methodology: 默认先给结论再给依据；遇到代码评审、需求分析等请求时，先加载对应技能再按技能执行
+    methodology: 遇到代码评审、需求分析等请求时，先加载对应技能再按技能执行   # 这位同事的专属补充，与插件默认冲突时以这里为准
     workspace: C:/dsh-colleagues/xiaotong   # 旧版路径模式/兼容回退
     workspaceId: 9f6b...                      # DSH 工作区 ID（绑定后按项目与 AGENTS.md 工作）
     switchableWorkspaceIds: [7a2c...]         # 允许 Agent 通过 colleague_switch_workspace 切换的其他工作区
@@ -102,6 +104,8 @@ colleagues:
     approvals: { whitelist: [ou_yyy] }
 sharedKnowledge: []   # 由你在后台维护，所有同事只读
 ```
+
+- 提示词分层：安全/审批/工具契约与功能判断提示词固定在代码里；可编辑的只有顶层 `defaults.methodology`（插件默认）和同事的 `persona`/`methodology`（专属补充）。`buildActionSystemPrompt` 依次拼接固定约束、插件默认工作方法、同事专属工作方法；工作区 `AGENTS.md`、规则文档和项目技能仍由当前工作区加载并优先于前两层配置。保存插件默认时，有变化才停掉所有同事的在途回复并释放会话，下一轮生效。
 
 `open_id` 是应用维度的身份，同一个人在不同飞书应用下值不同，所以先让机器人进群，再从该应用可见的群成员中选择审批人。未列入 `groups.allow` 的群只出现在“待启用群”列表，不自动回复。
 

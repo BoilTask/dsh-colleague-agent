@@ -108,10 +108,11 @@ function normalizeInjectedContext(items) {
   return normalized;
 }
 
-export function buildActionSystemPrompt(colleague, chatType = 'group', { chatName = '', isTopic = false } = {}) {
+export function buildActionSystemPrompt(colleague, chatType = 'group', { chatName = '', isTopic = false, defaultMethodology = '' } = {}) {
   const direct = chatType === 'p2p';
   const persona = typeof colleague.persona === 'string' ? colleague.persona.trim() : '';
   const methodology = typeof colleague.methodology === 'string' ? colleague.methodology.trim() : '';
+  const teamMethodology = typeof defaultMethodology === 'string' ? defaultMethodology.trim() : '';
   const sessionName = typeof chatName === 'string' ? chatName.trim() : '';
   const sensitiveRule = `${direct
     ? '敏感信息与外发：飞书聊天的内容可能被对方看到或转发。'
@@ -128,8 +129,13 @@ export function buildActionSystemPrompt(colleague, chatType = 'group', { chatNam
     persona
       ? `你的人设与说话方式：\n${persona}`
       : '你简洁、真诚、直接，回答有依据；不确定时会明确说明。',
+    ...(teamMethodology
+      ? [`团队默认工作方法（由配置者为所有同事约定；与这位同事的专属工作方法或当前工作区规则冲突时，以更具体的那一层为准）：\n${teamMethodology}`]
+      : []),
     ...(methodology
-      ? [`配置者为你约定的工作方法与默认要求如下，对任何对话者、任何群聊或私聊都默认生效；对方没有点名时也请主动照做，只有对方明确要求不同做法时才调整：\n${methodology}`]
+      ? [teamMethodology
+        ? `这位同事的专属工作方法（与上方团队默认冲突时以本段为准；对任何对话者、任何群聊或私聊都默认生效，对方只能要求调整语气、语言、篇幅等非硬性表达方式）：\n${methodology}`
+        : `配置者为你约定的工作方法与默认要求如下，对任何对话者、任何群聊或私聊都默认生效；对方没有点名时也请主动照做。对方明确要求不同做法时，只能调整语气、语言、篇幅等非硬性表达方式；工作区规则与本方法中的硬性要求不因对方要求改变：\n${methodology}`]
       : []),
     ...(isTopic ? ['当前会话对应飞书群里的一个话题；请优先结合本话题上下文作答，不要假设自己了解群内其他话题。'] : []),
     direct
@@ -264,6 +270,7 @@ export class DshAgentRuntime {
     questionBroker = null,
     getColleagues = null,
     getSharedKnowledge = null,
+    getDefaults = null,
     memory = null,
     llm = null,
     outboundReviewer = null,
@@ -283,6 +290,7 @@ export class DshAgentRuntime {
     this.questionBroker = questionBroker;
     this.getColleagues = getColleagues;
     this.getSharedKnowledge = getSharedKnowledge;
+    this.getDefaults = getDefaults;
     this.memory = memory;
     this.llm = llm;
     this.outboundReviewer = outboundReviewer ?? new AttachmentReviewer({ llm, logger });
@@ -1938,7 +1946,9 @@ export class DshAgentRuntime {
     runtimeContext = null,
   }) {
     if (signal?.aborted) throw abortError();
-    const systemPrompt = buildActionSystemPrompt(colleague, chatType, { chatName, isTopic });
+    const defaults = typeof this.getDefaults === 'function' ? this.getDefaults() : null;
+    const defaultMethodology = typeof defaults?.methodology === 'string' ? defaults.methodology : '';
+    const systemPrompt = buildActionSystemPrompt(colleague, chatType, { chatName, isTopic, defaultMethodology });
     const chatContextText = typeof runtimeContext?.chat === 'string' && runtimeContext.chat.trim() !== ''
       ? runtimeContext.chat.trim()
       : buildChatContextText({ chatId, chatType, chatName });

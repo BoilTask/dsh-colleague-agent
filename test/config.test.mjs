@@ -256,3 +256,32 @@ test('sharedKnowledge entries are normalized and survive colleague updates', asy
   assert.equal(await store.removeSharedKnowledge(entry.id), false);
   assert.deepEqual(store.snapshot().sharedKnowledge ?? [], []);
 });
+
+test('normalizeConfig accepts plugin defaults and ConfigStore preserves them across other writes', async (t) => {
+  const legacy = normalizeConfig({ version: 1, colleagues: [] });
+  assert.deepEqual(legacy, { version: 1, colleagues: [] });
+  const normalized = normalizeConfig({ version: 1, colleagues: [], defaults: { methodology: '  先给结论。  ' } });
+  assert.equal(normalized.defaults.methodology, '先给结论。');
+  assert.equal('defaults' in normalizeConfig({ version: 1, colleagues: [], defaults: { methodology: '   ' } }), false);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], defaults: 'bad' }), /defaults/);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], defaults: { methodology: 123 } }), /defaults\.methodology/);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], defaults: { methodology: 'x'.repeat(12001) } }), /defaults\.methodology/);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-defaults-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir: dir, defaultWorkspace: (id) => path.join(dir, id) });
+  await store.load();
+  const saved = await store.upsertDefaults({ methodology: '  团队默认工作方法  ' });
+  assert.equal(saved.methodology, '团队默认工作方法');
+  assert.equal(store.snapshot().defaults.methodology, '团队默认工作方法');
+  await store.upsertColleague(baseColleague({ workspace: path.join(dir, 'xiaotong') }));
+  assert.equal(store.snapshot().defaults.methodology, '团队默认工作方法');
+  await store.upsertSharedKnowledge({ title: '发布流程', content: '发布前完成回归测试。' });
+  assert.equal(store.snapshot().defaults.methodology, '团队默认工作方法');
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')).defaults.methodology, '团队默认工作方法');
+  assert.equal(await store.removeColleague('xiaotong'), true);
+  assert.equal(store.snapshot().defaults.methodology, '团队默认工作方法');
+  await store.upsertDefaults({ methodology: '   ' });
+  assert.equal('defaults' in store.snapshot(), false);
+  assert.equal('defaults' in JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')), false);
+});
