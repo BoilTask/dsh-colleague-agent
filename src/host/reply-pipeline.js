@@ -2961,6 +2961,7 @@ export class ReplyPipeline {
   async #applyFetchResult({ colleagueId, chatId, store, result, reason = 'refresh' }) {
     if (!result || typeof result !== 'object') return { changed: false, row: null };
     let changed = false;
+    let invalidated = false;
     const status = result.status;
     const subtype = result.subtype;
     if (status === 'deleted') {
@@ -2971,6 +2972,7 @@ export class ReplyPipeline {
           store.updateInboundMessage(result.messageId, { deleted: true, outcome: 'deleted', eventId: `fetch-delete:${result.messageId}` });
         }
         changed = true;
+        invalidated = true;
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 回源删除写入失败（已忽略）：${colleagueId} / ${result.messageId} / ${safeMessage(error)}`);
       }
@@ -3008,6 +3010,7 @@ export class ReplyPipeline {
             });
           }
           changed = writeResult?.updated === true || writeResult?.deleted === true;
+          invalidated = writeResult?.invalidated === true || writeResult?.deleted === true;
         }
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 回源结果写入失败（已忽略）：${colleagueId} / ${result.messageId} / ${safeMessage(error)}`);
@@ -3019,7 +3022,7 @@ export class ReplyPipeline {
     } catch {
       row = null;
     }
-    return { changed, row };
+    return { changed, invalidated, row };
   }
 
   async #refreshSingleBotMessage({
@@ -3067,7 +3070,10 @@ export class ReplyPipeline {
       return { result, degraded: true };
     }
     const applied = await this.#applyFetchResult({ colleagueId, chatId, store, result, reason });
-    if (applied.changed) this.#noteMessageChanged(colleagueId, messageId, reason === 'recheck' ? 'recheck_updated' : 'refreshed');
+    // 只有有效版本/可判断性发生变化才失效运行态；仅样式或原始内容变化（canonical 版本不变）不得触发失效重判，
+    // 否则对活跃 run 的周期性重查会无条件取消回复并耗尽机器人轮次。
+    const semanticChange = applied.invalidated === true;
+    if (semanticChange) this.#noteMessageChanged(colleagueId, messageId, reason === 'recheck' ? 'recheck_updated' : 'refreshed');
     let finalRow = applied.row;
     if (!finalRow) {
       try {
@@ -3081,11 +3087,13 @@ export class ReplyPipeline {
       return { result, row: finalRow, deleted: true };
     }
     const message = this.#rowToMessage(finalRow);
-    await this.#reconcileMessageRecord(colleagueId, message, store, {
-      reason: reason === 'recheck' ? 'recheck_updated' : 'refreshed',
-      batchContext,
-      run,
-    });
+    if (semanticChange) {
+      await this.#reconcileMessageRecord(colleagueId, message, store, {
+        reason: reason === 'recheck' ? 'recheck_updated' : 'refreshed',
+        batchContext,
+        run,
+      });
+    }
     return { result, row: finalRow, message };
   }
 
@@ -3172,24 +3180,37 @@ export class ReplyPipeline {
     }
     if (located?.where === 'run') {
       const targetRun = located.run;
+      const previous = Array.isArray(targetRun.messages)
+        ? targetRun.messages.find((entry) => entry?.messageId === messageId) ?? null
+        : null;
+      const effectiveChanged = !previous
+        || (unjudgeable === true) !== (previous.unjudgeable === true)
+        || version !== effectiveMessageVersion(previous)
+        || !identityEquals(messageIdentity(message), messageIdentity(previous));
       if (version !== this.#botSubmittedVersions.get(stateKey)) {
         this.#botDeferredVersions.set(stateKey, version);
       } else {
         this.#botDeferredVersions.delete(stateKey);
       }
-      this.#handleRunInputInvalidation(targetRun, { messageId, reason });
+      if (effectiveChanged) this.#handleRunInputInvalidation(targetRun, { messageId, reason });
       return;
     }
     if (located?.where === 'pending') {
       const pending = located.pending;
       const index = pending.messages.findIndex((entry) => entry?.messageId === messageId);
       if (index !== -1) {
-        const merged = this.#rowToMessage(message, pending.messages[index]);
+        const previous = pending.messages[index];
+        const merged = this.#rowToMessage(message, previous);
         if (unjudgeable) merged.unjudgeable = true;
         pending.messages[index] = merged;
-        this.#invalidateEarlyGate(pending);
-        this.#botSubmittedVersions.set(stateKey, version);
-        this.#recomputePending(pending, located.pendingKey, this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType) ?? { id: pending.colleagueId, replyGuard: {} }, { allowImmediateFlush: false });
+        const effectiveChanged = (unjudgeable === true) !== (previous?.unjudgeable === true)
+          || version !== effectiveMessageVersion(previous)
+          || !identityEquals(messageIdentity(message), messageIdentity(previous));
+        if (effectiveChanged) {
+          this.#invalidateEarlyGate(pending);
+          this.#botSubmittedVersions.set(stateKey, version);
+          this.#recomputePending(pending, located.pendingKey, this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType) ?? { id: pending.colleagueId, replyGuard: {} }, { allowImmediateFlush: false });
+        }
       }
       return;
     }
@@ -3198,13 +3219,19 @@ export class ReplyPipeline {
       if (Array.isArray(item?.messages)) {
         const index = item.messages.findIndex((entry) => entry?.messageId === messageId);
         if (index !== -1) {
-          const merged = this.#rowToMessage(message, item.messages[index]);
+          const previous = item.messages[index];
+          const merged = this.#rowToMessage(message, previous);
           if (unjudgeable) merged.unjudgeable = true;
           item.messages[index] = merged;
-          item.plannedDecisionStale = true;
-          this.#botSubmittedVersions.set(stateKey, version);
-          this.#invalidateEarlyGateForItem(item);
-          if (item.progress) this.#refreshQueuedHint(item);
+          const effectiveChanged = (unjudgeable === true) !== (previous?.unjudgeable === true)
+            || version !== effectiveMessageVersion(previous)
+            || !identityEquals(messageIdentity(message), messageIdentity(previous));
+          if (effectiveChanged) {
+            item.plannedDecisionStale = true;
+            this.#botSubmittedVersions.set(stateKey, version);
+            this.#invalidateEarlyGateForItem(item);
+            if (item.progress) this.#refreshQueuedHint(item);
+          }
         }
       }
       return;
