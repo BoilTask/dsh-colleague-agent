@@ -3336,6 +3336,13 @@ export class ColleagueStore {
     });
   }
 
+  // 网关回源 seq 状态回收后同步清空该消息的已应用序号，避免重新从 1 开始的合法回源被误判为旧响应。
+  resetFetchSequence(messageId) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(messageId, 'messageId');
+    return this.#appliedFetchSeq.delete(id);
+  }
+
   updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false, updateTime = null } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(messageId, 'messageId');

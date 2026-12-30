@@ -89,6 +89,8 @@ const BOT_REFRESH_MAX_MESSAGES = 12;
 const BOT_REFRESH_DEADLINE_MS = 8000;
 const BOT_GET_MESSAGE_TIMEOUT_MS = 3000;
 const ANSWER_RENEW_INTERVAL_MS = 60000;
+const STATE_SWEEP_INTERVAL_MS = 60000;
+const MAX_DISPLAY_PROVIDER_IDS = 5000;
 const GATE_ROUND_LIMIT_REASON = '连续机器人轮次达到上限，强制沉默';
 const GATE_ROUND_LIMIT_REASON_PLAN = '连续机器人轮次达到上限，强制沉默';
 const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
@@ -1146,6 +1148,7 @@ export class ReplyPipeline {
   #messageChangeGen = new Map();
   #botRechecks = new Map();
   #displayProviderIds = new Set();
+  #stateSweepTimer = null;
   #planning = new Map();
   #planToken = 0;
   #answerAdapters = new WeakMap();
@@ -1228,6 +1231,15 @@ export class ReplyPipeline {
     this.answerRenewIntervalMs = Number.isFinite(answerRenewIntervalMs) && answerRenewIntervalMs > 0
       ? Math.trunc(answerRenewIntervalMs)
       : ANSWER_RENEW_INTERVAL_MS;
+    // 周期清扫：回收已过重查 horizon/等待 TTL 与无引用的消息状态、会话代次与共享回源层状态。
+    this.#stateSweepTimer = setInterval(() => {
+      try {
+        this.sweepIdleState();
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 状态清扫失败（已忽略）：${safeMessage(error)}`);
+      }
+    }, STATE_SWEEP_INTERVAL_MS);
+    this.#stateSweepTimer?.unref?.();
   }
 
   get #disposed() {
@@ -1819,6 +1831,189 @@ export class ReplyPipeline {
     this.#botSubmittedVersions.delete(stateKey);
     this.#botDeferredVersions.delete(stateKey);
     this.#messageChangeGen.delete(stateKey);
+    this.#releaseGatewayMessageState(colleagueId, messageId);
+  }
+
+  #releaseGatewayMessageState(colleagueId, messageId, store = null) {
+    try {
+      const released = this.gateway?.releaseMessageState?.(colleagueId, messageId);
+      if (released === true) {
+        // 网关 seq 状态回收后，下一次回源 seq 从 1 重新开始；同步重置存储层的已应用序号，避免合法更新被误判为旧响应。
+        const targetStore = store ?? this.storeFor(colleagueId);
+        targetStore?.resetFetchSequence?.(messageId);
+      }
+    } catch {
+      // 回源层状态回收失败不影响主流程；下次 lifecycle 清理会再次尝试。
+    }
+  }
+
+  #trackedGatewayMessageKeys() {
+    const byColleague = new Map();
+    const add = (colleagueId, messageId) => {
+      if (typeof colleagueId !== 'string' || colleagueId === '') return;
+      if (typeof messageId !== 'string' || messageId === '') return;
+      let set = byColleague.get(colleagueId);
+      if (!set) {
+        set = new Set();
+        byColleague.set(colleagueId, set);
+      }
+      set.add(messageId);
+    };
+    for (const map of [this.#botSubmittedVersions, this.#botDeferredVersions, this.#messageChangeGen]) {
+      for (const key of map.keys()) {
+        const separator = key.indexOf(':');
+        if (separator > 0) add(key.slice(0, separator), key.slice(separator + 1));
+      }
+    }
+    for (const state of this.#botRechecks.values()) add(state.colleagueId, state.messageId);
+    for (const run of this.#runs.values()) {
+      for (const id of new Set([...(run.triggerMessageIds ?? []), ...(run.messages ?? []).map((entry) => entry?.messageId)])) {
+        add(run.colleagueId, id);
+      }
+    }
+    for (const pending of this.#pending.values()) {
+      for (const entry of pending.messages ?? []) add(pending.colleagueId, entry?.messageId);
+    }
+    for (const [key, queue] of this.#queues.entries()) {
+      for (const item of Array.isArray(queue) ? queue : []) {
+        const separator = key.indexOf(':');
+        const colleagueId = item.colleagueId ?? (separator > 0 ? key.slice(0, separator) : '');
+        for (const entry of item.messages ?? []) add(colleagueId, entry?.messageId);
+      }
+    }
+    return byColleague;
+  }
+
+  #releaseTrackedGatewayStates(byColleague) {
+    for (const [colleagueId, messageIds] of byColleague) {
+      try {
+        this.gateway?.abortMessageFetch?.(colleagueId);
+      } catch {
+        // 回源取消失败不影响状态回收。
+      }
+      for (const messageId of messageIds) this.#releaseGatewayMessageState(colleagueId, messageId);
+    }
+  }
+
+  #rememberDisplayProviderId(colleagueId, providerMessageId) {
+    if (typeof providerMessageId !== 'string' || providerMessageId === '') return;
+    const key = `${colleagueId}:${providerMessageId}`;
+    this.#displayProviderIds.add(key);
+    while (this.#displayProviderIds.size > MAX_DISPLAY_PROVIDER_IDS) {
+      const oldest = this.#displayProviderIds.values().next().value;
+      if (oldest === undefined) break;
+      this.#displayProviderIds.delete(oldest);
+    }
+  }
+
+  // 无活跃判断、无冻结计划/提前快照、无队列/pending/run、无等待条目时才回收会话代次；
+  // 仍有旧冻结快照或未完成判断引用同一键时保留原代次，避免旧快照误认新状态一致。
+  #conversationKeyHasLiveReferences(conversationKey) {
+    if (typeof conversationKey !== 'string' || conversationKey === '') return true;
+    const waitPrefix = `${conversationKey}\u0000`;
+    for (const entryKey of this.#botWaitForMore.keys()) {
+      if (entryKey.startsWith(waitPrefix)) return true;
+    }
+    for (const [pendingKey, pending] of this.#pending.entries()) {
+      const pendingConversation = this.#conversationKey(
+        this.#chatKey(pending.colleagueId, pending.chatId),
+        pending.threadKey ?? '',
+      );
+      if (pendingConversation === conversationKey) return true;
+      if (pendingKey === pendingConversation) return true;
+    }
+    for (const [key, queue] of this.#queues.entries()) {
+      for (const item of Array.isArray(queue) ? queue : []) {
+        const itemKey = typeof item?.key === 'string' && item.key !== '' ? item.key : key;
+        const itemConversation = this.#conversationKey(itemKey, item?.threadKey ?? '');
+        if (itemConversation === conversationKey) return true;
+      }
+    }
+    for (const planning of this.#planning.values()) {
+      if (planning?.conversationKey === conversationKey) return true;
+      for (const item of planning?.itemRefs ?? []) {
+        const itemKey = typeof item?.key === 'string' && item.key !== '' ? item.key : planning.key;
+        if (this.#conversationKey(itemKey, item?.threadKey ?? '') === conversationKey) return true;
+      }
+    }
+    for (const run of this.#runs.values()) {
+      if (run.sourceConversationKey === conversationKey) return true;
+      if (run.sourceConversationKey === undefined && this.#conversationKey(run.key, '') === conversationKey) return true;
+    }
+    return false;
+  }
+
+  #reclaimConversationIfIdle(conversationKey) {
+    if (this.#conversationKeyHasLiveReferences(conversationKey)) return false;
+    let changed = false;
+    if (this.#humanEpoch.delete(conversationKey)) changed = true;
+    if (this.#botWaitEpochs.delete(conversationKey)) changed = true;
+    return changed;
+  }
+
+  // 周期/测试清扫入口：过期等待条目、无引用会话代次、无引用消息状态与共享回源层状态。
+  sweepIdleState(now = this.now()) {
+    if (this.#lifecycle === 'interrupted') return { waitEntries: 0, conversations: 0, messages: 0 };
+    let waitEntries = 0;
+    const affected = new Set();
+    for (const [entryKey, entry] of [...this.#botWaitForMore.entries()]) {
+      if (!entry || now - entry.at <= BOT_WAIT_MORE_TTL_MS) continue;
+      this.#botWaitForMore.delete(entryKey);
+      waitEntries += 1;
+      const separator = entryKey.indexOf('\u0000');
+      if (separator > 0) affected.add(entryKey.slice(0, separator));
+    }
+    for (const conversationKey of affected) this.#bumpWaitEpoch(conversationKey);
+    let conversations = 0;
+    for (const [chatKey, rounds] of [...this.#botRounds.entries()]) {
+      if (!rounds) this.#botRounds.delete(chatKey);
+    }
+    const conversationKeys = new Set([...this.#humanEpoch.keys(), ...this.#botWaitEpochs.keys()]);
+    for (const conversationKey of conversationKeys) {
+      if (this.#reclaimConversationIfIdle(conversationKey)) conversations += 1;
+    }
+    let messages = 0;
+    if (this.#lifecycle === 'running') {
+      const messageStateKeys = new Set([
+        ...this.#botSubmittedVersions.keys(),
+        ...this.#botDeferredVersions.keys(),
+        ...this.#messageChangeGen.keys(),
+      ]);
+      for (const stateKey of messageStateKeys) {
+        const separator = stateKey.indexOf(':');
+        if (separator <= 0) continue;
+        const colleagueId = stateKey.slice(0, separator);
+        const messageId = stateKey.slice(separator + 1);
+        const before = this.#botSubmittedVersions.has(stateKey) || this.#botDeferredVersions.has(stateKey) || this.#messageChangeGen.has(stateKey);
+        this.#maybeRecycleMessageState(colleagueId, messageId);
+        const after = this.#botSubmittedVersions.has(stateKey) || this.#botDeferredVersions.has(stateKey) || this.#messageChangeGen.has(stateKey);
+        if (before && !after) messages += 1;
+      }
+    }
+    return { waitEntries, conversations, messages };
+  }
+
+  // 供状态生命周期测试与诊断使用的只读计数（不暴露内容）。
+  getStateStats() {
+    return {
+      pending: this.#pending.size,
+      queues: [...this.#queues.values()].reduce((total, queue) => total + (Array.isArray(queue) ? queue.length : 0), 0),
+      runs: this.#runs.size,
+      planning: this.#planning.size,
+      botRechecks: this.#botRechecks.size,
+      botClosed: this.#botClosed.size,
+      humanEpoch: this.#humanEpoch.size,
+      botWaitEpochs: this.#botWaitEpochs.size,
+      botWaitForMore: this.#botWaitForMore.size,
+      botRounds: this.#botRounds.size,
+      submittedVersions: this.#botSubmittedVersions.size,
+      deferredVersions: this.#botDeferredVersions.size,
+      changeGen: this.#messageChangeGen.size,
+      deliveryStates: this.#deliveryStates.size,
+      sentTimes: this.#sentTimes.size,
+      titleWatchers: this.#titleWatchers.size,
+      displayProviderIds: this.#displayProviderIds.size,
+    };
   }
 
   #clearAllBotRechecks(colleagueId = null) {
@@ -1923,6 +2118,7 @@ export class ReplyPipeline {
       if (!planning.key?.startsWith(prefix)) continue;
       planning.itemRefs = planning.itemRefs.filter((item) => this.#queues.get(planning.key)?.includes(item));
     }
+    this.#maybeRecycleMessageState(colleagueId, messageId);
     this.#notifyActivity();
     return this.#reactions.clear(colleagueId, messageId);
   }
@@ -2291,6 +2487,7 @@ export class ReplyPipeline {
         targetMessageId: null,
       };
       planning.snapshot = snapshot;
+      planning.conversationKey = conversationKey;
       // 计划前收集并等待旧 progressTask 落定
       for (const item of survivors) {
         if (item.progressTask) {
@@ -3148,6 +3345,7 @@ export class ReplyPipeline {
         this.#handleRunInputInvalidation(activeRun, { messageId, reason });
       }
     }
+    this.#maybeRecycleMessageState(colleagueId, messageId);
     this.#notifyActivity();
   }
 
@@ -3251,6 +3449,7 @@ export class ReplyPipeline {
     if (message.chatType !== 'p2p' && !colleague.groups?.allow?.includes(message.chatId)) return;
     if (unjudgeable) {
       this.#botSubmittedVersions.set(stateKey, version);
+      this.#maybeRecycleMessageState(colleagueId, messageId);
       return;
     }
     await this.#acceptBotMessage(colleague, message, store, { source: 'reconcile', inPlace: true });
@@ -3807,6 +4006,9 @@ export class ReplyPipeline {
       item.progressFinished = true;
       await this.#finishQueuedProgress(item.progress, kind);
     }
+    for (const message of item.messages ?? []) {
+      if (typeof message?.messageId === 'string') this.#maybeRecycleMessageState(item.colleagueId, message.messageId);
+    }
   }
 
   #scheduleQueuedProgress(item, options = {}) {
@@ -3946,7 +4148,7 @@ export class ReplyPipeline {
       store.updateOutboxStatus(intent.entry.id, 'sending');
       const result = await this.gateway.replyCardEntity(colleague.id, message.messageId, cardId, { replyInThread });
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-      if (result.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${result.providerMessageId}`);
+      if (result.providerMessageId) this.#rememberDisplayProviderId(colleague.id, result.providerMessageId);
       if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
       return {
         ...baseProgress,
@@ -3966,7 +4168,7 @@ export class ReplyPipeline {
             replyInThread,
           });
           store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: fallback.providerMessageId });
-          if (fallback.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${fallback.providerMessageId}`);
+          if (fallback.providerMessageId) this.#rememberDisplayProviderId(colleague.id, fallback.providerMessageId);
           if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
           return { ...baseProgress, messageId: fallback.providerMessageId };
         } catch (fallbackError) {
@@ -4057,7 +4259,7 @@ export class ReplyPipeline {
         });
       }
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-      if (result.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${result.providerMessageId}`);
+      if (result.providerMessageId) this.#rememberDisplayProviderId(colleague.id, result.providerMessageId);
       if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
       return { ...baseProgress, messageId: result.providerMessageId, spinnerImageKey };
     } catch (error) {
@@ -4907,7 +5109,7 @@ export class ReplyPipeline {
         } catch {
           // 忽略
         }
-        if (providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${providerMessageId}`);
+        if (providerMessageId) this.#rememberDisplayProviderId(colleague.id, providerMessageId);
         notices.set(noticeKey, { index, fileName, providerMessageId, failed: false, status: 'checking' });
         if (providerMessageId) providerToKey.set(providerMessageId, noticeKey);
         return { noticeKey, providerMessageId };
@@ -6228,6 +6430,9 @@ export class ReplyPipeline {
       await clearBatchReactions();
       if (this.#runs.get(key) === run) this.#runs.delete(key);
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
+      for (const id of new Set([...(item.messages ?? []).map((entry) => entry?.messageId), ...(run.triggerMessageIds ?? [])])) {
+        if (typeof id === 'string' && id !== '') this.#maybeRecycleMessageState(colleagueId, id);
+      }
       return;
     }
     const last = messages[messages.length - 1];
@@ -6283,6 +6488,7 @@ export class ReplyPipeline {
     let replyInThread = isTopic;
     const sourceThreadKey = typeof threadKey === 'string' ? threadKey : '';
     const conversationKeySource = this.#conversationKey(key, sourceThreadKey);
+    run.sourceConversationKey = conversationKeySource;
     const sourceClosed = this.#botClosed.has(conversationKeySource);
     const waitStart = this.#captureWaitForMoreStart(conversationKeySource, messages);
     const humanEpochAtDecision = this.#humanEpoch.get(conversationKeySource) ?? 0;
@@ -7214,11 +7420,6 @@ export class ReplyPipeline {
       }
       if (this.#runs.get(key) === run) this.#runs.delete(key);
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
-      for (const message of messages) {
-        if (typeof message?.messageId === 'string') {
-          this.#maybeRecycleMessageState(colleagueId, message.messageId);
-        }
-      }
       if (run.stopOutbound || run.cancelRequested || run.inputInvalidated || this.#lifecycle === 'interrupted') {
         this.#stopTitleWatcher(key);
       }
@@ -7277,6 +7478,15 @@ export class ReplyPipeline {
         }
       }
       await Promise.allSettled([...attachmentCleanupDirs].map((dir) => rm(dir, { recursive: true, force: true })));
+      // 所有异步出站/收尾完成后，再回收本批消息状态（没有 pending/队列/计划/重查/延迟重投引用时）。
+      const cleanupMessageIds = new Set([
+        ...messages.map((message) => message?.messageId),
+        ...(run.messages ?? []).map((message) => message?.messageId),
+        ...(run.triggerMessageIds ?? []),
+      ]);
+      for (const id of cleanupMessageIds) {
+        if (typeof id === 'string' && id !== '') this.#maybeRecycleMessageState(colleagueId, id);
+      }
     }
   }
 
@@ -7320,6 +7530,7 @@ export class ReplyPipeline {
 
   async stopColleague(colleagueId) {
     const prefix = `${colleagueId}:`;
+    const gatewayStates = this.#trackedGatewayMessageKeys();
     const abandoned = [];
     for (const key of [...this.#titleWatchers.keys()]) {
       if (key.startsWith(prefix)) this.#stopTitleWatcher(key);
@@ -7385,6 +7596,7 @@ export class ReplyPipeline {
     if (tasks.length > 0) await Promise.allSettled(tasks);
     if (abandoned.length > 0) await Promise.allSettled(abandoned);
     await this.#reactions.clearColleague(colleagueId);
+    this.#releaseTrackedGatewayStates(gatewayStates);
   }
 
   #waitForOpenTasks(tasks, timeoutMs) {
@@ -7421,6 +7633,11 @@ export class ReplyPipeline {
   async dispose() {
     if (this.#lifecycle !== 'running') return;
     this.#lifecycle = 'draining';
+    if (this.#stateSweepTimer !== null) {
+      clearInterval(this.#stateSweepTimer);
+      this.#stateSweepTimer = null;
+    }
+    const gatewayStates = this.#trackedGatewayMessageKeys();
     this.#reactions.stop();
     for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     for (const pending of this.#pending.values()) {
@@ -7468,6 +7685,7 @@ export class ReplyPipeline {
     this.#deliveryStates.clear();
     if (queuedCleanup.length > 0) await Promise.allSettled(queuedCleanup);
     await this.#reactions.clearAll();
+    this.#releaseTrackedGatewayStates(gatewayStates);
     this.#notifyActivity();
   }
 }
