@@ -13,6 +13,7 @@ const RUN_COLUMNS = [
 const CARD_COLUMNS = [
   'id', 'dedupe_key', 'run_id', 'colleague_id', 'chat_id', 'chat_type', 'thread_key', 'trigger_message_id',
   'reply_to_message_id', 'session_id', 'mode', 'kind', 'part_index', 'sub_index', 'card_message_id', 'cardkit_card_id',
+  'cardkit_sequence', 'streaming_closed',
   'message_state', 'state', 'final_write_state', 'final_unknown_seen', 'progress_sealed', 'answer_exposure',
   'write_state', 'write_uncertain', 'write_token', 'write_kind', 'continued_from_card_id', 'continued_from_run_id',
   'request_excerpt', 'answer_excerpt', 'last_error', 'interrupted_at', 'continuation_until', 'retention_until',
@@ -37,6 +38,8 @@ const RUN_PATCH_COLUMNS = {
 const CARD_PATCH_COLUMNS = {
   cardMessageId: 'card_message_id',
   cardkitCardId: 'cardkit_card_id',
+  cardkitSequence: 'cardkit_sequence',
+  streamingClosed: 'streaming_closed',
   messageState: 'message_state',
   state: 'state',
   finalWriteState: 'final_write_state',
@@ -130,6 +133,8 @@ function mapCard(row) {
     subIndex: row.sub_index,
     cardMessageId: row.card_message_id ?? null,
     cardkitCardId: row.cardkit_card_id ?? null,
+    cardkitSequence: row.cardkit_sequence ?? 0,
+    streamingClosed: row.streaming_closed === 1,
     messageState: row.message_state,
     state: row.state,
     finalWriteState: row.final_write_state,
@@ -219,6 +224,8 @@ CREATE TABLE IF NOT EXISTS reply_cards (
   sub_index INTEGER NOT NULL DEFAULT 0,
   card_message_id TEXT,
   cardkit_card_id TEXT,
+  cardkit_sequence INTEGER NOT NULL DEFAULT 0,
+  streaming_closed INTEGER NOT NULL DEFAULT 0,
   message_state TEXT NOT NULL DEFAULT 'pending',
   state TEXT NOT NULL DEFAULT 'active',
   final_write_state TEXT NOT NULL DEFAULT 'none',
@@ -256,6 +263,13 @@ export function replyRunIdFor(colleagueId, triggerMessageId, attempt = 1) {
 
 export function ensureReplyMappingSchema(db) {
   db.exec(SCHEMA_SQL);
+  const columns = db.prepare('PRAGMA table_info(reply_cards)').all().map((row) => row.name);
+  if (!columns.includes('cardkit_sequence')) {
+    db.exec('ALTER TABLE reply_cards ADD COLUMN cardkit_sequence INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!columns.includes('streaming_closed')) {
+    db.exec('ALTER TABLE reply_cards ADD COLUMN streaming_closed INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 export class ReplyMapping {
@@ -448,6 +462,13 @@ export class ReplyMapping {
     const current = this.#card(id);
     if (current) {
       if (safePatch.finalUnknownSeen === false || safePatch.finalUnknownSeen === 0) delete safePatch.finalUnknownSeen;
+      if (safePatch.streamingClosed === false || safePatch.streamingClosed === 0) delete safePatch.streamingClosed;
+      if (safePatch.cardkitSequence !== undefined) {
+        const currentSequence = Number(current.cardkitSequence) || 0;
+        const nextSequence = Math.max(currentSequence, Math.trunc(Number(safePatch.cardkitSequence) || 0));
+        if (nextSequence === currentSequence) delete safePatch.cardkitSequence;
+        else safePatch.cardkitSequence = nextSequence;
+      }
       if (safePatch.answerExposure && safePatch.answerExposure !== 'confirmed') {
         if (current.answerExposure === 'confirmed') delete safePatch.answerExposure;
         else if (safePatch.answerExposure === 'none' && current.answerExposure === 'possible') delete safePatch.answerExposure;
@@ -459,7 +480,8 @@ export class ReplyMapping {
       const column = CARD_PATCH_COLUMNS[key];
       if (!column) continue;
       sets.push(`${column} = ?`);
-      if (['finalUnknownSeen', 'progressSealed', 'writeUncertain'].includes(key)) values.push(boolInt(value));
+      if (['finalUnknownSeen', 'progressSealed', 'writeUncertain', 'streamingClosed'].includes(key)) values.push(boolInt(value));
+      else if (key === 'cardkitSequence') values.push(Math.max(0, Math.trunc(Number(value) || 0)));
       else if (key === 'answerExcerpt' || key === 'lastError') values.push(clip(value, 500));
       else if (['interruptedAt', 'continuationUntil', 'retentionUntil', 'finishedAt'].includes(key)) values.push(value == null ? null : Math.trunc(Number(value)));
       else values.push(value);
@@ -474,6 +496,15 @@ export class ReplyMapping {
   listCardsForRun(runId) {
     return this.db.prepare('SELECT * FROM reply_cards WHERE run_id = ? ORDER BY part_index ASC, created_at ASC')
       .all(runId).map(mapCard);
+  }
+
+  listOpenCardkitCards(colleagueId) {
+    return this.db.prepare(`
+      SELECT * FROM reply_cards
+      WHERE colleague_id = ? AND mode = 'cardkit' AND cardkit_card_id IS NOT NULL AND streaming_closed = 0
+        AND state IN ('active', 'interrupted', 'delivery_unknown', 'lost')
+      ORDER BY updated_at ASC
+    `).all(colleagueId).map(mapCard);
   }
 
   listRecentCards({ colleagueId, chatId, threadKey = '', anyThread = false, limit = 10, includeNotice = false } = {}) {

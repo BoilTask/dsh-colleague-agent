@@ -764,6 +764,7 @@ export function installCardMappingObserver({
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
       if (!row) return await originalGateway.updateCardEntity(colleagueId, cardId, card, sequence);
       const isFinal = pendingFinalRuns.has(row.runId);
+      if (Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
       try {
         const result = await originalGateway.updateCardEntity(colleagueId, cardId, card, sequence);
         if (isFinal) handleFinalUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
@@ -897,6 +898,7 @@ export function installCardMappingObserver({
     async updateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
       const { mapping } = mappingContext(colleagueId);
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      if (row && Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
       const result = await originalOutbound.updateCardEntity(colleagueId, cardId, card, sequence, options);
       if (!row || !result) return result;
       const isFinal = pendingFinalRuns.has(row.runId);
@@ -911,6 +913,7 @@ export function installCardMappingObserver({
     async updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
       const { mapping } = mappingContext(colleagueId);
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      if (row && Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
       if (row && String(content ?? '').trim() !== '') {
         mapping.updateCard(row.id, { answerExposure: row.answerExposure === 'confirmed' ? 'confirmed' : 'possible' }, now());
       }
@@ -969,6 +972,22 @@ export function installCardMappingObserver({
   });
   pipeline.gateway = wrappedGateway;
 
+  const closeOpenCardkitStreams = async (colleagueId, mapping) => {
+    if (typeof originalGateway.updateCardSettings !== 'function') return 0;
+    let closed = 0;
+    for (const card of mapping.listOpenCardkitCards(colleagueId)) {
+      const nextSequence = (Number(card.cardkitSequence) || 0) + 1;
+      try {
+        await originalGateway.updateCardSettings(colleagueId, card.cardkitCardId, { config: { streaming_mode: false } }, nextSequence);
+        mapping.updateCard(card.id, { streamingClosed: true, cardkitSequence: nextSequence }, now());
+        closed += 1;
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 关闭遗留 CardKit 流式失败（${colleagueId} / ${card.cardkitCardId}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return closed;
+  };
+
   return {
     mappingFor,
     setLlm,
@@ -980,6 +999,7 @@ export function installCardMappingObserver({
         if (mapping) mapping.recoverInterrupted({ colleagueId: colleague.id, now: now() });
         const ledger = ledgerFor(store);
         if (ledger) await reconcileStore(store, ledger);
+        if (mapping) await closeOpenCardkitStreams(colleague.id, mapping);
       }
     },
   };

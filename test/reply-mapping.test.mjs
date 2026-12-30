@@ -233,3 +233,21 @@ test('purge scrubs content then releases unknown mapping only after retention, n
   assert.ok(mapping.getCard(activeCard.id));
   assert.equal(mapping.getCard(activeCard.id).requestExcerpt !== null, true);
 });
+
+test('cardkit cards persist monotonic sequence and streaming close state', () => {
+  const { mapping } = setup();
+  const run = start(mapping);
+  const card = createProgress(mapping, run, { mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_1' });
+  assert.equal(card.cardkitSequence, 0);
+  assert.equal(card.streamingClosed, false);
+  mapping.updateCard(card.id, { cardkitSequence: 3 }, NOW);
+  mapping.updateCard(card.id, { cardkitSequence: 2 }, NOW);
+  assert.equal(mapping.getCard(card.id).cardkitSequence, 3, 'sequence 单调递增');
+  assert.equal(mapping.listOpenCardkitCards('col1').length, 1);
+  mapping.updateCard(card.id, { streamingClosed: true, cardkitSequence: 4 }, NOW);
+  assert.equal(mapping.getCard(card.id).streamingClosed, true);
+  assert.equal(mapping.getCard(card.id).cardkitSequence, 4);
+  mapping.updateCard(card.id, { streamingClosed: false }, NOW);
+  assert.equal(mapping.getCard(card.id).streamingClosed, true, '关闭标记不回退');
+  assert.equal(mapping.listOpenCardkitCards('col1').length, 0);
+});

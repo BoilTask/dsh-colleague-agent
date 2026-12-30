@@ -303,3 +303,41 @@ test('observer marks final unknown as delivery_unknown and never falls back to t
   assert.match(gateway.textReplies[0].text, /结果尚未确认/);
   assert.equal(actions.inputs.length, 1);
 });
+
+test('recoverAll closes leftover CardKit streams with the next persisted sequence and retries after failure', async (t) => {
+  const { store, gateway, observer, colleague } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const now = Date.now();
+  const run = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_ck',
+    requestExcerpt: '任务', now,
+  });
+  const card = mapping.createCard({
+    dedupeKey: 'outbound:ck:1', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
+    triggerMessageId: 'om_ck', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_1',
+    messageState: 'sending', state: 'active', now,
+  }).card;
+  mapping.markCardSent(card.id, { messageId: 'om_card_ck', now });
+  mapping.updateCard(card.id, { cardkitSequence: 5 }, now);
+  const settingsCalls = [];
+  gateway.failSettings = true;
+  gateway.updateCardSettings = async (colleagueId, cardId, settings, sequence) => {
+    settingsCalls.push({ colleagueId, cardId, settings, sequence });
+    if (gateway.failSettings) throw new Error('close failed');
+    return { ok: true };
+  };
+  await observer.recoverAll([colleague]);
+  assert.equal(mapping.getCard(card.id).state, 'interrupted');
+  assert.equal(mapping.getCard(card.id).streamingClosed, false);
+  assert.equal(settingsCalls.length, 1);
+  assert.deepEqual(settingsCalls[0].settings, { config: { streaming_mode: false } });
+  assert.equal(settingsCalls[0].cardId, 'cardkit_1');
+  assert.equal(settingsCalls[0].sequence, 6);
+  gateway.failSettings = false;
+  await observer.recoverAll([colleague]);
+  assert.equal(mapping.getCard(card.id).streamingClosed, true);
+  assert.equal(mapping.getCard(card.id).cardkitSequence, 6);
+  assert.equal(settingsCalls.length, 2);
+  await observer.recoverAll([colleague]);
+  assert.equal(settingsCalls.length, 2, '已关闭的不再重复关闭');
+});
