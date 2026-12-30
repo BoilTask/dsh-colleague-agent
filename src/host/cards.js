@@ -57,6 +57,61 @@ const SUBTASK_LIST_LIMIT = 12;
 const SUBTASK_STEP_HISTORY = 6;
 const WAIT_SUBTASK_TOOL_NAMES = new Set(['wait_agent']);
 
+// 过程区步骤行的轻量样式：图标区分工具类别，标签色沿用飞书卡片 text_tag 的枚举。
+const TOOL_STYLES = Object.freeze({
+  skill: { icon: '📚', label: '技能', color: 'wathet' },
+  read: { icon: '📄', label: '文件', color: 'blue' },
+  read_image: { icon: '🖼️', label: '图片', color: 'blue' },
+  write: { icon: '✏️', label: '文件', color: 'blue' },
+  edit: { icon: '✏️', label: '文件', color: 'blue' },
+  apply_patch: { icon: '✏️', label: '文件', color: 'blue' },
+  grep: { icon: '🔍', label: '搜索', color: 'turquoise' },
+  glob: { icon: '🔍', label: '搜索', color: 'turquoise' },
+  pwsh: { icon: '⚡', label: '命令', color: 'orange' },
+  bash: { icon: '⚡', label: '命令', color: 'orange' },
+  web_search: { icon: '🌐', label: '网页', color: 'indigo' },
+  web_fetch: { icon: '🌐', label: '网页', color: 'indigo' },
+  ask_user_question: { icon: '❓', label: '提问', color: 'yellow' },
+  subagent: { icon: '🤖', label: '智能体', color: 'violet' },
+  subagent_fork: { icon: '🤖', label: '智能体', color: 'violet' },
+  spawn_teammate: { icon: '🤖', label: '智能体', color: 'violet' },
+  list_agents: { icon: '🤖', label: '智能体', color: 'violet' },
+  send_message: { icon: '✉️', label: '消息', color: 'violet' },
+  wait_agent: { icon: '⏳', label: '等待', color: 'violet' },
+  team_task_create: { icon: '📋', label: '团队', color: 'violet' },
+  team_task_get: { icon: '📋', label: '团队', color: 'violet' },
+  team_task_list: { icon: '📋', label: '团队', color: 'violet' },
+  team_task_update: { icon: '📋', label: '团队', color: 'violet' },
+  cua: { icon: '🖱️', label: '电脑', color: 'purple' },
+  cua_run_code: { icon: '🖱️', label: '电脑', color: 'purple' },
+  present: { icon: '📦', label: '交付', color: 'green' },
+  colleague_send_attachment: { icon: '📎', label: '附件', color: 'green' },
+  colleague_read_attachments: { icon: '📎', label: '附件', color: 'green' },
+  colleague_memory_search: { icon: '🧠', label: '记忆', color: 'green' },
+  colleague_memory_save: { icon: '🧠', label: '记忆', color: 'green' },
+  colleague_memory_forget: { icon: '🧠', label: '记忆', color: 'green' },
+  colleague_history_search: { icon: '🗂️', label: '历史', color: 'green' },
+  colleague_switch_workspace: { icon: '📁', label: '工作区', color: 'green' },
+});
+const DEFAULT_TOOL_STYLE = Object.freeze({ icon: '🔧', label: '工具', color: 'neutral' });
+const TOOL_STYLE_PREFIXES = Object.freeze([
+  ['terminal_', { icon: '⚡', label: '命令', color: 'orange' }],
+  ['schedule_', { icon: '⏰', label: '自动化', color: 'indigo' }],
+  ['job_', { icon: '⚙️', label: '任务', color: 'orange' }],
+  ['colleague_', { icon: '🧩', label: '插件', color: 'green' }],
+  ['team_task_', { icon: '📋', label: '团队', color: 'violet' }],
+  ['subagent', { icon: '🤖', label: '智能体', color: 'violet' }],
+]);
+
+function toolStyle(name) {
+  const key = typeof name === 'string' ? name : '';
+  if (Object.hasOwn(TOOL_STYLES, key)) return TOOL_STYLES[key];
+  for (const [prefix, style] of TOOL_STYLE_PREFIXES) {
+    if (key.startsWith(prefix)) return style;
+  }
+  return DEFAULT_TOOL_STYLE;
+}
+
 function normalizeText(value) {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
@@ -698,11 +753,16 @@ function formatStepTarget(step) {
   return `${target}${step.targetExtra ? ` ${step.targetExtra}` : ''}`;
 }
 
-function statusMarkup(status) {
+function stepStatusSuffix(status) {
   if (status === 'failed') return "<font color='red'>失败</font>";
-  if (status === 'done') return "<font color='grey'>完成</font>";
   if (status === 'aborted') return "<font color='grey'>已中断</font>";
-  return '**进行中**';
+  if (status === 'running') return '**进行中**';
+  return '';
+}
+
+function textTag(content, color) {
+  const text = String(content ?? '').replace(/[<>&]/g, (ch) => ({ '<': '＜', '>': '＞', '&': '＆' }[ch]));
+  return `<text_tag color='${color}'>${text}</text_tag>`;
 }
 
 function visibleSubtasks(state) {
@@ -722,9 +782,10 @@ function subtaskLine(subtask) {
   if (subtask.status === 'running') {
     const step = subtask.currentStep;
     if (step && step.status === 'running') {
-      if (!step.known) return `- ${head} — 正在调用工具`;
+      const icon = toolStyle(step.name).icon;
+      if (!step.known) return `- ${head} — ${icon} 正在调用工具`;
       const target = formatStepTarget(step);
-      return `- ${head} — 正在${stripActionEllipsis(step.action)}${target ? ` ${target}` : ''}`;
+      return `- ${head} — ${icon} 正在${stripActionEllipsis(step.action)}${target ? ` ${target}` : ''}`;
     }
     return `- ${head} — 正在处理`;
   }
@@ -759,9 +820,7 @@ function buildCollapsiblePanel({ elementId, title, expanded = false, elements })
       icon_position: 'right',
       icon_expanded_angle: -180,
     },
-    border: { color: 'grey', corner_radius: '5px' },
     vertical_spacing: '4px',
-    padding: '8px 8px 8px 8px',
     elements,
   };
 }
@@ -809,9 +868,19 @@ function stepLines(steps) {
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
   if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
-  for (const step of shown) {
-    const target = formatStepTarget(step);
-    lines.push(`- **${step.action}**${target ? ` · ${target}` : ''} · ${statusMarkup(step.status)}`);
+  for (const [offset, step] of shown.entries()) {
+    const style = toolStyle(step.name);
+    const isSkillName = step.name === 'skill' && step.target !== '';
+    const target = isSkillName ? '' : formatStepTarget(step);
+    const parts = [
+      `<number_tag>${omitted + offset + 1}</number_tag>`,
+      style.icon,
+      `**${step.action}**`,
+      isSkillName ? textTag(step.target, style.color) : textTag(style.label, style.color),
+    ];
+    if (target !== '') parts.push(target);
+    const status = stepStatusSuffix(step.status);
+    lines.push(status === '' ? parts.join(' ') : `${parts.join(' ')} · ${status}`);
   }
   return lines;
 }
