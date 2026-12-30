@@ -875,6 +875,11 @@ export class FeishuColleagueService {
         }
       }
     }
+    try {
+      await this.#runMembershipAudits(colleague.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 启动成员核验失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
     this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
@@ -1045,6 +1050,33 @@ export class FeishuColleagueService {
     return await entry.scanner.tick();
   }
 
+  async #runMembershipAudits(colleagueId) {
+    if (this.disposed) return { audited: 0, failed: 0 };
+    if (typeof this.gateway.isInChat !== 'function') return { audited: 0, failed: 0 };
+    const store = this.#tryStore(colleagueId);
+    if (!store?.db) return { audited: 0, failed: 0 };
+    const chatAuth = this.#chatAuth(colleagueId, store);
+    if (!chatAuth) return { audited: 0, failed: 0 };
+    let audited = 0;
+    let failed = 0;
+    for (const chat of chatAuth.listMembershipCandidates({ now: this.now() })) {
+      if (this.disposed) break;
+      chatAuth.beginMembershipAudit({ chatId: chat.chatId, now: this.now() });
+      let inGroup;
+      try {
+        inGroup = await this.gateway.isInChat(colleagueId, chat.chatId);
+      } catch (error) {
+        chatAuth.failMembershipAudit({ chatId: chat.chatId, now: this.now() });
+        failed += 1;
+        this.logger.warn?.(`[colleague-agent] 成员回源核验失败（${colleagueId} / ${chat.chatId}）：${safeLogMessage(error)}`);
+        continue;
+      }
+      chatAuth.completeMembershipAudit({ chatId: chat.chatId, inGroup, now: this.now() });
+      audited += 1;
+    }
+    return { audited, failed };
+  }
+
   async #runCatchupScans() {
     if (this.disposed) return;
     const config = this.configStore.snapshot();
@@ -1054,6 +1086,11 @@ export class FeishuColleagueService {
         await this.#runCatchupFor(colleague);
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 补拉扫描异常（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+      try {
+        await this.#runMembershipAudits(colleague.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 成员回源核验异常（${colleague.id}）：${safeLogMessage(error)}`);
       }
     }
   }

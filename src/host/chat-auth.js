@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS chat_auth (
   membership_verify_reason TEXT,
   membership_last_audited_at INTEGER,
   membership_audit_next_at INTEGER,
+  membership_audit_failures INTEGER NOT NULL DEFAULT 0,
   member_order_boundary_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
@@ -26,6 +27,10 @@ CREATE INDEX IF NOT EXISTS chat_auth_colleague_idx ON chat_auth(colleague_id);
 
 export function ensureChatAuthSchema(db) {
   db.exec(SCHEMA);
+  const columns = db.prepare('PRAGMA table_info(chat_auth)').all().map((row) => row.name);
+  if (!columns.includes('membership_audit_failures')) {
+    db.exec('ALTER TABLE chat_auth ADD COLUMN membership_audit_failures INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 function mapRow(row) {
@@ -47,6 +52,7 @@ function mapRow(row) {
     membershipVerifyReason: row.membership_verify_reason ?? null,
     membershipLastAuditedAt: row.membership_last_audited_at ?? null,
     membershipAuditNextAt: row.membership_audit_next_at ?? null,
+    membershipAuditFailures: row.membership_audit_failures ?? 0,
     memberOrderBoundaryAt: row.member_order_boundary_at,
     updatedAt: row.updated_at,
   };
@@ -221,8 +227,39 @@ export class ChatAuthStore {
       enable_eligible_from: newCycle ? at : row.enableEligibleFrom,
       membership_last_audited_at: at,
       membership_audit_next_at: at + AUDIT_INTERVAL_MS,
+      membership_audit_failures: 0,
     }, at);
     return { changed: newCycle, chat };
+  }
+
+  listMembershipCandidates({ now = this.now() } = {}) {
+    const at = Math.trunc(now);
+    return this.db.prepare(`
+      SELECT * FROM chat_auth
+      WHERE colleague_id = ? AND chat_type = 'group'
+        AND (allowed_config = 1 OR membership_verification_pending = 1)
+        AND COALESCE(membership_audit_next_at, 0) <= ?
+      ORDER BY chat_id ASC
+    `).all(this.colleagueId, at).map(mapRow);
+  }
+
+  failMembershipAudit({ chatId, now = this.now() }) {
+    const row = this.ensureChat({ chatId, now });
+    const at = Math.trunc(now);
+    const failures = (row.membershipAuditFailures ?? 0) + 1;
+    const backoff = failures >= 3 ? 10 * 60 * 1000 : (failures === 2 ? 2 * 60 * 1000 : 30 * 1000);
+    const chat = this.#update(chatId, {
+      authorized: 0,
+      membership_verification_pending: 1,
+      membership_verify_generation: row.membershipVerificationPending
+        ? row.membershipVerifyGeneration
+        : row.membershipVerifyGeneration + 1,
+      membership_requires_new_cycle: row.membershipRequiresNewCycle ? 1 : 0,
+      membership_verify_reason: row.membershipVerifyReason ?? 'audit',
+      membership_audit_failures: failures,
+      membership_audit_next_at: at + backoff,
+    }, at);
+    return { failures, backoff, chat };
   }
 
   checkEligibility({ chatId, createdAt, now = this.now() }) {

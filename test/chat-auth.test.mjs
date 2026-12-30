@@ -90,3 +90,33 @@ test('chat auth keeps pending verification across direct member events until aud
   assert.equal(added.chat.membershipVerificationPending, true);
   assert.equal(added.chat.authorized, false, '待核验期间不恢复授权');
 });
+
+test('membership audit candidates schedule by next audit time and failures back off', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
+  assert.deepEqual(auth.listMembershipCandidates({ now: NOW }).map((chat) => chat.chatId), ['oc_g']);
+  const began = auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW });
+  assert.equal(began.membershipVerificationPending, true);
+  assert.equal(began.authorized, false);
+  assert.equal(began.membershipVerifyReason, 'audit');
+  assert.equal(auth.listMembershipCandidates({ now: NOW + 1 }).length, 1);
+
+  const failed = auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + 10 });
+  assert.equal(failed.failures, 1);
+  assert.equal(failed.backoff, 30_000);
+  assert.equal(failed.chat.authorized, false);
+  assert.equal(failed.chat.membershipAuditNextAt, NOW + 10 + 30_000);
+  assert.equal(failed.chat.membershipVerifyGeneration, began.membershipVerifyGeneration);
+  assert.deepEqual(auth.listMembershipCandidates({ now: NOW + 10 + 29_999 }), []);
+  assert.equal(auth.listMembershipCandidates({ now: NOW + 10 + 30_000 }).length, 1);
+  assert.equal(auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + 40_000 }).backoff, 120_000);
+  assert.equal(auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + 200_000 }).backoff, 600_000);
+
+  const completed = auth.completeMembershipAudit({ chatId: 'oc_g', inGroup: true, now: NOW + 900_000 });
+  assert.equal(completed.chat.membershipAuditFailures, 0);
+  assert.equal(completed.chat.membershipAuditNextAt, NOW + 900_000 + 5 * 60 * 1000);
+  assert.equal(completed.chat.authorized, true);
+  assert.equal(auth.listMembershipCandidates({ now: NOW + 900_000 + 5 * 60 * 1000 - 1 }).length, 0);
+  assert.equal(auth.listMembershipCandidates({ now: NOW + 900_000 + 5 * 60 * 1000 }).length, 1);
+});

@@ -1722,6 +1722,40 @@ export class FeishuGateway {
     });
   }
 
+  async isInChat(colleagueId, chatId) {
+    const entry = this.#requireEntry(colleagueId);
+    if (typeof chatId !== 'string' || chatId.trim() === '') {
+      const error = new FeishuGatewayError('目标会话 chat_id 为空', { outcome: 'failed' });
+      error.protocol = true;
+      throw error;
+    }
+    let response;
+    try {
+      response = await entry.client.im.v1.chatMembers.isInChat({ path: { chat_id: chatId } });
+    } catch (error) {
+      throw new FeishuGatewayError(`查询机器人在群状态失败：${sanitizeText(error, entry.appSecret)}`, {
+        outcome: 'unknown',
+        cause: error,
+      });
+    }
+    if (!response || (response.code !== undefined && response.code !== 0)) {
+      const code = response?.code ?? 'unknown';
+      const error = new FeishuGatewayError(`查询机器人在群状态失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
+        outcome: 'failed',
+        code: typeof code === 'number' ? code : null,
+      });
+      error.protocol = true;
+      throw error;
+    }
+    const inChat = response.data?.is_in_chat;
+    if (typeof inChat !== 'boolean') {
+      const error = new FeishuGatewayError('查询机器人在群状态失败：响应缺少 is_in_chat', { outcome: 'failed' });
+      error.protocol = true;
+      throw error;
+    }
+    return inChat;
+  }
+
   async getChatInfo(colleagueId, chatId, { peerOpenId = '' } = {}) {
     const entry = this.#requireEntry(colleagueId);
     if (typeof chatId !== 'string' || chatId.trim() === '') {

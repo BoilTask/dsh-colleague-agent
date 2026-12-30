@@ -84,6 +84,8 @@ class FakeGateway {
     this.listChatHandler = null;
     this.chatInfoCalls = [];
     this.chatInfoHandler = null;
+    this.membershipCalls = [];
+    this.isInChatHandler = null;
   }
   getStatus(id) {
     return this.statuses.get(id) ?? { state: 'stopped', error: null, botName: null, botOpenId: null, appId: null };
@@ -155,6 +157,11 @@ class FakeGateway {
     this.chatInfoCalls.push({ colleagueId, chatId, options });
     if (typeof this.chatInfoHandler === 'function') return this.chatInfoHandler(colleagueId, chatId, options);
     return { name: '', chatMode: '', groupMessageType: '' };
+  }
+  async isInChat(colleagueId, chatId) {
+    this.membershipCalls.push({ colleagueId, chatId });
+    if (typeof this.isInChatHandler === 'function') return await this.isInChatHandler(colleagueId, chatId);
+    return true;
   }
 }
 
@@ -2266,4 +2273,60 @@ test('identity changes bump identity epoch and set the eligibility window', asyn
   assert.equal(store.getMeta('identity_epoch'), '4');
   assert.equal(store.getMeta('identity_eligible_from'), String(clock));
   assert.equal(store.getMeta('identity_change_reason'), 'credential');
+});
+
+test('startup membership audit corrects missing bot membership and re-add restores authorization', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-membership-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  let clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  gateway.isInChatHandler = async () => false;
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_audit1' },
+    appSecret: 'secret-audit',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  await waitFor(() => gateway.membershipCalls.some((call) => call.chatId === 'oc_group1'));
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  await waitFor(() => chatAuth.getChat('oc_group1')?.membershipLastAuditedAt != null);
+  let row = chatAuth.getChat('oc_group1');
+  assert.equal(row.inGroup, false);
+  assert.equal(row.authorized, false);
+  assert.equal(row.membershipVerificationPending, false);
+  assert.equal(row.memberVersion, 2);
+  assert.equal(row.authEpoch, 2);
+  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
+
+  clock += 1000;
+  await service.handleBotAddedEvent(id, {
+    event_id: 'evt_add_audit', chat_id: 'oc_group1', create_time: String(Math.floor(clock / 1000)),
+  });
+  row = chatAuth.getChat('oc_group1');
+  assert.equal(row.inGroup, true);
+  assert.equal(row.authorized, true);
+  assert.equal(row.eligibleFrom, clock);
+  assert.equal(row.memberVersion, 3);
 });

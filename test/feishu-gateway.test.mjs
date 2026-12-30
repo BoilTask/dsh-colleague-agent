@@ -98,6 +98,13 @@ function createFakeSdk({ failHttp = null } = {}) {
               return { code: 0, data: { name: '研发群', chat_mode: 'group' } };
             },
           },
+          chatMembers: {
+            isInChat: async (payload) => {
+              this.calls.push(['isInChat', payload]);
+              if (state.isInChatResponder) return state.isInChatResponder(payload);
+              return { code: 0, data: { is_in_chat: true } };
+            },
+          },
           message: {
             get: async (payload, options) => {
               this.calls.push(['messageGet', payload, options]);
@@ -559,6 +566,37 @@ test('getChatInfo reads group names and falls back to the peer user name for pri
     return true;
   });
   await assert.rejects(() => gateway.getChatInfo('xiaotong', ''), /chat_id 为空/);
+});
+
+test('isInChat reports bot membership and classifies malformed or failed responses', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  assert.equal(await gateway.isInChat('xiaotong', 'oc_group1'), true);
+  assert.deepEqual(client.calls[0], ['isInChat', { path: { chat_id: 'oc_group1' } }]);
+  state.isInChatResponder = () => ({ code: 0, data: { is_in_chat: false } });
+  assert.equal(await gateway.isInChat('xiaotong', 'oc_group1'), false);
+  state.isInChatResponder = () => ({ code: 0, data: {} });
+  await assert.rejects(() => gateway.isInChat('xiaotong', 'oc_group1'), (error) => {
+    assert.ok(error instanceof FeishuGatewayError);
+    assert.equal(error.protocol, true);
+    return true;
+  });
+  state.isInChatResponder = () => ({ code: 230002, msg: 'bot not in chat' });
+  await assert.rejects(() => gateway.isInChat('xiaotong', 'oc_group1'), (error) => {
+    assert.ok(error instanceof FeishuGatewayError);
+    assert.equal(error.code, 230002);
+    assert.equal(error.outcome, 'failed');
+    return true;
+  });
+  state.isInChatResponder = async () => { throw new Error('network down'); };
+  await assert.rejects(() => gateway.isInChat('xiaotong', 'oc_group1'), (error) => {
+    assert.equal(error.outcome, 'unknown');
+    return true;
+  });
+  await assert.rejects(() => gateway.isInChat('xiaotong', ''), /chat_id 为空/);
 });
 
 test('CardKit methods create, reply, update, stream text and close streaming with sequence', async (t) => {
