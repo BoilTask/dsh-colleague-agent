@@ -496,6 +496,12 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 读取历史凭据退役义务失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
       }
       try {
+        const purged = store.purgeAllContent({ now: this.now() });
+        this.logger.info?.(`[colleague-agent] 已清理删除同事的本地内容（${entry.colleagueId}）：${JSON.stringify(purged)}`);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理删除同事的本地内容失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+      }
+      try {
         store.setMeta('lifecycle_state', 'deleted');
         store.setMeta('deleted_at', String(this.now()));
         store.setMeta('lifecycle_epoch', String(entry.deleting_lifecycle_epoch));

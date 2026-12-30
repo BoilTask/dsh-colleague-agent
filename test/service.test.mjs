@@ -1950,6 +1950,12 @@ test('deleting a colleague records cleanup intent, commit marker and lifecycle m
   const ref = created.colleagues[0].feishu.appSecretRef;
   const store = service.getColleagueStore(id);
   store.setMeta('identity_epoch', '3');
+  store.recordInboundMessage({
+    eventId: 'evt_del_1', messageId: 'om_del_1', chatId: 'oc_g1', chatType: 'group',
+    senderId: 'ou_a', senderType: 'user', senderName: 'A', msgType: 'text',
+    contentText: '删除前正文', rawContent: '{"text":"删除前正文"}', mentions: [],
+    mentionedAccount: false, createdAt: NOW,
+  });
   await service.removeColleague({ id });
 
   const registry = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
@@ -1975,6 +1981,9 @@ test('deleting a colleague records cleanup intent, commit marker and lifecycle m
   assert.equal(store.getMeta('lifecycle_epoch'), '1');
   assert.equal(store.getMeta('deleting_change_id'), entry.changeId);
   assert.equal(store.getMeta('deleted_at'), String(NOW));
+  const purgedMessage = store.db.prepare('SELECT content_text, raw_content FROM messages WHERE message_id = ?').get('om_del_1');
+  assert.equal(purgedMessage.content_text, null);
+  assert.equal(purgedMessage.raw_content, null);
   assert.equal(secrets.has(ref), false);
 });
 

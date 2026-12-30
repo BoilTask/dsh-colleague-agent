@@ -2257,3 +2257,41 @@ test('pending question requests persist, update partial answers and list per col
     store.close();
   }
 });
+
+test('purgeAllContent clears message bodies, indexes, memories, summaries and outbox but keeps lifecycle metadata', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-purge-all-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
+  try {
+    store.recordInboundMessage({
+      eventId: 'evt_p1', messageId: 'om_p1', chatId: 'oc_g1', chatType: 'group',
+      senderId: 'ou_a', senderType: 'user', senderName: 'A', msgType: 'text',
+      contentText: '需要清理的正文', rawContent: '{"text":"需要清理的正文"}', mentions: [],
+      mentionedAccount: false, createdAt: 1000,
+    });
+    store.createMemory({ id: 'mem_p1', chatId: 'oc_g1', content: '需要清理的记忆' });
+    store.saveChatSummary({ chatId: 'oc_g1', summary: '需要清理的摘要' });
+    store.createOutboxIntent({ dedupeKey: 'purge:k1', chatId: 'oc_g1', text: '出站正文' });
+    store.createAgentOutboxIntent({ dedupeKey: 'purge:a1', chatId: 'oc_g1', msgType: 'text', content: '代发正文' });
+    store.setMeta('identity_epoch', '3');
+    store.setMeta('lifecycle_state', 'deleting');
+    const counts = store.purgeAllContent({ now: 5000 });
+    assert.equal(counts.messages, 1);
+    assert.ok(counts.fts >= 1);
+    assert.equal(counts.memories, 1);
+    assert.equal(counts.summaries, 1);
+    assert.equal(counts.outbox, 1);
+    assert.equal(counts.agentOutbox, 1);
+    const message = store.getMessage('om_p1');
+    assert.equal(message.contentText, null);
+    assert.equal(message.rawContent, null);
+    assert.equal(store.searchMessagesInChat('oc_g1', '需要清理的正文').length, 0);
+    assert.equal(store.getMemory('mem_p1'), null);
+    assert.equal(store.listOutbox(10).length, 0);
+    assert.equal(store.listAgentOutbox(10).length, 0);
+    assert.equal(store.getMeta('identity_epoch'), '3');
+    assert.equal(store.getMeta('lifecycle_state'), 'deleting');
+  } finally {
+    store.close();
+  }
+});

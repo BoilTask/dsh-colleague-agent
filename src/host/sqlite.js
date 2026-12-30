@@ -3057,6 +3057,43 @@ export class ColleagueStore {
     });
   }
 
+  purgeAllContent({ now = this.now() } = {}) {
+    this.#assertOpen();
+    const at = Math.trunc(Number(now));
+    if (!Number.isFinite(at)) throw new TypeError('now 应为毫秒时间戳');
+    return this.#transaction(() => {
+      const counts = {};
+      counts.messages = this.db.prepare(`
+        UPDATE messages
+        SET content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?)
+        WHERE content_text IS NOT NULL OR raw_content IS NOT NULL
+      `).run(at).changes;
+      counts.fts = this.db.prepare('DELETE FROM messages_fts').run().changes;
+      counts.memories = this.db.prepare('DELETE FROM memories').run().changes;
+      counts.summaries = this.db.prepare('DELETE FROM chat_summaries').run().changes;
+      counts.summaryGenerations = this.db.prepare('DELETE FROM summary_generations').run().changes;
+      counts.outbox = this.db.prepare('DELETE FROM outbox').run().changes;
+      counts.agentOutbox = this.db.prepare('DELETE FROM agent_outbox').run().changes;
+      counts.agentSessions = this.db.prepare('DELETE FROM agent_sessions').run().changes;
+      counts.sessionProvenance = this.db.prepare('DELETE FROM session_provenance').run().changes;
+      counts.chatWorkspaces = this.db.prepare('DELETE FROM chat_workspaces').run().changes;
+      counts.gateDecisions = this.db.prepare('DELETE FROM gate_decisions').run().changes;
+      counts.replySends = this.db.prepare('DELETE FROM reply_sends').run().changes;
+      counts.replyGuardEvents = this.db.prepare('DELETE FROM reply_guard_events').run().changes;
+      counts.pendingApprovals = this.db.prepare('DELETE FROM pending_approvals').run().changes;
+      counts.questionRequests = this.db.prepare('DELETE FROM question_requests').run().changes;
+      counts.pendingGroups = this.db.prepare('DELETE FROM pending_groups').run().changes;
+      counts.seenEvents = this.db.prepare('DELETE FROM seen_events').run().changes;
+      counts.replyRuns = this.db.prepare('DELETE FROM reply_runs').run().changes;
+      counts.replyCards = this.db.prepare('DELETE FROM reply_cards').run().changes;
+      counts.messageReactions = this.db.prepare('DELETE FROM message_reactions').run().changes;
+      counts.chatWatermarks = this.db.prepare('DELETE FROM chat_watermarks').run().changes;
+      counts.attachmentUploads = this.db.prepare('DELETE FROM attachment_uploads').run().changes;
+      counts.chatAuth = this.db.prepare('DELETE FROM chat_auth').run().changes;
+      return counts;
+    });
+  }
+
   getChatSummary(chatId, threadKey = '') {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
