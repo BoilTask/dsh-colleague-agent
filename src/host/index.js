@@ -1591,10 +1591,10 @@ export class FeishuColleagueService {
     if (!colleague) return { toast: { type: 'error', content: '同事配置不存在' } };
     const value = payload?.event?.action?.value ?? payload?.action?.value;
     const action = value !== null && typeof value === 'object' ? value.action : '';
-    if (action === 'answer_question' || action === 'submit_question') {
+    if (action === 'answer_question' || action === 'submit_question' || action === 'submit_question_form' || action === 'form_field') {
       if (!this.questionBroker) return { toast: { type: 'info', content: '问答功能未启用' } };
       const result = await this.questionBroker.decideFromCard(colleagueId, payload);
-      return result ?? { toast: { type: 'warning', content: '无法识别的回答操作' } };
+      return result ?? undefined;
     }
     if (!this.approvalBroker) return { toast: { type: 'info', content: '审批功能未启用' } };
     return this.approvalBroker.decideFromCard(colleagueId, payload);

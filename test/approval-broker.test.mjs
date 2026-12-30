@@ -81,6 +81,7 @@ function requestArgs(overrides = {}) {
     replyToMessageId: 'om_1',
     replyInThread: false,
     requesterName: 'Alice',
+    requesterId: 'ou_alice',
     toolName: 'pwsh',
     argsSummary: '命令：npm test',
     reason: '运行命令',
@@ -138,7 +139,7 @@ test('request sends an approval card and only a whitelisted card click grants on
   assert.equal(card.header.template, 'orange');
   const text = card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /小同/);
-  assert.match(text, /Alice/);
+  assert.match(text, /\*\*请求人\*\*：<at id=ou_alice><\/at>/);
   assert.match(text, /npm test/);
   const buttons = card.body.elements.filter((element) => element.tag === 'button');
   assert.equal(buttons.length, 2);
@@ -155,7 +156,7 @@ test('request sends an approval card and only a whitelisted card click grants on
   const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));
   assert.equal(denied.toast.type, 'error');
   assert.match(denied.toast.content, /无权限/);
-  assert.match(denied.toast.content, /ou_approver/);
+  assert.match(denied.toast.content, /管理员/);
   assert.equal(broker.pendingCount(), 1);
   assert.equal(gateway.cardUpdates.length, 0);
 
@@ -168,12 +169,12 @@ test('request sends an approval card and only a whitelisted card click grants on
   assert.equal(await promise, 'allowed-once');
   assert.equal(broker.pendingCount(), 0);
   assert.equal(timers.timers[0].cleared, true);
-  assert.equal(gateway.cardUpdates.length, 1);
-  assert.equal(gateway.cardUpdates[0].messageId, 'om_appr_1');
-  const updatedText = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.equal(gateway.cardUpdates.length, 0);
+  assert.equal(approved.card?.type, 'raw');
+  const updatedText = approved.card.data.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(updatedText, /已批准（仅本次有效）/);
-  assert.match(updatedText, /ou_approver/);
-  assert.equal(gateway.cardUpdates[0].card.body.elements.some((element) => element.tag === 'button'), false);
+  assert.match(updatedText, /<at id=ou_approver><\/at>/);
+  assert.equal(approved.card.data.body.elements.some((element) => element.tag === 'button'), false);
 
   const late = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'deny' }));
   assert.equal(late.toast.type, 'info');
@@ -229,7 +230,7 @@ test('text fallback commands approve or reject only from whitelisted members in 
   assert.equal(gateway.textReplies.length, 1);
   assert.equal(gateway.textReplies[0].replyTo, 'om_cmd_other');
   assert.match(gateway.textReplies[0].text, /无权限/);
-  assert.match(gateway.textReplies[0].text, /ou_approver/);
+  assert.match(gateway.textReplies[0].text, /管理员/);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_other', senderId: 'ou_approver' }), false);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: '批准 FFFFFF', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
   assert.equal(await broker.handleTextCommand(colleague, { contentText: '你好', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
@@ -251,13 +252,13 @@ test('triggerers in the current batch can approve alongside administrators', asy
   await waitFor(() => gateway.cardReplies.length === 1);
   const text = gateway.cardReplies[0].card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /可操作人/);
-  assert.match(text, /ou_approver/);
-  assert.match(text, /Alice（ou_alice）/);
+  assert.match(text, /<at id=ou_approver><\/at> 管理员/);
+  assert.match(text, /<at id=ou_alice><\/at> 触发者/);
   const { approvalId } = approvalInfo(gateway.cardReplies[0].card);
   const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId, decision: 'allow' }));
   assert.equal(denied.toast.type, 'error');
-  assert.match(denied.toast.content, /Alice（ou_alice）/);
-  assert.match(denied.toast.content, /ou_approver/);
+  assert.match(denied.toast.content, /Alice 触发者/);
+  assert.match(denied.toast.content, /管理员/);
   const approved = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_alice', approvalId, decision: 'allow' }));
   assert.equal(approved.toast.type, 'success');
   assert.equal(await first, 'allowed-once');

@@ -1,4 +1,4 @@
-import { formatPerson } from './interaction-auth.js';
+import { roleLabel } from './interaction-auth.js';
 import { redactSensitiveText } from './outbound-policy.js';
 import { describeToolCall, stripActionEllipsis } from './tool-title.js';
 
@@ -1150,6 +1150,40 @@ function safeInline(value, max = 300) {
   return neutralizeMentions(String(value ?? '').replace(/`/g, '｀').replace(/\s+/g, ' ').trim()).slice(0, max);
 }
 
+const MENTION_OPEN_ID = /^ou_[A-Za-z0-9_]+$/;
+
+function mentionMarkup(value) {
+  const id = String(value ?? '').trim();
+  return MENTION_OPEN_ID.test(id) ? `<at id=${id}></at>` : '';
+}
+
+function formatRequesterForCard(requester, requesterId) {
+  const mention = mentionMarkup(requesterId) || mentionMarkup(requester);
+  if (mention !== '') return mention;
+  return safeInline(requester || '未知', 80);
+}
+
+function formatActorForCard(value, fallback = '未知') {
+  const mention = mentionMarkup(value);
+  if (mention !== '') return mention;
+  return safeInline(value || fallback, 80);
+}
+
+function formatPeopleForCard(people, max = 400) {
+  const parts = [];
+  for (const person of Array.isArray(people) ? people : []) {
+    const id = String(person?.id ?? '').trim();
+    const name = String(person?.name ?? '').trim();
+    const role = roleLabel(person?.role);
+    const mention = mentionMarkup(id);
+    const who = mention !== '' ? mention : safeInline(name !== '' && name !== id ? name : id, 60);
+    const label = [who, role].filter((part) => part !== '').join(' ');
+    if (label !== '') parts.push(label);
+  }
+  const chars = [...parts.join('、')];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+}
+
 function formatClock(ms) {
   const date = new Date(ms);
   if (!Number.isFinite(date.getTime())) return '未知时间';
@@ -1175,6 +1209,7 @@ const APPROVAL_STATUS_TEXT = Object.freeze({
 export function buildApprovalCard({
   label,
   requester = '',
+  requesterId = '',
   toolName = '',
   summary = '',
   reason = '',
@@ -1189,14 +1224,14 @@ export function buildApprovalCard({
   const colleagueLabel = safeInline(label || 'AI 同事', 60);
   const lines = [
     `**同事**：${colleagueLabel}`,
-    `**请求人**：${safeInline(requester || '未知', 80)}`,
+    `**请求人**：${formatRequesterForCard(requester, requesterId)}`,
     `**工具**：\`${safeInline(toolName || '未知工具', 60)}\``,
     `**操作**：${safeInline(redactSensitiveText(summary || '（无参数摘要）').text, 320)}`,
   ];
   if (adminsOnly) lines.push('**审批类型**：敏感外发（仅管理员可审批）');
   if (reason) lines.push(`**原因**：${safeInline(redactSensitiveText(reason).text, 200)}`);
   if (status === 'pending' && Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
-    lines.push(`**可操作人**：${safeInline(authorizedPeople.map(formatPerson).join('、'), 400)}`);
+    lines.push(`**可操作人**：${formatPeopleForCard(authorizedPeople)}`);
   }
   if (status === 'pending') {
     lines.push(`**审批码**：**${safeInline(code, 12)}**（${formatClock(expiresAt)} 前有效，仅本次有效）`);
@@ -1227,7 +1262,7 @@ export function buildApprovalCard({
     const statusLine = APPROVAL_STATUS_TEXT[status] ?? '已结束';
     elements.push({
       tag: 'markdown',
-      content: `**状态**：${statusLine}${decidedBy ? `\n**操作者**：${safeInline(decidedBy, 80)}` : ''}`,
+      content: `**状态**：${statusLine}${decidedBy ? `\n**操作者**：${formatActorForCard(decidedBy)}` : ''}`,
     });
   }
   return buildCardWithElements({
@@ -1263,9 +1298,72 @@ function answerText(answer, question = null) {
   return parts.join('；');
 }
 
+const QUESTION_FORM_NAME = 'question_form';
+const QUESTION_FORM_FIELD_PREFIX = 'q_';
+
+export function questionFormFieldName(questionIndex) {
+  return `${QUESTION_FORM_FIELD_PREFIX}${questionIndex}`;
+}
+
+function questionPromptLines(question, questionIndex, { current = '', multiSelectHint = false } = {}) {
+  const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.displayQuestion ?? question.question, 300)}`];
+  const detail = question.displayDetail ?? question.detail;
+  if (detail) lines.push(`> ${safeInline(detail, 300)}`);
+  for (const option of question.options ?? []) {
+    if (typeof option.description === 'string' && option.description.trim() !== '') {
+      lines.push(`<font color='grey'>${safeInline(option.displayLabel ?? option.label, 40)}：${safeInline(option.description, 120)}</font>`);
+    }
+  }
+  if (question.kind === 'approval' && (question.options ?? []).some((option) => option.label === 'Always allow' || option.label === 'Always deny')) {
+    lines.push("<font color='grey'>「始终允许/始终拒绝」会保存为持久授权，可在 DSH 插件设置中管理。</font>");
+  }
+  if (current !== '') lines.push(`<font color='grey'>当前回答：${safeInline(current, 200)}</font>`);
+  if (multiSelectHint && question.multiSelect === true && (question.options?.length ?? 0) > 0) {
+    lines.push("<font color='grey'>可多选，选完后点击“提交回答”。</font>");
+  }
+  return lines;
+}
+
+function buildQuestionFormField(question, questionIndex, questionId) {
+  const options = (Array.isArray(question.options) ? question.options : []).map((option, optionIndex) => ({
+    text: { tag: 'plain_text', content: safeInline(option.displayLabel ?? option.label, 40) },
+    value: String(optionIndex),
+  }));
+  return {
+    tag: question.multiSelect === true ? 'multi_select_static' : 'select_static',
+    name: questionFormFieldName(questionIndex),
+    required: true,
+    width: 'fill',
+    placeholder: { tag: 'plain_text', content: question.multiSelect === true ? '请选择（可多选）' : '请选择' },
+    options,
+    behaviors: [{ type: 'callback', value: { action: 'form_field', questionId } }],
+  };
+}
+
+function buildQuestionForm(questions, questionId) {
+  const elements = [];
+  questions.forEach((question, questionIndex) => {
+    elements.push({
+      tag: 'markdown',
+      content: questionPromptLines(question, questionIndex, { multiSelectHint: true }).join('\n'),
+    });
+    elements.push(buildQuestionFormField(question, questionIndex, questionId));
+  });
+  elements.push({
+    tag: 'button',
+    text: { tag: 'plain_text', content: '提交回答' },
+    type: 'primary',
+    form_action_type: 'submit',
+    name: 'submit_question',
+    behaviors: [{ type: 'callback', value: { action: 'submit_question_form', questionId } }],
+  });
+  return { tag: 'form', name: QUESTION_FORM_NAME, elements };
+}
+
 export function buildQuestionCard({
   label,
   requester = '',
+  requesterId = '',
   code = '',
   questions = [],
   answers = [],
@@ -1285,54 +1383,50 @@ export function buildQuestionCard({
   const elements = [];
   const headerLines = [
     `**同事**：${colleagueLabel}`,
-    `**请求人**：${safeInline(requester || '未知', 80)}`,
+    `**请求人**：${formatRequesterForCard(requester, requesterId)}`,
   ];
   if (isApproval) headerLines.push('**类型**：需要审批（批准后才会继续执行）');
   else if (isNotice) headerLines.push('**类型**：自动电脑操作说明');
   if (status === 'pending') headerLines.push(`**回答码**：**${safeInline(code, 12)}**`);
   elements.push({ tag: 'markdown', content: headerLines.join('\n') });
 
-  const needsSubmit = status === 'pending' && questions.some((question) => question.multiSelect === true);
-  questions.forEach((question, questionIndex) => {
-    const answer = answerById.get(question.id) ?? null;
-    const selected = new Set(Array.isArray(answer?.selected) ? answer.selected : []);
-    const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.displayQuestion ?? question.question, 300)}`];
-    const detail = question.displayDetail ?? question.detail;
-    if (detail) lines.push(`> ${safeInline(detail, 300)}`);
-    for (const option of question.options ?? []) {
-      if (typeof option.description === 'string' && option.description.trim() !== '') {
-        lines.push(`<font color='grey'>${safeInline(option.displayLabel ?? option.label, 40)}：${safeInline(option.description, 120)}</font>`);
-      }
-    }
-    if (question.kind === 'approval' && (question.options ?? []).some((option) => option.label === 'Always allow' || option.label === 'Always deny')) {
-      lines.push("<font color='grey'>「始终允许/始终拒绝」会保存为持久授权，可在 DSH 插件设置中管理。</font>");
-    }
-    const current = answerText(answer, question);
-    if (current !== '') lines.push(`<font color='grey'>当前回答：${safeInline(current, 200)}</font>`);
-    if (question.multiSelect === true && (question.options?.length ?? 0) > 0) {
-      lines.push("<font color='grey'>可多选，选完后点击“提交回答”。</font>");
-    }
-    elements.push({ tag: 'markdown', content: lines.join('\n') });
+  const useForm = status === 'pending'
+    && questions.length > 0
+    && questions.every((question) => Array.isArray(question.options) && question.options.length > 0)
+    && (questions.length > 1 || questions.some((question) => question.multiSelect === true));
+  const needsSubmit = !useForm && status === 'pending' && questions.some((question) => question.multiSelect === true);
+  if (useForm) {
+    elements.push(buildQuestionForm(questions, questionId));
+  } else {
+    questions.forEach((question, questionIndex) => {
+      const answer = answerById.get(question.id) ?? null;
+      const selected = new Set(Array.isArray(answer?.selected) ? answer.selected : []);
+      const lines = questionPromptLines(question, questionIndex, {
+        current: answerText(answer, question),
+        multiSelectHint: true,
+      });
+      elements.push({ tag: 'markdown', content: lines.join('\n') });
 
-    if (status !== 'pending' || !Array.isArray(question.options) || question.options.length === 0) return;
-    question.options.forEach((option, optionIndex) => {
-      const isSelected = selected.has(option.label);
-      elements.push({
-        tag: 'button',
-        text: { tag: 'plain_text', content: `${isSelected ? '✓ ' : ''}${safeInline(option.displayLabel ?? option.label, 30)}` },
-        type: isSelected ? 'primary' : 'default',
-        behaviors: [{
-          type: 'callback',
-          value: {
-            action: 'answer_question',
-            questionId,
-            questionIndex,
-            optionIndex,
-          },
-        }],
+      if (status !== 'pending' || !Array.isArray(question.options) || question.options.length === 0) return;
+      question.options.forEach((option, optionIndex) => {
+        const isSelected = selected.has(option.label);
+        elements.push({
+          tag: 'button',
+          text: { tag: 'plain_text', content: `${isSelected ? '✓ ' : ''}${safeInline(option.displayLabel ?? option.label, 30)}` },
+          type: isSelected ? 'primary' : 'default',
+          behaviors: [{
+            type: 'callback',
+            value: {
+              action: 'answer_question',
+              questionId,
+              questionIndex,
+              optionIndex,
+            },
+          }],
+        });
       });
     });
-  });
+  }
 
   if (status === 'pending') {
     if (needsSubmit) {
@@ -1346,7 +1440,7 @@ export function buildQuestionCard({
     if (Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
       elements.push({
         tag: 'markdown',
-        content: `**可操作人**：${safeInline(authorizedPeople.map(formatPerson).join('、'), 400)}`,
+        content: `**可操作人**：${formatPeopleForCard(authorizedPeople)}`,
       });
     }
     const multiple = questions.length > 1;
@@ -1357,7 +1451,7 @@ export function buildQuestionCard({
   } else {
     const statusText = QUESTION_STATUS_TEXT[status] ?? '已结束';
     const lines = [`**状态**：${statusText}`];
-    if (answeredBy) lines.push(`**操作者**：${safeInline(answeredBy, 80)}`);
+    if (answeredBy) lines.push(`**操作者**：${formatActorForCard(answeredBy)}`);
     if (status === 'answered') {
       questions.forEach((question, questionIndex) => {
         const text = answerText(answerById.get(question.id), question);

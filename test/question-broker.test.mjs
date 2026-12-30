@@ -53,6 +53,7 @@ function requestArgs(overrides = {}) {
     replyToMessageId: 'om_1',
     replyInThread: false,
     requesterName: 'Alice',
+    requesterId: 'ou_alice',
     triggerers: [{ id: 'ou_alice', name: 'Alice' }],
     questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }, { label: '停止' }] }],
     signal: null,
@@ -72,11 +73,14 @@ function questionId(card) {
   return card.body.elements.find((element) => element.tag === 'button')?.behaviors?.[0]?.value?.questionId ?? null;
 }
 
-function cardEvent({ operator = 'ou_alice', questionId: id, action = 'answer_question', questionIndex = 0, optionIndex = 0, chatId = 'oc_g1' }) {
+function cardEvent({ operator = 'ou_alice', questionId: id, action = 'answer_question', questionIndex = 0, optionIndex = 0, chatId = 'oc_g1', formValue = undefined }) {
   return {
     event: {
       operator: { open_id: operator },
-      action: { value: { action, questionId: id, questionIndex, optionIndex } },
+      action: {
+        value: { action, questionId: id, questionIndex, optionIndex },
+        ...(formValue === undefined ? {} : { form_value: formValue }),
+      },
       context: { open_chat_id: chatId },
     },
   };
@@ -91,10 +95,11 @@ test('question cards can be answered by administrators or batch triggerers only'
   assert.equal(card.header.template, 'orange');
   assert.equal(card.header.subtitle.content, '需要你回答');
   const text = cardText(card);
+  assert.match(text, /\*\*请求人\*\*：<at id=ou_alice><\/at>/);
   assert.match(text, /继续吗？/);
   assert.match(text, /可操作人/);
-  assert.match(text, /ou_admin/);
-  assert.match(text, /Alice（ou_alice）/);
+  assert.match(text, /<at id=ou_admin><\/at> 管理员/);
+  assert.match(text, /<at id=ou_alice><\/at> 触发者/);
   const buttons = card.body.elements.filter((element) => element.tag === 'button');
   assert.deepEqual(buttons[0].behaviors[0].value, {
     action: 'answer_question', questionId: questionId(card), questionIndex: 0, optionIndex: 0,
@@ -104,19 +109,21 @@ test('question cards can be answered by administrators or batch triggerers only'
   const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', questionId: id }));
   assert.equal(denied.toast.type, 'error');
   assert.match(denied.toast.content, /无权限/);
-  assert.match(denied.toast.content, /ou_admin/);
-  assert.match(denied.toast.content, /Alice（ou_alice）/);
+  assert.match(denied.toast.content, /管理员/);
+  assert.match(denied.toast.content, /Alice 触发者/);
   assert.equal(broker.pendingCount(), 1);
 
   const approved = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_alice', questionId: id, optionIndex: 1 }));
   assert.equal(approved.toast.type, 'success');
   assert.deepEqual(await promise, { answers: [{ id: 'q1', selected: ['停止'] }] });
   assert.equal(broker.pendingCount(), 0);
-  const updated = cardText(gateway.cardUpdates.at(-1).card);
+  assert.equal(gateway.cardUpdates.length, 0);
+  assert.equal(approved.card?.type, 'raw');
+  const updated = cardText(approved.card.data);
   assert.match(updated, /已回答/);
   assert.match(updated, /操作者/);
-  assert.match(updated, /ou_alice/);
-  assert.equal(gateway.cardUpdates.at(-1).card.body.elements.some((element) => element.tag === 'button'), false);
+  assert.match(updated, /<at id=ou_alice><\/at>/);
+  assert.equal(approved.card.data.body.elements.some((element) => element.tag === 'button'), false);
 });
 
 function cuaApprovalQuestion() {
@@ -162,7 +169,9 @@ test('CUA approval questions render localized cards and map answers back to cano
   const answered = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 0 }));
   assert.equal(answered.toast.type, 'success');
   assert.deepEqual(await promise, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
-  const updated = cardText(gateway.cardUpdates.at(-1).card);
+  assert.equal(gateway.cardUpdates.length, 0);
+  assert.equal(answered.card?.type, 'raw');
+  const updated = cardText(answered.card.data);
   assert.match(updated, /已回答/);
   assert.match(updated, /本会话允许/);
   assert.equal(updated.includes('Allow for this session'), false);
@@ -201,7 +210,7 @@ test('CUA first-use notice is localized and acknowledges with the canonical opti
   assert.deepEqual(await promise, { answers: [{ id: 'cua-first-use', selected: ['Got it'] }] });
 });
 
-test('multi-select questions toggle options and require submit', async (t) => {
+test('multi-select questions use a form dropdown and submit all answers at once', async (t) => {
   const { broker, gateway } = createBroker();
   t.after(() => broker.dispose());
   const promise = broker.request(requestArgs({
@@ -213,16 +222,60 @@ test('multi-select questions toggle options and require submit', async (t) => {
     }],
   }));
   await waitFor(() => gateway.cardReplies.length === 1);
-  const id = questionId(gateway.cardReplies[0].card);
-  const first = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 0 }));
-  assert.equal(first.toast.type, 'success');
-  const second = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 1 }));
-  assert.equal(second.toast.type, 'success');
+  const card = gateway.cardReplies[0].card;
+  const form = card.body.elements.find((element) => element.tag === 'form');
+  assert.ok(form);
+  const field = form.elements.find((element) => element.name === 'q_0');
+  assert.equal(field.tag, 'multi_select_static');
+  assert.equal(field.required, true);
+  assert.deepEqual(field.options.map((option) => option.value), ['0', '1']);
+  const submit = form.elements.find((element) => element.tag === 'button');
+  assert.equal(submit.form_action_type, 'submit');
+  assert.equal(submit.behaviors[0].value.action, 'submit_question_form');
+  const id = submit.behaviors[0].value.questionId;
+
+  const ignored = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'form_field' }));
+  assert.equal(ignored, null);
   assert.equal(broker.pendingCount(), 1);
-  const submit = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'submit_question' }));
-  assert.equal(submit.toast.type, 'success');
+
+  const missing = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'submit_question_form', formValue: {} }));
+  assert.equal(missing.toast.type, 'warning');
+  assert.match(missing.toast.content, /第 1 题/);
+  assert.equal(broker.pendingCount(), 1);
+
+  const submitted = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'submit_question_form', formValue: { q_0: ['0', '1'] } }));
+  assert.equal(submitted.toast.type, 'success');
   assert.deepEqual(await promise, { answers: [{ id: 'q1', selected: ['A', 'B'] }] });
-  assert.match(cardText(gateway.cardUpdates.at(-1).card), /已回答/);
+  assert.equal(gateway.cardUpdates.length, 0);
+  assert.match(cardText(submitted.card.data), /已回答/);
+  assert.match(cardText(submitted.card.data), /A、B/);
+});
+
+test('multiple questions render as one form with single-select and multi-select fields', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const promise = broker.request(requestArgs({
+    questions: [
+      { id: 'q1', question: '第一题', options: [{ label: '甲' }, { label: '乙' }] },
+      { id: 'q2', question: '第二题', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] },
+    ],
+  }));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  const card = gateway.cardReplies[0].card;
+  const form = card.body.elements.find((element) => element.tag === 'form');
+  assert.ok(form);
+  const fields = form.elements.filter((element) => element.tag === 'select_static' || element.tag === 'multi_select_static');
+  assert.deepEqual(fields.map((field) => [field.name, field.tag]), [['q_0', 'select_static'], ['q_1', 'multi_select_static']]);
+  const submit = form.elements.find((element) => element.tag === 'button');
+  const id = submit.behaviors[0].value.questionId;
+  const partial = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'submit_question_form', formValue: { q_0: '1' } }));
+  assert.equal(partial.toast.type, 'warning');
+  assert.match(partial.toast.content, /第 2 题/);
+  assert.equal(broker.pendingCount(), 1);
+  const submitted = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, action: 'submit_question_form', formValue: { q_0: '1', q_1: ['0', '1'] } }));
+  assert.equal(submitted.toast.type, 'success');
+  assert.deepEqual(await promise, { answers: [{ id: 'q1', selected: ['乙'] }, { id: 'q2', selected: ['A', 'B'] }] });
+  assert.match(cardText(submitted.card.data), /已回答/);
 });
 
 test('text fallback answers single and multiple questions and rejects unauthorized replies with notice', async (t) => {
@@ -236,7 +289,7 @@ test('text fallback answers single and multiple questions and rejects unauthoriz
     messageId: 'om_other', contentText: `回答 ${code} 继续`, chatId: 'oc_g1', senderId: 'ou_other',
   }), true);
   assert.match(gateway.textReplies[0].text, /无权限/);
-  assert.match(gateway.textReplies[0].text, /Alice（ou_alice）/);
+  assert.match(gateway.textReplies[0].text, /Alice 触发者/);
   assert.equal(broker.pendingCount(), 1);
   assert.equal(await broker.handleTextCommand(colleague, {
     messageId: 'om_alice', contentText: `回答 ${code.toLowerCase()} 2`, chatId: 'oc_g1', senderId: 'ou_alice',

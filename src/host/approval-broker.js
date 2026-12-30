@@ -73,29 +73,34 @@ export class ApprovalBroker {
     }
   }
 
+  #buildCard(entry, status, decidedBy) {
+    return buildApprovalCard({
+      label: entry.colleagueLabel,
+      requester: entry.requesterName,
+      requesterId: entry.requesterId,
+      toolName: entry.toolName,
+      summary: entry.argsSummary,
+      reason: entry.reason,
+      code: entry.code,
+      expiresAt: entry.expiresAt,
+      status,
+      decidedBy,
+      approvalId: entry.id,
+      authorizedPeople: entry.authorizedPeople,
+      adminsOnly: entry.adminsOnly === true,
+    });
+  }
+
   async #updateCardSafe(entry, status, decidedBy) {
     if (!entry.messageId) return;
     try {
-      await this.gateway.updateCard(entry.colleagueId, entry.messageId, buildApprovalCard({
-        label: entry.colleagueLabel,
-        requester: entry.requesterName,
-        toolName: entry.toolName,
-        summary: entry.argsSummary,
-        reason: entry.reason,
-        code: entry.code,
-        expiresAt: entry.expiresAt,
-        status,
-        decidedBy,
-        approvalId: entry.id,
-        authorizedPeople: entry.authorizedPeople,
-        adminsOnly: entry.adminsOnly === true,
-      }));
+      await this.gateway.updateCard(entry.colleagueId, entry.messageId, this.#buildCard(entry, status, decidedBy));
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
     }
   }
 
-  async #settle(entry, outcome, { status = null, decidedBy = null } = {}) {
+  async #settle(entry, outcome, { status = null, decidedBy = null, skipCardUpdate = false } = {}) {
     if (!entry || entry.settled) return false;
     entry.settled = true;
     entry.status = status ?? (outcome === 'allowed-once' ? 'approved' : (outcome === 'rejected' ? 'rejected' : 'cancelled'));
@@ -106,7 +111,7 @@ export class ApprovalBroker {
     }
     if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
     this.#remove(entry);
-    await this.#updateCardSafe(entry, entry.status, decidedBy);
+    if (!skipCardUpdate) await this.#updateCardSafe(entry, entry.status, decidedBy);
     try {
       entry.resolve(outcome);
     } catch {
@@ -127,6 +132,7 @@ export class ApprovalBroker {
     replyToMessageId,
     replyInThread = false,
     requesterName = '',
+    requesterId = '',
     toolName = '',
     argsSummary = '',
     reason = '',
@@ -156,6 +162,7 @@ export class ApprovalBroker {
       replyToMessageId,
       replyInThread: Boolean(replyInThread),
       requesterName,
+      requesterId,
       toolName,
       argsSummary,
       reason,
@@ -182,6 +189,7 @@ export class ApprovalBroker {
       sent = await this.gateway.replyCard(colleague.id, replyToMessageId, buildApprovalCard({
         label: colleague.label,
         requester: requesterName,
+        requesterId,
         toolName,
         summary: argsSummary,
         reason,
@@ -316,15 +324,18 @@ export class ApprovalBroker {
       this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已忽略：${colleagueId} / ${entry.toolName} / ${operator}`);
       return { toast: { type: 'error', content: `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作` } };
     }
-    void this.#settle(entry, outcome, {
-      status: outcome === 'allowed-once' ? 'approved' : 'rejected',
+    const status = outcome === 'allowed-once' ? 'approved' : 'rejected';
+    await this.#settle(entry, outcome, {
+      status,
       decidedBy: operator,
+      skipCardUpdate: true,
     });
     return {
       toast: {
         type: outcome === 'allowed-once' ? 'success' : 'info',
         content: outcome === 'allowed-once' ? '已批准（仅本次有效）' : '已拒绝本次操作',
       },
+      card: { type: 'raw', data: this.#buildCard(entry, status, operator) },
     };
   }
 

@@ -58,18 +58,22 @@ export function isAdminBatchTriggered(colleague, triggerers = []) {
   return humans.length > 0 && humans.every((item) => admins.has(item.id));
 }
 
-function roleLabel(role) {
+export function roleLabel(role) {
   if (role === 'admin') return '管理员';
   if (role === 'admin+triggerer') return '管理员/触发者';
   return '触发者';
 }
 
-export function formatPerson(person) {
-  const id = normalizeId(person?.id);
+function displayName(person) {
   const name = normalizeId(person?.name);
-  const label = name !== '' && name !== id ? `${name}（${id}）` : id;
+  const id = normalizeId(person?.id);
+  return name !== '' && name !== id ? name : '';
+}
+
+export function formatPerson(person) {
+  const name = displayName(person);
   const role = roleLabel(person?.role);
-  return label === '' ? role : `${label} ${role}`;
+  return name === '' ? role : `${name} ${role}`;
 }
 
 export function describeAuthorized(people) {

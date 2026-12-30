@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { buildQuestionCard } from './cards.js';
+import { buildQuestionCard, questionFormFieldName } from './cards.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
 import { messageThreadKey } from './topic.js';
 
@@ -227,32 +227,41 @@ export class QuestionBroker {
     return missing;
   }
 
+  #buildCard(entry, status, decidedBy) {
+    return buildQuestionCard({
+      label: entry.colleagueLabel,
+      requester: entry.requesterName,
+      requesterId: entry.requesterId,
+      code: entry.code,
+      questions: entry.questions,
+      answers: this.#answersPayload(entry),
+      authorizedPeople: entry.authorizedPeople,
+      status,
+      answeredBy: decidedBy,
+      questionId: entry.id,
+    });
+  }
+
+  #responseCard(entry, status, decidedBy) {
+    return { type: 'raw', data: this.#buildCard(entry, status, decidedBy) };
+  }
+
   async #updateCard(entry, status, decidedBy) {
     if (!entry.messageId) return;
     try {
-      await this.gateway.updateCard(entry.colleagueId, entry.messageId, buildQuestionCard({
-        label: entry.colleagueLabel,
-        requester: entry.requesterName,
-        code: entry.code,
-        questions: entry.questions,
-        answers: this.#answersPayload(entry),
-        authorizedPeople: entry.authorizedPeople,
-        status,
-        answeredBy: decidedBy,
-        questionId: entry.id,
-      }));
+      await this.gateway.updateCard(entry.colleagueId, entry.messageId, this.#buildCard(entry, status, decidedBy));
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新提问卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
     }
   }
 
-  async #settle(entry, status, { operator = null, answer = null, error = null } = {}) {
+  async #settle(entry, status, { operator = null, answer = null, error = null, skipCardUpdate = false } = {}) {
     if (!entry || entry.settled) return false;
     entry.settled = true;
     entry.status = status;
     entry.decidedBy = operator;
     this.#remove(entry);
-    await this.#updateCard(entry, status, operator);
+    if (!skipCardUpdate) await this.#updateCard(entry, status, operator);
     try {
       if (status === 'answered') entry.resolve(answer);
       else entry.reject(error ?? new Error(status === 'expired' ? '问题已超时' : '问题已取消'));
@@ -286,6 +295,7 @@ export class QuestionBroker {
     replyToMessageId,
     replyInThread = false,
     requesterName = '',
+    requesterId = '',
     triggerers = [],
     questions = [],
     signal = null,
@@ -308,6 +318,7 @@ export class QuestionBroker {
       replyToMessageId,
       replyInThread: Boolean(replyInThread),
       requesterName,
+      requesterId,
       questions: normalized,
       answers: new Map(),
       authorizedIds: authorization.ids,
@@ -340,6 +351,7 @@ export class QuestionBroker {
       sent = await this.gateway.replyCard(colleague.id, replyToMessageId, buildQuestionCard({
         label: colleague.label,
         requester: requesterName,
+        requesterId,
         code,
         questions: normalized,
         answers: [],
@@ -359,13 +371,43 @@ export class QuestionBroker {
     return decision;
   }
 
+  #applyFormValues(entry, formValue) {
+    const values = formValue !== null && typeof formValue === 'object' && !Array.isArray(formValue) ? formValue : {};
+    entry.questions.forEach((question, questionIndex) => {
+      const raw = values[questionFormFieldName(questionIndex)];
+      const picked = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : []);
+      const selected = [];
+      for (const item of picked) {
+        const optionIndex = Number(item);
+        const option = Number.isInteger(optionIndex) ? question.options?.[optionIndex] : null;
+        if (option && !selected.includes(option.label)) selected.push(option.label);
+      }
+      if (selected.length > 0) entry.answers.set(question.id, { selected, custom: '' });
+    });
+  }
+
+  async #submitForm(entry, operator, formValue) {
+    this.#applyFormValues(entry, formValue);
+    if (!this.#allAnswered(entry)) {
+      const missing = this.#missingQuestions(entry).join('、');
+      return { toast: { type: 'warning', content: `还有问题未回答：第 ${missing} 题` } };
+    }
+    await this.#settle(entry, 'answered', {
+      operator,
+      answer: { answers: this.#answersPayload(entry) },
+      skipCardUpdate: true,
+    });
+    return { toast: { type: 'success', content: '已提交回答' }, card: this.#responseCard(entry, 'answered', operator) };
+  }
+
   async decideFromCard(colleagueId, payload) {
     if (this.#disposed) return { toast: { type: 'info', content: '问答功能已停止' } };
     const event = cardEvent(payload);
     const operator = typeof event?.operator?.open_id === 'string' ? event.operator.open_id : null;
     const value = event?.action?.value;
     const action = value !== null && typeof value === 'object' ? value : null;
-    if (!operator || !action || (action.action !== 'answer_question' && action.action !== 'submit_question')) {
+    const actionName = typeof action?.action === 'string' ? action.action : '';
+    if (!operator || !action || (actionName !== 'answer_question' && actionName !== 'submit_question' && actionName !== 'submit_question_form')) {
       return null;
     }
     const chatId = event?.context?.open_chat_id ?? event?.open_chat_id ?? null;
@@ -377,7 +419,10 @@ export class QuestionBroker {
       this.logger.info?.(`[colleague-agent] 无权限成员尝试回答提问，已忽略：${colleagueId} / ${operator}`);
       return { toast: { type: 'error', content: `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作` } };
     }
-    if (action.action === 'submit_question') {
+    if (actionName === 'submit_question_form') {
+      return await this.#submitForm(entry, operator, event?.action?.form_value);
+    }
+    if (actionName === 'submit_question') {
       if (!this.#allAnswered(entry)) {
         const missing = this.#missingQuestions(entry).join('、');
         return { toast: { type: 'warning', content: `还有问题未回答：第 ${missing} 题` } };
@@ -385,8 +430,9 @@ export class QuestionBroker {
       await this.#settle(entry, 'answered', {
         operator,
         answer: { answers: this.#answersPayload(entry) },
+        skipCardUpdate: true,
       });
-      return { toast: { type: 'success', content: '已提交回答' } };
+      return { toast: { type: 'success', content: '已提交回答' }, card: this.#responseCard(entry, 'answered', operator) };
     }
     const questionIndex = Number(action.questionIndex);
     const optionIndex = Number(action.optionIndex);
@@ -399,19 +445,18 @@ export class QuestionBroker {
       if (selected.has(option.label)) selected.delete(option.label);
       else selected.add(option.label);
       entry.answers.set(question.id, { ...current, selected: [...selected] });
-      await this.#updateCard(entry, 'pending', null);
-      return { toast: { type: 'success', content: `已更新选择：${option.label}` } };
+      return { toast: { type: 'success', content: `已更新选择：${option.label}` }, card: this.#responseCard(entry, 'pending', null) };
     }
     entry.answers.set(question.id, { selected: [option.label], custom: '' });
     if (this.#allAnswered(entry)) {
       await this.#settle(entry, 'answered', {
         operator,
         answer: { answers: this.#answersPayload(entry) },
+        skipCardUpdate: true,
       });
-      return { toast: { type: 'success', content: '已提交回答' } };
+      return { toast: { type: 'success', content: '已提交回答' }, card: this.#responseCard(entry, 'answered', operator) };
     }
-    await this.#updateCard(entry, 'pending', null);
-    return { toast: { type: 'success', content: `已记录第 ${questionIndex + 1} 题` } };
+    return { toast: { type: 'success', content: `已记录第 ${questionIndex + 1} 题` }, card: this.#responseCard(entry, 'pending', null) };
   }
 
   async handleTextCommand(colleague, message) {

@@ -2874,6 +2874,7 @@ export class ReplyPipeline {
             replyToMessageId: replyTarget.messageId,
             replyInThread,
             requesterName,
+            requesterId: typeof replyTarget.senderId === 'string' ? replyTarget.senderId : '',
             triggerers,
             otherWorkspaces,
           },
