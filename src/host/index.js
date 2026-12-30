@@ -45,7 +45,7 @@ import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
-import { openColleagueStore } from './sqlite.js';
+import { openColleagueStore, pruneExpiredBackups } from './sqlite.js';
 import { loadKnownSecretValues, redactSensitiveText } from './outbound-policy.js';
 import { messageThreadKey } from './topic.js';
 import { WorkspaceResolver, workspaceChatKey } from './workspace-resolver.js';
@@ -410,6 +410,14 @@ export class FeishuColleagueService {
             mapping.purge(cutoff, now);
           } catch (error) {
             this.logger.warn?.(`[colleague-agent] 清理到期卡片映射失败（${colleague.id}）：${safeLogMessage(error)}`);
+          }
+          try {
+            const removedBackups = pruneExpiredBackups(path.join(this.dataDir, 'colleagues', colleague.id, 'state.sqlite'), { now });
+            if (removedBackups > 0) {
+              this.logger.info?.(`[colleague-agent] 已清理到期迁移备份：${colleague.id} / ${removedBackups} 个`);
+            }
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 清理到期迁移备份失败（${colleague.id}）：${safeLogMessage(error)}`);
           }
         }
         if (purged > 0) {

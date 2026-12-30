@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { openColleagueStore } from '../src/host/sqlite.js';
+import { listMigrationBackups, openColleagueStore, pruneExpiredBackups } from '../src/host/sqlite.js';
 
 function inbound(overrides = {}) {
   return {
@@ -330,6 +331,32 @@ test('a version 1 database migrates in place and gains agent_sessions', async (t
   } finally {
     store.close();
   }
+});
+
+test('migration backups are recorded in a manifest and pruned after retention', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-backup-manifest-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)');
+  raw.exec('PRAGMA user_version = 1');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  store.close();
+  const backupPath = `${dbPath}.v1.bak`;
+  assert.equal(existsSync(backupPath), true);
+  const backups = listMigrationBackups(dbPath);
+  assert.equal(backups.length, 1);
+  assert.equal(backups[0].backupPath, backupPath);
+  assert.equal(backups[0].sourceVersion, 1);
+  assert.ok(backups[0].targetVersion >= 31);
+  assert.equal(backups[0].expiresAt - backups[0].createdAt, 14 * 24 * 60 * 60 * 1000);
+  assert.equal(pruneExpiredBackups(dbPath, { now: backups[0].expiresAt - 1 }), 0);
+  assert.equal(existsSync(backupPath), true);
+  assert.equal(pruneExpiredBackups(dbPath, { now: backups[0].expiresAt }), 1);
+  assert.equal(existsSync(backupPath), false);
+  assert.deepEqual(listMigrationBackups(dbPath), []);
 });
 
 test('startup outbox reconciliation marks in-flight sends unknown without resending', async (t) => {

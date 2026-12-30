@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -1221,6 +1221,90 @@ function verifyReplyMappingV16(db) {
   if (!runIndexes.includes('reply_runs_state_updated_idx')) throw new Error('v16 reply_runs 缺少索引');
 }
 
+const BACKUP_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+
+function readBackupManifest(dbPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(`${dbPath}.backups.json`, 'utf8'));
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)) {
+      return { version: 1, entries: parsed.entries.filter((entry) => entry && typeof entry.backupPath === 'string') };
+    }
+  } catch {
+    // 清单缺失或损坏时从空清单开始，不阻塞迁移。
+  }
+  return { version: 1, entries: [] };
+}
+
+function writeBackupManifest(dbPath, manifest) {
+  const manifestPath = `${dbPath}.backups.json`;
+  const temporary = `${manifestPath}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  renameSync(temporary, manifestPath);
+}
+
+export function listMigrationBackups(dbPath) {
+  if (!dbPath || dbPath === ':memory:') return [];
+  return readBackupManifest(dbPath).entries;
+}
+
+export function pruneExpiredBackups(dbPath, { now = Date.now() } = {}) {
+  if (!dbPath || dbPath === ':memory:') return 0;
+  const manifest = readBackupManifest(dbPath);
+  const at = Math.trunc(Number(now));
+  let removed = 0;
+  const kept = [];
+  for (const entry of manifest.entries) {
+    if (Number(entry.expiresAt) > at) {
+      kept.push(entry);
+      continue;
+    }
+    try {
+      if (existsSync(entry.backupPath)) unlinkSync(entry.backupPath);
+      removed += 1;
+    } catch {
+      kept.push(entry);
+    }
+  }
+  if (removed > 0 || kept.length !== manifest.entries.length) {
+    try {
+      writeBackupManifest(dbPath, { version: 1, entries: kept });
+    } catch {
+      // 清单写入失败不影响已完成的清理。
+    }
+  }
+  return removed;
+}
+
+function recordMigrationBackup(dbPath, backupPath, version) {
+  try {
+    const at = Date.now();
+    const manifest = readBackupManifest(dbPath);
+    const kept = [];
+    for (const entry of manifest.entries) {
+      if (entry.backupPath === backupPath) continue;
+      if (Number(entry.expiresAt) <= at) {
+        try {
+          if (existsSync(entry.backupPath)) unlinkSync(entry.backupPath);
+        } catch {
+          kept.push(entry);
+        }
+        continue;
+      }
+      kept.push(entry);
+    }
+    kept.push({
+      backupPath,
+      sourceVersion: version,
+      targetVersion: SCHEMA_VERSION,
+      createdAt: at,
+      expiresAt: at + BACKUP_RETENTION_MS,
+    });
+    writeBackupManifest(dbPath, { version: 1, entries: kept });
+  } catch {
+    // 清单记录失败不影响已校验的备份文件。
+  }
+}
+
 function backupBeforeMigration(db, dbPath, version) {
   if (!dbPath || dbPath === ':memory:' || version === 0 || !existsSync(dbPath)) return null;
   const backupPath = `${dbPath}.v${version}.bak`;
@@ -1244,6 +1328,7 @@ function backupBeforeMigration(db, dbPath, version) {
     } finally {
       probe.close();
     }
+    recordMigrationBackup(dbPath, backupPath, version);
     return backupPath;
   } catch (error) {
     try { if (existsSync(backupPath)) unlinkSync(backupPath); } catch { /* best-effort cleanup */ }
