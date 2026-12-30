@@ -6,6 +6,7 @@ import test from 'node:test';
 import { FeishuColleagueService } from '../src/host/index.js';
 import { REGISTRATION_SCOPES } from '../src/host/registration.js';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
+import { isBotMessageTrigger } from '../src/host/event-normalizer.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -586,7 +587,7 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   assert.equal(flags.runtimeDisposed, true);
 });
 
-test('service stores bot messages as context, triggers only bot mentions, and ignores own or private bot messages', async (t) => {
+test('service admits readable bot messages (including non-@), ignores placeholder-only, own, private or unallowed-group bot messages', async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-bot-'));
   const secrets = new Map();
   const credentials = {
@@ -600,6 +601,12 @@ test('service stores bot messages as context, triggers only bot mentions, and ig
   const approvalCommands = [];
   const pipeline = {
     accept(colleague, message) { accepted.push(message); },
+    admitBotMessage(colleague, message, store) {
+      if (!isBotMessageTrigger(message)) return false;
+      this.accept(colleague, message, store);
+      return true;
+    },
+    notifyMessageChanged() {},
     stopColleague() {},
     async dispose() {},
   };
@@ -641,7 +648,8 @@ test('service stores bot messages as context, triggers only bot mentions, and ig
     text: '刚跑完发布',
     mentions: false,
   }));
-  assert.equal(accepted.length, 0);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].messageId, 'om_bot_ctx');
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_empty',
     messageId: 'om_bot_empty',
@@ -651,7 +659,7 @@ test('service stores bot messages as context, triggers only bot mentions, and ig
     text: '@_user_1   ',
     mentions: true,
   }));
-  assert.equal(accepted.length, 0);
+  assert.equal(accepted.length, 1);
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_at',
     messageId: 'om_bot_at',
@@ -661,10 +669,10 @@ test('service stores bot messages as context, triggers only bot mentions, and ig
     text: '@_user_1 发布状态现在正常吗？',
     mentions: true,
   }));
-  assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].messageId, 'om_bot_at');
-  assert.equal(accepted[0].senderType, 'app');
-  assert.equal(accepted[0].mentionedAccount, true);
+  assert.equal(accepted.length, 2);
+  assert.equal(accepted[1].messageId, 'om_bot_at');
+  assert.equal(accepted[1].senderType, 'app');
+  assert.equal(accepted[1].mentionedAccount, true);
   assert.equal(approvalCommands.length, 0);
 
   await service.handleMessageEvent(id, messagePayload({
@@ -706,7 +714,7 @@ test('service stores bot messages as context, triggers only bot mentions, and ig
     text: '@_user_1 未允许群',
     mentions: true,
   }));
-  assert.equal(accepted.length, 1);
+  assert.equal(accepted.length, 2);
 
   const after = await service.getState();
   assert.deepEqual(after.colleagues[0].pendingGroups, []);

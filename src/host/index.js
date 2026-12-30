@@ -16,13 +16,14 @@ import { ConfigStore, ConfigStoreError } from './config-store.js';
 import { CredentialStore } from './credentials.js';
 import {
   EventNormalizationError,
-  isBotMentionTrigger,
   isBotSenderType,
+  isBotMessageTrigger,
   normalizeBotMembershipEvent,
   normalizeChatUpdatedEvent,
   normalizeMessageEvent,
   normalizeRecallEvent,
 } from './event-normalizer.js';
+import { isTrustedHumanSender } from './interaction-auth.js';
 import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
 import { normalizeHistoryMessage } from './feishu-history.js';
 import { ApprovalBroker } from './approval-broker.js';
@@ -30,6 +31,7 @@ import { QuestionBroker } from './question-broker.js';
 import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
 import { InterruptDetector } from './interrupt-intent.js';
+import { installCardMappingObserver } from './card-mapping-observer.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -126,6 +128,7 @@ export class FeishuColleagueService {
   #chatInfoFailures = new Map();
   #activityWrite = Promise.resolve();
   #memorySweepTimer = null;
+  #lifecycle = 'running';
 
   constructor({
     dataDir,
@@ -186,6 +189,7 @@ export class FeishuColleagueService {
     this.stores = new Map();
     this.agentSendLastAt = new Map();
     this.disposed = false;
+    this.#lifecycle = 'running';
     this.started = false;
   }
 
@@ -245,6 +249,7 @@ export class FeishuColleagueService {
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.#lifecycle = 'draining';
     if (this.#memorySweepTimer !== null) {
       try {
         this.clearIntervalFn(this.#memorySweepTimer);
@@ -257,6 +262,7 @@ export class FeishuColleagueService {
     await this.pipeline?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
     });
+    this.#lifecycle = 'interrupted';
     await this.approvalBroker?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止审批处理时出错：${safeLogMessage(error)}`);
     });
@@ -782,7 +788,27 @@ export class FeishuColleagueService {
       const status = this.gateway.getStatus(colleagueId);
       let inserted = 0;
       for (const item of items) {
-        if (!item || item.deleted === true) continue;
+        if (!item) continue;
+        if (item.deleted === true) {
+          // 历史列表中的明确删除与 WS 撤回走同一事务/同一管线失效入口，不得跳过。
+          const deletedId = typeof item.message_id === 'string' ? item.message_id.trim() : '';
+          if (deletedId === '') continue;
+          try {
+            store.recordMessageRecall({
+              eventId: `history-deleted:${deletedId}`,
+              messageId: deletedId,
+              source: 'history-list',
+            });
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 记录历史删除失败（${colleagueId} / ${deletedId}）：${safeLogMessage(error)}`);
+          }
+          try {
+            await this.pipeline?.handleMessageRecalled?.(colleagueId, deletedId);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 清理历史删除消息的待处理批次失败（${colleagueId} / ${deletedId}）：${safeLogMessage(error)}`);
+          }
+          continue;
+        }
         const message = normalizeHistoryMessage(item, chatId, {
           botOpenId: status.botOpenId ?? null,
           appId: status.appId ?? colleague.feishu?.appId ?? null,
@@ -791,6 +817,11 @@ export class FeishuColleagueService {
         try {
           const result = store.recordInboundMessage({ ...message, source: 'history' });
           if (result.inserted) inserted += 1;
+          if (result.identityCompleted === true || result.identityConflict === true) {
+            this.pipeline?.notifyMessageChanged?.(colleagueId, message.messageId, {
+              reason: result.identityConflict === true ? 'identity-conflict' : 'identity',
+            });
+          }
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 写入历史消息失败（${colleagueId} / ${message.messageId}）：${safeLogMessage(error)}`);
         }
@@ -1326,7 +1357,11 @@ export class FeishuColleagueService {
       const pending = store.getPendingGroup?.(message.chatId) ?? null;
       const addedBy = pending?.addedBy ?? null;
       const requireAddedBy = colleague.groups?.requireAddedByToEnable !== false;
-      const canEnable = requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true;
+      // 消息驱动启用必须来自可信真人（非机器人/unknown/conflict）；受保护身份查询在副作用前完成。
+      const recorded = store.getMessage?.(message.messageId) ?? null;
+      const conflict = recorded?.senderType === 'conflict' || recorded?.identityConflict === true;
+      const trustedHuman = isTrustedHumanSender(message) && !conflict;
+      const canEnable = trustedHuman && (requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true);
       if (canEnable) {
         try {
           await this.setGroupAllowed({ id: colleagueId, chatId: message.chatId, allowed: true });
@@ -1357,28 +1392,32 @@ export class FeishuColleagueService {
       ...(cachedChatInfo?.groupMessageType ? { groupMessageType: cachedChatInfo.groupMessageType } : {}),
     };
     const result = store.recordInboundMessage({ ...enrichedMessage, source: 'event' });
-    if (!result.inserted) {
+    if (result.identityCompleted === true || result.identityConflict === true) {
+      // 身份补全/冲突即使 inserted=false 也必须通知管线失效相关决策与运行态。
+      this.pipeline?.notifyMessageChanged?.(colleagueId, message.messageId, {
+        reason: result.identityConflict === true ? 'identity-conflict' : 'identity',
+      });
+    }
+    if (result.identityConflict === true) {
+      this.logger.warn?.(`[colleague-agent] 消息身份冲突，按不可信处理且不准入：${colleagueId} / ${message.chatId} / ${message.messageId}`);
+      return;
+    }
+    if (!result.inserted && result.identityCompleted !== true) {
       this.logger.info?.(`[colleague-agent] 忽略重复消息：${colleagueId} / ${message.messageId}`);
       return;
     }
     this.logger.info?.(`[colleague-agent] 收到${isDirect ? '私聊' : (isBot ? '群机器人' : '群')}消息：${colleagueId} / ${message.chatId} / ${message.messageId}`);
     if (isBot) {
-      if (!isBotMentionTrigger(enrichedMessage)) {
-        this.logger.info?.(`[colleague-agent] 机器人消息仅作为上下文：${colleagueId} / ${message.chatId} / ${message.messageId}`);
-        return;
-      }
-      if (colleague.diagnosticEcho) {
-        this.logger.info?.(`[colleague-agent] 诊断回声开启，忽略机器人@：${colleagueId} / ${message.chatId} / ${message.messageId}`);
-        return;
-      }
-      this.pipeline?.accept(colleague, enrichedMessage, store);
+      // 机器人消息统一走公开准入（内部共用私有准入检查：可读/enabled/群允许/非私聊自身/diagnosticEcho/未撤回删除）。
+      this.pipeline?.admitBotMessage(colleague, enrichedMessage, store);
       return;
     }
-    if (this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, enrichedMessage)) {
+    const trustedHuman = isTrustedHumanSender(enrichedMessage);
+    if (trustedHuman && this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, enrichedMessage)) {
       this.logger.info?.(`[colleague-agent] 已处理审批指令：${colleagueId} / ${message.messageId}`);
       return;
     }
-    if (this.questionBroker && await this.questionBroker.handleTextCommand(colleague, enrichedMessage)) {
+    if (trustedHuman && this.questionBroker && await this.questionBroker.handleTextCommand(colleague, enrichedMessage)) {
       this.logger.info?.(`[colleague-agent] 已处理提问回答：${colleagueId} / ${message.messageId}`);
       return;
     }
@@ -1488,7 +1527,8 @@ export class FeishuColleagueService {
   }
 
   async handleRecallEvent(colleagueId, payload) {
-    if (this.disposed) return;
+    // draining 宽限期内仍需记录撤回并让既有 run 失效；仅 interrupted 后不再处理。
+    if (this.disposed && this.#lifecycle !== 'draining') return;
     const colleague = this.configStore.findColleague(colleagueId);
     if (!colleague || !colleague.enabled) return;
     let recall;
@@ -1503,17 +1543,17 @@ export class FeishuColleagueService {
     }
     const store = this.#tryStore(colleagueId);
     if (!store) return;
-    if (!store.recordSimpleEvent({ eventId: recall.eventId, kind: 'recall', messageId: recall.messageId })) return;
     const existing = store.getMessage(recall.messageId);
-    const found = store.markMessageDeleted(recall.messageId);
-    let invalidatedMemories = 0;
+    let recalled;
     try {
-      invalidatedMemories = store.markMemoriesStaleBySource(recall.messageId);
-      if (existing) store.markChatSummaryStale(existing.chatId);
+      // 单事务：普通撤回事件去重 + 幂等永久 tombstone + 已有行标记删除/清正文与 FTS/失效记忆与摘要。
+      recalled = store.recordMessageRecall({ eventId: recall.eventId, messageId: recall.messageId, source: 'ws_recall' });
     } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 失效撤回消息关联的记忆失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 记录撤回失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
+      return;
     }
     try {
+      // 重复通知幂等：管线按当前状态清理/中止/失效。
       await this.pipeline?.handleMessageRecalled?.(colleagueId, recall.messageId);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 清理撤回消息的待处理批次失败（${colleagueId} / ${recall.messageId}）：${safeLogMessage(error)}`);
@@ -1525,7 +1565,8 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 重置撤回消息对应会话失败（${colleagueId} / ${existing.chatId}）：${safeLogMessage(error)}`);
       }
     }
-    this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${found ? '已删除正文并标记撤回' : '不在缓存中'}${invalidatedMemories > 0 ? ` / 失效记忆 ${invalidatedMemories} 条` : ''}`);
+    const invalidatedMemories = Number(recalled?.memoriesInvalidated ?? 0);
+    this.logger.info?.(`[colleague-agent] 处理撤回：${colleagueId} / ${recall.messageId} / 本地消息${recalled?.messageUpdated ? '已删除正文并标记撤回' : '不在缓存中或已清理'}${invalidatedMemories > 0 ? ` / 失效记忆 ${invalidatedMemories} 条` : ''}`);
   }
 
   async handleBotAddedEvent(colleagueId, payload) {
@@ -1675,7 +1716,16 @@ export function apply(ctx) {
     logger,
     spinnerCacheFile: path.join(dataDir, 'loading-spinners.json'),
   });
+  const cardMappingObserver = installCardMappingObserver({
+    pipeline,
+    storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
+    getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
+    llm,
+    logger,
+    now: () => Date.now(),
+  });
   service.setPipeline(pipeline);
+  service.cardMappingObserver = cardMappingObserver;
   service.setMemory(memory);
   pipeline.setActivityListener(() => {
     void service.publishActivity();
