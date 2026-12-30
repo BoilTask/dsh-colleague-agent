@@ -259,3 +259,166 @@ test('colleague_history_search backfills message ids missing locally from Feishu
   ]);
   assert.equal(store.getMessage('om_remote').chatType, 'p2p');
 });
+
+const BASE = 1_700_000_000_000;
+
+function sendOutbox(store, dedupeKey, chatId, text, providerMessageId = null) {
+  const created = store.createOutboxIntent({ dedupeKey, chatId, text });
+  assert.equal(created.created, true, `duplicate outbox key in test: ${dedupeKey}`);
+  return store.updateOutboxStatus(created.entry.id, 'sent', { providerMessageId, text });
+}
+
+function recordAppMessage(store, messageId, contentText, createdAt, chatId = 'oc_a') {
+  store.recordInboundMessage(inbound({
+    messageId,
+    eventId: `evt_${messageId}`,
+    chatId,
+    senderId: 'cli_bot',
+    senderType: 'app',
+    senderName: '小同',
+    contentText,
+    rawContent: JSON.stringify({ text: contentText }),
+    createdAt,
+    updateTime: createdAt,
+  }));
+}
+
+function setupOwnVisibility(store, chatId = 'oc_a') {
+  const base = `reply:colleague-1:${chatId}:om_trigger:v1`;
+  const mainCardKey = `${base}:card`;
+  store.claimAnswer(base, chatId, 120_000, BASE);
+  sendOutbox(store, mainCardKey, chatId, '最终回答正文 可见关键词', 'om_final');
+  store.markAnswerSent(base, 1, { carrierKind: 'card', carrierKey: mainCardKey, providerMessageId: 'om_final' });
+  sendOutbox(store, `${base}:card:i2`, chatId, '非最终思考卡 可见关键词', 'om_thinking');
+  sendOutbox(store, `${base}:card:i3`, chatId, '灰卡内容 可见关键词', 'om_gray');
+  store.closeCardInstance(`${base}:card:i3`, { outcome: 'cancelled', providerMessageId: 'om_gray' });
+  sendOutbox(store, `${mainCardKey}:a1:cont:1`, chatId, '续卡回答 可见关键词', 'om_cont');
+  sendOutbox(store, `${mainCardKey}:a1:text:0`, chatId, '卡内文本 可见关键词', 'om_inner');
+  sendOutbox(store, `${base}:a1:text:1`, chatId, '正在处理…', 'om_processing');
+  sendOutbox(store, 'legacy:thinking', chatId, '正在处理…', 'om_legacy_thinking');
+  sendOutbox(store, 'legacy:answer', chatId, '旧版真实回答 可见关键词', 'om_legacy_answer');
+  recordAppMessage(store, 'om_final', '最终回答正文 可见关键词', BASE + 100, chatId);
+  recordAppMessage(store, 'om_thinking', '非最终思考卡 可见关键词', BASE + 200, chatId);
+  recordAppMessage(store, 'om_gray', '灰卡内容 可见关键词', BASE + 300, chatId);
+  recordAppMessage(store, 'om_cont', '续卡回答 可见关键词', BASE + 400, chatId);
+  recordAppMessage(store, 'om_inner', '卡内文本 可见关键词', BASE + 450, chatId);
+  recordAppMessage(store, 'om_processing', '正在处理…', BASE + 500, chatId);
+  recordAppMessage(store, 'om_legacy_thinking', '正在处理…', BASE + 550, chatId);
+  recordAppMessage(store, 'om_legacy_answer', '旧版真实回答 可见关键词', BASE + 600, chatId);
+  store.recordInboundMessage(inbound({
+    messageId: 'om_human',
+    eventId: 'evt_om_human',
+    chatId,
+    contentText: '真人消息 可见关键词',
+    createdAt: BASE + 700,
+    updateTime: BASE + 700,
+  }));
+}
+
+test('colleague_history_search applies unified own-message visibility to ids, keywords, time windows and keeps real control-like answers', async (t) => {
+  const { store, tools } = await setup(t);
+  setupOwnVisibility(store);
+  const search = tools.get('colleague_history_search');
+  const hiddenIds = ['om_thinking', 'om_gray', 'om_inner', 'om_legacy_thinking'];
+
+  const byKeyword = await search.execute({ query: '可见关键词', limit: 30 });
+  assert.equal(byKeyword.count, 4);
+  for (const id of ['om_final', 'om_cont', 'om_legacy_answer', 'om_human']) assert.match(byKeyword.message, new RegExp(id));
+  for (const id of hiddenIds) assert.equal(byKeyword.message.includes(id), false, `关键词入口不应返回 ${id}`);
+
+  const byTime = await search.execute({ after: BASE + 50, before: BASE + 800, limit: 30 });
+  assert.equal(byTime.count, 5);
+  for (const id of ['om_final', 'om_cont', 'om_processing', 'om_legacy_answer', 'om_human']) assert.match(byTime.message, new RegExp(id));
+  for (const id of hiddenIds) assert.equal(byTime.message.includes(id), false, `时间入口不应返回 ${id}`);
+  // 结构化版本化真实回答恰为“正在处理…”时保留，不按文案误过滤。
+  assert.match(byTime.message, /om_processing.*正在处理…/);
+  assert.equal(byTime.message.includes('om_legacy_thinking'), false);
+
+  const byId = await search.execute({
+    message_ids: ['om_thinking', 'om_gray', 'om_inner', 'om_legacy_thinking', 'om_final', 'om_processing'],
+  });
+  assert.equal(byId.count, 2);
+  assert.match(byId.message, /om_final/);
+  assert.match(byId.message, /om_processing.*正在处理…/);
+  assert.match(byId.message, /另有 4 条消息已撤回、不可用或不在当前聊天/);
+  for (const id of hiddenIds) assert.equal(byId.message.includes(id), false, `按 ID 入口不应返回 ${id}`);
+});
+
+test('colleague_history_search skips refetching tombstoned or forbidden provider ids and filters recalled rows on second read', async (t) => {
+  const fetched = [];
+  let recallOnVerify = null;
+  const memory = {
+    async fetchHistoryMessage({ store, chatId, chatType, messageId }) {
+      fetched.push(messageId);
+      store.recordInboundMessage(inbound({
+        messageId,
+        eventId: `source-message:${messageId}`,
+        chatId,
+        chatType: chatType || 'group',
+        contentText: `回源内容 ${messageId}`,
+        createdAt: BASE + 100,
+        updateTime: BASE + 100,
+      }));
+      return { status: 'ok', message: store.getMessage(messageId) };
+    },
+    async verifyMessageSources({ store, messageIds }) {
+      const statuses = new Map();
+      for (const id of messageIds) {
+        statuses.set(id, 'ok');
+        if (recallOnVerify === id) {
+          store.recordMessageRecall({ eventId: `evt_recall_${id}`, messageId: id, source: 'ws' });
+        }
+      }
+      return statuses;
+    },
+  };
+  const { store, context, tools } = await setup(t, { memory });
+  context.colleague = { id: 'colleague-1' };
+  setupOwnVisibility(store);
+  store.recordRecallTombstone('om_tomb_missing');
+  const search = tools.get('colleague_history_search');
+
+  const byId = await search.execute({ message_ids: ['om_thinking', 'om_gray', 'om_tomb_missing', 'om_remote'] });
+  assert.equal(byId.count, 1);
+  assert.match(byId.message, /om_remote.*回源内容 om_remote/);
+  assert.deepEqual(fetched, ['om_remote']);
+  for (const id of ['om_thinking', 'om_gray', 'om_tomb_missing']) assert.equal(byId.message.includes(id), false);
+
+  // 来源校验后二次读取：校验期间被撤回的消息不再出现在结果里。
+  recallOnVerify = 'om_final';
+  const keyword = await search.execute({ query: '可见关键词', limit: 30 });
+  assert.equal(keyword.message.includes('om_final'), false);
+  assert.match(keyword.message, /om_cont/);
+  assert.match(keyword.message, /om_human/);
+});
+
+test('colleague_memory_search drops memories from forbidden sources and only returns active summaries', async (t) => {
+  const { store, tools } = await setup(t);
+  setupOwnVisibility(store);
+  store.createMemory({ id: 'mem_normal', chatId: 'oc_a', content: '正常来源记忆关键词', sourceMessageIds: ['om_human'] });
+  store.createMemory({ id: 'mem_hidden', chatId: 'oc_a', content: '隐藏卡来源记忆关键词', sourceMessageIds: ['om_thinking'] });
+  store.createMemory({ id: 'mem_recalled', chatId: 'oc_a', content: '撤回来源记忆关键词', sourceMessageIds: ['om_recalled'] });
+  store.recordInboundMessage(inbound({
+    messageId: 'om_recalled',
+    eventId: 'evt_om_recalled',
+    chatId: 'oc_a',
+    contentText: '撤回消息正文',
+    createdAt: BASE + 800,
+    updateTime: BASE + 800,
+  }));
+  store.createMemory({ id: 'mem_recalled2', chatId: 'oc_a', content: '撤回来源记忆关键词二', sourceMessageIds: ['om_recalled'] });
+  store.recordMessageRecall({ eventId: 'evt_recall_mem', messageId: 'om_recalled', source: 'ws' });
+  store.saveChatSummary({ chatId: 'oc_a', threadKey: '', summary: '活跃摘要关键词内容', coveredUntilMessageId: 'om_human', coveredUntilCreatedAt: BASE + 700, coveredCount: 1 });
+  store.saveChatSummary({ chatId: 'oc_a', threadKey: 'om_topic', summary: '过期摘要关键词内容', coveredUntilMessageId: 'om_topic', coveredUntilCreatedAt: BASE + 900, coveredCount: 1 });
+  store.markChatSummaryStale('oc_a', 'om_topic');
+  assert.equal(store.getChatSummary('oc_a', 'om_topic'), null);
+
+  const search = tools.get('colleague_memory_search');
+  const result = await search.execute({ query: '关键词' });
+  assert.match(result.message, /mem_normal/);
+  assert.equal(result.message.includes('mem_hidden'), false);
+  assert.equal(result.message.includes('mem_recalled'), false);
+  assert.equal(result.message.includes('隐藏卡来源记忆'), false);
+  assert.match(result.message, /活跃摘要关键词内容/);
+  assert.equal(result.message.includes('过期摘要关键词内容'), false);
+});

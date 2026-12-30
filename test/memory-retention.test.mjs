@@ -204,3 +204,183 @@ test('memory tools verify sources before returning history or memory results', a
   assert.equal(recalled.message.includes('mem_2'), false);
   assert.match(recalled.message, /没有找到/);
 });
+
+test('verifyMessageSource degrades unexpandable/parse-error/unavailable/forbidden without touching content or delete state', async (t) => {
+  const store = await withStore(t);
+  for (const [index, id] of ['om_unexpandable', 'om_parse', 'om_forbidden', 'om_unavailable'].entries()) {
+    store.recordInboundMessage(inbound({ messageId: id, eventId: `e${index}`, contentText: `${id} 正文` }));
+  }
+  const memories = ['om_unexpandable', 'om_parse', 'om_forbidden', 'om_unavailable'].map((id) => (
+    store.createMemory({ chatId: 'oc_a', content: `基于 ${id} 的记忆`, sourceMessageIds: [id] })
+  ));
+  const calls = [];
+  const gateway = {
+    async getMessage(_colleagueId, messageId) {
+      calls.push(messageId);
+      if (messageId === 'om_unexpandable') {
+        return {
+          status: 'found',
+          found: true,
+          deleted: false,
+          subtype: 'unexpandable',
+          item: {
+            ...gatewayItem({ messageId, updateTime: BASE + 100 }),
+            msg_type: 'interactive',
+            body: { content: JSON.stringify({ type: 'card', data: { card_id: 'card_1' } }) },
+          },
+        };
+      }
+      if (messageId === 'om_parse') {
+        return {
+          status: 'found',
+          found: true,
+          deleted: false,
+          subtype: 'parse-error',
+          item: { ...gatewayItem({ messageId, updateTime: BASE + 100 }), body: { content: '{broken' } },
+        };
+      }
+      if (messageId === 'om_forbidden') {
+        return { status: 'forbidden', found: false, deleted: false, item: null, subtype: null, reason: 'forbidden' };
+      }
+      return { status: 'unavailable', found: false, deleted: false, item: null, subtype: null, reason: 'no-item' };
+    },
+  };
+  const invalidations = [];
+  const memory = new MemoryService({
+    llm: null,
+    logger: { info() {}, warn() {} },
+    now: () => BASE + 10_000,
+    gateway,
+    onConversationInvalidated: (info) => invalidations.push(info),
+  });
+  const unexpandable = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_unexpandable' });
+  assert.equal(unexpandable.verified, false);
+  assert.equal(unexpandable.status, 'unavailable');
+  assert.equal(unexpandable.subtype, 'unexpandable');
+  const parseError = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_parse' });
+  assert.equal(parseError.status, 'unavailable');
+  assert.equal(parseError.subtype, 'parse-error');
+  const forbidden = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_forbidden' });
+  assert.equal(forbidden.status, 'forbidden');
+  const unavailable = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_unavailable' });
+  assert.equal(unavailable.status, 'unavailable');
+  assert.equal(calls.length, 4);
+  for (const id of ['om_unexpandable', 'om_parse', 'om_forbidden', 'om_unavailable']) {
+    const row = store.getMessage(id);
+    assert.equal(row.contentText, `${id} 正文`);
+    assert.equal(row.deleted, false);
+    assert.equal(row.sourceReadable, true);
+    assert.equal(row.sourceVersion, null);
+    assert.equal(store.isMessageTombstoned(id), false);
+    assert.deepEqual(store.searchMessagesInChat('oc_a', `${id} 正文`, 5).map((entry) => entry.messageId), [id]);
+  }
+  assert.equal(store.getMemory(memories[0].id).status, 'active');
+  assert.equal(invalidations.length, 0);
+
+  const gatewayEdited = {
+    async getMessage() {
+      return {
+        status: 'found',
+        found: true,
+        deleted: false,
+        subtype: 'readable',
+        item: gatewayItem({ messageId: 'om_unexpandable', text: '恢复后的正文', updateTime: BASE + 200 }),
+        seq: 2,
+      };
+    },
+  };
+  const editedMemory = new MemoryService({
+    llm: null,
+    logger: { info() {}, warn() {} },
+    now: () => BASE + 10_000,
+    gateway: gatewayEdited,
+    onConversationInvalidated: (info) => invalidations.push(info),
+  });
+  const edited = await editedMemory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_unexpandable' });
+  assert.equal(edited.status, 'edited');
+  assert.equal(edited.changed, true);
+  assert.equal(store.getMessage('om_unexpandable').contentText, '恢复后的正文');
+  assert.equal(store.getMemory(memories[0].id).status, 'stale');
+  assert.equal(invalidations.length, 1);
+});
+
+test('verifyMessageSource marks only confirmed deletes via recall, never revives purged/tombstoned rows, and skips refetching known deletes', async (t) => {
+  const store = await withStore(t);
+  store.recordInboundMessage(inbound({ messageId: 'om_del', eventId: 'e1', contentText: '撤回秘密' }));
+  store.recordInboundMessage(inbound({ messageId: 'om_tomb', eventId: 'e2', contentText: '已撤回正文' }));
+  store.recordInboundMessage(inbound({ messageId: 'om_purged', eventId: 'e3', contentText: '已清理正文' }));
+  store.recordInboundMessage(inbound({ messageId: 'om_local_deleted', eventId: 'e4', contentText: '本地已删除正文' }));
+  const memDel = store.createMemory({ chatId: 'oc_a', content: '基于将撤回消息', sourceMessageIds: ['om_del'] });
+  const memTomb = store.createMemory({ chatId: 'oc_a', content: '基于已撤回消息', sourceMessageIds: ['om_tomb'] });
+  const memPurged = store.createMemory({ chatId: 'oc_a', content: '基于已清理消息', sourceMessageIds: ['om_purged'] });
+  store.recordMessageRecall({ eventId: 'evt_recall_tomb', messageId: 'om_tomb', source: 'ws' });
+  store.markMessageDeleted('om_local_deleted');
+  store.purgeExpiredMessages(BASE + 5_000);
+  assert.equal(store.getMessage('om_purged').contentText, null);
+  assert.equal(store.getMessage('om_purged').purgedAt !== null, true);
+  const calls = [];
+  const gateway = {
+    async getMessage(_colleagueId, messageId) {
+      calls.push(messageId);
+      if (messageId === 'om_del') {
+        return { status: 'deleted', found: false, deleted: true, item: null, subtype: null, reason: 'item-deleted' };
+      }
+      return {
+        status: 'found',
+        found: true,
+        deleted: false,
+        subtype: 'readable',
+        item: gatewayItem({ messageId, text: '回源临时正文', updateTime: BASE + 500 }),
+        seq: 1,
+      };
+    },
+  };
+  const invalidations = [];
+  const memory = new MemoryService({
+    llm: null,
+    logger: { info() {}, warn() {} },
+    now: () => BASE + 10_000,
+    gateway,
+    onConversationInvalidated: (info) => invalidations.push(info),
+  });
+  const deleted = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_del' });
+  assert.equal(deleted.status, 'deleted');
+  assert.equal(deleted.changed, true);
+  assert.equal(store.getMessage('om_del').deleted, true);
+  assert.equal(store.getMessage('om_del').contentText, null);
+  assert.equal(store.isMessageTombstoned('om_del'), true);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM seen_events WHERE event_id = 'source-recall:om_del' AND kind = 'recall'").get().n, 1);
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '撤回秘密', 5), []);
+  assert.equal(store.getMemory(memDel.id).status, 'stale');
+  assert.equal(invalidations.length, 1);
+  assert.deepEqual(calls, ['om_del']);
+
+  // 已知撤回/本地删除的消息不再回源。
+  const tomb = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_tomb' });
+  assert.equal(tomb.status, 'deleted');
+  assert.equal(tomb.changed, false);
+  const localDeleted = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_local_deleted' });
+  assert.equal(localDeleted.status, 'deleted');
+  assert.equal(localDeleted.changed, false);
+  assert.deepEqual(calls, ['om_del']);
+  assert.equal(store.getMemory(memTomb.id).status, 'stale');
+
+  // 已清理消息回源只作临时内容校验，不恢复 DB 正文/FTS。
+  const purged = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_purged' });
+  assert.equal(purged.status, 'ok');
+  assert.equal(purged.changed, false);
+  assert.equal(purged.temporaryContent, '回源临时正文');
+  assert.equal(store.getMessage('om_purged').contentText, null);
+  assert.equal(store.getMessage('om_purged').purgedAt !== null, true);
+  assert.equal(store.getMessage('om_purged').deleted, false);
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '已清理正文', 5), []);
+  assert.deepEqual(store.searchMessagesInChat('oc_a', '回源临时正文', 5), []);
+  assert.equal(store.getMemory(memPurged.id).status, 'active');
+  assert.equal(invalidations.length, 1);
+  assert.deepEqual(calls, ['om_del', 'om_purged']);
+
+  // 已撤回消息再次校验仍不回源。
+  const again = await memory.verifyMessageSource({ store, colleagueId: 'colleague-1', messageId: 'om_del' });
+  assert.equal(again.status, 'deleted');
+  assert.deepEqual(calls, ['om_del', 'om_purged']);
+});

@@ -71,6 +71,214 @@ function membershipMessage(store, chatId, ids) {
   return { ids: wanted.slice(0, 50), valid: found };
 }
 
+// 与 sqlite.js 的 visibleOutboxCondition 同口径：统一自身消息可见性（模型上下文入口共用）。
+const OUTBOX_CLASSIFIED_CTE = `
+WITH outbox_norm AS (
+  SELECT o.*,
+    CASE
+      WHEN o.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+        THEN 'reply:' || substr(o.dedupe_key, 12)
+      ELSE o.dedupe_key
+    END AS norm_key
+  FROM outbox o
+),
+outbox_base AS (
+  SELECT n.*,
+    CASE
+      WHEN instr(n.norm_key, ':v') > 0
+        AND instr(substr(n.norm_key, instr(n.norm_key, ':v') + 2), ':') > 0
+      THEN substr(
+        n.norm_key,
+        1,
+        instr(n.norm_key, ':v') + instr(substr(n.norm_key, instr(n.norm_key, ':v') + 2), ':')
+      )
+      ELSE NULL
+    END AS base_key,
+    CASE
+      WHEN n.dedupe_key GLOB 'reply:*:v[0-9]*:*'
+        OR n.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      THEN 1 ELSE 0
+    END AS is_structured
+  FROM outbox_norm n
+),
+outbox_suffix AS (
+  SELECT b.*,
+    CASE WHEN b.base_key IS NOT NULL THEN substr(b.norm_key, length(b.base_key) + 1) ELSE '' END AS suffix
+  FROM outbox_base b
+),
+outbox_classified AS (
+  SELECT s.*,
+    CASE
+      WHEN instr(s.suffix, ':a') > 0 THEN CAST(substr(s.suffix, instr(s.suffix, ':a') + 2) AS INTEGER)
+      ELSE NULL
+    END AS key_attempt
+  FROM outbox_suffix s
+)
+`;
+
+function visibleOutboxCondition(a = 'o') {
+  const control = `(${a}.dedupe_key LIKE '%:answered' OR ${a}.dedupe_key LIKE '%:closed' OR ${a}.dedupe_key LIKE '%:final-carrier')`;
+  const closed = `EXISTS (SELECT 1 FROM outbox oc WHERE oc.dedupe_key = ${a}.dedupe_key || ':closed')`;
+  const provider = `(${a}.provider_message_id IS NOT NULL AND TRIM(${a}.provider_message_id) != '')`;
+  const veto = `(${a}.provider_message_id IS NULL OR TRIM(${a}.provider_message_id) = '' OR (
+    NOT EXISTS (
+      SELECT 1 FROM seen_events ot
+      WHERE ot.event_id = 'recall-tombstone:' || ${a}.provider_message_id AND ot.kind = 'recall_tombstone'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM messages om
+      WHERE om.message_id = ${a}.provider_message_id AND om.deleted = 1
+    )
+  ))`;
+  const answeredAttempt = `EXISTS (
+    SELECT 1 FROM outbox oa
+    WHERE oa.dedupe_key = ${a}.base_key || ':answered' AND oa.status = 'sent' AND oa.attempt = ${a}.key_attempt
+  )`;
+  const finalCard = `EXISTS (
+    SELECT 1 FROM outbox ofc
+    WHERE ofc.dedupe_key = ${a}.base_key || ':final-carrier'
+      AND ofc.status = 'sent'
+      AND ofc.text = '[final-carrier:card:' || ${a}.dedupe_key || ']'
+      AND ofc.provider_message_id IS NOT NULL
+      AND ofc.provider_message_id = ${a}.provider_message_id
+      AND EXISTS (
+        SELECT 1 FROM outbox oa2
+        WHERE oa2.dedupe_key = ${a}.base_key || ':answered' AND oa2.status = 'sent'
+      )
+  )`;
+  const structured = `(
+    (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND (${a}.suffix = ':card' OR (${a}.suffix GLOB ':card:i[0-9]*' AND instr(${a}.suffix, ':a') = 0))
+      AND ${provider} AND ${finalCard}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND instr(${a}.suffix, ':cont:') > 0 AND instr(${a}.suffix, ':text:') = 0
+      AND ${a}.suffix GLOB '*:card*:a[0-9]*:cont:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND ${a}.suffix GLOB ':a[0-9]*:text:[0-9]*'
+      AND instr(${a}.suffix, ':cont:') = 0 AND instr(${a}.suffix, ':card') = 0
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND instr(${a}.suffix, ':cont:') > 0
+      AND ${a}.suffix GLOB '*:cont:[0-9]*:a[0-9]*:text:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.norm_key = ${a}.dedupe_key
+      AND ${a}.suffix GLOB ':a[0-9]*:i[0-9]*:notice:[0-9]*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+    OR (
+      ${a}.is_structured = 1 AND ${a}.dedupe_key GLOB 'attachment:*'
+      AND ${provider} AND ${answeredAttempt}
+    )
+  )`;
+  const legacy = `(${a}.is_structured = 0
+    AND ${a}.text NOT IN ('正在处理…', '已排队')
+    AND ${a}.text NOT LIKE '[answer-claim%'
+    AND ${a}.text NOT LIKE '[card-closed:%'
+    AND ${a}.text NOT LIKE '[final-carrier:%')`;
+  return `(${a}.status = 'sent' AND ${a}.text IS NOT NULL AND TRIM(${a}.text) != ''
+    AND NOT ${control} AND NOT ${closed} AND ${veto}
+    AND (${structured} OR ${legacy}))`;
+}
+
+function storeDb(store) {
+  return store && store.db && typeof store.db.prepare === 'function' ? store.db : null;
+}
+
+function isTombstonedMessage(store, messageId) {
+  if (typeof store?.isMessageTombstoned === 'function') {
+    try {
+      return store.isMessageTombstoned(messageId) === true;
+    } catch {
+      return false;
+    }
+  }
+  const db = storeDb(store);
+  if (!db) return false;
+  try {
+    return Boolean(db.prepare("SELECT 1 AS hit FROM seen_events WHERE event_id = ? AND kind = 'recall_tombstone'")
+      .get(`recall-tombstone:${messageId}`));
+  } catch {
+    return false;
+  }
+}
+
+// 返回 none（非本同事出站载体）、visible（合法最终载体/回答组成部分）或 hidden（禁止进入模型上下文）。
+function ownProviderVisibility(store, messageId, chatId = null) {
+  const db = storeDb(store);
+  if (!db) {
+    if (typeof store?.listSentOutbox === 'function' && typeof chatId === 'string' && chatId !== '') {
+      try {
+        const rows = store.listSentOutbox(chatId, 200);
+        if (Array.isArray(rows) && rows.some((entry) => entry.providerMessageId === messageId)) return 'visible';
+      } catch {
+        // 无 db 时无法判定，按普通消息处理。
+      }
+    }
+    return 'unknown';
+  }
+  try {
+    const exists = db.prepare('SELECT 1 AS hit FROM outbox WHERE provider_message_id = ? LIMIT 1').get(messageId);
+    if (!exists) return 'none';
+    const visible = db.prepare(`
+      ${OUTBOX_CLASSIFIED_CTE}
+      SELECT 1 AS hit FROM outbox_classified o
+      WHERE o.provider_message_id = ? AND ${visibleOutboxCondition('o')}
+      LIMIT 1
+    `).get(messageId);
+    return visible ? 'visible' : 'hidden';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function isMessageVisibleForModel(store, message) {
+  if (!message || typeof message.messageId !== 'string' || message.messageId === '') return false;
+  if (message.deleted === true) return false;
+  if (isTombstonedMessage(store, message.messageId)) return false;
+  return ownProviderVisibility(store, message.messageId, message.chatId ?? null) !== 'hidden';
+}
+
+function isForbiddenReferenceId(store, messageId, chatId = null) {
+  if (isTombstonedMessage(store, messageId)) return true;
+  if (ownProviderVisibility(store, messageId, chatId) === 'hidden') return true;
+  if (typeof store?.getMessage === 'function') {
+    try {
+      const row = store.getMessage(messageId);
+      if (row && (row.deleted === true || (typeof chatId === 'string' && chatId !== '' && row.chatId !== chatId))) return true;
+    } catch {
+      // 读取失败按未知处理，不阻断其他候选。
+    }
+  }
+  return false;
+}
+
+function memoryHasForbiddenSource(store, memory) {
+  const ids = Array.isArray(memory?.sourceMessageIds) ? memory.sourceMessageIds : [];
+  for (const id of ids) {
+    if (typeof id !== 'string' || id === '') continue;
+    if (isTombstonedMessage(store, id)) return true;
+    if (ownProviderVisibility(store, id, memory.chatId ?? null) === 'hidden') return true;
+    if (typeof store?.getMessage === 'function') {
+      try {
+        if (store.getMessage(id)?.deleted === true) return true;
+      } catch {
+        // 读取失败按未知处理。
+      }
+    }
+  }
+  return false;
+}
+
 function textOutput(fallbackLabel) {
   return {
     schema: {
@@ -137,6 +345,8 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       let memories = typeof store.searchMemories === 'function'
         ? store.searchMemories({ chatId, terms, limit, includeCrossChat: true })
         : [];
+      // 已知撤回/删除/非最终展示卡来源的记忆不再返回，也不送入来源回源。
+      memories = memories.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
       if (memory && typeof memory.verifyMemorySources === 'function' && context.colleague?.id) {
         try {
           const verified = await memory.verifyMemorySources({
@@ -150,12 +360,41 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
           memories = [];
         }
       }
-      const summaries = typeof store.searchChatSummaries === 'function'
+      memories = memories.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
+      // 摘要检索只读 active；stale/pending_rebuild 作用域触发重建，不把旧摘要注入上下文。
+      const staleScopes = [];
+      if (typeof store.listChatSummaries === 'function') {
+        try {
+          for (const row of store.listChatSummaries(chatId, 20)) {
+            if (row && (row.status === 'stale' || row.status === 'pending_rebuild')) staleScopes.push(row.threadKey ?? '');
+          }
+        } catch {
+          // 读取旧摘要状态失败不影响检索结果。
+        }
+      }
+      if (staleScopes.length > 0 && memory && typeof memory.enqueueSummary === 'function') {
+        for (const scope of staleScopes) {
+          try {
+            const task = memory.enqueueSummary({
+              store,
+              chatId,
+              threadKey: scope,
+              colleague: context.colleague ?? null,
+            });
+            task?.catch?.(() => {});
+          } catch {
+            // 触发重建失败留待下次。
+          }
+        }
+      }
+      const summaries = (typeof store.searchChatSummaries === 'function'
         ? store.searchChatSummaries({ terms, limit: 5 })
         : (typeof store.listChatSummaries === 'function' ? store.listChatSummaries(chatId, 20) : [])
           .filter((summary) => summary.status === 'active' && summary.chatId === chatId
             && summary.summary.trim() !== '' && terms.some((term) => summary.summary.toLowerCase().includes(term)))
-          .slice(0, 3);
+          .slice(0, 3))
+        .filter((summary) => summary && summary.status === 'active'
+          && typeof summary.summary === 'string' && summary.summary.trim() !== '');
       const knowledgeEntries = knowledge()
         .filter((entry) => entry && typeof entry === 'object'
           && terms.some((term) => `${entry.title ?? ''}\n${entry.content ?? ''}`.toLowerCase().includes(term)))
@@ -222,12 +461,14 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       let note = '';
       if (ids.length > 0) {
         const found = typeof store.getMessagesByIds === 'function' ? store.getMessagesByIds(ids, chatId) : [];
-        const active = found.filter((message) => message.deleted !== true);
+        const active = found.filter((message) => isMessageVisibleForModel(store, message));
         const foundIds = new Set(active.map((message) => message.messageId));
         if (memory && typeof memory.fetchHistoryMessage === 'function' && context.colleague?.id) {
           for (const id of ids) {
             if (active.length >= limit) break;
             if (foundIds.has(id)) continue;
+            // 已知撤回/删除或已知禁止引用的出站载体 ID 不进入缺失回源列表。
+            if (isForbiddenReferenceId(store, id, chatId)) continue;
             try {
               const fetched = await memory.fetchHistoryMessage({
                 store,
@@ -237,7 +478,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
                 messageId: id,
               });
               if (fetched?.status === 'ok' && fetched.message && fetched.message.deleted !== true
-                && fetched.message.chatId === chatId) {
+                && fetched.message.chatId === chatId && isMessageVisibleForModel(store, fetched.message)) {
                 active.push(fetched.message);
                 foundIds.add(id);
               }
@@ -252,14 +493,20 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
         if (missing > 0) note = `（另有 ${missing} 条消息已撤回、不可用或不在当前聊天）`;
       } else if (typeof input.query === 'string' && input.query.trim() !== '') {
         const terms = buildMemoryTerms(input.query);
-        messages = typeof store.searchMessagesInChat === 'function'
-          ? store.searchMessagesInChat(chatId, terms.length > 0 ? terms : input.query.trim(), limit)
+        const candidates = typeof store.searchMessagesInChat === 'function'
+          ? store.searchMessagesInChat(chatId, terms.length > 0 ? terms : input.query.trim(), 20)
           : [];
-        messages = [...messages].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
+        // 先按统一可见性过滤，再按相关性取前 limit 条，最后按时间从旧到新展示。
+        messages = (Array.isArray(candidates) ? candidates : [])
+          .filter((message) => isMessageVisibleForModel(store, message))
+          .slice(0, limit)
+          .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
       } else {
-        messages = typeof store.listChatMessages === 'function'
-          ? store.listChatMessages(chatId, { before: input.before ?? null, after: input.after ?? null, limit })
+        const candidates = typeof store.listChatMessages === 'function'
+          ? store.listChatMessages(chatId, { before: input.before ?? null, after: input.after ?? null, limit: 100 })
           : [];
+        const visible = (Array.isArray(candidates) ? candidates : []).filter((message) => isMessageVisibleForModel(store, message));
+        messages = visible.length > limit ? visible.slice(-limit) : visible;
       }
       let statuses = null;
       if (memory && typeof memory.verifyMessageSources === 'function' && context.colleague?.id
@@ -273,10 +520,11 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
         const refetched = typeof store.getMessagesByIds === 'function'
           ? store.getMessagesByIds(candidateIds, chatId)
           : [];
+        // 来源校验后二次读取：内部 DB 对账结果再次经过统一自身可见性与撤回否决过滤。
         messages = refetched
-          .filter((message) => message.deleted !== true)
+          .filter((message) => isMessageVisibleForModel(store, message))
           .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
-          .slice(0, limit);
+          .slice(-limit);
         if (ids.length > 0) {
           const missing = ids.length - messages.length;
           note = missing > 0 ? `（另有 ${missing} 条消息已撤回、不可用或不在当前聊天）` : '';
@@ -291,7 +539,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
           `当前聊天历史消息（${messages.length} 条，按时间从旧到新）：`,
           ...messages.map((message) => formatHistoryLine(
             message,
-            statuses && ['unavailable', 'missing'].includes(statuses.get(message.messageId)) ? '（来源暂无法校验）' : '',
+            statuses && ['unavailable', 'missing', 'forbidden'].includes(statuses.get(message.messageId)) ? '（来源暂无法校验）' : '',
           )),
           ...(note ? [note] : []),
         ].join('\n'),
