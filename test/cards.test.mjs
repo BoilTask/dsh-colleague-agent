@@ -952,7 +952,7 @@ test('subagent and team task tools use readable action names and targets', () =>
   assert.equal(content.includes('expected_revision'), false);
 });
 
-test('attachment review card shows checking and passed states', () => {
+test('attachment review card shows checking, passed, approval, sent and failed states', () => {
   const checking = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'checking' });
   assert.equal(checking.header.template, 'wathet');
   assert.match(cardText(checking), /正在检查附件/);
@@ -961,6 +961,16 @@ test('attachment review card shows checking and passed states', () => {
   assert.equal(passed.header.template, 'green');
   assert.match(cardText(passed), /附件检查通过/);
   assert.match(cardText(passed), /本轮回复后发出/);
+  const approval = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'approval' });
+  assert.equal(approval.header.template, 'orange');
+  assert.match(cardText(approval), /附件需要管理员确认/);
+  assert.match(cardText(approval), /已转交管理员审批/);
+  const sent = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'sent' });
+  assert.equal(sent.header.template, 'green');
+  assert.match(cardText(sent), /附件已发出/);
+  const failed = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'failed' });
+  assert.equal(failed.header.template, 'grey');
+  assert.match(cardText(failed), /附件未发送/);
   const fallback = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'unknown' });
   assert.match(cardText(fallback), /正在检查附件/);
 });

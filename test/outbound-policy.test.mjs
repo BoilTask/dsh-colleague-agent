@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  REVIEW_EXCERPT_CHARS,
   isCredentialLikeFileName,
   loadKnownSecretValues,
   readAttachmentContent,
@@ -65,20 +64,18 @@ test('credential-like file names are recognized while examples and reports stay 
   }
 });
 
-test('readAttachmentContent extracts bounded text and rejects binary or oversized files', async (t) => {
+test('readAttachmentContent extracts full text and rejects binary or oversized files', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-outbound-policy-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const longText = `开头${'a'.repeat(REVIEW_EXCERPT_CHARS + 20)}结尾`;
+  const longText = `开头${'a'.repeat(30000)}结尾`;
   const textPath = path.join(dir, 'notes.md');
   await writeFile(textPath, longText);
   const text = await readAttachmentContent(textPath);
   assert.equal(text.extractable, true);
-  assert.equal(text.truncated, true);
-  assert.ok(text.excerpt.length <= REVIEW_EXCERPT_CHARS);
-  assert.equal(text.excerpt.startsWith('开头'), true);
-  assert.equal(text.excerpt.endsWith('结尾'), true);
-  assert.match(text.excerpt, /中间省略/);
   assert.equal(text.text.length, longText.length);
+  assert.equal(text.text, longText);
+  assert.equal('excerpt' in text, false);
+  assert.equal('truncated' in text, false);
 
   const binaryPath = path.join(dir, 'photo.png');
   await writeFile(binaryPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));

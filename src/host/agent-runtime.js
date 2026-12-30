@@ -1301,17 +1301,6 @@ export class DshAgentRuntime {
         this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${safeMessage(error)}`);
       }
     };
-    const recallNotice = async () => {
-      if (!notice) return;
-      const { gateway: cardGateway, messageId } = notice;
-      notice = null;
-      if (typeof cardGateway.recallMessage !== 'function') return;
-      try {
-        await cardGateway.recallMessage(context.colleague.id, messageId);
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 撤回附件检查卡片失败：${safeMessage(error)}`);
-      }
-    };
     try {
       const knownSecrets = loadKnownSecretValues();
       const content = await readAttachmentContent(snapshot.path, { size: snapshot.bytes });
@@ -1363,14 +1352,13 @@ export class DshAgentRuntime {
       if (context.adminBypass !== true) {
         let approvalReason = '';
         let reviewAttempted = false;
-        const runReview = async ({ excerpt, truncated, minConfidence }) => {
+        const runReview = async ({ text, minConfidence }) => {
           reviewAttempted = true;
           await showNotice();
           return await this.#runAttachmentReview({
             fileName: name,
             chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
-            excerpt,
-            truncated,
+            text,
             provenance: provenanceForReview,
             minConfidence,
           });
@@ -1383,19 +1371,19 @@ export class DshAgentRuntime {
               ? `无法自动审核附件内容（${content.reason || '非文本内容'}），且来源涉及工作区外或敏感路径，需要管理员确认是否发送`
               : `无法自动审核附件内容（${content.reason || '非文本内容'}），且文件不是本轮生成或来源未知，需要管理员确认是否发送`;
           } else {
-            const review = await runReview({ excerpt: '', truncated: false, minConfidence: 0.9 });
+            const review = await runReview({ text: null, minConfidence: 0.9 });
             if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
           }
         } else {
           const minConfidence = suspiciousSource
             ? SUSPICIOUS_SOURCE_MIN_CONFIDENCE
             : (generatedByAgent ? 0.7 : 0.8);
-          const review = await runReview({ excerpt: content.excerpt, truncated: content.truncated, minConfidence });
+          const review = await runReview({ text: content.text, minConfidence });
           if (review.decision !== 'allow') approvalReason = review.reason || '自动审核认为该附件需要管理员确认';
         }
         if (reviewAttempted && !approvalReason) await updateNotice('passed');
         if (approvalReason) {
-          await recallNotice();
+          await updateNotice('approval');
           const approvalBroker = context.approvalBroker;
           if (!approvalBroker || typeof approvalBroker.request !== 'function'
             || typeof context.replyToMessageId !== 'string' || context.replyToMessageId === '') {
@@ -1415,6 +1403,7 @@ export class DshAgentRuntime {
             signal: context.signal ?? null,
           });
           if (decision !== 'allowed-once') throw new Error('管理员未批准发送该附件，未发送');
+          await updateNotice('passed');
         }
       }
       pending.push({
@@ -1429,7 +1418,7 @@ export class DshAgentRuntime {
         ...(notice?.messageId ? { noticeMessageId: notice.messageId } : {}),
       });
     } catch (error) {
-      await recallNotice();
+      await updateNotice('failed');
       await rm(snapshot.cleanupDir, { recursive: true, force: true }).catch(() => {
         // 清理快照失败不影响已确定的拒绝结果。
       });
@@ -2199,11 +2188,15 @@ export class DshAgentRuntime {
         const noticeGateway = approvalContext?.gateway ?? approvalContext?.approvalBroker?.gateway ?? null;
         await Promise.allSettled(pendingAttachments.map(async (item) => {
           if (typeof item?.noticeMessageId === 'string' && item.noticeMessageId !== ''
-            && typeof noticeGateway?.recallMessage === 'function') {
+            && typeof noticeGateway?.updateCard === 'function') {
             try {
-              await noticeGateway.recallMessage(colleague.id, item.noticeMessageId);
+              await noticeGateway.updateCard(
+                colleague.id,
+                item.noticeMessageId,
+                buildAttachmentReviewCard({ label: colleague.label, fileName: item.name, status: 'failed' }),
+              );
             } catch (error) {
-              this.logger.warn?.(`[colleague-agent] 撤回附件检查卡片失败：${colleague.id} / ${item.noticeMessageId} / ${safeMessage(error)}`);
+              this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${colleague.id} / ${item.noticeMessageId} / ${safeMessage(error)}`);
             }
           }
           if (item?.cleanupDir) await rm(item.cleanupDir, { recursive: true, force: true });

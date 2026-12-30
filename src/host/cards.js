@@ -1215,6 +1215,24 @@ const ATTACHMENT_REVIEW_STATES = Object.freeze({
     subtitle: '附件检查通过',
     template: 'green',
   },
+  approval: {
+    title: '附件需要管理员确认',
+    detail: '检查发现需要管理员确认的内容，已转交管理员审批；批准后会随回复发出。',
+    subtitle: '等待管理员确认',
+    template: 'orange',
+  },
+  sent: {
+    title: '附件已发出',
+    detail: '附件已检查通过，并随本轮回复发出。',
+    subtitle: '附件已发出',
+    template: 'green',
+  },
+  failed: {
+    title: '附件未发送',
+    detail: '附件检查未通过或本轮未发送该附件。',
+    subtitle: '附件未发送',
+    template: 'grey',
+  },
 });
 
 export function buildAttachmentReviewCard({ label, fileName = '', status = 'checking' } = {}) {

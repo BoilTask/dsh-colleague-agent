@@ -34,6 +34,7 @@ import {
   buildCancelledCard,
   buildInterruptedCard,
   buildInterruptedByUserCard,
+  buildAttachmentReviewCard,
 } from './cards.js';
 
 const DEFAULT_GUARD = Object.freeze({
@@ -2392,7 +2393,7 @@ export class ReplyPipeline {
     let stream = null;
     let activityId = null;
     const attachmentCleanupDirs = new Set();
-    const attachmentNoticeIds = new Set();
+    const attachmentNotices = new Map();
     try {
       activityId = `${key}:${last.messageId}:${this.now()}`;
       this.#activeReplies.set(activityId, {
@@ -2745,7 +2746,7 @@ export class ReplyPipeline {
         }));
       for (const item of attachments) {
         if (typeof item.cleanupDir === 'string' && item.cleanupDir !== '') attachmentCleanupDirs.add(item.cleanupDir);
-        if (typeof item.noticeMessageId === 'string' && item.noticeMessageId !== '') attachmentNoticeIds.add(item.noticeMessageId);
+        if (typeof item.noticeMessageId === 'string' && item.noticeMessageId !== '') attachmentNotices.set(item.noticeMessageId, item.name);
       }
       if (text === '' && attachments.length === 0) {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
@@ -2843,7 +2844,7 @@ export class ReplyPipeline {
       if (sent && attachments.length > 0) {
         const attachmentResult = await this.#sendAttachments(colleague, replyTarget, attachments, store, {
           replyInThread,
-          noticeIds: attachmentNoticeIds,
+          notices: attachmentNotices,
         });
         if (attachmentResult.sentAny) delivered = true;
       }
@@ -2883,9 +2884,9 @@ export class ReplyPipeline {
         this.#activeReplies.delete(activityId);
         this.#notifyActivity();
       }
-      for (const messageId of [...attachmentNoticeIds]) {
-        attachmentNoticeIds.delete(messageId);
-        await this.#recallAttachmentNotice(colleagueId, messageId);
+      for (const [messageId, fileName] of [...attachmentNotices]) {
+        attachmentNotices.delete(messageId);
+        await this.#updateAttachmentNotice(colleagueId, messageId, fileName, 'failed', colleague.label);
       }
       await Promise.allSettled([...attachmentCleanupDirs].map((dir) => rm(dir, { recursive: true, force: true })));
     }
@@ -3157,25 +3158,30 @@ export class ReplyPipeline {
     }, { replyInThread });
   }
 
-  async #recallAttachmentNotice(colleagueId, messageId) {
+  async #updateAttachmentNotice(colleagueId, messageId, fileName, status, label = '') {
     if (typeof messageId !== 'string' || messageId === '') return false;
-    if (typeof this.gateway.recallMessage !== 'function') return false;
+    if (typeof this.gateway.updateCard !== 'function') return false;
     try {
-      await this.gateway.recallMessage(colleagueId, messageId);
+      await this.gateway.updateCard(
+        colleagueId,
+        messageId,
+        buildAttachmentReviewCard({ label: label || 'AI 同事', fileName, status }),
+      );
       return true;
     } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 撤回附件检查卡片失败：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
       return false;
     }
   }
 
-  async #sendAttachments(colleague, message, attachments, store, { replyInThread = messageThreadKey(message) !== '', noticeIds = null } = {}) {
+  async #sendAttachments(colleague, message, attachments, store, { replyInThread = messageThreadKey(message) !== '', notices = null } = {}) {
     let sentAny = false;
     const failures = [];
-    const releaseNotice = async (attachment) => {
+    const finishNotice = async (attachment, status) => {
       const noticeId = typeof attachment.noticeMessageId === 'string' ? attachment.noticeMessageId : '';
       if (noticeId === '') return;
-      if (await this.#recallAttachmentNotice(colleague.id, noticeId)) noticeIds?.delete(noticeId);
+      notices?.delete(noticeId);
+      await this.#updateAttachmentNotice(colleague.id, noticeId, attachment.name, status, colleague.label);
     };
     for (let index = 0; index < attachments.length; index += 1) {
       const attachment = attachments[index];
@@ -3191,12 +3197,12 @@ export class ReplyPipeline {
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 记录附件发送意图失败：${safeMessage(error)}`);
         failures.push({ name: attachment.name, error: safeMessage(error) });
-        await releaseNotice(attachment);
+        await finishNotice(attachment, 'failed');
         continue;
       }
       if (!intent.created) {
         if (intent.entry?.status === 'sent') sentAny = true;
-        await releaseNotice(attachment);
+        await finishNotice(attachment, intent.entry?.status === 'sent' ? 'sent' : 'failed');
         continue;
       }
       try {
@@ -3205,7 +3211,7 @@ export class ReplyPipeline {
         store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
         sentAny = true;
         this.logger.info?.(`[colleague-agent] 已发送附件（${attachment.kind}）：${colleague.id} / ${message.messageId} / ${attachment.name}`);
-        await releaseNotice(attachment);
+        await finishNotice(attachment, 'sent');
       } catch (error) {
         const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
         const status = outcome === 'failed' ? 'failed' : 'unknown';
@@ -3216,7 +3222,7 @@ export class ReplyPipeline {
         }
         failures.push({ name: attachment.name, error: safeMessage(error) });
         this.logger.warn?.(`[colleague-agent] 附件发送失败（${status}）：${colleague.id} / ${message.messageId} / ${attachment.name} / ${safeMessage(error)}`);
-        await releaseNotice(attachment);
+        await finishNotice(attachment, 'failed');
       }
     }
     if (failures.length > 0) {

@@ -417,14 +417,6 @@ test('replyCard, updateCard and reactions call the expected SDK methods', async 
   assert.equal(client.calls[3][0], 'reactionDelete');
   assert.deepEqual(client.calls[3][1], { path: { message_id: 'om_1', reaction_id: 'reaction_1' } });
 
-  assert.deepEqual(await gateway.recallMessage('xiaotong', 'om_reply_1'), { messageId: 'om_reply_1' });
-  assert.deepEqual(client.calls[4][0], 'delete');
-  assert.deepEqual(client.calls[4][1], { path: { message_id: 'om_reply_1' } });
-  await assert.rejects(() => gateway.recallMessage('xiaotong', ''), /待撤回的消息 ID 为空/);
-  state.deleteResponder = () => ({ code: 230011, msg: '消息已撤回' });
-  await assert.rejects(() => gateway.recallMessage('xiaotong', 'om_reply_1'), /撤回消息失败（code 230011）/);
-  state.deleteResponder = null;
-
   await assert.rejects(() => gateway.replyCard('xiaotong', 'om_1', null), /卡片内容应为对象/);
   await assert.rejects(() => gateway.updateCard('xiaotong', 'om_1', { ...card, big: 'x'.repeat(31000) }), /30KB/);
   await assert.rejects(() => gateway.replyCard('xiaotong', '', card), /回复目标 message_id 为空/);

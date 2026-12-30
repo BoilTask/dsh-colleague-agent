@@ -2,7 +2,6 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 export const SENSITIVE_SHARE_TOOL_NAME = 'colleague_request_sensitive_share';
-export const REVIEW_EXCERPT_CHARS = 24000;
 export const MAX_ATTACHMENT_TEXT_BYTES = 5 * 1024 * 1024;
 
 const SECRET_ENV_NAME = /(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)/i;
@@ -124,17 +123,6 @@ export function isCredentialLikeFileName(filePath) {
   return ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.ppk'].includes(extension);
 }
 
-function buildReviewExcerpt(text, maxChars = REVIEW_EXCERPT_CHARS) {
-  if (text.length <= maxChars) return { excerpt: text, truncated: false };
-  const headChars = Math.floor(maxChars * 0.6);
-  const tailChars = Math.floor(maxChars * 0.35);
-  const omitted = text.length - headChars - tailChars;
-  return {
-    excerpt: `${text.slice(0, headChars)}\n…（中间省略 ${omitted} 字）…\n${text.slice(-tailChars)}`,
-    truncated: true,
-  };
-}
-
 export async function readAttachmentContent(filePath, { size = null, maxBytes = MAX_ATTACHMENT_TEXT_BYTES } = {}) {
   const extension = path.extname(filePath).toLowerCase();
   if (BINARY_EXTENSIONS.has(extension)) {
@@ -164,6 +152,5 @@ export async function readAttachmentContent(filePath, { size = null, maxBytes = 
   if (text !== '' && (text.match(/\uFFFD/g) ?? []).length / text.length > 0.01) {
     return { extractable: false, reason: '文件不是可识别的文本' };
   }
-  const { excerpt, truncated } = buildReviewExcerpt(text);
-  return { extractable: true, text, excerpt, truncated };
+  return { extractable: true, text };
 }

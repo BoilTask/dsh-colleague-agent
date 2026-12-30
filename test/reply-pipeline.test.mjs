@@ -3865,9 +3865,9 @@ test('agent attachments are delivered after the text reply with the right Feishu
   gateway.uploadedImages = [];
   gateway.uploadedFiles = [];
   gateway.mediaReplies = [];
-  gateway.recalls = [];
-  gateway.recallMessage = async (colleagueId, messageId) => {
-    gateway.recalls.push({ colleagueId, messageId });
+  gateway.updates = [];
+  gateway.updateCard = async (colleagueId, messageId, card) => {
+    gateway.updates.push({ colleagueId, messageId, card });
     return { messageId };
   };
   gateway.uploadImage = async (colleagueId, filePath) => {
@@ -3907,9 +3907,10 @@ test('agent attachments are delivered after the text reply with the right Feishu
     ['stream', 'report.html'],
     ['mp4', 'clip.mp4'],
   ]);
-  await waitFor(() => pipelineGateway.recalls.length === 1);
-  assert.equal(pipelineGateway.recalls[0].messageId, 'om_notice_1');
-  assert.equal(pipelineGateway.recalls[0].colleagueId, baseColleague.id);
+  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_1'));
+  const noticeUpdate = pipelineGateway.updates.find((item) => item.messageId === 'om_notice_1');
+  assert.equal(noticeUpdate.colleagueId, baseColleague.id);
+  assert.match(cardText(noticeUpdate.card), /附件已发出/);
 });
 
 test('attachments with empty agent text still send a short fallback reply and report upload failures', async (t) => {
@@ -3918,9 +3919,9 @@ test('attachments with empty agent text still send a short fallback reply and re
   const htmlPath = path.join(directory, 'report.html');
   await writeFile(htmlPath, '<h1>报告</h1>');
   const gateway = createGateway();
-  gateway.recalls = [];
-  gateway.recallMessage = async (colleagueId, messageId) => {
-    gateway.recalls.push({ colleagueId, messageId });
+  gateway.updates = [];
+  gateway.updateCard = async (colleagueId, messageId, card) => {
+    gateway.updates.push({ colleagueId, messageId, card });
     return { messageId };
   };
   gateway.uploadFile = async () => {
@@ -3942,8 +3943,8 @@ test('attachments with empty agent text still send a short fallback reply and re
   const attachmentEntry = store.entries().find((entry) => entry.dedupeKey.startsWith('attachment:'));
   assert.equal(attachmentEntry.status, 'failed');
   assert.match(attachmentEntry.lastError, /上传文件失败/);
-  await waitFor(() => pipelineGateway.recalls.length === 1);
-  assert.equal(pipelineGateway.recalls[0].messageId, 'om_notice_fail');
+  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_fail'));
+  assert.match(cardText(pipelineGateway.updates.find((item) => item.messageId === 'om_notice_fail').card), /附件未发送/);
 });
 
 test('explicit user interrupt aborts the in-flight reply and continues with the new message', async (t) => {

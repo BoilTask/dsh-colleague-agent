@@ -27,7 +27,7 @@ function approvalCards(gateway) {
 }
 
 function noticeCards(gateway) {
-  return gateway.cardReplies.filter((entry) => /正在检查附件|附件检查通过/.test(cardText(entry.card)));
+  return gateway.cardReplies.filter((entry) => /正在检查附件|附件检查通过|附件需要管理员确认|附件已发出|附件未发送/.test(cardText(entry.card)));
 }
 
 function finish(agent, text) {
@@ -51,7 +51,6 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     cardReplies: [],
     cardUpdates: [],
     textReplies: [],
-    recalls: [],
     onCard: null,
     async replyCard(colleagueId, replyTo, card, options) {
       const messageId = `om_card_${gateway.cardReplies.length + 1}`;
@@ -61,10 +60,6 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     },
     async updateCard(colleagueId, messageId, card) {
       gateway.cardUpdates.push({ colleagueId, messageId, card });
-      return { messageId };
-    },
-    async recallMessage(colleagueId, messageId) {
-      gateway.recalls.push({ colleagueId, messageId });
       return { messageId };
     },
     async replyText(colleagueId, replyTo, text, options) {
@@ -211,7 +206,7 @@ test('a guest attachment judged non-sensitive by auto review is queued without a
   const result = await harness.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
   assert.equal(reviews.length, 1);
-  assert.match(reviews[0].excerpt, /公开的项目说明/);
+  assert.match(reviews[0].text, /公开的项目说明/);
   assert.equal(reviews[0].fileName, 'report.md');
   assert.equal(reviews[0].chatType, 'group');
   const notices = noticeCards(harness.gateway);
@@ -265,7 +260,7 @@ test('attachment review notice card is sent before the review resolves and updat
   await cleanupAttachments(result);
 });
 
-test('a queued attachment notice card is recalled when the run fails before returning', async (t) => {
+test('a queued attachment notice card is updated to failed when the run fails before returning', async (t) => {
   const harness = await createHarness(t, {
     reviewer: {
       async review() {
@@ -281,7 +276,10 @@ test('a queued attachment notice card is recalled when the run fails before retu
   await assert.rejects(() => harness.runAction(guestTriggerer), /模型回合失败/);
   const notices = noticeCards(harness.gateway);
   assert.equal(notices.length, 1);
-  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === notices[0].messageId), true);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === notices[0].messageId && /附件未发送/.test(cardText(entry.card))),
+    true,
+  );
 });
 
 test('auto review asking for approval posts a same-chat admin-only card where only the admin can approve', async (t) => {
@@ -321,7 +319,14 @@ test('auto review asking for approval posts a same-chat admin-only card where on
   const approval = approvalCards(harness.gateway);
   assert.equal(approval.length, 1);
   assert.equal(noticeCards(harness.gateway).length, 1);
-  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === noticeCards(harness.gateway)[0].messageId), true);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === noticeCards(harness.gateway)[0].messageId && /附件需要管理员确认/.test(cardText(entry.card))),
+    true,
+  );
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === noticeCards(harness.gateway)[0].messageId && /附件检查通过/.test(cardText(entry.card))),
+    true,
+  );
   const text = cardText(approval[0].card);
   assert.match(text, /仅管理员可审批/);
   assert.match(text, /仅管理员可操作/);
@@ -471,7 +476,7 @@ test('a non-text artifact generated in this turn passes context review without a
   const result = await harness.runAction(guestTriggerer);
   assert.equal(toolResults[0].queued, true);
   assert.equal(reviews.length, 1);
-  assert.equal(reviews[0].excerpt, '');
+  assert.equal(reviews[0].text, null);
   assert.equal(reviews[0].minConfidence, 0.9);
   assert.equal(reviews[0].provenance.generatedByAgent, true);
   assert.match(reviews[0].provenance.toolSteps.join('\n'), /python plot\.py/);
@@ -553,7 +558,10 @@ test('suspicious provenance still goes to admin approval when content review can
   assert.match(cardText(approval[0].card), /内部资料/);
   const notices = noticeCards(harness.gateway);
   assert.equal(notices.length, 1);
-  assert.equal(harness.gateway.recalls.some((entry) => entry.messageId === notices[0].messageId), true);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === notices[0].messageId && /附件需要管理员确认/.test(cardText(entry.card))),
+    true,
+  );
   await cleanupAttachments(result);
 });
 

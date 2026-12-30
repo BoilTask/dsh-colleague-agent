@@ -529,32 +529,6 @@ export class FeishuGateway {
     }
   }
 
-  async recallMessage(colleagueId, messageId) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof messageId !== 'string' || messageId.trim() === '') {
-      throw new FeishuGatewayError('待撤回的消息 ID 为空', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.im.v1.message.delete({
-        path: { message_id: messageId },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`撤回消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { messageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`撤回消息失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
-  }
-
   async createCardEntity(colleagueId, card) {
     const entry = this.#requireEntry(colleagueId);
     const cardkit = entry.client?.cardkit?.v1;
