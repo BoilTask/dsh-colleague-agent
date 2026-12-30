@@ -4450,7 +4450,8 @@ export class ReplyPipeline {
           });
           if (result.status !== 'sent') {
             const error = result.error ?? new Error('流式更新回复卡片失败');
-            if (result.status === 'cancelled' || result.reasonKind === 'pre-send-local') error.cancelled = true;
+            // 只有出站守卫明确取消（status=cancelled）才是永久停写；网关本地拒绝（pre-send-local）属于可重试失败。
+            if (result.status === 'cancelled') error.cancelled = true;
             throw error;
           }
         })
@@ -4458,6 +4459,8 @@ export class ReplyPipeline {
           failed = true;
           if (!error?.cancelled) {
             this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
+          } else {
+            this.logger.info?.(`[colleague-agent] 进度卡片流已停止：出站不再允许更新（${colleague.id} / ${progress.messageId}）`);
           }
         })
         .finally(() => {
@@ -4580,7 +4583,8 @@ export class ReplyPipeline {
       });
       if (result.status !== 'sent') {
         const error = result.error ?? new Error(result.outbound?.message ?? '卡片流式更新失败');
-        if (result.status === 'cancelled' || result.reasonKind === 'pre-send-local') error.cancelled = true;
+        // 只有出站守卫明确取消（status=cancelled）才是永久停写；网关本地拒绝（pre-send-local）属于可重试失败。
+        if (result.status === 'cancelled') error.cancelled = true;
         throw error;
       }
       return result.value;
@@ -4650,6 +4654,7 @@ export class ReplyPipeline {
           .catch((error) => {
             if (error?.cancelled) {
               closed = true;
+              this.logger.info?.(`[colleague-agent] 进度卡片流已停止：出站不再允许更新（${colleague.id} / ${cardkit.cardId}）`);
               return;
             }
             if (fullOnly) return;
@@ -4716,6 +4721,7 @@ export class ReplyPipeline {
           .catch((error) => {
             if (error?.cancelled) {
               closed = true;
+              this.logger.info?.(`[colleague-agent] 进度卡片流已停止：出站不再允许更新（${colleague.id} / ${cardkit.cardId}）`);
               return;
             }
             if (!fullOnly && isStreamingUnavailable(error)) {
@@ -4758,6 +4764,7 @@ export class ReplyPipeline {
           .catch((error) => {
             if (error?.cancelled) {
               closed = true;
+              this.logger.info?.(`[colleague-agent] 进度卡片流已停止：出站不再允许更新（${colleague.id} / ${cardkit.cardId}）`);
               return;
             }
             if (!fullOnly && isStreamingUnavailable(error) && !recentlyRenewed()) {
@@ -4924,17 +4931,30 @@ export class ReplyPipeline {
       }
       return { status: 'unknown', reasonKind: null, operation: op, value: null, error };
     };
-    const outbound = this.gateway?.outbound;
-    if (outbound && typeof outbound[op] === 'function') {
+    let outbound = null;
+    let outboundFn = null;
+    try {
+      outbound = this.gateway?.outbound ?? null;
+      if (outbound) outboundFn = outbound[op];
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取飞书出站接口失败，回退直连网关（${op}）：${safeMessage(error)}`);
+      outboundFn = null;
+    }
+    if (typeof outboundFn === 'function') {
       try {
-        const result = await outbound[op](...args);
+        const result = await outboundFn.apply(outbound, args);
         if (result && typeof result === 'object' && ['sent', 'rejected', 'unknown'].includes(result.status)) return result;
         return { status: 'sent', reasonKind: null, operation: op, value: result, error: null };
       } catch (error) {
         return mapThrown(error);
       }
     }
-    const fn = this.gateway?.[op];
+    let fn = null;
+    try {
+      fn = this.gateway?.[op];
+    } catch (error) {
+      return { status: 'unknown', reasonKind: null, operation: op, value: null, error };
+    }
     if (typeof fn !== 'function') {
       return {
         status: 'rejected',
