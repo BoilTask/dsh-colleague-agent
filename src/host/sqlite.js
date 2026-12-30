@@ -1,9 +1,10 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { ensureReplyMappingSchema } from './reply-mapping.js';
 
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1114,6 +1115,52 @@ function repairProtectedStateOnUpgrade(db, now) {
   }
 }
 
+function verifyReplyMappingV16(db) {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('reply_runs','reply_cards')").all();
+  if (tables.length !== 2) throw new Error('v16 迁移缺少 reply_runs/reply_cards 表');
+  const runColumns = db.prepare('PRAGMA table_info(reply_runs)').all().map((row) => row.name);
+  const cardColumns = db.prepare('PRAGMA table_info(reply_cards)').all().map((row) => row.name);
+  for (const column of ['id', 'colleague_id', 'chat_id', 'trigger_message_id', 'state', 'delivery_unknown', 'planned_parts', 'retention_until']) {
+    if (!runColumns.includes(column)) throw new Error(`v16 reply_runs 缺少列 ${column}`);
+  }
+  for (const column of ['id', 'dedupe_key', 'run_id', 'card_message_id', 'message_state', 'state', 'final_write_state',
+    'final_unknown_seen', 'progress_sealed', 'answer_exposure', 'write_state', 'write_uncertain', 'write_token', 'write_kind',
+    'continued_from_card_id', 'continued_from_run_id', 'interrupted_at', 'continuation_until', 'retention_until']) {
+    if (!cardColumns.includes(column)) throw new Error(`v16 reply_cards 缺少列 ${column}`);
+  }
+  const runIndexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='reply_runs'").all().map((row) => row.name);
+  if (!runIndexes.includes('reply_runs_state_updated_idx')) throw new Error('v16 reply_runs 缺少索引');
+}
+
+function backupBeforeMigration(db, dbPath, version) {
+  if (!dbPath || dbPath === ':memory:' || version === 0 || !existsSync(dbPath)) return null;
+  const backupPath = `${dbPath}.v${version}.bak`;
+  try {
+    if (existsSync(backupPath)) {
+      const probe = new DatabaseSync(backupPath, { readOnly: true });
+      let ok = false;
+      try {
+        const check = probe.prepare('PRAGMA quick_check').get();
+        const ver = probe.prepare('PRAGMA user_version').get();
+        ok = check?.quick_check === 'ok' || Number(check?.quick_check ?? 0) === 1;
+        ok = ok && Number(ver?.user_version ?? -1) === version;
+      } finally {
+        probe.close();
+      }
+      if (ok) return backupPath;
+      unlinkSync(backupPath);
+    }
+    db.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`);
+    const check = db.prepare('PRAGMA quick_check').get();
+    if (!(check?.quick_check === 'ok' || Number(check?.quick_check ?? 0) === 1)) {
+      throw new Error('迁移前备份校验失败');
+    }
+    return backupPath;
+  } catch (error) {
+    throw new Error(`迁移前备份失败（${dbPath}）：${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function migrate(db, dbPath) {
   const row = db.prepare('PRAGMA user_version').get();
   const version = Number(row?.user_version ?? 0);
@@ -1121,6 +1168,21 @@ function migrate(db, dbPath) {
     throw new Error(`数据库版本 ${version} 高于支持的版本 ${SCHEMA_VERSION}：${dbPath}`);
   }
   if (version === SCHEMA_VERSION) return;
+  if (version === 15) {
+    backupBeforeMigration(db, dbPath, 15);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      ensureReplyMappingSchema(db);
+      verifyReplyMappingV16(db);
+      db.exec('PRAGMA user_version = 16');
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw new Error(`数据库迁移失败（${dbPath}）：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    return;
+  }
+  backupBeforeMigration(db, dbPath, version);
   db.exec('BEGIN IMMEDIATE');
   try {
     db.exec(SCHEMA_SQL);
@@ -1180,6 +1242,8 @@ function migrate(db, dbPath) {
     if (repairRequiredColumns.every((column) => upgradedMessageColumns.includes(column))) {
       repairProtectedStateOnUpgrade(db, now);
     }
+    ensureReplyMappingSchema(db);
+    verifyReplyMappingV16(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

@@ -58,20 +58,20 @@ export function isContinuableCard(card, now = Date.now()) {
   return true;
 }
 
-export function decideContinuationByRule({ text, quotedCard = null, candidates = [] } = {}) {
+export function decideContinuationByRule({ text, quotedCard = null, candidates = [], now = Date.now() } = {}) {
   if (isNegativeOrSwitch(text)) return { action: 'new', reason: 'negated_or_switch', decidedBy: 'rule' };
   if (quotedCard) {
-    if (!isContinuableCard(quotedCard)) return { action: 'new', reason: 'quoted_not_continuable', decidedBy: 'rule' };
+    if (!isContinuableCard(quotedCard, now)) return { action: 'new', reason: 'quoted_not_continuable', decidedBy: 'rule' };
     if (isExplicitContinue(text)) return { action: 'continue', cardId: quotedCard.id, reason: 'quoted_explicit', decidedBy: 'rule' };
     return { action: 'judge', cards: [quotedCard], reason: 'quoted_ambiguous', decidedBy: 'rule' };
   }
   if (isExplicitContinue(text)) {
-    const first = Array.isArray(candidates) ? candidates.find((card) => isContinuableCard(card)) : null;
+    const first = Array.isArray(candidates) ? candidates.find((card) => isContinuableCard(card, now)) : null;
     if (first) return { action: 'continue', cardId: first.id, reason: 'explicit_continue', decidedBy: 'rule' };
     return { action: 'new', reason: 'no_candidate', decidedBy: 'rule' };
   }
   if (hasContinuationSignal(text)) {
-    const usable = Array.isArray(candidates) ? candidates.filter((card) => isContinuableCard(card)).slice(0, CANDIDATE_LIMIT) : [];
+    const usable = Array.isArray(candidates) ? candidates.filter((card) => isContinuableCard(card, now)).slice(0, CANDIDATE_LIMIT) : [];
     if (usable.length > 0) return { action: 'judge', cards: usable, reason: 'signal', decidedBy: 'rule' };
   }
   return { action: 'new', reason: 'not_continuation', decidedBy: 'rule' };

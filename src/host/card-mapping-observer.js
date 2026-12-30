@@ -278,7 +278,7 @@ export function installCardMappingObserver({
       }
     }
     const quotedUsable = quotedCard && isContinuableCard(quotedCard, now()) ? quotedCard : null;
-    const rule = decideContinuationByRule({ text, quotedCard: quotedUsable, candidates: candidateCards });
+    const rule = decideContinuationByRule({ text, quotedCard: quotedUsable, candidates: candidateCards, now: now() });
     let targetCard = null;
     if (rule.action === 'continue') {
       targetCard = mapping.getCard(rule.cardId);
