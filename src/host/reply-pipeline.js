@@ -57,6 +57,10 @@ const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
 const PROCESSING_REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
 const PROGRESS_HEARTBEAT_MS = 1000;
+const QUEUED_HEARTBEAT_MS = 1000;
+const QUEUED_RETRY_BASE_MS = 1000;
+const QUEUED_RETRY_MAX_MS = 8000;
+const QUEUED_MAX_CONSECUTIVE_FAILURES = 5;
 const CARDKIT_FULL_INTERVAL_MS = 250;
 const CARDKIT_STREAM_INTERVAL_MS = 150;
 // 飞书卡片流式模式在距上次开启约 10 分钟后自动关闭（200850/300309），到期前调用更新卡片配置重新开启。
@@ -1743,8 +1747,122 @@ export class ReplyPipeline {
     return `等待发送间隔约 ${Math.max(1, Math.ceil(waitMs / 1000))} 秒，随后自动开始`;
   }
 
+  #stopQueuedTimer(state) {
+    if (!state || state.timer === null) return;
+    try {
+      this.clearIntervalFn(state.timer);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理排队卡片计时器失败（已忽略）：${safeMessage(error)}`);
+    }
+    state.timer = null;
+  }
+
+  #ensureQueuedHeartbeat(progress, colleague, { startedAt = this.now(), hint = '', renderedElapsedMs = 0 } = {}) {
+    if (!progress || progress.mode !== 'card') return null;
+    if (progress.queuedState && !progress.queuedState.stopped) return progress.queuedState;
+    const safeStartedAt = Number.isFinite(startedAt) ? startedAt : this.now();
+    const safeHint = typeof hint === 'string' ? hint : '';
+    const state = {
+      colleague,
+      startedAt: safeStartedAt,
+      hint: safeHint,
+      timer: null,
+      rendering: null,
+      renderRequested: false,
+      forceRender: false,
+      stopped: false,
+      failures: 0,
+      retryAt: 0,
+      lastRenderedKey: `${safeHint}\u0000${Math.floor(Math.max(0, renderedElapsedMs) / 1000)}`,
+    };
+    progress.queuedState = state;
+    try {
+      state.timer = this.setIntervalFn(() => this.#scheduleQueuedRender(progress), QUEUED_HEARTBEAT_MS);
+      state.timer?.unref?.();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 启动排队卡片计时失败（已忽略）：${colleague.id} / ${progress.messageId} / ${safeMessage(error)}`);
+    }
+    return state;
+  }
+
+  #scheduleQueuedRender(progress, { force = false } = {}) {
+    const state = progress?.queuedState;
+    if (!progress || progress.mode !== 'card' || !state || state.stopped) return Promise.resolve(false);
+    if (force) state.forceRender = true;
+    if (state.rendering) {
+      state.renderRequested = true;
+      return state.rendering;
+    }
+    state.rendering = (async () => {
+      let rendered = false;
+      try {
+        for (;;) {
+          if (state.stopped) break;
+          const forceNow = state.forceRender === true;
+          state.forceRender = false;
+          state.renderRequested = false;
+          if (!forceNow && this.now() < state.retryAt) break;
+          const elapsedMs = Math.max(0, this.now() - state.startedAt);
+          const key = `${state.hint}\u0000${Math.floor(elapsedMs / 1000)}`;
+          if (!forceNow && key === state.lastRenderedKey) break;
+          try {
+            const card = progress.cardkit
+              ? buildCardKitQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs })
+              : buildQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs });
+            if (progress.cardkit) {
+              await this.#updateCardKitCard(state.colleague, progress, card);
+            } else {
+              await this.gateway.updateCard(state.colleague.id, progress.messageId, card);
+            }
+            state.lastRenderedKey = key;
+            state.failures = 0;
+            state.retryAt = 0;
+            rendered = true;
+          } catch (error) {
+            state.failures += 1;
+            const delay = Math.min(QUEUED_RETRY_MAX_MS, QUEUED_RETRY_BASE_MS * 2 ** (state.failures - 1));
+            state.retryAt = this.now() + delay;
+            this.logger.warn?.(`[colleague-agent] 更新排队卡片失败（第 ${state.failures} 次）：${state.colleague.id} / ${progress.messageId} / ${safeMessage(error)}`);
+            if (state.failures >= QUEUED_MAX_CONSECUTIVE_FAILURES) {
+              this.#stopQueuedTimer(state);
+              this.logger.warn?.(`[colleague-agent] 排队卡片连续更新失败，停止计时刷新，不影响排队与回复流程：${state.colleague.id} / ${progress.messageId}`);
+            }
+            break;
+          }
+          if (!state.renderRequested) break;
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 刷新排队卡片异常（已忽略）：${state.colleague.id} / ${progress.messageId} / ${safeMessage(error)}`);
+      }
+      return rendered;
+    })().finally(() => {
+      state.rendering = null;
+    });
+    return state.rendering;
+  }
+
+  async #stopQueuedHeartbeat(progress) {
+    const state = progress?.queuedState;
+    if (!state) return;
+    state.stopped = true;
+    this.#stopQueuedTimer(state);
+    if (state.rendering) {
+      try {
+        await state.rendering;
+      } catch {
+        // 渲染任务内部已捕获并记录失败；这里只等待在途更新结束，避免覆盖后续卡片。
+      }
+    }
+  }
+
   async #updateQueuedProgress(progress, colleague, hint) {
     if (!progress || progress.mode !== 'card') return;
+    const state = progress.queuedState;
+    if (state) {
+      state.hint = hint;
+      await this.#scheduleQueuedRender(progress, { force: true });
+      return;
+    }
     try {
       if (progress.cardkit) {
         await this.#updateCardKitCard(colleague, progress, buildCardKitQueuedCard({ label: colleague.label, hint }));
@@ -1797,11 +1915,13 @@ export class ReplyPipeline {
       ));
       if (live.length === 0) return { mode: 'none' };
       const target = live[live.length - 1];
+      const startedAt = this.now();
       const hint = this.#queuedHint(item);
       const replyInThread = Boolean(item.threadKey) || messageThreadKey(target) !== '';
       const progress = await this.#beginProgressReply(colleague, target, store, {
         replyInThread,
         queuedHint: hint,
+        queuedElapsedMs: 0,
         stopTitleWatcher: false,
       });
       if (progress.mode !== 'card') return progress;
@@ -1812,6 +1932,7 @@ export class ReplyPipeline {
         await this.#finishQueuedProgress(progress, item.abandonedKind ?? 'cancelled');
         return { mode: 'none' };
       }
+      this.#ensureQueuedHeartbeat(progress, colleague, { startedAt, hint });
       return progress;
     })().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 创建排队卡片失败（已忽略）：${item.colleagueId} / ${item.chatId} / ${safeMessage(error)}`);
@@ -1836,11 +1957,12 @@ export class ReplyPipeline {
     replyInThread = messageThreadKey(message) !== '',
     spinnerImageKey = '',
     queuedHint = null,
+    queuedElapsedMs = 0,
     stopTitleWatcher = true,
   } = {}) {
     const isQueued = typeof queuedHint === 'string';
     const buildInitialCard = (imageKey) => (isQueued
-      ? buildCardKitQueuedCard({ label: colleague.label, hint: queuedHint })
+      ? buildCardKitQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
       : buildCardKitThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
     let cardId;
     try {
@@ -1898,7 +2020,7 @@ export class ReplyPipeline {
         try {
           store.updateOutboxStatus(intent.entry.id, 'sending');
           const fallbackCard = isQueued
-            ? buildQueuedCard({ label: colleague.label, hint: queuedHint })
+            ? buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
             : buildThinkingCard({ label: colleague.label, spinnerImageKey });
           const fallback = await this.gateway.replyCard(colleague.id, message.messageId, fallbackCard, {
             replyInThread,
@@ -1933,12 +2055,13 @@ export class ReplyPipeline {
     replyInThread = messageThreadKey(message) !== '',
     spinnerImageKey = '',
     queuedHint = null,
+    queuedElapsedMs = 0,
     stopTitleWatcher = true,
   } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const isQueued = typeof queuedHint === 'string';
     const buildInitialCard = (imageKey) => (isQueued
-      ? buildQueuedCard({ label: colleague.label, hint: queuedHint })
+      ? buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
       : buildThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
     const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
     let intent;
@@ -1993,6 +2116,9 @@ export class ReplyPipeline {
 
   async #finishProgressCard({ progress, colleague, store, card, text }) {
     if (!progress || progress.mode !== 'card') return false;
+    if (progress.finished) return false;
+    progress.finished = true;
+    await this.#stopQueuedHeartbeat(progress);
     try {
       if (progress.cardkit) {
         await this.#updateCardKitCard(colleague, progress, card, { closeStreaming: true });
@@ -2743,10 +2869,16 @@ export class ReplyPipeline {
       }
       const guardWaitMs = this.#minIntervalWaitMs(key, colleague, this.now(), store);
       if (progress.mode !== 'card' && guardWaitMs > 0) {
+        const queuedStartedAt = this.now();
+        const queuedHint = this.#minIntervalQueuedHint(guardWaitMs);
         progress = await this.#beginProgressReply(colleague, replyTarget, store, {
           replyInThread,
-          queuedHint: this.#minIntervalQueuedHint(guardWaitMs),
+          queuedHint,
+          queuedElapsedMs: 0,
         });
+        if (progress.mode === 'card') {
+          this.#ensureQueuedHeartbeat(progress, colleague, { startedAt: queuedStartedAt, hint: queuedHint });
+        }
       } else if (progress.mode === 'card' && guardWaitMs > 0) {
         await this.#updateQueuedProgress(progress, colleague, this.#minIntervalQueuedHint(guardWaitMs));
       }
@@ -2847,6 +2979,7 @@ export class ReplyPipeline {
       if (progress.mode !== 'card') {
         progress = await this.#beginProgressReply(colleague, replyTarget, store, { replyInThread });
       }
+      await this.#stopQueuedHeartbeat(progress);
       this.#stopTitleWatcher(key);
       if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
       const requesterName = isBotSenderType(replyTarget.senderType)
@@ -3071,7 +3204,23 @@ export class ReplyPipeline {
           this.logger.info?.(`[colleague-agent] 机器人对话重新开启：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
         }
       }
+    } catch (error) {
+      if (progress.mode === 'card' && !progress.finished) {
+        await stream?.close();
+        const outcome = error?.name === 'AbortError' || controller.signal.aborted
+          ? this.#abortOutcome(run)
+          : { kind: 'failure', text: FAILURE_TEXT };
+        await this.#finishProgressCard({
+          progress,
+          colleague,
+          store,
+          card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
+          text: outcome.text,
+        });
+      }
+      throw error;
     } finally {
+      await this.#stopQueuedHeartbeat(progress);
       if (stream) await stream.close();
       await clearBatchReactions();
       try {

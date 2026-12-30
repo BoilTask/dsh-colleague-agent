@@ -176,19 +176,20 @@ export function buildThinkingCard({ label, spinnerImageKey = '' }) {
   });
 }
 
-function queuedCardContent(hint) {
+function queuedCardContent(hint, elapsedMs = null) {
   const detail = clampChars(normalizeText(hint), 80);
-  return detail === ''
-    ? `**${QUEUED_TEXT}**`
-    : `**${QUEUED_TEXT}**\n<font color='grey'>${neutralizeMentions(detail)}</font>`;
+  const lines = [`**${QUEUED_TEXT}**`];
+  if (detail !== '') lines.push(`<font color='grey'>${neutralizeMentions(detail)}</font>`);
+  if (Number.isFinite(elapsedMs)) lines.push(`<font color='grey'>已用时 ${formatElapsed(elapsedMs)}</font>`);
+  return lines.join('\n');
 }
 
-export function buildQueuedCard({ label, hint = '' }) {
+export function buildQueuedCard({ label, hint = '', elapsedMs = null }) {
   return buildCardWithElements({
     label,
     template: 'wathet',
     subtitle: QUEUED_TEXT,
-    elements: [{ tag: 'markdown', content: queuedCardContent(hint) }],
+    elements: [{ tag: 'markdown', content: queuedCardContent(hint, elapsedMs) }],
   });
 }
 
@@ -1067,7 +1068,7 @@ export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
   });
 }
 
-export function buildCardKitQueuedCard({ label, hint = '' }) {
+export function buildCardKitQueuedCard({ label, hint = '', elapsedMs = null }) {
   return buildCardKitCard({
     label,
     subtitle: QUEUED_TEXT,
@@ -1075,7 +1076,7 @@ export function buildCardKitQueuedCard({ label, hint = '' }) {
     elements: [{
       tag: 'markdown',
       element_id: CARDKIT_ELEMENT_IDS.status,
-      content: queuedCardContent(hint),
+      content: queuedCardContent(hint, elapsedMs),
     }],
   });
 }

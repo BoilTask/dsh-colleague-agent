@@ -1555,9 +1555,14 @@ test('pausing a colleague during the minimum-interval wait cancels the deferred 
 test('queued @ batches show one queue card and merge follow-ups arriving while waiting', async (t) => {
   const gateway = createCardGateway();
   let releaseFirst = null;
-  const actions = createActions(() => {
+  const actions = createActions((request) => {
     if (actions.calls.length === 1) {
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
         releaseFirst = () => resolve({ text: '第一条答复' });
       });
     }
@@ -1675,6 +1680,13 @@ test('stopping a colleague cancels queued batches and their queue cards', async 
   state.colleague = { ...state.colleague, enabled: false };
   await pipeline.stopColleague('colleague-1');
   await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已取消这次回复。')));
+  assert.equal(scheduler.intervals.length > 0, true);
+  assert.equal(scheduler.intervals.every((timer) => timer.cleared), true);
+  const updatesAfterCancel = gateway.updates.length;
+  state.now += 5000;
+  await scheduler.runIntervals();
+  await settle();
+  assert.equal(gateway.updates.length, updatesAfterCancel);
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.cardCalls.length, 2);
 });
@@ -1705,6 +1717,201 @@ test('disposing with a queued batch marks its queue card as interrupted', async 
   await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes(INTERRUPTED_TEXT)));
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.cardCalls.length, 2);
+});
+
+test('queued cards refresh elapsed time and stop the heartbeat when processing starts', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirst = null;
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '排队后的答复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const intervalsBefore = scheduler.intervals.length;
+
+  state.now = 1_002_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  await waitFor(() => scheduler.intervals.length > intervalsBefore);
+  const queuedInterval = scheduler.intervals[intervalsBefore];
+  assert.ok(queuedInterval);
+  assert.match(cardText(gateway.cardCalls[1].card), /已用时 0 秒/);
+  assert.match(cardText(gateway.cardCalls[1].card), /轮到后自动开始/);
+
+  const beforeTick = gateway.updates.length;
+  state.now = 1_007_000;
+  await scheduler.runIntervals();
+  await waitFor(() => gateway.updates.length > beforeTick);
+  const ticked = gateway.updates.at(-1);
+  assert.equal(ticked.messageId, 'om_card_2');
+  assert.match(cardText(ticked.card), /已用时 5 秒/);
+  assert.match(cardText(ticked.card), /轮到后自动开始/);
+
+  releaseFirst();
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_1' && cardText(item.card).includes('第一条答复')));
+  await waitFor(() => actions.calls.length === 2);
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('排队后的答复')));
+  await waitFor(() => queuedInterval.cleared);
+  const afterFinal = gateway.updates.length;
+  state.now = 1_020_000;
+  await scheduler.runIntervals();
+  await settle();
+  assert.equal(gateway.updates.length, afterFinal);
+});
+
+test('a min-interval queued card refreshes elapsed time while waiting', async (t) => {
+  const gateway = createCardGateway();
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
+  const { pipeline, scheduler, actions, store, state } = setup(t, { gateway, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true, contentText: '第一问' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 1 && gateway.updates.some((item) => cardText(item.card).includes('可以，部署环境现在正常。')));
+  const intervalsBefore = scheduler.intervals.length;
+  state.now = 1_010_000;
+  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true, contentText: '第二问' }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  assert.match(cardText(gateway.cardCalls[1].card), /等待发送间隔约 20 秒/);
+  assert.match(cardText(gateway.cardCalls[1].card), /已用时 0 秒/);
+  await waitFor(() => scheduler.intervals.length > intervalsBefore);
+  const interval = scheduler.intervals[intervalsBefore];
+  assert.ok(interval);
+
+  const beforeTick = gateway.updates.length;
+  state.now = 1_015_000;
+  await scheduler.runIntervals();
+  await waitFor(() => gateway.updates.length > beforeTick);
+  assert.match(cardText(gateway.updates.at(-1).card), /已用时 5 秒/);
+  assert.match(cardText(gateway.updates.at(-1).card), /等待发送间隔约 20 秒/);
+  assert.equal(interval.cleared, false);
+
+  state.now = 1_030_000;
+  await scheduler.runPending();
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
+  await waitFor(() => interval.cleared);
+  assert.equal(actions.calls.length, 2);
+});
+
+test('queued card update failures back off, stop the heartbeat after repeated failures and keep processing', async (t) => {
+  const gateway = createCardGateway({
+    onUpdateCard: ({ messageId }) => {
+      if (messageId === 'om_card_2') throw new Error('feishu 500');
+      return { messageId };
+    },
+  });
+  let releaseFirst = null;
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '照样回复' };
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state, logger } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const intervalsBefore = scheduler.intervals.length;
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  await waitFor(() => scheduler.intervals.length > intervalsBefore);
+  const interval = scheduler.intervals[intervalsBefore];
+  assert.ok(interval);
+
+  state.now += 1000;
+  await scheduler.runIntervals();
+  await settle();
+  assert.equal(logger.warnings.some((line) => line.includes('更新排队卡片失败（第 1 次）')), true);
+  const queuedUpdates = () => gateway.updates.filter((item) => item.messageId === 'om_card_2').length;
+  const afterFirstFailure = queuedUpdates();
+  state.now += 500;
+  await scheduler.runIntervals();
+  await settle();
+  assert.equal(queuedUpdates(), afterFirstFailure);
+
+  for (let attempt = 2; attempt <= 5; attempt += 1) {
+    state.now += 10000;
+    await scheduler.runIntervals();
+    await settle();
+    assert.equal(logger.warnings.some((line) => line.includes(`更新排队卡片失败（第 ${attempt} 次）`)), true);
+  }
+  assert.equal(interval.cleared, true);
+  assert.equal(logger.warnings.some((line) => line.includes('连续更新失败，停止计时刷新')), true);
+  const attemptsBeforeIdle = queuedUpdates();
+  state.now += 10000;
+  await scheduler.runIntervals();
+  await settle();
+  assert.equal(queuedUpdates(), attemptsBeforeIdle);
+
+  releaseFirst();
+  await waitFor(() => actions.calls.length === 2);
+  await waitFor(() => gateway.calls.some((call) => call.text.includes('照样回复')));
+  await waitFor(() => pipeline.getActivity().idle === true);
+  assert.equal(gateway.cardCalls.length, 2);
+});
+
+test('a queued card is finalized as failed when the batch throws unexpectedly', async (t) => {
+  const gateway = createCardGateway();
+  let releaseFirst = null;
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+        releaseFirst = () => resolve({ text: '第一条答复' });
+      });
+    }
+    return { text: '不该回复' };
+  });
+  const gate = createGate(() => {
+    if (gate.calls.length === 1) return { reply: true, confidence: 0.9, reason: '明确在问我' };
+    throw new Error('gate down');
+  });
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, store, state, logger } = setup(t, { gateway, actions, gate, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const intervalsBefore = scheduler.intervals.length;
+  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 2);
+  await waitFor(() => scheduler.intervals.length > intervalsBefore);
+  const queuedInterval = scheduler.intervals[intervalsBefore];
+
+  releaseFirst();
+  await waitFor(() => logger.warnings.some((line) => line.includes('回复处理失败')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('这次没能生成回复')));
+  const failedCard = gateway.updates.find((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('这次没能生成回复')).card;
+  assert.equal(failedCard.header.template, 'red');
+  assert.equal(queuedInterval.cleared, true);
+  await waitFor(() => pipeline.getActivity().idle === true);
+  assert.equal(actions.calls.length, 1);
 });
 
 test('empty Agent output is skipped and long replies are split into deduped outbox chunks', async (t) => {

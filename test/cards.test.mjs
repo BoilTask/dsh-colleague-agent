@@ -127,6 +127,14 @@ test('queued cards show queue state and hint in PATCH and CardKit variants', () 
   assert.equal(kit.body.elements[0].element_id, 'status');
   assert.match(kit.body.elements[0].content, /等待发送间隔约 30 秒/);
   assert.equal(JSON.stringify(buildQueuedCard({ label: '小同', hint: '<at id=ou_x></at>' })).includes('<at '), false);
+
+  const timed = buildQueuedCard({ label: '小同', hint: '前面还有 1 条回复，轮到后自动开始', elapsedMs: 12500 });
+  assert.equal(
+    timed.body.elements[0].content,
+    "**已排队**\n<font color='grey'>前面还有 1 条回复，轮到后自动开始</font>\n<font color='grey'>已用时 12 秒</font>",
+  );
+  const kitTimed = buildCardKitQueuedCard({ label: '小同', hint: '轮到后自动开始', elapsedMs: 65000 });
+  assert.match(kitTimed.body.elements[0].content, /已用时 1 分 5 秒/);
 });
 
 test('answer cards keep markdown but neutralize mention tags from model output', () => {
