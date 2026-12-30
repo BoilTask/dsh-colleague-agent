@@ -9,6 +9,15 @@ import { INTERRUPTED_TEXT } from '../src/host/cards.js';
 
 const logger = { info() {}, warn() {}, error() {} };
 
+async function waitFor(predicate, timeoutMs = 500) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 class FakeGateway {
   constructor() {
     this.cardSends = [];
@@ -115,7 +124,7 @@ test('observer records progress/final mapping and injects continuation context i
   const mapping = observer.mappingFor(store);
   const run1 = mapping.getRun('reply:col1:om_1');
   assert.ok(run1);
-  assert.equal(run1.state, 'replied');
+  await waitFor(() => mapping.getRun(run1.id)?.state === 'replied');
   const cards1 = mapping.listCardsForRun(run1.id);
   const primary1 = cards1.find((card) => card.kind === 'progress');
   assert.equal(primary1.messageState, 'confirmed');
@@ -166,7 +175,7 @@ test('observer records progress/final mapping and injects continuation context i
 
   const run3 = mapping.getRun('reply:col1:om_3');
   assert.equal(run3.continuedFromRunId, run2.id);
-  assert.equal(run3.state, 'replied');
+  await waitFor(() => mapping.getRun(run3.id)?.state === 'replied');
   const cards3 = mapping.listCardsForRun(run3.id);
   const primary3 = cards3.find((card) => card.kind === 'progress');
   assert.equal(primary3.continuedFromCardId, primary2.id);

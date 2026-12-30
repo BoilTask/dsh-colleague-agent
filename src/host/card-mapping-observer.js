@@ -90,12 +90,44 @@ export function installCardMappingObserver({
   const mappings = new WeakMap();
   const pendingFinalRuns = new Set();
   const probes = new Map();
+  const settleTimers = new Map();
   let llmRef = llm;
 
   const judge = new CardContinuationJudge({ llm: llmRef, logger });
   const setLlm = (value) => {
     llmRef = value ?? null;
     judge.llm = value && typeof value.complete === 'function' ? value : null;
+  };
+
+  const clearSettleTimer = (runId) => {
+    const timer = settleTimers.get(runId);
+    if (timer) {
+      clearTimeout(timer);
+      settleTimers.delete(runId);
+    }
+  };
+
+  const scheduleRunSettle = (mapping, runId) => {
+    clearSettleTimer(runId);
+    const timer = setTimeout(() => {
+      settleTimers.delete(runId);
+      try {
+        const run = mapping.getRun(runId);
+        if (!run || run.state !== 'finalizing') {
+          if (run && run.state === 'replied') pendingFinalRuns.delete(runId);
+          return;
+        }
+        const cards = mapping.listCardsForRun(runId);
+        const unknown = cards.some((card) => card.state === 'delivery_unknown' || card.finalUnknownSeen);
+        if (unknown || run.deliveryUnknown) return;
+        mapping.updateRun(runId, { state: 'replied', finishedAt: now() }, now());
+        pendingFinalRuns.delete(runId);
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 结算接续运行状态失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }, 25);
+    timer?.unref?.();
+    settleTimers.set(runId, timer);
   };
 
   const mappingFor = (store) => {
@@ -237,6 +269,12 @@ export function installCardMappingObserver({
                 if (classification.kind === 'continuable') target = classification.card;
               }
               if (target) {
+                for (const [otherKey, other] of probes) {
+                  if (otherKey !== `${colleague.id}:${message.messageId}` && other.runId === target.runId) {
+                    void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:conflict:${target.runId}`, text: CONFLICT_NOTICE_TEXT }).catch((error) => logger.warn?.(`[colleague-agent] 发送重复接续说明失败：${error instanceof Error ? error.message : String(error)}`));
+                    return;
+                  }
+                }
                 probes.set(`${colleague.id}:${message.messageId}`, {
                   cardId: target.id,
                   runId: target.runId,
@@ -317,7 +355,7 @@ export function installCardMappingObserver({
       return { injectedContext, blocked: null };
     }
     const newRun = ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
-    const claim = mapping.claimContinuation(oldRun.id, newRun.id, 'natural', now());
+    const claim = mapping.claimContinuation(oldRun.id, newRun.id, 'natural', now(), targetCard.id);
     if (!claim.claimed) {
       if (claim.reason === 'delivery_unknown') return { injectedContext, blocked: UNKNOWN_NOTICE_TEXT };
       return { injectedContext, blocked: CONFLICT_NOTICE_TEXT };
@@ -427,6 +465,7 @@ export function installCardMappingObserver({
   const handleFinalUpdateFailure = (mapping, row, error, status = null) => {
     const outcome = status === 'rejected' ? 'failed' : (status === 'unknown' ? 'unknown' : errorOutcome(error));
     const message = error instanceof Error ? error.message : String(error);
+    clearSettleTimer(row.runId);
     if (outcome === 'failed') {
       mapping.updateCard(row.id, {
         finalWriteState: 'none', state: 'failed', writeState: 'idle', lastError: message,
@@ -444,6 +483,7 @@ export function installCardMappingObserver({
   };
 
   const handleFinalUpdateSuccess = (mapping, row, card) => {
+    if (row.state === 'delivery_unknown' || row.finalUnknownSeen === true) return;
     const text = extractCardText(card);
     if (text.includes(INTERRUPTED_TEXT) || text.includes(INTERRUPTED_BY_USER_TEXT)) {
       mapping.updateCard(row.id, {
@@ -469,10 +509,10 @@ export function installCardMappingObserver({
     }
     mapping.updateCard(row.id, {
       finalWriteState: 'confirmed', state: 'final', answerExposure: 'confirmed',
-      writeState: 'idle', lastError: null, answerExcerpt: extractCardText(card), finishedAt: now(),
+      progressSealed: true, writeState: 'idle', lastError: null, answerExcerpt: extractCardText(card), finishedAt: now(),
     }, now());
-    mapping.updateRun(row.runId, { state: 'replied', finishedAt: now() }, now());
-    pendingFinalRuns.delete(row.runId);
+    mapping.updateRun(row.runId, { state: 'finalizing', heartbeatAt: now() }, now());
+    scheduleRunSettle(mapping, row.runId);
   };
 
   const handleProgressUpdateSuccess = (mapping, row, card) => {
@@ -498,6 +538,25 @@ export function installCardMappingObserver({
         interruptReason: cancelled ? 'cancelled' : 'failure',
         finishedAt: now(),
       }, now());
+    }
+  };
+
+  const handleProgressUpdateFailure = (mapping, row, card, status, error) => {
+    if (!row || ['final', 'delivery_unknown'].includes(row.state) || row.finalWriteState === 'confirmed') return;
+    const outcome = status === 'rejected' ? 'failed' : (status === 'unknown' ? 'unknown' : errorOutcome(error));
+    if (outcome !== 'unknown') return;
+    const message = error instanceof Error ? error.message : String(error ?? 'unknown');
+    const carriesAnswer = cardCarriesAnswer(card) || row.answerExposure !== 'none';
+    if (carriesAnswer) {
+      mapping.updateCard(row.id, {
+        answerExposure: 'possible', writeUncertain: true, writeState: 'uncertain',
+        state: 'delivery_unknown', lastError: message,
+      }, now());
+      mapping.updateRun(row.runId, { deliveryUnknown: true, state: 'failed', lastError: message, finishedAt: now() }, now());
+      clearSettleTimer(row.runId);
+      pendingFinalRuns.delete(row.runId);
+    } else {
+      mapping.updateCard(row.id, { writeUncertain: true, writeState: 'uncertain', lastError: message }, now());
     }
   };
 
@@ -580,6 +639,7 @@ export function installCardMappingObserver({
         return result;
       } catch (error) {
         if (isFinal) handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, error);
+        else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, null, error);
         throw error;
       }
     },
@@ -595,6 +655,7 @@ export function installCardMappingObserver({
         return result;
       } catch (error) {
         if (isFinal) handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, error);
+        else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, null, error);
         throw error;
       }
     },
@@ -617,13 +678,7 @@ export function installCardMappingObserver({
       try {
         const result = await originalGateway.replyText(colleagueId, replyToMessageId, text, options);
         mapping.markCardSent(row.id, { messageId: result?.providerMessageId ?? null, now: now() });
-        if (isFinal) {
-          const currentRun = mapping.getRun(run.id);
-          if (currentRun && !currentRun.deliveryUnknown) {
-            mapping.updateRun(run.id, { state: 'replied', finishedAt: now() }, now());
-          }
-          pendingFinalRuns.delete(run.id);
-        }
+        if (isFinal) scheduleRunSettle(mapping, run.id);
         return result;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -648,13 +703,16 @@ export function installCardMappingObserver({
     }
     if (result.status === 'sent') {
       mapping.markCardSent(row.id, { messageId: result.value?.providerMessageId ?? result.value?.messageId ?? null, now: now() });
+      if (isFinal && runId) scheduleRunSettle(mapping, runId);
       return;
     }
     if (result.status === 'rejected') {
+      if (isFinal && runId) { clearSettleTimer(runId); pendingFinalRuns.delete(runId); }
       mapping.markCardSendFailed(row.id, { error: errorTextOfResult(result), now: now() });
       if (isFinal && runId) mapping.updateRun(runId, { state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
       return;
     }
+    if (isFinal && runId) { clearSettleTimer(runId); pendingFinalRuns.delete(runId); }
     mapping.markCardSendUnknown(row.id, { error: errorTextOfResult(result), now: now() });
     if (isFinal && runId) mapping.updateRun(runId, { deliveryUnknown: true, state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
     void colleagueId;
@@ -717,7 +775,7 @@ export function installCardMappingObserver({
         else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
       } else if (isFinal) {
         handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, result.error ?? new Error(errorTextOfResult(result)), result.status);
-      }
+      } else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, result.status, result.error);
       return result;
     },
     async updateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
@@ -731,7 +789,7 @@ export function installCardMappingObserver({
         else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
       } else if (isFinal) {
         handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, result.error ?? new Error(errorTextOfResult(result)), result.status);
-      }
+      } else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, result.status, result.error);
       return result;
     },
     async updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
@@ -743,6 +801,14 @@ export function installCardMappingObserver({
       const result = await originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options);
       if (row && result?.status === 'sent') {
         mapping.updateCard(row.id, { answerExposure: 'confirmed' }, now());
+      } else if (row && result?.status === 'unknown') {
+        mapping.updateCard(row.id, {
+          answerExposure: 'possible', writeUncertain: true, writeState: 'uncertain', state: 'delivery_unknown',
+          lastError: errorTextOfResult(result),
+        }, now());
+        mapping.updateRun(row.runId, { deliveryUnknown: true, state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
+        clearSettleTimer(row.runId);
+        pendingFinalRuns.delete(row.runId);
       }
       return result;
     },
@@ -764,13 +830,6 @@ export function installCardMappingObserver({
       if (!created.created) return await originalOutbound.replyText(colleagueId, replyToMessageId, text, options);
       const result = await originalOutbound.replyText(colleagueId, replyToMessageId, text, options);
       applySendResult(mapping, row, result, { isFinal, runId: run.id, colleagueId });
-      if (result?.status === 'sent' && isFinal) {
-        const currentRun = mapping.getRun(run.id);
-        if (currentRun && !currentRun.deliveryUnknown) mapping.updateRun(run.id, { state: 'replied', finishedAt: now() }, now());
-        pendingFinalRuns.delete(run.id);
-      } else if (result?.status === 'unknown' && isFinal) {
-        pendingFinalRuns.delete(run.id);
-      }
       return result;
     },
   } : null;

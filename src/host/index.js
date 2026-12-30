@@ -32,6 +32,7 @@ import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
 import { InterruptDetector } from './interrupt-intent.js';
 import { installCardMappingObserver } from './card-mapping-observer.js';
+import { ReplyMapping } from './reply-mapping.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -350,6 +351,14 @@ export class FeishuColleagueService {
       try {
         const purged = store.purgeExpiredMessages(cutoff);
         total += purged;
+        if (store.db) {
+          try {
+            const mapping = new ReplyMapping({ db: store.db, now: this.now, logger: this.logger });
+            mapping.purge(cutoff, now);
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 清理到期卡片映射失败（${colleague.id}）：${safeLogMessage(error)}`);
+          }
+        }
         if (purged > 0) {
           this.logger.info?.(`[colleague-agent] 已清理到期原文：${colleague.id} / ${purged} 条（保留 ${days} 天）`);
         }

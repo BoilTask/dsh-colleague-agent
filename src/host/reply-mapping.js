@@ -325,9 +325,14 @@ export class ReplyMapping {
   }
 
   updateRun(id, patch = {}, now = this.now()) {
+    const safePatch = { ...patch };
+    if (safePatch.deliveryUnknown === false) {
+      const current = this.#run(id);
+      if (current?.deliveryUnknown) delete safePatch.deliveryUnknown;
+    }
     const sets = [];
     const values = [];
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(safePatch)) {
       const column = RUN_PATCH_COLUMNS[key];
       if (!column) continue;
       sets.push(`${column} = ?`);
@@ -355,7 +360,7 @@ export class ReplyMapping {
     return this.#run(id);
   }
 
-  claimContinuation(oldRunId, newRunId, kind = 'natural', now = this.now()) {
+  claimContinuation(oldRunId, newRunId, kind = 'natural', now = this.now(), targetCardId = null) {
     return this.#tx(() => {
       const at = Math.trunc(now);
       const oldRun = this.#run(oldRunId);
@@ -377,6 +382,12 @@ export class ReplyMapping {
       }
       this.db.prepare('UPDATE reply_runs SET continued_from_run_id = ?, updated_at = ? WHERE id = ?')
         .run(oldRunId, at, newRunId);
+      if (targetCardId) {
+        this.db.prepare(`
+          UPDATE reply_cards SET continued_from_run_id = ?, continued_from_card_id = ?, updated_at = ?
+          WHERE run_id = ?
+        `).run(oldRunId, targetCardId, at, newRunId);
+      }
       return { claimed: true, oldRun: this.#run(oldRunId), newRun: this.#run(newRunId) };
     });
   }
@@ -433,9 +444,18 @@ export class ReplyMapping {
   }
 
   updateCard(id, patch = {}, now = this.now()) {
+    const safePatch = { ...patch };
+    const current = this.#card(id);
+    if (current) {
+      if (safePatch.finalUnknownSeen === false || safePatch.finalUnknownSeen === 0) delete safePatch.finalUnknownSeen;
+      if (safePatch.answerExposure && safePatch.answerExposure !== 'confirmed') {
+        if (current.answerExposure === 'confirmed') delete safePatch.answerExposure;
+        else if (safePatch.answerExposure === 'none' && current.answerExposure === 'possible') delete safePatch.answerExposure;
+      }
+    }
     const sets = [];
     const values = [];
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(safePatch)) {
       const column = CARD_PATCH_COLUMNS[key];
       if (!column) continue;
       sets.push(`${column} = ?`);
@@ -738,7 +758,7 @@ export class ReplyMapping {
         }
         if (row.state === 'active') {
           if (row.message_state === 'confirmed' && row.final_write_state === 'none') {
-            set(`UPDATE reply_cards SET state = 'interrupted', interrupted_at = ?, continuation_until = ?, updated_at = ? WHERE id = ?`, at, at + CARD_CONTINUATION_TTL_MS, at, cardId);
+            set(`UPDATE reply_cards SET state = 'interrupted', interrupted_at = COALESCE(interrupted_at, ?), continuation_until = COALESCE(continuation_until, ?), updated_at = ? WHERE id = ?`, at, at + CARD_CONTINUATION_TTL_MS, at, cardId);
           } else if (row.message_state === 'unknown') {
             set(`UPDATE reply_cards SET state = 'lost', updated_at = ? WHERE id = ?`, at, cardId);
           } else if (row.message_state === 'failed') {
