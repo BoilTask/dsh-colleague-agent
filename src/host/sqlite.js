@@ -2701,6 +2701,9 @@ export class ColleagueStore {
       createdAt: Math.trunc(createdAt),
       expiresAt: Math.trunc(expiresAt),
       messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      status: typeof entry.status === 'string' ? entry.status : 'pending',
+      decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
+      settled: entry.settled === true,
     };
     this.db.prepare(`
       INSERT INTO pending_approvals(id, colleague_id, chat_id, message_id, payload_json, created_at, expires_at)
@@ -2763,6 +2766,9 @@ export class ColleagueStore {
       authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
       createdAt: Math.trunc(createdAt),
       messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      status: typeof entry.status === 'string' ? entry.status : 'pending',
+      decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
+      settled: entry.settled === true,
     };
     this.db.prepare(`
       INSERT INTO question_requests(id, colleague_id, chat_id, message_id, payload_json, created_at, expires_at)

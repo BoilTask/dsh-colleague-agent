@@ -457,3 +457,34 @@ test('adminsOnly request is rejected without a whitelist admin and shows the str
   assert.match(updated, /仅管理员可审批/);
   assert.doesNotMatch(updated, /批准 \w+ 或/);
 });
+
+test('failed approval card update keeps the settled record and recovery retries the final status', async (t) => {
+  const store = createApprovalStore();
+  const gateway = createGateway();
+  const { broker } = createBroker({ gateway, storeFor: () => store });
+  t.after(() => broker.dispose());
+  const promise = broker.request(requestArgs());
+  await waitFor(() => gateway.cardReplies.length === 1);
+  assert.equal(store.rows.size, 1);
+  const { code } = approvalInfo(gateway.cardReplies[0].card);
+  gateway.failUpdate = new Error('network down');
+  const handled = await broker.handleTextCommand(colleague, {
+    chatId: 'oc_g1', senderId: 'ou_approver', contentText: `批准 ${code}`,
+  });
+  assert.equal(handled, true);
+  assert.equal(await promise, 'allowed-once');
+  assert.equal(store.rows.size, 1, '卡片更新失败保留终态记录');
+  const saved = [...store.rows.values()][0];
+  assert.equal(saved.settled, true);
+  assert.equal(saved.status, 'approved');
+  assert.equal(saved.decidedBy, 'ou_approver');
+  assert.equal(saved.messageId, 'om_appr_1');
+  gateway.failUpdate = null;
+  assert.equal(await broker.recoverStale('colleague-1'), 1);
+  assert.equal(store.rows.size, 0);
+  assert.equal(gateway.cardUpdates.length, 1);
+  assert.equal(gateway.cardUpdates[0].messageId, 'om_appr_1');
+  const text = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
+  assert.match(text, /批准/);
+  assert.equal(gateway.cardUpdates[0].card.body.elements.some((element) => element.tag === 'button'), false);
+});

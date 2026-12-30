@@ -415,3 +415,42 @@ test('startup recovery closes stale question cards and clears persisted rows', a
   assert.equal(broker.pendingCount(), 0);
   await broker.dispose();
 });
+
+test('failed question card update keeps the settled record and recovery retries the final status', async () => {
+  const saved = new Map();
+  const store = {
+    savePendingQuestion(entry) { saved.set(entry.id, entry); },
+    deletePendingQuestion(id) { saved.delete(id); },
+    listPendingQuestions() { return [...saved.values()]; },
+  };
+  const gateway = createGateway();
+  let failUpdate = true;
+  const originalUpdate = gateway.updateCard;
+  gateway.updateCard = async (colleagueId, messageId, card) => {
+    if (failUpdate) throw new Error('network down');
+    return await originalUpdate(colleagueId, messageId, card);
+  };
+  const broker = new QuestionBroker({
+    gateway, logger: { info() {}, warn() {} }, now: () => 1_700_000_000_000, storeFor: () => store,
+  });
+  const decision = broker.request(requestArgs());
+  await waitFor(() => saved.size === 1);
+  const entry = saved.values().next().value;
+  const handled = await broker.handleTextCommand(colleague, {
+    chatId: 'oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 继续`,
+  });
+  assert.equal(handled, true);
+  assert.equal(saved.size, 1, '卡片更新失败保留终态记录');
+  const savedEntry = saved.get(entry.id);
+  assert.equal(savedEntry.settled, true);
+  assert.equal(savedEntry.status, 'answered');
+  assert.equal(savedEntry.decidedBy, 'ou_alice');
+  const answer = await decision;
+  assert.equal(answer.answers[0].selected[0], '继续');
+  failUpdate = false;
+  assert.equal(await broker.recoverStale('colleague-1'), 1);
+  assert.equal(saved.size, 0);
+  assert.equal(gateway.cardUpdates.length, 1);
+  assert.match(cardText(gateway.cardUpdates[0].card), /已回答/);
+  await broker.dispose();
+});

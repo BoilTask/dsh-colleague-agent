@@ -55,9 +55,14 @@ export class ApprovalBroker {
     return randomBytes(4).toString('hex').toUpperCase();
   }
 
-  #remove(entry) {
+  #remove(entry, { keepPersisted = false } = {}) {
     this.#pending.delete(entry.id);
     if (this.#byCode.get(entry.code) === entry) this.#byCode.delete(entry.code);
+    if (keepPersisted) return;
+    this.#deletePersisted(entry);
+  }
+
+  #deletePersisted(entry) {
     try {
       this.storeFor?.(entry.colleagueId)?.deletePendingApproval?.(entry.id);
     } catch (error) {
@@ -92,11 +97,13 @@ export class ApprovalBroker {
   }
 
   async #updateCardSafe(entry, status, decidedBy) {
-    if (!entry.messageId) return;
+    if (!entry.messageId) return true;
     try {
       await this.gateway.updateCard(entry.colleagueId, entry.messageId, this.#buildCard(entry, status, decidedBy));
+      return true;
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
+      return false;
     }
   }
 
@@ -110,8 +117,12 @@ export class ApprovalBroker {
       entry.timer = null;
     }
     if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
-    this.#remove(entry);
-    if (!skipCardUpdate) await this.#updateCardSafe(entry, entry.status, decidedBy);
+    this.#remove(entry, { keepPersisted: true });
+    if (entry.messageId) {
+      this.#persist(entry);
+      const updated = skipCardUpdate ? true : await this.#updateCardSafe(entry, entry.status, decidedBy);
+      if (updated) this.#deletePersisted(entry);
+    }
     try {
       entry.resolve(outcome);
     } catch {
@@ -208,7 +219,9 @@ export class ApprovalBroker {
     entry.messageId = sent.providerMessageId;
     if (entry.settled) {
       // 卡片发送期间已被取消/停用：补一次终态更新，避免卡片停在等待状态。
-      await this.#updateCardSafe(entry, entry.status, entry.decidedBy);
+      this.#persist(entry);
+      const updated = await this.#updateCardSafe(entry, entry.status, entry.decidedBy);
+      if (updated) this.#deletePersisted(entry);
       return decision;
     }
     this.#persist(entry);
@@ -400,8 +413,12 @@ export class ApprovalBroker {
         authorizedIds: new Set(Array.isArray(payload.authorizedIds) ? payload.authorizedIds : []),
         authorizedPeople: Array.isArray(payload.authorizedPeople) ? payload.authorizedPeople : [],
       };
-      const status = Number(payload.expiresAt) <= this.now() ? 'expired' : 'cancelled';
-      await this.#updateCardSafe(entry, status, null);
+      const status = payload.settled === true && typeof payload.status === 'string'
+        ? payload.status
+        : (Number(payload.expiresAt) <= this.now() ? 'expired' : 'cancelled');
+      const decidedBy = typeof payload.decidedBy === 'string' && payload.decidedBy !== '' ? payload.decidedBy : null;
+      const updated = await this.#updateCardSafe(entry, status, decidedBy);
+      if (!updated) continue;
       try {
         store.deletePendingApproval?.(payload.id);
       } catch (error) {
