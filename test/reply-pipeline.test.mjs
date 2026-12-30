@@ -8,6 +8,7 @@ import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT } from '../src/host/cards.js';
 import { InterruptDetector } from '../src/host/interrupt-intent.js';
 import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
+import { contentVersion } from '../src/host/feishu-content.js';
 
 function cardText(card) {
   const parts = [];
@@ -67,6 +68,14 @@ function message(overrides = {}) {
     createdAt: 1_700_000_000_000,
     ...overrides,
   };
+}
+
+function versionOf(overrides = {}) {
+  return contentVersion(message(overrides));
+}
+
+function replyKey(messageId, overrides = {}, suffix = '') {
+  return `reply:colleague-1:oc_g1:${messageId}:v${versionOf({ messageId, ...overrides })}${suffix}`;
 }
 
 function actionText(call) {
@@ -580,14 +589,14 @@ test('later turns only inject context messages not yet delivered to the same ses
   assert.match(thirdContext, /\[om_old\]/, '会话切换后应重新补一次最近上下文');
 });
 
-test('actionable direct @ mentions use a short debounce while empty mentions keep the normal window', (t) => {
+test('actionable direct @ mentions use a short debounce and later empty/bot mentions do not extend the human deadline', (t) => {
   const { pipeline, scheduler, state } = setup(t);
   pipeline.accept(state.colleague, message({ messageId: 'om_direct', mentionedAccount: true, contentText: '@_user_1 帮我看下部署' }), null);
   assert.equal(scheduler.timers.at(-1).delay, 250);
   pipeline.accept(state.colleague, message({ messageId: 'om_empty', mentionedAccount: true, contentText: '@_user_1   ' }), null);
-  assert.equal(scheduler.timers.at(-1).delay, 5000);
+  assert.equal(scheduler.timers.at(-1).delay, 250);
   pipeline.accept(state.colleague, message({ messageId: 'om_bot', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
-  assert.equal(scheduler.timers.at(-1).delay, 5000);
+  assert.equal(scheduler.timers.at(-1).delay, 250);
 });
 
 test('buildRecallTerms extracts useful words and CJK bigrams from messages', () => {
@@ -756,13 +765,22 @@ test('clean user prompt drives the DSH fallback title without leaking chat metad
 test('accept filters non-group, bot non-mention, disallowed and disabled colleagues', async (t) => {
   const { pipeline, scheduler, state } = setup(t);
   pipeline.accept(state.colleague, message({ chatId: 'oc_not_allowed' }), null);
-  pipeline.accept(state.colleague, message({ senderType: 'app' }), null);
+  pipeline.accept(state.colleague, message({ senderType: 'app', contentText: '   ' }), null);
   pipeline.accept(state.colleague, message({ senderType: 'bot', mentionedAccount: true, contentText: '@_user_1   ' }), null);
   pipeline.accept(state.colleague, message({ chatType: 'p2p', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
   pipeline.accept(state.colleague, message({ chatType: 'topic' }), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message(), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message({ chatType: 'p2p', chatId: 'oc_dm_1' }), null);
   assert.equal(scheduler.pending.length, 0);
+  // 放开机器人入口后，可读的非 @ 机器人消息也会进入 pending。
+  pipeline.admitBotMessage(state.colleague, message({
+    messageId: 'om_bot_readable',
+    senderType: 'app',
+    senderId: 'cli_other_bot',
+    mentionedAccount: false,
+    contentText: '发布完成',
+  }), null);
+  assert.equal(scheduler.pending.length, 1);
 });
 
 test('bot mention goes through Gate with bot-aware prompts and no emoji reactions', async (t) => {
@@ -1077,9 +1095,10 @@ test('closed bot thread state is scoped to the topic thread and human messages r
   state.now += 31_000;
   pipeline.accept(state.colleague, botMessage('om_bot_t3'), store);
   await scheduler.runPending();
-  await waitFor(() => gateway.calls.length === 3);
-  assert.equal(gate.calls.length, 5);
-  assert.equal(gate.calls[4].botThreadClosed, false);
+  await waitFor(() => gate.calls.length === 5);
+  await settle();
+  assert.equal(gate.calls[4].botThreadClosed, true);
+  assert.equal(gateway.calls.length, 2);
 });
 
 test('debounces bursts into one batch, resets the timer and excludes the batch from context', async (t) => {
@@ -1123,7 +1142,7 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
   const entries = store.entries();
   assert.equal(entries.length, 1);
   assert.equal(entries[0].status, 'sent');
-  assert.equal(entries[0].dedupeKey, 'reply:colleague-1:om_3:0');
+  assert.equal(entries[0].dedupeKey, replyKey('om_3', { contentText: '第三条' }, ':a1:text:0'));
   assert.equal(entries[0].providerMessageId, 'om_reply_1');
   assert.deepEqual(store.updates, [[1, 'sending'], [1, 'sent']]);
 });
@@ -1553,7 +1572,7 @@ test('pausing a colleague during the minimum-interval wait cancels the deferred 
   assert.equal(gateway.calls.length, 1);
 });
 
-test('queued @ batches show one queue card and merge follow-ups arriving while waiting', async (t) => {
+test('queued @ batches are grouped by one Gate plan when their turn arrives', async (t) => {
   const gateway = createCardGateway();
   let releaseFirst = null;
   const actions = createActions((request) => {
@@ -1569,8 +1588,27 @@ test('queued @ batches show one queue card and merge follow-ups arriving while w
     }
     return { text: '合并后的答复' };
   });
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我' });
+  gate.planCalls = [];
+  gate.plan = async (request) => {
+    gate.planCalls.push(request);
+    return {
+      ok: true,
+      failed: false,
+      degraded: false,
+      groups: [{
+        messageIds: request.batch.map((item) => item.messageId),
+        reply: true,
+        confidence: 0.9,
+        reason: '合并处理',
+        replyToMessageId: 'om_q2',
+        closeBotThread: false,
+        waitForMore: false,
+      }],
+    };
+  };
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
-  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
+  const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, gate, colleague, now: 1_000_000 });
   pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
@@ -1588,14 +1626,18 @@ test('queued @ batches show one queue card and merge follow-ups arriving while w
   state.now = 1_010_000;
   pipeline.accept(state.colleague, message({ messageId: 'om_q3', contentText: '@_user_1 追问三', mentionedAccount: true }), store);
   await scheduler.runPending();
+  await waitFor(() => gateway.cardCalls.length === 3);
+  assert.equal(gateway.cardCalls[2].replyTo, 'om_q3');
   await settle();
-  assert.equal(gateway.cardCalls.length, 2);
-  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('已合并 3 条消息')));
   assert.equal(actions.calls.length, 1);
+  assert.equal(gate.planCalls.length, 0);
 
   releaseFirst();
   await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('第一条答复')));
-  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('等待发送间隔约 30 秒')));
+  await waitFor(() => gate.planCalls.length === 1);
+  assert.deepEqual(gate.planCalls[0].batch.map((item) => item.messageId), ['om_q1', 'om_q2', 'om_q3']);
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已并入这条回复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_3' && cardText(item.card).includes('等待发送间隔约 30 秒')));
   assert.equal(actions.calls.length, 1);
   state.now = 1_040_000;
   await scheduler.runPending();
@@ -1603,9 +1645,9 @@ test('queued @ batches show one queue card and merge follow-ups arriving while w
   assert.match(actions.calls[1].prompt, /追问一/);
   assert.match(actions.calls[1].prompt, /追问二/);
   assert.match(actions.calls[1].prompt, /追问三/);
-  await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('合并后的答复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_3' && cardText(item.card).includes('合并后的答复')));
   assert.equal(actions.calls.length, 2);
-  assert.equal(gateway.cardCalls.length, 2);
+  assert.equal(gateway.cardCalls.length, 3);
 });
 
 test('a reply deferred by the minimum interval shows a queued card until the wait ends', async (t) => {
@@ -1810,7 +1852,7 @@ test('a min-interval queued card refreshes elapsed time while waiting', async (t
 test('queued card update failures back off, stop the heartbeat after repeated failures and keep processing', async (t) => {
   const gateway = createCardGateway({
     onUpdateCard: ({ messageId }) => {
-      if (messageId === 'om_card_2') throw new Error('feishu 500');
+      if (messageId === 'om_card_2') throw new FeishuGatewayError('feishu 500', { outcome: 'failed' });
       return { messageId };
     },
   });
@@ -1932,7 +1974,7 @@ test('empty Agent output is skipped and long replies are split into deduped outb
   assert.deepEqual(long.gateway.calls.map((call) => call.text), [line, line, line]);
   assert.deepEqual(
     long.store.entries().map((entry) => entry.dedupeKey),
-    ['reply:colleague-1:om_long:0', 'reply:colleague-1:om_long:1', 'reply:colleague-1:om_long:2'],
+    [replyKey('om_long', {}, ':a1:text:0'), replyKey('om_long', {}, ':a1:text:1'), replyKey('om_long', {}, ':a1:text:2')],
   );
   assert.equal(long.store.entries().every((entry) => entry.status === 'sent'), true);
 });
@@ -1956,17 +1998,17 @@ test('send failures mark the outbox and never retry automatically', async (t) =>
   state.now += 31_000;
   pipeline.accept(state.colleague, message({ messageId: 'om_2' }), store);
   await scheduler.runPending();
-  await waitFor(() => gateway.calls.length === 2);
+  await waitFor(() => gateway.calls.length === 3);
   await waitFor(() => store.entries()[1]?.status === 'failed');
-  assert.equal(gateway.calls.length, 2);
-  assert.match(logger.warnings[1], /回复发送失败（failed）/);
+  assert.equal(gateway.calls.length, 3);
+  assert.equal(logger.warnings.some((line) => line.includes('回复发送失败（failed）')), true);
 });
 
 test('existing outbox intent is skipped without calling the gateway', async (t) => {
   const store = new FakeStore();
   const gateway = createGateway();
   const { pipeline, scheduler, state } = setup(t, { store, gateway });
-  store.createOutboxIntent({ dedupeKey: 'reply:colleague-1:om_1:0', chatId: 'oc_g1', replyToMessageId: 'om_1', text: '旧回复' });
+  store.createOutboxIntent({ dedupeKey: replyKey('om_1', {}, ':a1:text:0'), chatId: 'oc_g1', replyToMessageId: 'om_1', text: '旧回复' });
   pipeline.accept(state.colleague, message(), store);
   await scheduler.runPending();
   await waitFor(() => store.entries()[0].status === 'pending');
@@ -2195,7 +2237,7 @@ test('progress card is sent as a thinking card and updated in place, with the re
   assert.equal(gateway.calls.length, 0);
   const entries = store.entries();
   assert.equal(entries.length, 1);
-  assert.equal(entries[0].dedupeKey, 'reply:colleague-1:om_1:card');
+  assert.equal(entries[0].dedupeKey, replyKey('om_1', {}, ':card'));
   assert.equal(entries[0].text, '可以，部署环境现在正常。');
   assert.equal(entries[0].status, 'sent');
   assert.equal(entries[0].providerMessageId, 'om_card_1');
@@ -2635,7 +2677,7 @@ test('long answers that fit the real card budget stay in one card without text r
   assert.equal(gateway.updates.length, 1);
   assert.equal(lastMarkdownContent(gateway.updates[0].card), longText);
   assert.equal(gateway.calls.length, 0);
-  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), ['reply:colleague-1:om_long:card']);
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [replyKey('om_long', {}, ':card')]);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
   assert.equal(store.entries()[0].text, longText);
 });
@@ -2684,7 +2726,10 @@ test('answers beyond the card budget are split by the model into follow-up cards
   assert.equal(followup.card.body.elements.length, 1);
   assert.equal(followup.card.body.elements[0].content, continuation);
   const entries = ctx.store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_split:card', 'reply:colleague-1:om_split:card:2']);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
+    replyKey('om_split', {}, ':card'),
+    `${replyKey('om_split', {}, ':card')}:a1:cont:1`,
+  ]);
   assert.deepEqual(entries.map((entry) => entry.text), [lineA, continuation]);
   assert.equal(entries.every((entry) => entry.status === 'sent'), true);
   assert.equal(entries[1].providerMessageId, 'om_card_2');
@@ -2720,7 +2765,10 @@ test('invalid model splits fall back to rule-based cards without dropping conten
   const second = gateway.cardCalls[1].card.body.elements[0].content;
   assert.equal(`${first}\n${second}`.replace(/\s+/gu, ''), longText.replace(/\s+/gu, ''));
   assert.equal(gateway.cardCalls[1].card.header.subtitle.content, '续 2/2');
-  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), ['reply:colleague-1:om_rule:card', 'reply:colleague-1:om_rule:card:2']);
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
+    replyKey('om_rule', { mentionedAccount: true }, ':card'),
+    `${replyKey('om_rule', { mentionedAccount: true }, ':card')}:a1:cont:1`,
+  ]);
   assert.match(logger.warnings.join('\n'), /长回答模型拆分不可用，改用规则拆卡/);
   assert.match(logger.warnings.join('\n'), /分卡后正文缺失、改写或顺序变化/);
 });
@@ -2774,11 +2822,13 @@ test('a failed follow-up card falls back to text chunks for that part only', asy
   assert.equal(gateway.calls.length, 2);
   assert.equal(gateway.calls.map((call) => call.text).join(''), lineC);
   const entries = store.entries();
+  const followFailCard = replyKey('om_follow_fail', { mentionedAccount: true }, ':card');
+  const followFailCont = `${followFailCard}:a1:cont:1`;
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
-    'reply:colleague-1:om_follow_fail:card',
-    'reply:colleague-1:om_follow_fail:card:2',
-    'reply:colleague-1:om_follow_fail:card:2:text:0',
-    'reply:colleague-1:om_follow_fail:card:2:text:1',
+    followFailCard,
+    followFailCont,
+    `${followFailCont}:a1:text:0`,
+    `${followFailCont}:a1:text:1`,
   ]);
   assert.deepEqual(entries.map((entry) => entry.status), ['sent', 'failed', 'sent', 'sent']);
   assert.match(logger.warnings.join('\n'), /发送后续回复卡片失败（failed）/);
@@ -2808,29 +2858,28 @@ test('CardKit final cards also continue into follow-up cards without text replie
   assert.equal(gateway.cardCalls[0].card.header.subtitle.content, '续 2/2');
   assert.match(gateway.cardCalls[0].card.body.elements[0].content, /乙/);
   assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
-    'reply:colleague-1:om_ck_split:card',
-    'reply:colleague-1:om_ck_split:card:2',
+    replyKey('om_ck_split', {}, ':card'),
+    `${replyKey('om_ck_split', {}, ':card')}:a1:cont:1`,
   ]);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
 });
 
-test('card update failure falls back to a text reply so the answer still arrives', async (t) => {
+test('an unknown final card update result marks the answer unknown without resending text', async (t) => {
   const gateway = createCardGateway({
     onUpdateCard() { throw new FeishuGatewayError('更新失败', { outcome: 'unknown' }); },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
   pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
   await scheduler.runPending();
-  await waitFor(() => gateway.calls.length === 1);
   await waitFor(() => gateway.reactionsRemoved.length === 1);
+  await settle();
   assert.equal(gateway.cardCalls.length, 1);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
+  assert.equal(gateway.calls.length, 0);
   assert.match(logger.warnings.join('\n'), /更新回复卡片失败/);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_1:card', 'reply:colleague-1:om_1:0']);
-  assert.equal(entries[0].status, 'sent');
-  assert.equal(entries[1].status, 'sent');
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_1', {}, ':card')]);
+  assert.equal(entries[0].status, 'unknown');
 });
 
 test('thinking card send failure falls back to a text reply', async (t) => {
@@ -2847,7 +2896,7 @@ test('thinking card send failure falls back to a text reply', async (t) => {
   assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
   assert.match(logger.warnings.join('\n'), /发送“正在处理”卡片失败/);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_1:card', 'reply:colleague-1:om_1:0']);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_1', {}, ':card'), replyKey('om_1', {}, ':a1:text:0')]);
   assert.equal(entries[0].status, 'failed');
   assert.equal(entries[1].status, 'sent');
 });
@@ -2888,7 +2937,7 @@ test('stopColleague during generation updates the thinking card to cancelled bef
   assert.equal(gateway.updates.length, 1);
   assert.match(gateway.updates[0].card.body.elements[0].content, /已取消/);
   assert.equal(gateway.calls.length, 0);
-  assert.equal(logger.warnings.length, 0);
+  assert.deepEqual(logger.warnings, []);
   assert.equal(gateway.reactionsRemoved.length, 1);
   assert.equal(store.entries()[0].text, '已取消这次回复。');
 });
@@ -3838,7 +3887,7 @@ test('CardKit entity reply rejection falls back to the PATCH card', async (t) =>
   assert.equal(lastMarkdownContent(gateway.updates[0].card), '可以，部署环境现在正常。');
   assert.equal(gateway.calls.length, 0);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_ck5:card']);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_ck5', {}, ':card')]);
   assert.equal(entries[0].status, 'sent');
   assert.equal(entries[0].text, '可以，部署环境现在正常。');
   assert.match(logger.warnings.join('\n'), /回退 PATCH 卡片/);
@@ -3858,7 +3907,7 @@ test('an unknown CardKit reply outcome does not resend the card and falls back t
   assert.equal(gateway.calls.length, 1);
   assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), ['reply:colleague-1:om_ck6:card', 'reply:colleague-1:om_ck6:0']);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_ck6', {}, ':card'), replyKey('om_ck6', {}, ':a1:text:0')]);
   assert.equal(entries[0].status, 'unknown');
   assert.equal(entries[1].status, 'sent');
   assert.match(logger.warnings.join('\n'), /发送 CardKit 卡片失败/);
@@ -4361,7 +4410,7 @@ test('explicit user interrupt aborts the in-flight reply and continues with the 
   assert.equal(cardText(interruptedUpdate.card).includes('已取消这次回复'), false);
   assert.equal(cardText(interruptedUpdate.card).includes('插件正在重载或服务重启'), false);
   assert.equal(
-    store.entries().find((entry) => entry.dedupeKey.endsWith(':om_first:card')).text,
+    store.entries().find((entry) => entry.dedupeKey.includes(':om_first:v') && entry.dedupeKey.endsWith(':card')).text,
     INTERRUPTED_BY_USER_TEXT,
   );
   await scheduler.runPending();
@@ -4557,7 +4606,7 @@ test('service reload during an interrupted run reports service interruption inst
   assert.equal(finalCard.header.template, 'orange');
   assert.match(JSON.stringify(finalCard), /插件正在重载或服务重启，这次回复被中断/);
   assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes(INTERRUPTED_BY_USER_TEXT)), false);
-  assert.equal(store.entries().find((entry) => entry.dedupeKey.endsWith(':om_first:card')).text, INTERRUPTED_TEXT);
+  assert.equal(store.entries().find((entry) => entry.dedupeKey.includes(':om_first:v') && entry.dedupeKey.endsWith(':card')).text, INTERRUPTED_TEXT);
 });
 
 test('private chat messages can interrupt the active reply without an @ mention', async (t) => {

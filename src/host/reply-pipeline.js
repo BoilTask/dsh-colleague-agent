@@ -9,9 +9,25 @@ import {
   hasActionableDirectMention,
   isActionableDirectMention,
   buildReplyContextLines,
+  resolveReplyTarget,
+  isBotOnlyBatch,
+  isSingleSenderBotOnlyBatch,
+  containsBotMessage,
+  isOtherMentionOnlyBatch,
+  parseGateDecision,
+  GATE_PLAN_MAX_ITEMS,
+  GATE_PLAN_MAX_MESSAGES,
 } from './gate.js';
-import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
-import { describeFeishuMessage, describeMessageAttachments, extractMessageAttachments } from './feishu-content.js';
+import { isBotMessageTrigger, isBotSenderType } from './event-normalizer.js';
+import {
+  describeFeishuMessage,
+  describeMessageAttachments,
+  extractMessageAttachments,
+  contentVersion,
+  vEmpty,
+} from './feishu-content.js';
+import { normalizeHistoryMessage } from './feishu-history.js';
+import { ANSWER_CLAIM_LEASE_MS, ANSWER_DELIVERY_MAX_ATTEMPTS } from './sqlite.js';
 import { fetchMessageFromSource } from './message-source.js';
 import { buildInboundContextEntries, prepareInboundAttachments } from './inbound-media.js';
 import { MAX_OUTBOUND_ATTACHMENTS } from './attachments.js';
@@ -39,9 +55,13 @@ import {
   ProgressState,
   buildFailureCard,
   buildCancelledCard,
+  buildMergedCard,
+  buildSilentCard,
   buildInterruptedCard,
   buildInterruptedByUserCard,
   buildAttachmentReviewCard,
+  MERGED_TEXT,
+  SILENT_TEXT,
 } from './cards.js';
 
 const DEFAULT_GUARD = Object.freeze({
@@ -53,6 +73,18 @@ const MAX_REPLY_CHARS = 3800;
 const DEFAULT_SHUTDOWN_GRACE_MS = 10000;
 const DIRECT_DEBOUNCE_MS = 1500;
 const DIRECT_MENTION_DEBOUNCE_MS = 250;
+const BOT_FRAGMENT_SETTLE_MS = 8000;
+const BOT_FRAGMENT_MAX_WAIT_MS = 20000;
+const MAX_BOT_ROUNDS = 6;
+const BOT_WAIT_MORE_TTL_MS = 120000;
+const BOT_RECHECK_DELAYS_MS = [15000, 45000, 120000];
+const BOT_RECHECK_HORIZON_MS = 120000;
+const BOT_REFRESH_MAX_MESSAGES = 12;
+const BOT_REFRESH_DEADLINE_MS = 8000;
+const BOT_GET_MESSAGE_TIMEOUT_MS = 3000;
+const ANSWER_RENEW_INTERVAL_MS = 60000;
+const GATE_ROUND_LIMIT_REASON = '连续机器人轮次达到上限，强制沉默';
+const GATE_ROUND_LIMIT_REASON_PLAN = '连续机器人轮次达到上限，强制沉默';
 const RECEIVED_REACTION_EMOJI = 'Status_PrivateMessage';
 const PROCESSING_REACTION_EMOJI = 'OnIt';
 const STREAM_UPDATE_INTERVAL_MS = 800;
@@ -103,6 +135,352 @@ function abortError() {
   const error = new Error('会话已取消');
   error.name = 'AbortError';
   return error;
+}
+
+function requireKeyPart(value, label) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new TypeError(`出站键缺少 ${label}`);
+  }
+  return value;
+}
+
+function replyBaseKey(colleagueId, chatId, messageId, version) {
+  return `reply:${requireKeyPart(colleagueId, 'colleagueId')}:${requireKeyPart(chatId, 'chatId')}:${requireKeyPart(messageId, 'messageId')}:v${requireKeyPart(version, 'version')}`;
+}
+
+function cardKeyFor(base, instance) {
+  const number = Number(instance);
+  if (!Number.isInteger(number) || number < 1) throw new TypeError('卡片实例编号应为正整数');
+  return number === 1 ? `${base}:card` : `${base}:card:i${number}`;
+}
+
+function continuationKey(cardKey, attempt, k) {
+  return `${cardKey}:a${attempt}:cont:${k}`;
+}
+
+function directTextKey(base, attempt, index) {
+  return `${base}:a${attempt}:text:${index}`;
+}
+
+function cardTextKey(cardKey, attempt, j) {
+  return `${cardKey}:a${attempt}:text:${j}`;
+}
+
+function continuationTextKey(contKey, attempt, j) {
+  return `${contKey}:a${attempt}:text:${j}`;
+}
+
+function attachmentKey({ colleagueId, chatId, messageId, version, attempt, instance, index, name }) {
+  return `attachment:${requireKeyPart(colleagueId, 'colleagueId')}:${requireKeyPart(chatId, 'chatId')}:${requireKeyPart(messageId, 'messageId')}:v${requireKeyPart(version, 'version')}:a${attempt}:i${instance}:${index}:${name}`;
+}
+
+function noticeKeyFor(base, attempt, instance, index) {
+  return `${base}:a${attempt}:i${instance}:notice:${index}`;
+}
+
+function effectiveMessageVersion(message) {
+  if (!message || typeof message !== 'object') return vEmpty;
+  if (typeof message.sourceVersion === 'string' && message.sourceVersion !== '') return message.sourceVersion;
+  if (message.sourceReadable === false || message.source_readable === 0) return vEmpty;
+  if (typeof message.contentVersion === 'string' && message.contentVersion !== '') return message.contentVersion;
+  return contentVersion(message);
+}
+
+function messageIdentity(message) {
+  return {
+    senderType: typeof message?.senderType === 'string' ? message.senderType : '',
+    senderId: typeof message?.senderId === 'string' ? message.senderId : '',
+    senderName: typeof message?.senderName === 'string' ? message.senderName : '',
+    mentionedAccount: message?.mentionedAccount === true,
+    msgType: typeof message?.msgType === 'string' ? message.msgType : '',
+  };
+}
+
+function identityEquals(left, right) {
+  return left?.senderType === right?.senderType
+    && left?.senderId === right?.senderId
+    && left?.senderName === right?.senderName
+    && left?.mentionedAccount === right?.mentionedAccount
+    && left?.msgType === right?.msgType;
+}
+
+function isMessageUnjudgeable(message) {
+  return !message
+    || message.deleted === true
+    || message.purged === true
+    || message.sourceReadable === false
+    || message.source_readable === 0
+    || message.unjudgeable === true;
+}
+
+function isStructuredOutboxKey(key) {
+  return typeof key === 'string' && (
+    /^reply:[^:]+:[^:]+:[^:]+:v[^:]+:/.test(key)
+    || /^attachment:[^:]+:[^:]+:[^:]+:v[^:]+:a[0-9]+:i[0-9]+:/.test(key)
+  );
+}
+
+function isControlOutboxKey(key) {
+  return typeof key === 'string' && (
+    key.endsWith(':answered') || key.endsWith(':closed') || key.endsWith(':final-carrier')
+  );
+}
+
+function outcomeCardFor(kind, colleague, state) {
+  const options = {
+    label: state?.sessionTitle || colleague.label,
+    colleagueLabel: colleague.label,
+    state: state ?? null,
+  };
+  if (kind === 'interrupted') return buildInterruptedCard(options);
+  if (kind === 'user-interrupted') return buildInterruptedByUserCard(options);
+  if (kind === 'merged') return buildMergedCard(options);
+  if (kind === 'silent') return buildSilentCard(options);
+  return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
+}
+
+function outcomeTextFor(kind) {
+  if (kind === 'interrupted') return INTERRUPTED_TEXT;
+  if (kind === 'user-interrupted') return INTERRUPTED_BY_USER_TEXT;
+  if (kind === 'merged') return MERGED_TEXT;
+  if (kind === 'silent') return SILENT_TEXT;
+  if (kind === 'cancelled') return CANCELLED_TEXT;
+  return FAILURE_TEXT;
+}
+
+/**
+ * 旧测试替身没有回答状态机方法时使用的内存适配器；真实 store 直接调用自身方法。
+ * 只承载 answered/final-carrier/closed 控制语义，普通消息仍走 store.createOutboxIntent。
+ */
+class MemoryAnswerAdapter {
+  #store;
+  #now;
+  #states = new Map();
+  #closed = new Set();
+  #cardInstances = new Map();
+  #cardEntryIds = new Map();
+
+  constructor(store, now = Date.now) {
+    this.#store = store;
+    this.#now = now;
+  }
+
+  #state(base) {
+    let state = this.#states.get(base);
+    if (!state) {
+      state = {
+        exists: false,
+        status: null,
+        attempt: null,
+        exposure: null,
+        deliveryAttempts: null,
+        reason: null,
+        deliveryStateValid: false,
+        updatedAt: null,
+        finalCarrier: null,
+      };
+      this.#states.set(base, state);
+    }
+    return state;
+  }
+
+  claimAnswer(base, chatId, leaseMs = ANSWER_CLAIM_LEASE_MS, now = null) {
+    const state = this.#state(base);
+    const at = Number.isFinite(now) ? now : this.#now();
+    const lease = Number.isFinite(leaseMs) ? leaseMs : ANSWER_CLAIM_LEASE_MS;
+    const writeClaim = (attempt) => {
+      state.exists = true;
+      state.status = 'sending';
+      state.attempt = attempt;
+      state.exposure = 'none';
+      state.deliveryAttempts = 0;
+      state.reason = null;
+      state.deliveryStateValid = true;
+      state.updatedAt = at;
+      state.finalCarrier = null;
+      return { claimed: true, attempt };
+    };
+    if (!state.exists) return writeClaim(1);
+    if (state.status === 'sent') return { claimed: false, reason: 'sent' };
+    if (state.status === 'unknown') return { claimed: false, reason: 'unknown' };
+    if (state.status === 'failed') {
+      if (state.exposure !== 'none') return { claimed: false, reason: `exposure_${state.exposure}` };
+      return writeClaim(state.attempt + 1);
+    }
+    if (state.status === 'pending' || state.status === 'sending') {
+      if (at < state.updatedAt + lease) return { claimed: false, reason: 'lease_active' };
+      if (state.exposure !== 'none') return { claimed: false, reason: `exposure_${state.exposure}` };
+      return writeClaim(state.attempt + 1);
+    }
+    return { claimed: false, reason: `status_${state.status}` };
+  }
+
+  renewAnswerLease(base, expectedAttempt) {
+    const state = this.#state(base);
+    if (!state.exists) return { renewed: false, reason: 'missing' };
+    if (state.status !== 'sending') return { renewed: false, reason: `status_${state.status}` };
+    if (state.attempt !== expectedAttempt) return { renewed: false, reason: 'attempt_mismatch' };
+    state.updatedAt = this.#now();
+    return { renewed: true, attempt: state.attempt, updatedAt: state.updatedAt };
+  }
+
+  setAnswerExposure(base, exposure, expectedAttempt) {
+    const state = this.#state(base);
+    const target = exposure === 'exposed' ? 'confirmed' : exposure;
+    const current = state.exposure ?? 'none';
+    if (!state.exists) return { updated: false, reason: 'missing', exposure: null, attempt: null };
+    if (state.status !== 'sending') return { updated: false, reason: `status_${state.status}`, exposure: current, attempt: state.attempt };
+    if (state.attempt !== expectedAttempt) return { updated: false, reason: 'attempt_mismatch', exposure: current, attempt: state.attempt };
+    const rank = { none: 0, possible: 1, confirmed: 2 };
+    if ((rank[target] ?? 0) < (rank[current] ?? 0)) return { updated: false, reason: 'no_downgrade', exposure: current, attempt: state.attempt };
+    if (target === current) return { updated: false, reason: 'unchanged', exposure: current, attempt: state.attempt };
+    state.exposure = target;
+    return { updated: true, exposure: target, attempt: state.attempt };
+  }
+
+  rollbackAnswerExposure(base, expectedAttempt) {
+    const state = this.#state(base);
+    const current = state.exposure ?? 'none';
+    if (!state.exists) return { updated: false, reason: 'missing', exposure: null, attempt: null };
+    if (state.status !== 'sending') return { updated: false, reason: `status_${state.status}`, exposure: current, attempt: state.attempt };
+    if (state.attempt !== expectedAttempt) return { updated: false, reason: 'attempt_mismatch', exposure: current, attempt: state.attempt };
+    if (current !== 'possible') {
+      return { updated: false, reason: current === 'confirmed' ? 'confirmed_no_rollback' : 'not_possible', exposure: current, attempt: state.attempt };
+    }
+    state.exposure = 'none';
+    return { updated: true, exposure: 'none', attempt: state.attempt };
+  }
+
+  incrementAnswerDeliveryAttempt(base, expectedAttempt, options = {}) {
+    const state = this.#state(base);
+    const maxAttempts = typeof options === 'number' ? options : (Number(options?.maxAttempts) || ANSWER_DELIVERY_MAX_ATTEMPTS);
+    if (!state.exists) return { allowed: false, incremented: false, reason: 'missing' };
+    if (state.status !== 'sending') return { allowed: false, incremented: false, reason: `status_${state.status}`, attempt: state.attempt };
+    if (state.attempt !== expectedAttempt) return { allowed: false, incremented: false, reason: 'attempt_mismatch', attempt: state.attempt };
+    if (!state.deliveryStateValid) return { allowed: false, incremented: false, reason: 'delivery_state_unreadable', attempt: state.attempt };
+    if (state.deliveryAttempts >= maxAttempts) {
+      return { allowed: false, incremented: false, reason: 'budget_exhausted', attempt: state.attempt, deliveryAttempts: state.deliveryAttempts };
+    }
+    state.deliveryAttempts += 1;
+    return { allowed: true, incremented: true, deliveryAttempts: state.deliveryAttempts, attempt: state.attempt };
+  }
+
+  markAnswerSent(base, expectedAttempt, { carrierKind, carrierKey = null, providerMessageId } = {}) {
+    const state = this.#state(base);
+    if (!state.exists) return { updated: false, reason: 'missing' };
+    if (state.status !== 'sending') return { updated: false, reason: `status_${state.status}` };
+    if (state.attempt !== expectedAttempt) return { updated: false, reason: 'attempt_mismatch' };
+    state.status = 'sent';
+    state.exposure = 'confirmed';
+    state.reason = null;
+    state.finalCarrier = { carrierKind, carrierKey, providerMessageId };
+    state.updatedAt = this.#now();
+    return {
+      updated: true,
+      status: 'sent',
+      attempt: expectedAttempt,
+      exposure: 'confirmed',
+      carrierKind,
+      carrierKey,
+      providerMessageId,
+    };
+  }
+
+  markAnswerFailed(base, expectedAttempt, reason = null) {
+    const state = this.#state(base);
+    if (!state.exists) return { updated: false, reason: 'missing' };
+    if (state.status !== 'sending') return { updated: false, reason: `status_${state.status}`, exposure: state.exposure, attempt: state.attempt };
+    if (state.attempt !== expectedAttempt) return { updated: false, reason: 'attempt_mismatch', exposure: state.exposure, attempt: state.attempt };
+    if (state.exposure !== 'none') return { updated: false, reason: `exposure_${state.exposure}`, exposure: state.exposure, attempt: state.attempt };
+    state.status = 'failed';
+    state.reason = reason ?? null;
+    state.updatedAt = this.#now();
+    return { updated: true, status: 'failed', attempt: expectedAttempt, exposure: 'none', deliveryAttempts: state.deliveryAttempts, reason: state.reason };
+  }
+
+  markAnswerUnknown(base, expectedAttempt, reason = null) {
+    const state = this.#state(base);
+    if (!state.exists) return { updated: false, reason: 'missing' };
+    if (state.status !== 'sending') return { updated: false, reason: `status_${state.status}`, exposure: state.exposure, attempt: state.attempt };
+    if (state.attempt !== expectedAttempt) return { updated: false, reason: 'attempt_mismatch', exposure: state.exposure, attempt: state.attempt };
+    state.status = 'unknown';
+    state.reason = reason ?? null;
+    state.updatedAt = this.#now();
+    return { updated: true, status: 'unknown', attempt: expectedAttempt, exposure: state.exposure, deliveryAttempts: state.deliveryAttempts, reason: state.reason };
+  }
+
+  getAnswerState(base) {
+    const state = this.#state(base);
+    return { ...state };
+  }
+
+  allocateCardInstance(base, { chatId = null } = {}) {
+    const next = (this.#cardInstances.get(base) ?? 0) + 1;
+    this.#cardInstances.set(base, next);
+    return { instance: next, cardKey: cardKeyFor(base, next) };
+  }
+
+  createCardOutboxIntent({ baseKey, chatId = null, replyToMessageId = null, text, instance = null } = {}) {
+    let number = instance;
+    if (number === null || number === undefined) {
+      number = (this.#cardInstances.get(baseKey) ?? 0) + 1;
+    }
+    this.#cardInstances.set(baseKey, Math.max(this.#cardInstances.get(baseKey) ?? 0, number));
+    const cardKey = cardKeyFor(baseKey, number);
+    const existingId = this.#cardEntryIds.get(cardKey);
+    let entry;
+    let created = false;
+    if (existingId !== undefined) {
+      entry = [...this.#store.entries()].find((item) => item.id === existingId) ?? null;
+      if (!entry) return { created: false, instance: number, cardKey, entry: null };
+      return { created: false, instance: number, cardKey, entry: { ...entry, instance: number, cardKey } };
+    }
+    const result = this.#store.createOutboxIntent({
+      dedupeKey: cardKey,
+      chatId,
+      replyToMessageId,
+      text,
+    });
+    if (result.created) {
+      created = true;
+      this.#cardEntryIds.set(cardKey, result.entry.id);
+      entry = { ...result.entry, instance: number, cardKey };
+    } else {
+      entry = { ...result.entry, instance: number, cardKey };
+    }
+    return { created, instance: number, cardKey, entry };
+  }
+
+  closeCardInstance(cardKey, { outcome = 'cancelled', providerMessageId = null } = {}) {
+    if (this.#closed.has(cardKey)) {
+      return { closed: false, alreadyClosed: true, outcome, cardKey, entry: null, instanceEntry: null };
+    }
+    this.#closed.add(cardKey);
+    const entryId = this.#cardEntryIds.get(cardKey);
+    let instanceEntry = null;
+    if (entryId !== undefined) {
+      const entry = [...this.#store.entries()].find((item) => item.id === entryId);
+      if (entry && (entry.status === 'pending' || entry.status === 'sending')) {
+        instanceEntry = this.#store.updateOutboxStatus(entryId, 'failed', { error: `card-closed:${outcome}` });
+      } else if (entry) {
+        instanceEntry = { ...entry };
+      }
+    }
+    return {
+      closed: true,
+      alreadyClosed: false,
+      outcome,
+      cardKey,
+      entry: { dedupeKey: `${cardKey}:closed`, text: `[card-closed:${outcome}]`, providerMessageId },
+      instanceEntry,
+    };
+  }
+
+  isCardClosed(cardKey) {
+    if (this.#closed.has(cardKey)) return true;
+    const entries = typeof this.#store.entries === 'function' ? this.#store.entries() : [];
+    return entries.some((entry) => entry.dedupeKey === `${cardKey}:closed`);
+  }
 }
 
 class ReactionTracker {
@@ -329,6 +707,11 @@ function toSelfContextMessage(entry) {
 
 function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
   const merged = new Map();
+  const closedKeys = new Set();
+  for (const entry of Array.isArray(selfReplies) ? selfReplies : []) {
+    const key = typeof entry?.dedupeKey === 'string' ? entry.dedupeKey : '';
+    if (key.endsWith(':closed')) closedKeys.add(key.slice(0, -':closed'.length));
+  }
   const add = (message) => {
     if (!message || typeof message.messageId !== 'string' || message.messageId === '') return;
     if (excludeIds.has(message.messageId)) return;
@@ -336,8 +719,15 @@ function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
   };
   for (const message of messages) add(message);
   for (const entry of selfReplies) {
-    if (!entry || entry.status !== 'sent' || entry.text === THINKING_TEXT) continue;
-    add(toSelfContextMessage(entry));
+    if (!entry || entry.status !== 'sent') continue;
+    const key = typeof entry.dedupeKey === 'string' ? entry.dedupeKey : '';
+    if (isControlOutboxKey(key)) continue;
+    if (key !== '' && closedKeys.has(key)) continue;
+    if (!isStructuredOutboxKey(key) && entry.text === THINKING_TEXT) continue;
+    const selfMessage = toSelfContextMessage(entry);
+    const existing = merged.get(selfMessage.messageId);
+    if (existing && existing.senderType === 'self') continue;
+    if (!excludeIds.has(selfMessage.messageId)) merged.set(selfMessage.messageId, selfMessage);
   }
   return [...merged.values()]
     .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
@@ -740,6 +1130,18 @@ export class ReplyPipeline {
   #sentTimes = new Map();
   #botClosed = new Map();
   #humanEpoch = new Map();
+  #botWaitEpochs = new Map();
+  #botWaitForMore = new Map();
+  #botRounds = new Map();
+  #botSubmittedVersions = new Map();
+  #botDeferredVersions = new Map();
+  #messageChangeGen = new Map();
+  #botRechecks = new Map();
+  #displayProviderIds = new Set();
+  #planning = new Map();
+  #planToken = 0;
+  #answerAdapters = new WeakMap();
+  #answerAdapterLocks = new Map();
   #titleWatchers = new Map();
   #cardKitBackoff = new Map();
   #spinnerImages = new Map();
@@ -750,8 +1152,10 @@ export class ReplyPipeline {
   #spinnerAssetFingerprintCache = null;
   #deliveryStates = new Map();
   #reactions;
-  #disposed = false;
+  #lifecycle = 'running';
   #shutdownInterrupted = false;
+  #shutdownTimer = null;
+  #shutdownWaiters = new Set();
   #activeReplies = new Map();
   #activityListener = null;
 
@@ -776,6 +1180,7 @@ export class ReplyPipeline {
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
     shutdownGraceMs = DEFAULT_SHUTDOWN_GRACE_MS,
+    answerRenewIntervalMs = ANSWER_RENEW_INTERVAL_MS,
     spinnerImagePath = SPINNER_IMAGE_PATH,
     spinnerCacheFile = null,
   }) {
@@ -812,6 +1217,13 @@ export class ReplyPipeline {
     this.shutdownGraceMs = Number.isFinite(shutdownGraceMs) && shutdownGraceMs >= 0
       ? Math.trunc(shutdownGraceMs)
       : DEFAULT_SHUTDOWN_GRACE_MS;
+    this.answerRenewIntervalMs = Number.isFinite(answerRenewIntervalMs) && answerRenewIntervalMs > 0
+      ? Math.trunc(answerRenewIntervalMs)
+      : ANSWER_RENEW_INTERVAL_MS;
+  }
+
+  get #disposed() {
+    return this.#lifecycle !== 'running';
   }
 
   setActivityListener(listener) {
@@ -831,11 +1243,13 @@ export class ReplyPipeline {
     for (const pending of this.#pending.values()) {
       if (Array.isArray(pending.messages)) pendingMessages += pending.messages.length;
     }
+    const planningBatches = this.#planning.size;
     return {
-      idle: activeReplies.length === 0 && queuedBatches === 0 && pendingMessages === 0,
+      idle: activeReplies.length === 0 && queuedBatches === 0 && pendingMessages === 0 && planningBatches === 0,
       activeReplies,
       queuedBatches,
       pendingMessages,
+      planningBatches,
     };
   }
 
@@ -856,6 +1270,76 @@ export class ReplyPipeline {
     return threadKey ? `${key}:thread:${threadKey}` : key;
   }
 
+  #messageStateKey(colleagueId, messageId) {
+    return `${colleagueId}:${messageId}`;
+  }
+
+  #answerAdapter(store) {
+    if (!store) return null;
+    if (typeof store.claimAnswer === 'function') return store;
+    let adapter = this.#answerAdapters.get(store);
+    if (!adapter) {
+      adapter = new MemoryAnswerAdapter(store, () => this.now());
+      this.#answerAdapters.set(store, adapter);
+    }
+    return adapter;
+  }
+
+  #isRealStore(store) {
+    return Boolean(store && typeof store.claimAnswer === 'function');
+  }
+
+  #isCardClosed(store, cardKey) {
+    if (!cardKey) return false;
+    const adapter = this.#answerAdapter(store);
+    try {
+      return Boolean(adapter?.isCardClosed?.(cardKey));
+    } catch {
+      return false;
+    }
+  }
+
+  #noteMessageChanged(colleagueId, messageId, reason = 'changed') {
+    if (typeof colleagueId !== 'string' || typeof messageId !== 'string' || messageId === '') return;
+    const key = this.#messageStateKey(colleagueId, messageId);
+    this.#messageChangeGen.set(key, (this.#messageChangeGen.get(key) ?? 0) + 1);
+    for (const run of [...this.#runs.values()]) {
+      if (run.colleagueId !== colleagueId) continue;
+      if (!run.triggerMessageIds?.includes(messageId)) continue;
+      this.#handleRunInputInvalidation(run, { messageId, reason });
+    }
+  }
+
+  #messageChangeGenFor(colleagueId, messageId) {
+    return this.#messageChangeGen.get(this.#messageStateKey(colleagueId, messageId)) ?? 0;
+  }
+
+  // 供 index.js / 外部回源在写库或身份变更后通知管线；不依赖 inserted=true 才调用。
+  notifyMessageChanged(colleagueId, messageId, options = {}) {
+    if (typeof messageId !== 'string' || messageId.trim() === '') return;
+    const reason = typeof options.reason === 'string' ? options.reason : 'changed';
+    this.#noteMessageChanged(colleagueId, messageId, reason);
+    const store = this.storeFor(colleagueId);
+    if (!store) return;
+    void this.#reconcileMessageFromStore(colleagueId, messageId, store, { reason }).catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 对账消息变化失败（已忽略）：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+    });
+  }
+
+  #handleRunInputInvalidation(run, { messageId, reason = 'input_changed' } = {}) {
+    if (!run || run.settled === true) return;
+    if (run.inputInvalidated && run.inputInvalidated.messageId === messageId) return;
+    const stage = run.stage ?? 'gate';
+    run.inputInvalidated = { messageId, reason, at: this.now(), stage };
+    if (stage === 'gate') {
+      if (!run.controller.signal.aborted) run.controller.abort();
+      return;
+    }
+    run.cancelRequested = true;
+    run.stopOutbound = true;
+    if (!run.controller.signal.aborted) run.controller.abort();
+  }
+
   #deliveryState(conversationKey) {
     let state = this.#deliveryStates.get(conversationKey);
     if (!state) {
@@ -865,17 +1349,95 @@ export class ReplyPipeline {
     return state;
   }
 
-  #noteHumanMessage(key) {
-    this.#humanEpoch.set(key, (this.#humanEpoch.get(key) ?? 0) + 1);
-    for (const entryKey of [...this.#botClosed.keys()]) {
-      if (entryKey === key || entryKey.startsWith(`${key}:`)) this.#botClosed.delete(entryKey);
+  #noteHumanMessage(key, threadKey = '') {
+    const conversationKey = this.#conversationKey(key, threadKey);
+    this.#humanEpoch.set(conversationKey, (this.#humanEpoch.get(conversationKey) ?? 0) + 1);
+    this.#botClosed.delete(conversationKey);
+    this.#bumpWaitEpoch(conversationKey);
+    for (const entryKey of [...this.#botWaitForMore.keys()]) {
+      if (entryKey.startsWith(`${conversationKey}\u0000`)) this.#botWaitForMore.delete(entryKey);
     }
   }
 
   #closeBotConversation(conversationKey, reason, chatKey, expectedHumanEpoch) {
-    if ((this.#humanEpoch.get(chatKey) ?? 0) !== expectedHumanEpoch) return false;
+    const epochKey = typeof chatKey === 'string' && chatKey !== '' ? chatKey : conversationKey;
+    const currentEpoch = this.#humanEpoch.get(conversationKey) ?? this.#humanEpoch.get(epochKey) ?? 0;
+    if (expectedHumanEpoch !== undefined && expectedHumanEpoch !== null && currentEpoch !== expectedHumanEpoch) return false;
     this.#botClosed.set(conversationKey, { reason: typeof reason === 'string' ? reason : '', at: this.now() });
+    this.#bumpWaitEpoch(conversationKey);
     return true;
+  }
+
+  #bumpWaitEpoch(conversationKey) {
+    this.#botWaitEpochs.set(conversationKey, (this.#botWaitEpochs.get(conversationKey) ?? 0) + 1);
+    return this.#botWaitEpochs.get(conversationKey);
+  }
+
+  #waitEntryKey(conversationKey, senderId) {
+    return `${conversationKey}\u0000${senderId}`;
+  }
+
+  #pruneWaitEntries(conversationKey) {
+    const now = this.now();
+    let changed = false;
+    for (const [entryKey, entry] of [...this.#botWaitForMore.entries()]) {
+      if (!entryKey.startsWith(`${conversationKey}\u0000`)) continue;
+      if (now - entry.at > BOT_WAIT_MORE_TTL_MS) {
+        this.#botWaitForMore.delete(entryKey);
+        changed = true;
+      }
+    }
+    if (changed) this.#bumpWaitEpoch(conversationKey);
+    return changed;
+  }
+
+  #waitForMoreHints(conversationKey, messages) {
+    this.#pruneWaitEntries(conversationKey);
+    const hints = new Map();
+    for (const message of Array.isArray(messages) ? messages : []) {
+      const senderId = typeof message?.senderId === 'string' ? message.senderId.trim() : '';
+      if (senderId === '') continue;
+      const entry = this.#botWaitForMore.get(this.#waitEntryKey(conversationKey, senderId));
+      if (entry) hints.set(senderId, { at: entry.at, gen: entry.gen });
+    }
+    return hints;
+  }
+
+  #captureWaitForMoreStart(conversationKey, messages) {
+    this.#pruneWaitEntries(conversationKey);
+    const epoch = this.#botWaitEpochs.get(conversationKey) ?? 0;
+    const oldEntries = new Map();
+    for (const message of Array.isArray(messages) ? messages : []) {
+      const senderId = typeof message?.senderId === 'string' ? message.senderId.trim() : '';
+      if (senderId === '') continue;
+      const entry = this.#botWaitForMore.get(this.#waitEntryKey(conversationKey, senderId));
+      if (entry) oldEntries.set(senderId, entry.gen);
+    }
+    return { conversationKey, epoch, oldEntries };
+  }
+
+  #finishWaitForMore({ start, messages, decision, conversationKey }) {
+    if (!start || !decision) return;
+    let consumed = false;
+    for (const [senderId, gen] of start.oldEntries.entries()) {
+      const entryKey = this.#waitEntryKey(start.conversationKey, senderId);
+      const entry = this.#botWaitForMore.get(entryKey);
+      if (entry && entry.gen === gen) {
+        this.#botWaitForMore.delete(entryKey);
+        consumed = true;
+      }
+    }
+    if (consumed) this.#bumpWaitEpoch(start.conversationKey);
+    const waitForMore = decision.waitForMore === true && decision.reply !== true;
+    if (!waitForMore) return;
+    if (this.#botClosed.has(start.conversationKey)) return;
+    if (!isSingleSenderBotOnlyBatch(messages)) return;
+    const senderId = typeof messages[0]?.senderId === 'string' ? messages[0].senderId.trim() : '';
+    if (senderId === '') return;
+    const entryKey = this.#waitEntryKey(start.conversationKey, senderId);
+    const gen = (this.#botWaitEpochs.get(start.conversationKey) ?? 0) + 1;
+    this.#botWaitEpochs.set(start.conversationKey, gen);
+    this.#botWaitForMore.set(entryKey, { gen, at: this.now(), senderId });
   }
 
   #activeColleague(colleagueId, chatId, chatType = 'group') {
@@ -901,25 +1463,164 @@ export class ReplyPipeline {
   }
 
   accept(colleague, message, store) {
-    if (this.#disposed) return;
-    if (!colleague || !colleague.enabled) return;
+    if (this.#lifecycle !== 'running') return;
+    if (!colleague || !colleague.enabled || !message) return;
     const isBot = isBotSenderType(message.senderType);
     if (isBot) {
-      if (!isBotMentionTrigger(message)) return;
-    } else if (message.senderType !== 'user') {
+      this.admitBotMessage(colleague, message, store);
       return;
     }
+    if (message.senderType !== 'user' || message.identityConflict === true) return;
     const isDirect = message.chatType === 'p2p';
     if (!isDirect && message.chatType !== 'group') return;
-    if (isBot && isDirect) return;
     if (!isDirect && !colleague.groups?.allow?.includes(message.chatId)) return;
     const key = this.#chatKey(colleague.id, message.chatId);
-    if (!isBot) this.#noteHumanMessage(key);
-    if (isDirect || (message.mentionedAccount === true && !isBot)) {
+    const threadKey = messageThreadKey(message);
+    if (!isDirect) this.#noteHumanMessage(key, threadKey);
+    if (isDirect || message.mentionedAccount === true) {
       void this.#reactions.received(colleague.id, message.messageId);
     }
+    this.#addPendingMessage(colleague, message, store, { isBot: false });
+    if (isDirect || message.mentionedAccount === true) {
+      this.#considerInterrupt({ key, colleague, message, store });
+    }
+    if (!isDirect) this.#scheduleEarlyGate(this.#pending.get(this.#pendingKey(key, threadKey)), this.#pendingKey(key, threadKey), store);
+    this.#notifyActivity();
+  }
+
+  // 公开机器人准入入口：index.js 首次入站调用；内部 refresh/recheck 共用同一私有准入逻辑。
+  admitBotMessage(colleague, message, store) {
+    return this.#acceptBotMessage(colleague, message, store, { source: 'admit' });
+  }
+
+  #pendingKey(key, threadKey) {
+    return threadKey ? `${key}:thread:${threadKey}` : key;
+  }
+
+  #acceptBotMessage(colleague, message, store, { source = 'admit', inPlace = false } = {}) {
+    if (this.#lifecycle !== 'running') return false;
+    if (!colleague || !colleague.enabled || !message) return false;
+    if (!isBotSenderType(message.senderType)) return false;
+    if (!isBotMessageTrigger(message)) return false;
+    if (colleague.diagnosticEcho) return false;
+    const isDirect = message.chatType === 'p2p';
+    if (isDirect || message.chatType !== 'group') return false;
+    if (!colleague.groups?.allow?.includes(message.chatId)) return false;
+    if (message.deleted === true || message.purged === true) return false;
+    if (this.#selfIdsFor(colleague, colleague.id).has(message.senderId)) return false;
+    if (store && typeof store.getMessage === 'function' && this.#isRealStore(store)) {
+      let row = null;
+      try {
+        row = store.getMessage(message.messageId);
+      } catch {
+        row = null;
+      }
+      if (!row || row.deleted === true || row.purged === true || row.chatId !== message.chatId) return false;
+    }
+    const stateKey = this.#messageStateKey(colleague.id, message.messageId);
+    const version = effectiveMessageVersion(message);
+    const located = this.#locateMessage(colleague.id, message.messageId);
+    if (located) {
+      if (located.where === 'run') {
+        if (version !== this.#botSubmittedVersions.get(stateKey)) {
+          this.#botDeferredVersions.set(stateKey, version);
+        } else {
+          this.#botDeferredVersions.delete(stateKey);
+        }
+        return false;
+      }
+      if (located.where === 'queue' || located.where === 'planning') {
+        const item = located.item;
+        if (Array.isArray(item?.messages)) {
+          const index = item.messages.findIndex((entry) => entry?.messageId === message.messageId);
+          if (index !== -1) {
+            const merged = this.#mergeMessageRecord(item.messages[index], message);
+            item.messages[index] = merged;
+            if (located.where === 'queue') item.plannedDecisionStale = true;
+            this.#botSubmittedVersions.set(stateKey, version);
+            this.#invalidateEarlyGateForItem(item);
+            this.#registerBotRecheck(colleague, merged, store);
+            if (item.progress && located.where === 'queue') this.#refreshQueuedHint(item);
+            return true;
+          }
+        }
+      }
+      if (located.where === 'pending') {
+        const pending = located.pending;
+        const index = pending.messages.findIndex((entry) => entry?.messageId === message.messageId);
+        if (index !== -1) {
+          const merged = this.#mergeMessageRecord(pending.messages[index], message);
+          merged.__receivedAt = this.now();
+          pending.messages[index] = merged;
+          this.#botSubmittedVersions.set(stateKey, version);
+          this.#invalidateEarlyGate(pending);
+          this.#registerBotRecheck(colleague, merged, store);
+          this.#recomputePending(pending, located.pendingKey, colleague, { allowImmediateFlush: true });
+          return true;
+        }
+      }
+    }
+    if (!inPlace && this.#botSubmittedVersions.get(stateKey) === version) return false;
+    this.#botSubmittedVersions.set(stateKey, version);
+    this.#registerBotRecheck(colleague, message, store);
+    this.#addPendingMessage(colleague, message, store, { isBot: true, source });
+    this.#notifyActivity();
+    return true;
+  }
+
+  #mergeMessageRecord(previous, next) {
+    const merged = { ...previous, ...next };
+    if (previous?.__receivedAt !== undefined) merged.__receivedAt = previous.__receivedAt;
+    if (previous?.__firstReceivedAt !== undefined) merged.__firstReceivedAt = previous.__firstReceivedAt;
+    return merged;
+  }
+
+  #invalidateEarlyGateForItem(item) {
+    if (!item) return;
+    if (item.early) {
+      item.early.controller?.abort();
+      item.early = null;
+    }
+  }
+
+  #locateMessage(colleagueId, messageId) {
+    const prefix = `${colleagueId}:`;
+    for (const [pendingKey, pending] of this.#pending.entries()) {
+      if (!pendingKey.startsWith(prefix)) continue;
+      if (pending.messages.some((entry) => entry?.messageId === messageId)) {
+        return { where: 'pending', pending, pendingKey };
+      }
+    }
+    for (const [key, queue] of this.#queues.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      for (const item of queue) {
+        if (item.started === true) continue;
+        if (item.messages?.some((entry) => entry?.messageId === messageId)) {
+          return { where: 'queue', item, key };
+        }
+      }
+    }
+    for (const planning of this.#planning.values()) {
+      if (!planning.key?.startsWith(prefix)) continue;
+      for (const item of planning.itemRefs ?? []) {
+        if (item.messages?.some((entry) => entry?.messageId === messageId)) {
+          return { where: 'planning', item, key: planning.key, planning };
+        }
+      }
+    }
+    for (const run of this.#runs.values()) {
+      if (run.colleagueId !== colleagueId) continue;
+      if (run.triggerMessageIds?.includes(messageId) || run.messages?.some((entry) => entry?.messageId === messageId)) {
+        return { where: 'run', run };
+      }
+    }
+    return null;
+  }
+
+  #addPendingMessage(colleague, message, store, { isBot = false, source = 'accept' } = {}) {
+    const key = this.#chatKey(colleague.id, message.chatId);
     const threadKey = messageThreadKey(message);
-    const pendingKey = threadKey ? `${key}:thread:${threadKey}` : key;
+    const pendingKey = this.#pendingKey(key, threadKey);
     let pending = this.#pending.get(pendingKey);
     if (!pending) {
       pending = {
@@ -932,41 +1633,244 @@ export class ReplyPipeline {
         early: null,
         earlyAttempted: false,
         earlyLaunchPending: false,
+        hasHuman: false,
+        hasHumanDirectMention: false,
+        hasBot: false,
+        firstBotAt: null,
+        lastBotAt: null,
+        lastHumanAt: null,
+        lastDirectMentionAt: null,
       };
       this.#pending.set(pendingKey, pending);
     }
-    this.#invalidateEarlyGate(pending);
-    pending.messages.push(message);
-    if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
-    const configuredDelay = Math.max(0, Number(colleague.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
-    const delay = isDirect
-      ? Math.min(configuredDelay, DIRECT_DEBOUNCE_MS)
-      : (isActionableDirectMention(message) ? Math.min(configuredDelay, DIRECT_MENTION_DEBOUNCE_MS) : configuredDelay);
+    const receivedAt = this.now();
+    const record = { ...message, __receivedAt: receivedAt, __firstReceivedAt: receivedAt };
+    const messageStateKey = this.#messageStateKey(colleague.id, message.messageId);
+    if (!isBot && this.#botSubmittedVersions.get(messageStateKey) === undefined) {
+      this.#botSubmittedVersions.set(messageStateKey, effectiveMessageVersion(message));
+    }
+    if (isBot) {
+      const existingIndex = pending.messages.findIndex((entry) => entry?.messageId === message.messageId);
+      if (existingIndex !== -1) {
+        const previous = pending.messages[existingIndex];
+        pending.messages[existingIndex] = {
+          ...this.#mergeMessageRecord(previous, record),
+          __receivedAt: receivedAt,
+          __firstReceivedAt: previous.__firstReceivedAt ?? receivedAt,
+        };
+      } else {
+        pending.messages.push(record);
+      }
+    } else {
+      this.#invalidateEarlyGate(pending);
+      pending.messages.push(record);
+    }
+    this.#recomputePending(pending, pendingKey, colleague, { allowImmediateFlush: false });
+    return pending;
+  }
+
+  #recomputePending(pending, pendingKey, colleague, { allowImmediateFlush = false } = {}) {
+    const messages = pending.messages;
+    let hasHuman = false;
+    let hasHumanDirectMention = false;
+    let hasBot = false;
+    let firstBotAt = null;
+    let lastBotAt = null;
+    let lastHumanAt = null;
+    let lastDirectMentionAt = null;
+    for (const message of messages) {
+      const receivedAt = Number.isFinite(message?.__receivedAt) ? message.__receivedAt : this.now();
+      if (isBotSenderType(message?.senderType)) {
+        hasBot = true;
+        const firstAt = Number.isFinite(message?.__firstReceivedAt) ? message.__firstReceivedAt : receivedAt;
+        if (firstBotAt === null || firstAt < firstBotAt) firstBotAt = firstAt;
+        if (lastBotAt === null || receivedAt > lastBotAt) lastBotAt = receivedAt;
+      } else if (message?.senderType === 'user') {
+        hasHuman = true;
+        if (lastHumanAt === null || receivedAt > lastHumanAt) lastHumanAt = receivedAt;
+        if (isActionableDirectMention(message)) {
+          hasHumanDirectMention = true;
+          if (lastDirectMentionAt === null || receivedAt > lastDirectMentionAt) lastDirectMentionAt = receivedAt;
+        }
+      }
+    }
+    pending.hasHuman = hasHuman;
+    pending.hasHumanDirectMention = hasHumanDirectMention;
+    pending.hasBot = hasBot;
+    pending.firstBotAt = firstBotAt;
+    pending.lastBotAt = lastBotAt;
+    pending.lastHumanAt = lastHumanAt;
+    pending.lastDirectMentionAt = lastDirectMentionAt;
+    if (pending.timer !== null) {
+      this.clearTimeoutFn(pending.timer);
+      pending.timer = null;
+    }
+    if (messages.length === 0) {
+      this.#pending.delete(pendingKey);
+      return;
+    }
+    const currentColleague = this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType) ?? colleague;
+    const configured = Math.max(0, Number(currentColleague?.replyGuard?.debounceMs ?? DEFAULT_GUARD.debounceMs));
+    const now = this.now();
+    let deadline;
+    if (pending.chatType === 'p2p') {
+      deadline = (lastHumanAt ?? now) + Math.min(configured, DIRECT_DEBOUNCE_MS);
+    } else if (hasHumanDirectMention && lastDirectMentionAt !== null) {
+      deadline = lastDirectMentionAt + Math.min(configured, DIRECT_MENTION_DEBOUNCE_MS);
+    } else if (hasHuman && lastHumanAt !== null) {
+      deadline = lastHumanAt + configured;
+    } else {
+      const first = firstBotAt ?? now;
+      const last = lastBotAt ?? now;
+      deadline = Math.min(last + Math.max(configured, BOT_FRAGMENT_SETTLE_MS), first + BOT_FRAGMENT_MAX_WAIT_MS);
+    }
+    const delay = Math.max(0, deadline - now);
+    if (allowImmediateFlush && delay <= 0) {
+      this.#flushPending(pendingKey, pending);
+      return;
+    }
     pending.timer = this.setTimeoutFn(() => {
       if (this.#pending.get(pendingKey) !== pending) return;
-      this.#pending.delete(pendingKey);
-      if (this.#disposed) return;
-      this.#enqueue({
-        key,
-        colleagueId: pending.colleagueId,
-        chatId: pending.chatId,
-        chatType: pending.chatType,
-        threadKey: pending.threadKey,
-        messages: pending.messages,
-        early: pending.early,
-      });
+      if (this.#lifecycle !== 'running') return;
+      this.#flushPending(pendingKey, pending);
     }, delay);
     pending.timer?.unref?.();
-    if (!isBot && (isDirect || message.mentionedAccount === true)) {
-      this.#considerInterrupt({ key, colleague, message, store });
+  }
+
+  #flushPending(pendingKey, pending) {
+    if (this.#pending.get(pendingKey) !== pending) return;
+    if (pending.timer !== null) {
+      this.clearTimeoutFn(pending.timer);
+      pending.timer = null;
     }
-    if (!isDirect && !isBot) this.#scheduleEarlyGate(pending, pendingKey, store);
-    this.#notifyActivity();
+    this.#pending.delete(pendingKey);
+    if (this.#lifecycle !== 'running' || pending.messages.length === 0) return;
+    const key = this.#chatKey(pending.colleagueId, pending.chatId);
+    this.#enqueue({
+      key,
+      colleagueId: pending.colleagueId,
+      chatId: pending.chatId,
+      chatType: pending.chatType,
+      threadKey: pending.threadKey,
+      messages: pending.messages,
+      early: pending.early,
+    });
+  }
+
+  #registerBotRecheck(colleague, message, store) {
+    if (!store || !this.#isRealStore(store)) return;
+    if (typeof this.gateway?.getMessage !== 'function') return;
+    if (!['text', 'post', 'interactive'].includes(message?.msgType)) return;
+    const stateKey = this.#messageStateKey(colleague.id, message.messageId);
+    const existing = this.#botRechecks.get(stateKey);
+    if (existing) return;
+    const firstAt = this.now();
+    const state = {
+      stateKey,
+      colleagueId: colleague.id,
+      chatId: message.chatId,
+      messageId: message.messageId,
+      firstAt,
+      horizonAt: firstAt + BOT_RECHECK_HORIZON_MS,
+      attempts: 0,
+      nextAt: firstAt + BOT_RECHECK_DELAYS_MS[0],
+      timer: null,
+    };
+    this.#botRechecks.set(stateKey, state);
+    this.#scheduleBotRecheck(state);
+  }
+
+  #scheduleBotRecheck(state) {
+    if (!state || this.#botRechecks.get(state.stateKey) !== state) return;
+    if (state.timer !== null) {
+      this.clearTimeoutFn(state.timer);
+      state.timer = null;
+    }
+    if (this.#lifecycle !== 'running') return;
+    const delay = Math.max(0, state.nextAt - this.now());
+    state.timer = this.setTimeoutFn(() => {
+      state.timer = null;
+      void this.#runBotRecheck(state);
+    }, delay);
+    state.timer?.unref?.();
+  }
+
+  #clearBotRecheck(colleagueId, messageId) {
+    const stateKey = this.#messageStateKey(colleagueId, messageId);
+    const state = this.#botRechecks.get(stateKey);
+    if (!state) return;
+    if (state.timer !== null) this.clearTimeoutFn(state.timer);
+    this.#botRechecks.delete(stateKey);
+    this.#maybeRecycleMessageState(colleagueId, messageId);
+  }
+
+  #maybeRecycleMessageState(colleagueId, messageId) {
+    const stateKey = this.#messageStateKey(colleagueId, messageId);
+    if (this.#botRechecks.has(stateKey)) return;
+    if (this.#locateMessage(colleagueId, messageId)) return;
+    this.#botSubmittedVersions.delete(stateKey);
+    this.#botDeferredVersions.delete(stateKey);
+    this.#messageChangeGen.delete(stateKey);
+  }
+
+  #clearAllBotRechecks(colleagueId = null) {
+    for (const state of [...this.#botRechecks.values()]) {
+      if (colleagueId && state.colleagueId !== colleagueId) continue;
+      if (state.timer !== null) this.clearTimeoutFn(state.timer);
+      this.#botRechecks.delete(state.stateKey);
+    }
+  }
+
+  async #runBotRecheck(state) {
+    if (!state || this.#botRechecks.get(state.stateKey) !== state) return;
+    if (this.#lifecycle !== 'running') {
+      this.#clearBotRecheck(state.colleagueId, state.messageId);
+      return;
+    }
+    const colleague = this.#activeColleague(state.colleagueId, state.chatId, 'group');
+    const store = this.storeFor(state.colleagueId);
+    if (!colleague || !store) {
+      this.#clearBotRecheck(state.colleagueId, state.messageId);
+      return;
+    }
+    let row = null;
+    try {
+      row = store.getMessage?.(state.messageId) ?? null;
+    } catch {
+      row = null;
+    }
+    if (this.#isRealStore(store) && (!row || row.deleted === true || row.purged === true)) {
+      this.#clearBotRecheck(state.colleagueId, state.messageId);
+      return;
+    }
+    try {
+      await this.#refreshSingleBotMessage({
+        colleagueId: state.colleagueId,
+        chatId: state.chatId,
+        messageId: state.messageId,
+        store,
+        priority: 'background',
+        timeoutMs: BOT_GET_MESSAGE_TIMEOUT_MS,
+        reason: 'recheck',
+      });
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 后台重查机器人消息失败（已忽略）：${state.colleagueId} / ${state.messageId} / ${safeMessage(error)}`);
+    }
+    if (this.#botRechecks.get(state.stateKey) !== state) return;
+    state.attempts += 1;
+    const now = this.now();
+    if (state.attempts >= BOT_RECHECK_DELAYS_MS.length || now >= state.horizonAt) {
+      this.#clearBotRecheck(state.colleagueId, state.messageId);
+      return;
+    }
+    state.nextAt = state.firstAt + BOT_RECHECK_DELAYS_MS[state.attempts];
+    this.#scheduleBotRecheck(state);
   }
 
   handleMessageRecalled(colleagueId, messageId) {
-    if (this.#disposed) return Promise.resolve();
-    if (typeof messageId !== 'string' || messageId.trim() === '') return Promise.resolve();
+    if (typeof colleagueId !== 'string' || typeof messageId !== 'string' || messageId.trim() === '') return Promise.resolve();
+    this.#noteMessageChanged(colleagueId, messageId, 'recalled');
+    this.#clearBotRecheck(colleagueId, messageId);
     const prefix = `${colleagueId}:`;
     for (const [pendingKey, pending] of [...this.#pending.entries()]) {
       if (!pendingKey.startsWith(prefix)) continue;
@@ -977,6 +1881,9 @@ export class ReplyPipeline {
       if (pending.messages.length === 0) {
         if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
         this.#pending.delete(pendingKey);
+      } else {
+        const colleague = this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType);
+        this.#recomputePending(pending, pendingKey, colleague ?? { id: pending.colleagueId, replyGuard: {} }, { allowImmediateFlush: true });
       }
     }
     for (const [key, queue] of [...this.#queues.entries()]) {
@@ -984,15 +1891,29 @@ export class ReplyPipeline {
       for (let index = queue.length - 1; index >= 0; index -= 1) {
         const item = queue[index];
         if (!Array.isArray(item.messages)) continue;
+        if (!item.messages.some((queued) => queued.messageId === messageId)) continue;
         item.messages = item.messages.filter((queued) => queued.messageId !== messageId);
-        if (Array.isArray(item.early?.messageIds)) {
-          item.early.messageIds = item.early.messageIds.filter((id) => id !== messageId);
+        item.plannedDecisionStale = true;
+        if (item.early) {
+          item.early.controller?.abort();
+          item.early = null;
         }
         if (item.messages.length === 0) {
           queue.splice(index, 1);
-          void this.#abandonQueuedItem(item, 'cancelled');
+          void this.#abandonQueuedItem(item, item.planned ? 'cancelled' : 'cancelled');
+        } else if (item.progress && (item.progress.triggerMessageId === messageId || item.progress.targetMessageId === messageId)) {
+          void this.#finishQueuedProgress(item.progress, 'cancelled').then(() => {
+            item.progress = null;
+            item.progressTask = null;
+          });
+        } else if (item.progress) {
+          this.#refreshQueuedHint(item);
         }
       }
+    }
+    for (const planning of [...this.#planning.values()]) {
+      if (!planning.key?.startsWith(prefix)) continue;
+      planning.itemRefs = planning.itemRefs.filter((item) => this.#queues.get(planning.key)?.includes(item));
     }
     this.#notifyActivity();
     return this.#reactions.clear(colleagueId, messageId);
@@ -1113,18 +2034,17 @@ export class ReplyPipeline {
 
   #enqueue(item) {
     const { key, colleagueId, chatId, messages } = item;
-    if (this.#disposed || messages.length === 0) return;
+    if (this.#lifecycle !== 'running' || !Array.isArray(messages) || messages.length === 0) return;
     let queue = this.#queues.get(key);
     if (!queue) {
       queue = [];
       this.#queues.set(key, queue);
     }
-    if (this.#tryMergeIntoQueuedBatch(key, item)) {
-      this.#notifyActivity();
-      return;
-    }
     queue.push(item);
-    if (this.#running.has(key)) this.#scheduleQueuedProgress(item);
+    if (this.#running.has(key) && !item.planned) this.#scheduleQueuedProgress(item);
+    for (const queued of queue) {
+      if (queued !== item && queued.progress) this.#refreshQueuedHint(queued);
+    }
     this.#notifyActivity();
     if (this.#running.has(key)) return;
     this.#running.add(key);
@@ -1154,15 +2074,20 @@ export class ReplyPipeline {
   async #drain(key) {
     try {
       for (;;) {
-        if (this.#disposed) break;
+        if (this.#lifecycle !== 'running') break;
         const queue = this.#queues.get(key);
         if (!queue || queue.length === 0) break;
+        const head = queue[0];
+        if (head && !head.started && !head.planned && !head.planSkipped && !head.botCapExceeded) {
+          const planned = await this.#maybePlan(key, queue);
+          if (planned) continue;
+        }
         const item = queue.shift();
         item.started = true;
         try {
           await this.#processBatch(item);
         } catch (error) {
-          if (error?.name !== 'AbortError' && !this.#disposed) {
+          if (error?.name !== 'AbortError' && this.#lifecycle === 'running') {
             this.logger.warn?.(`[colleague-agent] 回复处理失败（${item.colleagueId} / ${item.chatId}）：${safeMessage(error)}`);
           }
         }
@@ -1173,6 +2098,465 @@ export class ReplyPipeline {
       if (!queue || queue.length === 0) this.#queues.delete(key);
       this.#notifyActivity();
     }
+  }
+
+  async #runGateRound({ key, allBotMessages, call, run = null }) {
+    if (run?.controller?.signal?.aborted) throw abortError();
+    if (allBotMessages) {
+      const rounds = this.#botRounds.get(key) ?? 0;
+      if (rounds >= MAX_BOT_ROUNDS) return { capped: true };
+      this.#botRounds.set(key, rounds + 1);
+    } else {
+      this.#botRounds.set(key, 0);
+    }
+    return await call();
+  }
+
+  #isDeterministicGate(messages, colleague, selfIds) {
+    if (hasActionableDirectMention(messages)) return true;
+    if (isOtherMentionOnlyBatch(messages, colleague, selfIds)) return true;
+    return false;
+  }
+
+  #snapshotMessageFields(messages) {
+    const versions = {};
+    const identity = {};
+    const messageIds = [];
+    for (const message of Array.isArray(messages) ? messages : []) {
+      if (!message || typeof message.messageId !== 'string' || message.messageId === '') continue;
+      messageIds.push(message.messageId);
+      versions[message.messageId] = effectiveMessageVersion(message);
+      identity[message.messageId] = messageIdentity(message);
+    }
+    return { messageIds, versions, identity };
+  }
+
+  #isGroupSnapshotValid({ snapshot, frozenMessageIds, messages, target, key, threadKey }) {
+    if (!snapshot) return false;
+    const currentIds = (Array.isArray(messages) ? messages : [])
+      .filter((message) => !isMessageUnjudgeable(message))
+      .map((message) => message.messageId);
+    if (currentIds.length !== frozenMessageIds.length) return false;
+    for (let index = 0; index < frozenMessageIds.length; index += 1) {
+      if (currentIds[index] !== frozenMessageIds[index]) return false;
+    }
+    for (const message of messages) {
+      if (isMessageUnjudgeable(message)) return false;
+      if (effectiveMessageVersion(message) !== snapshot.versions[message.messageId]) return false;
+      if (!identityEquals(messageIdentity(message), snapshot.identity[message.messageId])) return false;
+    }
+    const sourceConversationKey = this.#conversationKey(key, threadKey);
+    if ((this.#humanEpoch.get(sourceConversationKey) ?? 0) !== snapshot.humanEpoch) return false;
+    if ((this.#botWaitEpochs.get(sourceConversationKey) ?? 0) !== snapshot.waitEpoch) return false;
+    const sourceClosedNow = this.#botClosed.has(sourceConversationKey);
+    if (sourceClosedNow !== snapshot.sourceBotThreadClosed) return false;
+    const targetId = typeof target === 'string' ? target : (target?.messageId ?? '');
+    if (targetId !== '') {
+      const frozenCandidate = snapshot.candidateThreadStates?.[targetId];
+      const targetConversationKey = frozenCandidate?.targetConversationKey
+        ?? (threadKey !== '' ? sourceConversationKey : this.#conversationKey(key, targetId));
+      const closedNow = this.#botClosed.has(targetConversationKey);
+      if (frozenCandidate) {
+        if (closedNow !== frozenCandidate.closed) return false;
+      } else if (closedNow && !sourceClosedNow) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async #maybePlan(key, queue) {
+    if (this.#lifecycle !== 'running') return false;
+    const head = queue[0];
+    if (!head || head.started || head.planned || head.planSkipped || head.botCapExceeded) return false;
+    if (head.chatType === 'p2p') return false;
+    const threadKey = typeof head.threadKey === 'string' ? head.threadKey : '';
+    const hasInterrupt = (item) => Array.isArray(item.messages)
+      && item.messages.some((message) => this.#interruptRequests.has(message?.messageId));
+    if (hasInterrupt(head)) return false;
+    const prefix = [];
+    let totalMessages = 0;
+    for (const item of queue) {
+      if (!item || item.started || item.planned || item.planSkipped || item.botCapExceeded) break;
+      if ((typeof item.threadKey === 'string' ? item.threadKey : '') !== threadKey) break;
+      if (hasInterrupt(item)) break;
+      const count = Array.isArray(item.messages) ? item.messages.length : 0;
+      if (count === 0) break;
+      if (prefix.length + 1 > GATE_PLAN_MAX_ITEMS) break;
+      if (totalMessages + count > GATE_PLAN_MAX_MESSAGES) break;
+      prefix.push(item);
+      totalMessages += count;
+    }
+    if (prefix.length < 2) return false;
+    const colleague = this.#activeColleague(head.colleagueId, head.chatId, head.chatType);
+    const store = this.storeFor(head.colleagueId);
+    if (!colleague || !store) return false;
+    const flatMessages = prefix.flatMap((item) => item.messages ?? []);
+    const allBot = flatMessages.length > 0 && flatMessages.every((message) => isBotSenderType(message?.senderType));
+    if (allBot && (this.#botRounds.get(key) ?? 0) >= MAX_BOT_ROUNDS) {
+      for (const item of prefix) {
+        item.botCapExceeded = true;
+        item.planSkipped = false;
+      }
+      this.logger.info?.(`[colleague-agent] 机器人连续轮次达到上限，排队前缀直接沉默：${head.colleagueId} / ${head.chatId} / ${prefix.length} 项`);
+      return true;
+    }
+    const token = ++this.#planToken;
+    const controller = new AbortController();
+    const planning = {
+      token,
+      controller,
+      key,
+      colleagueId: head.colleagueId,
+      chatId: head.chatId,
+      itemRefs: [...prefix],
+      snapshot: null,
+    };
+    this.#planning.set(key, planning);
+    for (const item of prefix) {
+      item.planning = true;
+      this.#invalidateEarlyGateForItem(item);
+      if (item.earlyAttempted) item.earlyAttempted = false;
+    }
+    this.#notifyActivity();
+    let applied = false;
+    try {
+      // 计划收集前：回源刷新并做 DB 对账（计划快照在刷新之后冻结）
+      await this.#refreshBotMessages(flatMessages, {
+        colleagueId: head.colleagueId,
+        chatId: head.chatId,
+        store,
+        signal: controller.signal,
+        batchContext: true,
+      });
+      const sync = await this.#syncBatchFromStore(flatMessages, store, {
+        colleagueId: head.colleagueId,
+        chatId: head.chatId,
+      });
+      if (controller.signal.aborted) return true;
+      const liveById = new Map(sync.messages.map((message) => [message.messageId, message]));
+      const survivors = [];
+      for (const item of [...prefix]) {
+        const live = (item.messages ?? [])
+          .filter((message) => liveById.has(message.messageId) || !this.#isRealStore(store))
+          .map((message) => liveById.get(message.messageId) ?? message)
+          .filter((message) => !isMessageUnjudgeable(message));
+        item.messages = live;
+        if (live.length === 0) {
+          const index = queue.indexOf(item);
+          if (index !== -1) queue.splice(index, 1);
+          item.planning = false;
+          void this.#abandonQueuedItem(item, 'cancelled');
+        } else {
+          survivors.push(item);
+        }
+      }
+      if (survivors.length < 2) {
+        for (const item of survivors) item.planning = false;
+        return true;
+      }
+      planning.itemRefs = survivors;
+      const liveMessages = survivors.flatMap((item) => item.messages);
+      if (liveMessages.length === 0) return true;
+      const conversationKey = this.#conversationKey(key, threadKey);
+      const sourceBotThreadClosed = this.#botClosed.has(conversationKey);
+      const candidateThreadStates = {};
+      for (const message of liveMessages) {
+        const targetConversationKey = threadKey !== ''
+          ? conversationKey
+          : this.#conversationKey(key, message.messageId);
+        candidateThreadStates[message.messageId] = {
+          targetConversationKey,
+          closed: this.#botClosed.has(targetConversationKey),
+        };
+      }
+      const fields = this.#snapshotMessageFields(liveMessages);
+      const snapshot = {
+        messageIds: fields.messageIds,
+        versions: fields.versions,
+        identity: fields.identity,
+        humanEpoch: this.#humanEpoch.get(conversationKey) ?? 0,
+        sourceBotThreadClosed,
+        candidateThreadStates,
+        waitEpoch: this.#botWaitEpochs.get(conversationKey) ?? 0,
+        targetMessageId: null,
+      };
+      planning.snapshot = snapshot;
+      // 计划前收集并等待旧 progressTask 落定
+      for (const item of survivors) {
+        if (item.progressTask) {
+          try {
+            await item.progressTask;
+          } catch {
+            // 创建失败由任务自身记录
+          }
+        }
+      }
+      if (controller.signal.aborted) return true;
+      const batchIds = new Set(liveMessages.map((message) => message.messageId));
+      const sentReplies = this.#sentOutboxReplies(store, head.chatId);
+      let contextMessages = threadKey === ''
+        ? this.#recentContextMessages(store, head.chatId, batchIds, sentReplies)
+        : this.#threadContextMessages(store, head.chatId, liveMessages, {
+          threadKey,
+          threadIds: [...new Set(liveMessages.map((message) => message.threadId).filter(Boolean))],
+          rootIds: [...new Set(liveMessages.map((message) => message.rootId).filter(Boolean))],
+        });
+      const replyContext = await this.#resolveReplyContext(store, {
+        colleagueId: head.colleagueId,
+        chatId: head.chatId,
+        chatType: head.chatType,
+        batch: liveMessages,
+        sentReplies,
+      });
+      contextMessages = this.#withoutReplyParents(contextMessages, replyContext);
+      let chatName = '';
+      const last = liveMessages[liveMessages.length - 1];
+      if (typeof this.resolveChatInfo === 'function') {
+        try {
+          const resolved = await this.resolveChatInfo(colleague, head.chatId, { chatType: head.chatType });
+          if (resolved && typeof resolved.name === 'string') chatName = resolved.name.trim();
+        } catch {
+          chatName = typeof last?.chatName === 'string' ? last.chatName.trim() : '';
+        }
+      } else if (typeof last?.chatName === 'string') {
+        chatName = last.chatName.trim();
+      }
+      const selfIds = this.#selfIdsFor(colleague, head.colleagueId);
+      const allBotMessages = liveMessages.every((message) => isBotSenderType(message?.senderType));
+      const waitForMoreHints = this.#waitForMoreHints(conversationKey, liveMessages);
+      const planResult = await this.#runGateRound({
+        key,
+        allBotMessages,
+        run: { controller },
+        call: () => this.gate.plan({
+          colleague,
+          chatId: head.chatId,
+          batch: liveMessages,
+          itemCount: survivors.length,
+          contextMessages,
+          replyContext,
+          chatName,
+          isTopic: threadKey !== '',
+          botThreadClosed: sourceBotThreadClosed,
+          candidateThreadStates,
+          waitForMoreHints,
+          signal: controller.signal,
+          now: this.now(),
+          selfIds,
+        }),
+      });
+      if (controller.signal.aborted) return true;
+      if (planResult?.capped) {
+        for (const item of survivors) {
+          item.botCapExceeded = true;
+          item.planning = false;
+        }
+        return true;
+      }
+      if (!planResult || planResult.ok !== true || planResult.failed === true || !Array.isArray(planResult.groups)) {
+        this.logger.info?.(`[colleague-agent] Gate 计划失败，回退逐批处理：${head.colleagueId} / ${head.chatId} / ${planResult?.reason ?? planResult?.failure ?? 'unknown'}`);
+        for (const item of survivors) {
+          if (queue.includes(item)) item.planSkipped = true;
+          item.planning = false;
+        }
+        return true;
+      }
+      applied = await this.#applyPlan({
+        key,
+        queue,
+        colleague,
+        store,
+        colleagueId: head.colleagueId,
+        chatId: head.chatId,
+        chatType: head.chatType,
+        threadKey,
+        items: survivors,
+        snapshot,
+        groups: planResult.groups,
+      });
+      return true;
+    } catch (error) {
+      if (error?.name !== 'AbortError' && !controller.signal.aborted) {
+        this.logger.warn?.(`[colleague-agent] Gate 计划异常，回退逐批处理：${head.colleagueId} / ${head.chatId} / ${safeMessage(error)}`);
+        for (const item of planning.itemRefs ?? []) {
+          if (queue.includes(item) && !item.planned) item.planSkipped = true;
+        }
+      } else if (this.#lifecycle === 'running') {
+        // 中止（非停用/重载）不回退重判；若队列仍在，标记跳过避免反复计划
+        for (const item of planning.itemRefs ?? []) {
+          if (queue.includes(item) && !item.planned) item.planSkipped = true;
+        }
+      }
+      return true;
+    } finally {
+      const current = this.#planning.get(key);
+      if (current && current.token === token && current.controller === controller) {
+        this.#planning.delete(key);
+      }
+      for (const item of planning.itemRefs ?? []) {
+        if (!item.planned) item.planning = false;
+      }
+      if (!applied) {
+        // 清理未被应用但仍标记 planning 的项
+        for (const item of queue) {
+          if (item.planning && !item.planned) item.planning = false;
+        }
+      }
+      this.#notifyActivity();
+    }
+  }
+
+  async #applyPlan({ key, queue, colleague, store, colleagueId, chatId, chatType, threadKey, items, snapshot, groups }) {
+    const survivors = items.filter((item) => queue.includes(item) && Array.isArray(item.messages) && item.messages.length > 0);
+    if (survivors.length === 0) return false;
+    const prefix = queue.slice(0, survivors.length);
+    if (prefix.length !== survivors.length || prefix.some((entry, index) => entry !== survivors[index])) {
+      for (const item of items) {
+        if (queue.includes(item)) item.planSkipped = true;
+      }
+      return false;
+    }
+    const liveMessages = survivors.flatMap((item) => item.messages);
+    const liveById = new Map(liveMessages.map((message) => [message.messageId, message]));
+    const orderedLiveIds = liveMessages.map((message) => message.messageId);
+    const groupsOut = [];
+    for (const group of groups) {
+      const frozenIds = Array.isArray(group.messageIds) ? group.messageIds : [];
+      const ids = orderedLiveIds.filter((id) => frozenIds.includes(id));
+      if (ids.length === 0) continue;
+      const messages = ids.map((id) => liveById.get(id));
+      groupsOut.push({ group, frozenMessageIds: frozenIds, messageIds: ids, messages });
+    }
+    if (groupsOut.length === 0) {
+      for (const item of survivors) item.planSkipped = true;
+      return false;
+    }
+    const oldProgress = [];
+    for (const item of survivors) {
+      let progress = item.progress;
+      if (!progress && item.progressTask) {
+        try {
+          progress = await item.progressTask;
+        } catch {
+          progress = null;
+        }
+      }
+      if (progress?.mode === 'card') oldProgress.push({ item, progress });
+      const index = queue.indexOf(item);
+      if (index !== -1) queue.splice(index, 1);
+      item.planning = false;
+      item.planned = true;
+    }
+    const newItems = [];
+    const reused = new Map();
+    for (const entry of groupsOut) {
+      const { group, frozenMessageIds, messages } = entry;
+      const targetId = resolveReplyTarget({
+        messages,
+        fixedTarget: snapshot.targetMessageId,
+        decisionTarget: group.reply === true ? group.replyToMessageId : null,
+      });
+      const target = targetId ? liveById.get(targetId) ?? null : null;
+      const reply = group.reply === true && target !== null;
+      const replyVersion = target ? effectiveMessageVersion(target) : vEmpty;
+      const hasHumanDirect = messages.some((message) => message.senderType === 'user' && message.mentionedAccount === true);
+      const isTopicSource = threadKey !== '';
+      const replyInThread = isTopicSource || (chatType !== 'p2p' && !hasHumanDirect);
+      const valid = this.#isGroupSnapshotValid({
+        snapshot,
+        frozenMessageIds,
+        messages,
+        target: targetId,
+        key,
+        threadKey,
+      }) && messages.length === frozenMessageIds.length;
+      const decision = {
+        reply,
+        confidence: typeof group.confidence === 'number' ? group.confidence : 0.5,
+        reason: typeof group.reason === 'string' ? group.reason : '',
+        replyToMessageId: reply ? targetId : null,
+        closeBotThread: group.closeBotThread === true && group.waitForMore !== true,
+        waitForMore: group.waitForMore === true,
+        effectiveBotThreadClosed: snapshot.sourceBotThreadClosed
+          || (targetId ? snapshot.candidateThreadStates?.[targetId]?.closed === true : false),
+        botOnly: messages.every((message) => isBotSenderType(message?.senderType)),
+        forced: group.forced === true,
+        merged: group.merged === true,
+        threshold: group.threshold ?? null,
+        sourceGroups: group.sourceGroups ?? null,
+      };
+      const newItem = {
+        key,
+        colleagueId,
+        chatId,
+        chatType,
+        threadKey,
+        messages,
+        planned: true,
+        plannedDecision: decision,
+        plannedSnapshot: {
+          messageIds: frozenMessageIds,
+          versions: snapshot.versions,
+          identity: snapshot.identity,
+          humanEpoch: snapshot.humanEpoch,
+          sourceBotThreadClosed: snapshot.sourceBotThreadClosed,
+          candidateThreadStates: snapshot.candidateThreadStates,
+          waitEpoch: snapshot.waitEpoch,
+          targetMessageId: targetId ?? null,
+        },
+        plannedTargetMessageId: targetId ?? null,
+        replyVersion,
+        botCapHandled: true,
+        needsReconcile: !valid,
+        progressTask: null,
+        progress: null,
+      };
+      if (reply && valid) {
+        const reusable = oldProgress.find(({ progress }) => (
+          !reused.has(progress)
+          && progress.triggerMessageId === targetId
+          && progress.version === replyVersion
+          && progress.replyInThread === replyInThread
+          && progress.answerBaseKey
+          && !this.#isCardClosed(store, progress.cardKey)
+        ));
+        if (reusable) {
+          reused.set(reusable.progress, entry);
+          newItem.progress = reusable.progress;
+          newItem.progressTask = Promise.resolve(reusable.progress);
+          newItem.reusedProgress = true;
+          if (reusable.progress.queuedContext) {
+            reusable.progress.queuedContext.colleague = colleague;
+          }
+        } else {
+          this.#scheduleQueuedProgress(newItem, {
+            force: true,
+            target,
+            version: replyVersion,
+            replyInThread,
+          });
+        }
+      }
+      newItems.push(newItem);
+    }
+    for (const { progress } of oldProgress) {
+      if (reused.has(progress)) continue;
+      const anchor = progress.triggerMessageId;
+      let kind = 'cancelled';
+      const containing = groupsOut.find((entry) => entry.messageIds.includes(anchor) || entry.frozenMessageIds.includes(anchor));
+      if (containing) {
+        kind = containing.group.reply === true ? 'merged' : 'silent';
+      }
+      void this.#finishQueuedProgress(progress, kind);
+    }
+    for (let index = newItems.length - 1; index >= 0; index -= 1) {
+      queue.unshift(newItems[index]);
+    }
+    for (const queued of queue) {
+      if (queued.progress) this.#refreshQueuedHint(queued);
+    }
+    return true;
   }
 
   #chatIdFromKey(key, colleague) {
@@ -1371,10 +2755,36 @@ export class ReplyPipeline {
     if (typeof store.listSentOutbox !== 'function') return [];
     try {
       const entries = store.listSentOutbox(chatId, limit);
-      return Array.isArray(entries) ? entries : [];
+      if (!Array.isArray(entries)) return [];
+      if (this.#isRealStore(store)) return entries;
+      const all = typeof store.entries === 'function' ? store.entries() : [];
+      const closed = new Set(
+        all.filter((entry) => typeof entry?.dedupeKey === 'string' && entry.dedupeKey.endsWith(':closed'))
+          .map((entry) => entry.dedupeKey.slice(0, -':closed'.length)),
+      );
+      return entries.filter((entry) => {
+        if (!entry || entry.status !== 'sent') return false;
+        const key = typeof entry.dedupeKey === 'string' ? entry.dedupeKey : '';
+        if (isControlOutboxKey(key)) return false;
+        if (key !== '' && closed.has(key)) return false;
+        return true;
+      });
     } catch (error) {
       this.logger.info?.(`[colleague-agent] 读取同事此前的回复记录失败（已忽略）：${safeMessage(error)}`);
       return [];
+    }
+  }
+
+  #isKnownForbiddenSelfId(store, colleagueId, chatId, messageId) {
+    if (this.#displayProviderIds.has(`${colleagueId}:${messageId}`)) return true;
+    try {
+      const entries = typeof store.listOutbox === 'function'
+        ? store.listOutbox(100)
+        : (typeof store.entries === 'function' ? store.entries() : []);
+      if (!Array.isArray(entries)) return false;
+      return entries.some((entry) => entry && entry.providerMessageId === messageId && entry.chatId === chatId);
+    } catch {
+      return false;
     }
   }
 
@@ -1407,7 +2817,10 @@ export class ReplyPipeline {
     }
     const selfByProviderId = new Map();
     for (const entry of Array.isArray(sentReplies) ? sentReplies : []) {
-      if (!entry || entry.status !== 'sent' || entry.text === THINKING_TEXT) continue;
+      if (!entry || entry.status !== 'sent') continue;
+      const key = typeof entry.dedupeKey === 'string' ? entry.dedupeKey : '';
+      if (isControlOutboxKey(key)) continue;
+      if (!isStructuredOutboxKey(key) && entry.text === THINKING_TEXT) continue;
       const providerId = typeof entry.providerMessageId === 'string' ? entry.providerMessageId.trim() : '';
       if (providerId === '') continue;
       selfByProviderId.set(providerId, toSelfContextMessage(entry));
@@ -1420,6 +2833,19 @@ export class ReplyPipeline {
         found = batchById.get(messageId);
       } else if (selfByProviderId.has(messageId)) {
         found = selfByProviderId.get(messageId);
+      } else if (this.#isKnownForbiddenSelfId(store, colleagueId, chatId, messageId)) {
+        found = {
+          messageId,
+          chatId,
+          chatType: 'group',
+          senderId: 'self',
+          senderType: 'self',
+          senderName: null,
+          msgType: 'text',
+          contentText: '（同事的一张非最终展示卡，不作为回答引用）',
+          createdAt: this.now(),
+          forbidden: true,
+        };
       } else {
         if (typeof store.getMessage === 'function') {
           try {
@@ -1499,9 +2925,399 @@ export class ReplyPipeline {
     return messages.filter((item) => !parentIds.has(item?.messageId));
   }
 
+  #rowToMessage(row, previous = {}) {
+    if (!row) return previous;
+    const version = effectiveMessageVersion(row);
+    const message = {
+      ...previous,
+      messageId: row.messageId ?? previous.messageId,
+      chatId: row.chatId ?? previous.chatId,
+      chatType: previous.chatType ?? row.chatType ?? 'group',
+      senderId: row.senderId ?? previous.senderId,
+      senderType: row.senderType ?? previous.senderType,
+      senderName: row.senderName ?? previous.senderName ?? null,
+      msgType: row.msgType ?? previous.msgType,
+      contentText: row.contentText ?? null,
+      rawContent: row.rawContent ?? null,
+      mentions: Array.isArray(row.mentions) ? row.mentions : (previous.mentions ?? []),
+      mentionedAccount: row.mentionedAccount === true,
+      createdAt: row.createdAt ?? previous.createdAt,
+      updateTime: row.updateTime ?? previous.updateTime ?? null,
+      threadId: row.threadId ?? previous.threadId ?? null,
+      rootId: row.rootId ?? previous.rootId ?? null,
+      parentId: row.parentId ?? previous.parentId ?? null,
+      sourceVersion: typeof row.sourceVersion === 'string' ? row.sourceVersion : null,
+      sourceReadable: row.sourceReadable !== false && row.source_readable !== 0,
+      contentVersion: version,
+    };
+    if (row.identityConflict === true || row.senderType === 'conflict') message.identityConflict = true;
+    if (isMessageUnjudgeable(row)) message.unjudgeable = true;
+    return message;
+  }
+
+  async #applyFetchResult({ colleagueId, chatId, store, result, reason = 'refresh' }) {
+    if (!result || typeof result !== 'object') return { changed: false, row: null };
+    let changed = false;
+    const status = result.status;
+    const subtype = result.subtype;
+    if (status === 'deleted') {
+      try {
+        if (typeof store.recordMessageRecall === 'function') {
+          store.recordMessageRecall({ messageId: result.messageId, source: `fetch:${reason}` });
+        } else if (typeof store.updateInboundMessage === 'function') {
+          store.updateInboundMessage(result.messageId, { deleted: true, outcome: 'deleted', eventId: `fetch-delete:${result.messageId}` });
+        }
+        changed = true;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 回源删除写入失败（已忽略）：${colleagueId} / ${result.messageId} / ${safeMessage(error)}`);
+      }
+    } else if (status === 'found' && (subtype === 'readable' || subtype === 'confirmed-empty')) {
+      const statusInfo = typeof this.gateway.getStatus === 'function' ? this.gateway.getStatus(colleagueId) : null;
+      const normalized = result.item
+        ? normalizeHistoryMessage(result.item, chatId, { botOpenId: statusInfo?.botOpenId ?? null, appId: statusInfo?.appId ?? null })
+        : null;
+      try {
+        if (typeof store.updateInboundMessage === 'function') {
+          let writeResult = null;
+          if (subtype === 'readable') {
+            writeResult = store.updateInboundMessage(result.messageId, {
+              outcome: 'readable',
+              ...(normalized ? {
+                contentText: normalized.contentText,
+                rawContent: normalized.rawContent,
+                mentions: normalized.mentions,
+                mentionedAccount: normalized.mentionedAccount,
+                updateTime: normalized.updateTime,
+                sourceVersion: normalized.contentVersion,
+              } : {}),
+              seq: result.seq,
+            });
+          } else {
+            writeResult = store.updateInboundMessage(result.messageId, {
+              outcome: 'confirmed-empty',
+              ...(normalized ? {
+                rawContent: normalized.rawContent,
+                mentions: normalized.mentions,
+                mentionedAccount: normalized.mentionedAccount,
+                updateTime: normalized.updateTime,
+              } : {}),
+              seq: result.seq,
+            });
+          }
+          changed = writeResult?.updated === true || writeResult?.deleted === true;
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 回源结果写入失败（已忽略）：${colleagueId} / ${result.messageId} / ${safeMessage(error)}`);
+      }
+    }
+    let row = null;
+    try {
+      row = typeof store.getMessage === 'function' ? store.getMessage(result.messageId) : null;
+    } catch {
+      row = null;
+    }
+    return { changed, row };
+  }
+
+  async #refreshSingleBotMessage({
+    colleagueId,
+    chatId,
+    messageId,
+    store,
+    priority = 'foreground',
+    timeoutMs = BOT_GET_MESSAGE_TIMEOUT_MS,
+    deadline = null,
+    reason = 'refresh',
+    batchContext = false,
+    run = null,
+  }) {
+    if (this.#lifecycle !== 'running') return { skipped: true };
+    if (!store || typeof store.getMessage !== 'function' || !this.#isRealStore(store)) return { skipped: true };
+    if (typeof this.gateway?.getMessage !== 'function') return { skipped: true };
+    const colleague = this.#activeColleague(colleagueId, chatId, 'group');
+    if (!colleague) return { skipped: true };
+    let row = null;
+    try {
+      row = store.getMessage(messageId);
+    } catch {
+      row = null;
+    }
+    if (!row || row.deleted === true || row.purged === true) return { skipped: true, deleted: true };
+    let result;
+    try {
+      result = await this.gateway.getMessage(colleagueId, messageId, {
+        priority,
+        timeoutMs,
+        deadline,
+        recheck: () => this.#lifecycle !== 'interrupted',
+      });
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 回源机器人消息失败，降级本地内容：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
+      return { failed: true };
+    }
+    if (this.#lifecycle === 'interrupted') return { skipped: true };
+    const stillActive = this.#activeColleague(colleagueId, chatId, 'group');
+    if (!stillActive) return { skipped: true };
+    if (!result || typeof result !== 'object') return { failed: true };
+    if (result.status === 'unavailable' || result.status === 'forbidden') return { result, degraded: true };
+    if (result.status === 'found' && (result.subtype === 'unexpandable' || result.subtype === 'parse-error')) {
+      return { result, degraded: true };
+    }
+    const applied = await this.#applyFetchResult({ colleagueId, chatId, store, result, reason });
+    if (applied.changed) this.#noteMessageChanged(colleagueId, messageId, reason === 'recheck' ? 'recheck_updated' : 'refreshed');
+    let finalRow = applied.row;
+    if (!finalRow) {
+      try {
+        finalRow = store.getMessage(messageId);
+      } catch {
+        finalRow = null;
+      }
+    }
+    if (result.status === 'deleted' || !finalRow || finalRow.deleted === true || finalRow.purged === true) {
+      this.#handleStoreDeletion(colleagueId, messageId, chatId, store, { reason: 'deleted', batchContext, run });
+      return { result, row: finalRow, deleted: true };
+    }
+    const message = this.#rowToMessage(finalRow);
+    await this.#reconcileMessageRecord(colleagueId, message, store, {
+      reason: reason === 'recheck' ? 'recheck_updated' : 'refreshed',
+      batchContext,
+      run,
+    });
+    return { result, row: finalRow, message };
+  }
+
+  #handleStoreDeletion(colleagueId, messageId, chatId, store, { reason = 'deleted', batchContext = false, run = null } = {}) {
+    this.#clearBotRecheck(colleagueId, messageId);
+    if (batchContext) return;
+    const prefix = `${colleagueId}:`;
+    for (const [pendingKey, pending] of [...this.#pending.entries()]) {
+      if (!pendingKey.startsWith(prefix)) continue;
+      const index = pending.messages.findIndex((item) => item.messageId === messageId);
+      if (index === -1) continue;
+      pending.messages.splice(index, 1);
+      this.#invalidateEarlyGate(pending);
+      if (pending.messages.length === 0) {
+        if (pending.timer !== null) this.clearTimeoutFn(pending.timer);
+        this.#pending.delete(pendingKey);
+      } else {
+        this.#recomputePending(pending, pendingKey, this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType) ?? { id: pending.colleagueId, replyGuard: {} }, { allowImmediateFlush: true });
+      }
+    }
+    for (const [key, queue] of [...this.#queues.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      for (let index = queue.length - 1; index >= 0; index -= 1) {
+        const item = queue[index];
+        if (!Array.isArray(item.messages)) continue;
+        if (!item.messages.some((queued) => queued.messageId === messageId)) continue;
+        item.messages = item.messages.filter((queued) => queued.messageId !== messageId);
+        item.plannedDecisionStale = true;
+        if (item.messages.length === 0) {
+          queue.splice(index, 1);
+          void this.#abandonQueuedItem(item, 'cancelled');
+        } else if (item.progress && (item.progress.triggerMessageId === messageId || item.progress.targetMessageId === messageId)) {
+          void this.#finishQueuedProgress(item.progress, 'cancelled').then(() => {
+            item.progress = null;
+            item.progressTask = null;
+          });
+        }
+      }
+    }
+    for (const activeRun of [...this.#runs.values()]) {
+      if (activeRun.colleagueId !== colleagueId) continue;
+      if (activeRun.triggerMessageIds?.includes(messageId) || activeRun.messages?.some((entry) => entry?.messageId === messageId)) {
+        this.#handleRunInputInvalidation(activeRun, { messageId, reason });
+      }
+    }
+    this.#notifyActivity();
+  }
+
+  async #reconcileMessageFromStore(colleagueId, messageId, store, { reason = 'changed' } = {}) {
+    if (!store || typeof store.getMessage !== 'function' || !this.#isRealStore(store)) return;
+    let row = null;
+    try {
+      row = store.getMessage(messageId);
+    } catch {
+      row = null;
+    }
+    if (!row || row.deleted === true || row.purged === true) {
+      const colleague = this.getColleague(colleagueId);
+      const chatId = row?.chatId ?? this.#runs.get(this.#chatKey(colleagueId, row?.chatId ?? ''))?.chatId ?? '';
+      this.#handleStoreDeletion(colleagueId, messageId, chatId || row?.chatId || '', store, { reason });
+      return;
+    }
+    const message = this.#rowToMessage(row);
+    await this.#reconcileMessageRecord(colleagueId, message, store, { reason });
+  }
+
+  async #reconcileMessageRecord(colleagueId, message, store, { reason = 'changed', batchContext = false, run = null } = {}) {
+    const messageId = message?.messageId;
+    if (typeof messageId !== 'string' || messageId === '') return;
+    const stateKey = this.#messageStateKey(colleagueId, messageId);
+    const version = effectiveMessageVersion(message);
+    const unjudgeable = isMessageUnjudgeable(message);
+    const located = this.#locateMessage(colleagueId, messageId);
+    if (batchContext && run) {
+      if (Array.isArray(run.messages)) {
+        const index = run.messages.findIndex((entry) => entry?.messageId === messageId);
+        if (index !== -1) {
+          const merged = this.#rowToMessage(message, run.messages[index]);
+          if (unjudgeable) merged.unjudgeable = true;
+          run.messages[index] = merged;
+        }
+      }
+      return;
+    }
+    if (located?.where === 'run') {
+      const targetRun = located.run;
+      if (version !== this.#botSubmittedVersions.get(stateKey)) {
+        this.#botDeferredVersions.set(stateKey, version);
+      } else {
+        this.#botDeferredVersions.delete(stateKey);
+      }
+      this.#handleRunInputInvalidation(targetRun, { messageId, reason });
+      return;
+    }
+    if (located?.where === 'pending') {
+      const pending = located.pending;
+      const index = pending.messages.findIndex((entry) => entry?.messageId === messageId);
+      if (index !== -1) {
+        const merged = this.#rowToMessage(message, pending.messages[index]);
+        if (unjudgeable) merged.unjudgeable = true;
+        pending.messages[index] = merged;
+        this.#invalidateEarlyGate(pending);
+        this.#botSubmittedVersions.set(stateKey, version);
+        this.#recomputePending(pending, located.pendingKey, this.#activeColleague(pending.colleagueId, pending.chatId, pending.chatType) ?? { id: pending.colleagueId, replyGuard: {} }, { allowImmediateFlush: false });
+      }
+      return;
+    }
+    if (located?.where === 'queue' || located?.where === 'planning') {
+      const item = located.item;
+      if (Array.isArray(item?.messages)) {
+        const index = item.messages.findIndex((entry) => entry?.messageId === messageId);
+        if (index !== -1) {
+          const merged = this.#rowToMessage(message, item.messages[index]);
+          if (unjudgeable) merged.unjudgeable = true;
+          item.messages[index] = merged;
+          item.plannedDecisionStale = true;
+          this.#botSubmittedVersions.set(stateKey, version);
+          this.#invalidateEarlyGateForItem(item);
+          if (item.progress) this.#refreshQueuedHint(item);
+        }
+      }
+      return;
+    }
+    if (version === this.#botSubmittedVersions.get(stateKey)) return;
+    const colleague = this.getColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return;
+    if (message.chatType !== 'p2p' && !colleague.groups?.allow?.includes(message.chatId)) return;
+    if (unjudgeable) {
+      this.#botSubmittedVersions.set(stateKey, version);
+      return;
+    }
+    await this.#acceptBotMessage(colleague, message, store, { source: 'reconcile', inPlace: true });
+  }
+
+  async #syncBatchFromStore(messages, store, { colleagueId, chatId } = {}) {
+    const list = Array.isArray(messages) ? messages : [];
+    const invalidIds = new Set();
+    const rowsById = new Map();
+    let changed = false;
+    const live = [];
+    for (const message of list) {
+      if (!message || typeof message.messageId !== 'string') continue;
+      if (message.deleted === true || message.purged === true) {
+        invalidIds.add(message.messageId);
+        continue;
+      }
+      if (!this.#isRealStore(store) || typeof store.getMessage !== 'function') {
+        let fakeRow = null;
+        try {
+          fakeRow = store.getMessage(message.messageId);
+        } catch {
+          fakeRow = null;
+        }
+        if (fakeRow?.deleted === true) {
+          invalidIds.add(message.messageId);
+          continue;
+        }
+        if (message.unjudgeable === true || message.sourceReadable === false) {
+          invalidIds.add(message.messageId);
+          continue;
+        }
+        live.push(message);
+        continue;
+      }
+      let row = null;
+      try {
+        row = store.getMessage(message.messageId);
+      } catch {
+        row = null;
+      }
+      if (!row || row.deleted === true || row.purged === true) {
+        invalidIds.add(message.messageId);
+        continue;
+      }
+      if (row.chatId && chatId && row.chatId !== chatId) {
+        invalidIds.add(message.messageId);
+        continue;
+      }
+      rowsById.set(message.messageId, row);
+      const unreadable = row.sourceReadable === false || row.source_readable === 0;
+      const nextVersion = effectiveMessageVersion(row);
+      const previousVersion = effectiveMessageVersion(message);
+      const nextIdentity = messageIdentity(row);
+      const previousIdentity = messageIdentity(message);
+      if (nextVersion !== previousVersion || !identityEquals(nextIdentity, previousIdentity)
+        || row.identityConflict === true || row.senderType === 'conflict') {
+        changed = true;
+      }
+      if (unreadable || isMessageUnjudgeable(row)) {
+        invalidIds.add(message.messageId);
+        continue;
+      }
+      live.push(this.#rowToMessage(row, message));
+    }
+    return { messages: live, invalidIds, changed, rowsById };
+  }
+
+  async #refreshBotMessages(messages, { colleagueId, chatId, store, signal = null, run = null, batchContext = true, deadline = null } = {}) {
+    if (!store || !this.#isRealStore(store) || typeof this.gateway?.getMessage !== 'function') return;
+    const candidates = (Array.isArray(messages) ? messages : [])
+      .filter((message) => isBotSenderType(message?.senderType)
+        && ['text', 'post', 'interactive'].includes(message?.msgType)
+        && message.deleted !== true)
+      .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))
+      .slice(0, BOT_REFRESH_MAX_MESSAGES);
+    if (candidates.length === 0) return;
+    const resolvedDeadline = Number.isFinite(deadline) ? deadline : Date.now() + BOT_REFRESH_DEADLINE_MS;
+    await Promise.all(candidates.map(async (message) => {
+      if (signal?.aborted) return;
+      try {
+        await this.#refreshSingleBotMessage({
+          colleagueId,
+          chatId,
+          messageId: message.messageId,
+          store,
+          priority: 'foreground',
+          timeoutMs: BOT_GET_MESSAGE_TIMEOUT_MS,
+          deadline: resolvedDeadline,
+          reason: 'refresh',
+          batchContext,
+          run,
+        });
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 判断前刷新机器人消息失败（已忽略）：${colleagueId} / ${message.messageId} / ${safeMessage(error)}`);
+      }
+    }));
+  }
+
   #invalidateEarlyGate(pending) {
     if (!pending?.early) return;
-    pending.early.controller?.abort();
+    const early = pending.early;
+    early.controller?.abort();
+    if (Array.isArray(early.messageIds) && early.messageIds.length > 0) {
+      void this.#reactions.clearMany(early.colleagueId ?? pending.colleagueId, early.messageIds);
+    }
     pending.early = null;
   }
 
@@ -1531,11 +3347,25 @@ export class ReplyPipeline {
     if (this.#isChatBusy(`${pending.colleagueId}:${pending.chatId}`)) return;
     pending.earlyAttempted = true;
     const controller = new AbortController();
+    const key = `${pending.colleagueId}:${pending.chatId}`;
+    const fields = this.#snapshotMessageFields(messages);
+    const snapshot = {
+      messageIds: fields.messageIds,
+      versions: fields.versions,
+      identity: fields.identity,
+      humanEpoch: this.#humanEpoch.get(key) ?? 0,
+      waitEpoch: this.#botWaitEpochs.get(key) ?? 0,
+      botThreadClosed: this.#botClosed.has(key),
+    };
     const early = {
-      messageIds: messages.map((message) => message.messageId),
+      colleagueId: pending.colleagueId,
+      chatId: pending.chatId,
+      messageIds: [...fields.messageIds],
+      snapshot,
       controller,
       decision: null,
       promise: null,
+      consumed: false,
     };
     pending.early = early;
     early.promise = (async () => {
@@ -1557,24 +3387,30 @@ export class ReplyPipeline {
         });
         if (controller.signal.aborted) return null;
         const last = messages[messages.length - 1];
-        const decision = await this.gate.judge({
-          colleague,
-          chatId: pending.chatId,
-          batch: messages,
-          contextMessages: this.#withoutReplyParents(contextMessages, replyContext),
-          replyContext,
-          chatName: typeof last?.chatName === 'string' ? last.chatName.trim() : '',
-          isTopic: false,
-          botThreadClosed: false,
-          signal: controller.signal,
-          now: this.now(),
-          selfIds: this.#selfIdsFor(colleague, pending.colleagueId),
+        const round = await this.#runGateRound({
+          key,
+          allBotMessages: false,
+          run: { controller },
+          call: () => this.gate.judge({
+            colleague,
+            chatId: pending.chatId,
+            batch: messages,
+            contextMessages: this.#withoutReplyParents(contextMessages, replyContext),
+            replyContext,
+            chatName: typeof last?.chatName === 'string' ? last.chatName.trim() : '',
+            isTopic: false,
+            botThreadClosed: snapshot.botThreadClosed,
+            signal: controller.signal,
+            now: this.now(),
+            selfIds: this.#selfIdsFor(colleague, pending.colleagueId),
+          }),
         });
         if (controller.signal.aborted) return null;
+        const decision = round?.capped ? null : round;
         early.decision = decision;
         if (this.#pending.get(pendingKey) === pending && pending.early === early
-          && decision?.reply === true && decision.degraded !== true) {
-          const key = `${pending.colleagueId}:${pending.chatId}`;
+          && decision?.reply === true && decision.degraded !== true
+          && this.#validateEarlySnapshot(early, pending.messages, store, { key, threadKey: '' })) {
           // 同聊已有回复在生成或排队时，提前预判的“思考中”可能挂很久而最终又沉默；等轮到它处理时再由处理表情反馈。
           if (!this.#limitReason(key, colleague, this.now(), store) && !this.#isChatBusy(key)) {
             for (const message of messages) {
@@ -1733,30 +3569,29 @@ export class ReplyPipeline {
   }
 
   #outcomeText(kind) {
-    if (kind === 'interrupted') return INTERRUPTED_TEXT;
-    if (kind === 'user-interrupted') return INTERRUPTED_BY_USER_TEXT;
-    if (kind === 'cancelled') return CANCELLED_TEXT;
-    return FAILURE_TEXT;
+    return outcomeTextFor(kind);
   }
 
-  #queuedAhead(key, item) {
+  #replyUnitsAhead(key, item) {
     const queue = this.#queues.get(key);
-    const index = Array.isArray(queue) ? queue.indexOf(item) : -1;
-    if (index === -1) return 0;
-    return index + (this.#running.has(key) ? 1 : 0);
-  }
-
-  #canMergeQueuedBatches(tail, item) {
-    if (tail.threadKey !== item.threadKey) return false;
-    if (tail.started === true) return false;
-    const messages = [...tail.messages, ...item.messages];
-    if (!messages.every((entry) => entry?.senderType === 'user')) return false;
-    if (messages.some((entry) => this.#interruptRequests.has(entry.messageId))) return false;
-    return true;
+    if (!Array.isArray(queue)) return this.#running.has(key) ? 1 : 0;
+    const index = queue.indexOf(item);
+    let ahead = 0;
+    const limit = index === -1 ? queue.length : index;
+    for (let position = 0; position < limit; position += 1) {
+      const queued = queue[position];
+      if (queued?.planned) {
+        if (queued.plannedDecision?.reply === true) ahead += 1;
+      } else {
+        ahead += 1;
+      }
+    }
+    if (this.#running.has(key)) ahead += 1;
+    return ahead;
   }
 
   #queuedHint(item) {
-    const ahead = this.#queuedAhead(item.key, item);
+    const ahead = this.#replyUnitsAhead(item.key, item);
     const prefix = ahead > 0 ? `前面还有 ${ahead} 条回复，` : '';
     if (item.messages.length > 1) return `${prefix}已合并 ${item.messages.length} 条消息，轮到后一起处理`;
     return `${prefix}轮到后自动开始`;
@@ -1767,26 +3602,10 @@ export class ReplyPipeline {
     void item.progressTask.then((progress) => {
       if (!progress || progress.mode !== 'card' || !progress.queuedContext || item.abandoned) return;
       if (!this.#queues.get(item.key)?.includes(item)) return;
-      if (item.messages.length <= 1) return;
       return this.#updateQueuedProgress(progress, progress.queuedContext.colleague, this.#queuedHint(item));
     }).catch(() => {
-      // 合并提示刷新失败不影响排队与回复流程。
+      // 排队提示刷新失败不影响排队与回复流程。
     });
-  }
-
-  #tryMergeIntoQueuedBatch(key, item) {
-    const queue = this.#queues.get(key);
-    if (!Array.isArray(queue) || queue.length === 0 || !this.#running.has(key)) return false;
-    const tail = queue[queue.length - 1];
-    if (!this.#canMergeQueuedBatches(tail, item)) return false;
-    if (tail.early) this.#invalidateEarlyGate(tail);
-    if (item.early) item.early.controller?.abort();
-    tail.messages = [...tail.messages, ...item.messages];
-    tail.earlyAttempted = false;
-    this.logger.info?.(`[colleague-agent] 排队批次合并：${item.colleagueId} / ${item.chatId} / 追加 ${item.messages.map((entry) => entry.messageId).join(',')}，当前共 ${tail.messages.length} 条`);
-    if (tail.progressTask) this.#refreshQueuedHint(tail);
-    else this.#scheduleQueuedProgress(tail);
-    return true;
   }
 
   #minIntervalQueuedHint(waitMs) {
@@ -1905,6 +3724,7 @@ export class ReplyPipeline {
     if (!progress || progress.mode !== 'card') return;
     const state = progress.queuedState;
     if (state) {
+      if (state.hint === hint) return;
       state.hint = hint;
       await this.#scheduleQueuedRender(progress, { force: true });
       return;
@@ -1929,6 +3749,7 @@ export class ReplyPipeline {
       store: context.store,
       card: this.#outcomeCard(kind, context.colleague, null),
       text: this.#outcomeText(kind),
+      outcomeKind: kind,
     });
   }
 
@@ -1948,30 +3769,43 @@ export class ReplyPipeline {
     }
   }
 
-  #scheduleQueuedProgress(item) {
+  #scheduleQueuedProgress(item, options = {}) {
     if (!this.#supportsCards()) return;
-    if (item.chatType !== 'p2p' && !hasActionableDirectMention(item.messages)) return;
+    const force = options.force === true;
+    if (!force && item.chatType !== 'p2p' && !hasActionableDirectMention(item.messages)) return;
     const task = (async () => {
       const store = this.storeFor(item.colleagueId);
       if (!store) return { mode: 'none' };
       const colleague = this.#activeColleague(item.colleagueId, item.chatId, item.chatType);
       if (!colleague) return { mode: 'none' };
-      const live = item.messages.filter((entry) => (
-        typeof store.getMessage !== 'function' || store.getMessage(entry.messageId)?.deleted !== true
+      const live = (item.messages ?? []).filter((entry) => (
+        !isMessageUnjudgeable(entry)
+        && (typeof store.getMessage !== 'function' || store.getMessage(entry.messageId)?.deleted !== true)
       ));
       if (live.length === 0) return { mode: 'none' };
-      const target = live[live.length - 1];
+      const target = options.target && live.some((entry) => entry.messageId === options.target.messageId)
+        ? options.target
+        : (resolveReplyTarget({ messages: live, fixedTarget: item.plannedTargetMessageId ?? null, decisionTarget: item.plannedDecision?.replyToMessageId ?? null })
+          ? live.find((entry) => entry.messageId === resolveReplyTarget({ messages: live, fixedTarget: item.plannedTargetMessageId ?? null, decisionTarget: item.plannedDecision?.replyToMessageId ?? null })) ?? live[live.length - 1]
+          : live[live.length - 1]);
+      const version = options.version ?? effectiveMessageVersion(target);
       const startedAt = this.now();
       const hint = this.#queuedHint(item);
-      const replyInThread = Boolean(item.threadKey) || messageThreadKey(target) !== '';
+      const hasHumanDirect = live.some((entry) => entry.senderType === 'user' && entry.mentionedAccount === true);
+      const replyInThread = options.replyInThread ?? (Boolean(item.threadKey) || messageThreadKey(target) !== '' || (item.chatType !== 'p2p' && !hasHumanDirect));
       const progress = await this.#beginProgressReply(colleague, target, store, {
         replyInThread,
         queuedHint: hint,
         queuedElapsedMs: 0,
         stopTitleWatcher: false,
+        version,
       });
       if (progress.mode !== 'card') return progress;
       progress.queuedContext = { colleague, store };
+      progress.targetMessageId = target.messageId;
+      progress.triggerMessageId = target.messageId;
+      progress.version = version;
+      progress.replyInThread = replyInThread;
       item.progress = progress;
       if (item.abandoned) {
         item.progressFinished = true;
@@ -1989,9 +3823,11 @@ export class ReplyPipeline {
 
   async #beginProgressReply(colleague, message, store, options = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
+    const version = options.version ?? effectiveMessageVersion(message);
+    const answerBaseKey = options.answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, version);
     const queued = typeof options.queuedHint === 'string';
     const spinnerImageKey = queued ? '' : await this.#spinnerImageKey(colleague);
-    const beginOptions = { ...options, spinnerImageKey };
+    const beginOptions = { ...options, spinnerImageKey, version, answerBaseKey };
     if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
       const result = await this.#beginCardKitReply(colleague, message, store, beginOptions);
       if (result !== null) return result;
@@ -2005,8 +3841,13 @@ export class ReplyPipeline {
     queuedHint = null,
     queuedElapsedMs = 0,
     stopTitleWatcher = true,
+    version = null,
+    answerBaseKey = null,
+    instance = null,
   } = {}) {
     const isQueued = typeof queuedHint === 'string';
+    const resolvedVersion = version ?? effectiveMessageVersion(message);
+    const baseKey = answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, resolvedVersion);
     const buildInitialCard = (imageKey) => (isQueued
       ? buildCardKitQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
       : buildCardKitThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
@@ -2029,35 +3870,48 @@ export class ReplyPipeline {
       this.logger.warn?.(`[colleague-agent] 创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片（${colleague.id}）：${safeMessage(error)}`);
       return null;
     }
-    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
+    const adapter = this.#answerAdapter(store);
     let intent;
     try {
-      intent = store.createOutboxIntent({
-        dedupeKey,
+      intent = adapter.createCardOutboxIntent({
+        baseKey,
         chatId: message.chatId,
         replyToMessageId: message.messageId,
         text: isQueued ? QUEUED_TEXT : THINKING_TEXT,
+        instance,
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 记录回复卡片意图失败：${safeMessage(error)}`);
       return { mode: 'none' };
     }
+    const baseProgress = {
+      mode: 'card',
+      intentId: intent.entry?.id ?? null,
+      messageId: intent.entry?.providerMessageId ?? null,
+      cardKey: intent.cardKey,
+      cardInstance: intent.instance,
+      answerBaseKey: baseKey,
+      version: resolvedVersion,
+      triggerMessageId: message.messageId,
+      targetMessageId: message.messageId,
+      replyInThread,
+      spinnerImageKey,
+    };
     if (!intent.created) {
-      return intent.entry.providerMessageId
-        ? { mode: 'card', intentId: intent.entry.id, messageId: intent.entry.providerMessageId }
+      return intent.entry?.providerMessageId
+        ? baseProgress
         : { mode: 'none' };
     }
     try {
       store.updateOutboxStatus(intent.entry.id, 'sending');
       const result = await this.gateway.replyCardEntity(colleague.id, message.messageId, cardId, { replyInThread });
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      if (result.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${result.providerMessageId}`);
       if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
       return {
-        mode: 'card',
-        intentId: intent.entry.id,
+        ...baseProgress,
         messageId: result.providerMessageId,
         cardkit: { cardId, sequence: 0, createdAt: this.now() },
-        spinnerImageKey,
       };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
@@ -2072,8 +3926,9 @@ export class ReplyPipeline {
             replyInThread,
           });
           store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: fallback.providerMessageId });
+          if (fallback.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${fallback.providerMessageId}`);
           if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
-          return { mode: 'card', intentId: intent.entry.id, messageId: fallback.providerMessageId, spinnerImageKey };
+          return { ...baseProgress, messageId: fallback.providerMessageId };
         } catch (fallbackError) {
           const fallbackOutcome = fallbackError instanceof FeishuGatewayError ? fallbackError.outcome : 'unknown';
           const fallbackStatus = fallbackOutcome === 'failed' ? 'failed' : 'unknown';
@@ -2103,29 +3958,46 @@ export class ReplyPipeline {
     queuedHint = null,
     queuedElapsedMs = 0,
     stopTitleWatcher = true,
+    version = null,
+    answerBaseKey = null,
+    instance = null,
   } = {}) {
     if (!this.#supportsCards()) return { mode: 'none' };
     const isQueued = typeof queuedHint === 'string';
+    const resolvedVersion = version ?? effectiveMessageVersion(message);
+    const baseKey = answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, resolvedVersion);
     const buildInitialCard = (imageKey) => (isQueued
       ? buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
       : buildThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
-    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card`;
+    const adapter = this.#answerAdapter(store);
     let intent;
     try {
-      intent = store.createOutboxIntent({
-        dedupeKey,
+      intent = adapter.createCardOutboxIntent({
+        baseKey,
         chatId: message.chatId,
         replyToMessageId: message.messageId,
         text: isQueued ? QUEUED_TEXT : THINKING_TEXT,
+        instance,
       });
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 记录回复卡片意图失败：${safeMessage(error)}`);
       return { mode: 'none' };
     }
+    const baseProgress = {
+      mode: 'card',
+      intentId: intent.entry?.id ?? null,
+      messageId: intent.entry?.providerMessageId ?? null,
+      cardKey: intent.cardKey,
+      cardInstance: intent.instance,
+      answerBaseKey: baseKey,
+      version: resolvedVersion,
+      triggerMessageId: message.messageId,
+      targetMessageId: message.messageId,
+      replyInThread,
+      spinnerImageKey,
+    };
     if (!intent.created) {
-      return intent.entry.providerMessageId
-        ? { mode: 'card', intentId: intent.entry.id, messageId: intent.entry.providerMessageId }
-        : { mode: 'none' };
+      return intent.entry?.providerMessageId ? baseProgress : { mode: 'none' };
     }
     try {
       store.updateOutboxStatus(intent.entry.id, 'sending');
@@ -2145,8 +4017,9 @@ export class ReplyPipeline {
         });
       }
       store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
+      if (result.providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${result.providerMessageId}`);
       if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
-      return { mode: 'card', intentId: intent.entry.id, messageId: result.providerMessageId, spinnerImageKey };
+      return { ...baseProgress, messageId: result.providerMessageId, spinnerImageKey };
     } catch (error) {
       const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
       const status = outcome === 'failed' ? 'failed' : 'unknown';
@@ -2160,9 +4033,38 @@ export class ReplyPipeline {
     }
   }
 
-  async #finishProgressCard({ progress, colleague, store, card, text }) {
+  #canCleanupCard(progress, store) {
+    if (!progress?.cardKey) return true;
+    const adapter = this.#answerAdapter(store);
+    if (!adapter) return true;
+    try {
+      if (typeof adapter.isCardClosed === 'function' && adapter.isCardClosed(progress.cardKey)) return false;
+    } catch {
+      // 读取关闭状态失败时按可清理处理，由平台结果决定。
+    }
+    if (progress.answerBaseKey) {
+      try {
+        const state = adapter.getAnswerState(progress.answerBaseKey);
+        if (state?.exists) {
+          if (state.status === 'sending' && state.attempt && progress.answerAttempt !== state.attempt) {
+            return false;
+          }
+          if (state.status === 'sent' && state.finalCarrier?.carrierKey === progress.cardKey) return false;
+        }
+      } catch {
+        // 状态读取失败不阻止清理。
+      }
+    }
+    return true;
+  }
+
+  async #finishProgressCard({ progress, colleague, store, card, text, outcomeKind = null, closeInstance = true }) {
     if (!progress || progress.mode !== 'card') return false;
     if (progress.finished) return false;
+    if (closeInstance && !this.#canCleanupCard(progress, store)) {
+      progress.finished = true;
+      return false;
+    }
     progress.finished = true;
     await this.#stopQueuedHeartbeat(progress);
     try {
@@ -2175,6 +4077,14 @@ export class ReplyPipeline {
         store.updateOutboxStatus(progress.intentId, 'sent', { text });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 更新回复卡片出站记录失败：${safeMessage(error)}`);
+      }
+      if (outcomeKind && progress.cardKey) {
+        try {
+          const adapter = this.#answerAdapter(store);
+          adapter.closeCardInstance?.(progress.cardKey, { outcome: outcomeKind, providerMessageId: progress.messageId });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 关闭卡片实例失败（已忽略）：${safeMessage(error)}`);
+        }
       }
       return true;
     } catch (error) {
@@ -2209,8 +4119,8 @@ export class ReplyPipeline {
     }
   }
 
-  #createProgressStream({ colleague, progress }) {
-    if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress });
+  #createProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
+    if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress, answer, run, store });
     const state = new ProgressState({ label: colleague.label, now: this.now });
     let closed = false;
     let failed = false;
@@ -2227,11 +4137,28 @@ export class ReplyPipeline {
         state,
         spinnerImageKey: progress.spinnerImageKey,
       });
+      const includesAnswer = state.currentText.trim() !== '';
       inFlight = Promise.resolve()
-        .then(() => this.gateway.updateCard(colleague.id, progress.messageId, card))
+        .then(async () => {
+          const result = await this.#streamRequest({
+            answer,
+            run,
+            store,
+            target: answer?.target ?? null,
+            includesAnswer,
+            execute: () => this.#callGateway('updateCard', [colleague.id, progress.messageId, card]),
+          });
+          if (result.status !== 'sent') {
+            const error = result.error ?? new Error('流式更新回复卡片失败');
+            if (result.status === 'cancelled' || result.reasonKind === 'pre-send-local') error.cancelled = true;
+            throw error;
+          }
+        })
         .catch((error) => {
           failed = true;
-          this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
+          if (!error?.cancelled) {
+            this.logger.warn?.(`[colleague-agent] 流式更新回复卡片失败，完成时将重试最终更新：${safeMessage(error)}`);
+          }
         })
         .finally(() => {
           inFlight = null;
@@ -2267,7 +4194,7 @@ export class ReplyPipeline {
     };
   }
 
-  #createCardKitProgressStream({ colleague, progress }) {
+  #createCardKitProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
     const state = new ProgressState({ label: colleague.label, now: this.now });
     const cardkit = progress.cardkit;
     let streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
@@ -2341,6 +4268,22 @@ export class ReplyPipeline {
       || /streaming (?:timeout|closed)/i.test(String(error?.message ?? ''))
     );
     const recentlyRenewed = () => this.now() - lastRenewAt < CARDKIT_RENEW_COOLDOWN_MS;
+    const streamCall = async ({ includesAnswer, execute }) => {
+      const result = await this.#streamRequest({
+        answer,
+        run,
+        store,
+        target: answer?.target ?? null,
+        includesAnswer,
+        execute,
+      });
+      if (result.status !== 'sent') {
+        const error = result.error ?? new Error(result.outbound?.message ?? '卡片流式更新失败');
+        if (result.status === 'cancelled' || result.reasonKind === 'pre-send-local') error.cancelled = true;
+        throw error;
+      }
+      return result.value;
+    };
     const degradeToFullOnly = (reason, error) => {
       if (!switchToFullOnly()) return;
       pendingFull = snapshot();
@@ -2382,12 +4325,15 @@ export class ReplyPipeline {
         clearTimer();
         inFlightKind = 'renew';
         inFlight = Promise.resolve()
-          .then(() => this.gateway.updateCardSettings(
-            colleague.id,
-            cardkit.cardId,
-            { config: { streaming_mode: true, streaming_config: CARDKIT_STREAMING_CONFIG } },
-            this.#nextCardKitSequence(progress),
-          ))
+          .then(() => streamCall({
+            includesAnswer: false,
+            execute: () => this.#callGateway('updateCardSettings', [
+              colleague.id,
+              cardkit.cardId,
+              { config: { streaming_mode: true, streaming_config: CARDKIT_STREAMING_CONFIG } },
+              this.#nextCardKitSequence(progress),
+            ]),
+          }))
           .then(() => {
             streamingStartedAt = this.now();
             lastRenewAt = this.now();
@@ -2401,6 +4347,10 @@ export class ReplyPipeline {
             this.logger.info?.(`[colleague-agent] CardKit 流式模式已重新开启：${colleague.id} / ${cardkit.cardId}`);
           })
           .catch((error) => {
+            if (error?.cancelled) {
+              closed = true;
+              return;
+            }
             if (fullOnly) return;
             consecutiveFailures += 1;
             if (consecutiveFailures >= CARDKIT_RENEW_MAX_ATTEMPTS) {
@@ -2441,7 +4391,21 @@ export class ReplyPipeline {
         inFlightKind = 'card';
         inFlightSignature = fullOnly ? value.fullSignature : value.signature;
         inFlight = Promise.resolve()
-          .then(() => this.#updateCardKitCard(colleague, progress, value.card))
+          .then(() => streamCall({
+            includesAnswer: value.answerText !== null,
+            execute: () => {
+              const disableStreaming = cardkit.streamingClosed === true;
+              const payload = disableStreaming
+                ? { ...value.card, config: { ...(value.card.config ?? {}), update_multi: true, streaming_mode: false } }
+                : value.card;
+              return this.#callGateway('updateCardEntity', [
+                colleague.id,
+                cardkit.cardId,
+                payload,
+                this.#nextCardKitSequence(progress),
+              ]);
+            },
+          }))
           .then(() => {
             consecutiveFailures = 0;
             retryAt = -Infinity;
@@ -2449,6 +4413,10 @@ export class ReplyPipeline {
             lastAnswerText = value.answerText;
           })
           .catch((error) => {
+            if (error?.cancelled) {
+              closed = true;
+              return;
+            }
             if (!fullOnly && isStreamingUnavailable(error)) {
               if (!recentlyRenewed()) {
                 renewPending = true;
@@ -2471,19 +4439,26 @@ export class ReplyPipeline {
         pendingAnswer = null;
         inFlightKind = 'answer';
         inFlight = Promise.resolve()
-          .then(() => this.gateway.updateCardElementContent(
-            colleague.id,
-            cardkit.cardId,
-            CARDKIT_ELEMENT_IDS.answer,
-            value,
-            this.#nextCardKitSequence(progress),
-          ))
+          .then(() => streamCall({
+            includesAnswer: true,
+            execute: () => this.#callGateway('updateCardElementContent', [
+              colleague.id,
+              cardkit.cardId,
+              CARDKIT_ELEMENT_IDS.answer,
+              value,
+              this.#nextCardKitSequence(progress),
+            ]),
+          }))
           .then(() => {
             consecutiveFailures = 0;
             retryAt = -Infinity;
             lastAnswerText = value;
           })
           .catch((error) => {
+            if (error?.cancelled) {
+              closed = true;
+              return;
+            }
             if (!fullOnly && isStreamingUnavailable(error) && !recentlyRenewed()) {
               renewPending = true;
               if (pendingAnswer === null) pendingAnswer = value;
@@ -2538,14 +4513,7 @@ export class ReplyPipeline {
   }
 
   #outcomeCard(kind, colleague, state) {
-    const options = {
-      label: state?.sessionTitle || colleague.label,
-      colleagueLabel: colleague.label,
-      state: state ?? null,
-    };
-    if (kind === 'interrupted') return buildInterruptedCard(options);
-    if (kind === 'user-interrupted') return buildInterruptedByUserCard(options);
-    return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
+    return outcomeCardFor(kind, colleague, state);
   }
 
   #abortOutcome(run = null) {
@@ -2635,10 +4603,1432 @@ export class ReplyPipeline {
     }
   }
 
-  async #processBatch({ key, colleagueId, chatId, chatType = 'group', threadKey = '', messages, early = null, progressTask = null }) {
+  async #callGateway(op, args = []) {
+    const mapThrown = (error) => {
+      if (error instanceof FeishuGatewayError) {
+        if (error.outbound?.status) {
+          return {
+            status: error.outbound.status,
+            reasonKind: error.outbound.reasonKind ?? null,
+            operation: error.outbound.operation ?? op,
+            value: null,
+            error,
+            outbound: error.outbound,
+          };
+        }
+        if (error.outcome === 'failed') {
+          return { status: 'rejected', reasonKind: 'platform', operation: op, value: null, error };
+        }
+        return { status: 'unknown', reasonKind: null, operation: op, value: null, error };
+      }
+      return { status: 'unknown', reasonKind: null, operation: op, value: null, error };
+    };
+    const outbound = this.gateway?.outbound;
+    if (outbound && typeof outbound[op] === 'function') {
+      try {
+        const result = await outbound[op](...args);
+        if (result && typeof result === 'object' && ['sent', 'rejected', 'unknown'].includes(result.status)) return result;
+        return { status: 'sent', reasonKind: null, operation: op, value: result, error: null };
+      } catch (error) {
+        return mapThrown(error);
+      }
+    }
+    const fn = this.gateway?.[op];
+    if (typeof fn !== 'function') {
+      return {
+        status: 'rejected',
+        reasonKind: 'pre-send-local',
+        operation: op,
+        value: null,
+        error: new Error(`飞书网关不支持 ${op}`),
+      };
+    }
+    try {
+      const value = await fn(...args);
+      return { status: 'sent', reasonKind: null, operation: op, value, error: null };
+    } catch (error) {
+      return mapThrown(error);
+    }
+  }
+
+  #markExposurePossible(answer) {
+    if (!answer?.attempt) return true;
+    try {
+      const result = answer.adapter.setAnswerExposure(answer.base, 'possible', answer.attempt);
+      if (result?.exposure) answer.exposure = result.exposure;
+      return result?.updated === true || ['unchanged', 'no_downgrade'].includes(result?.reason);
+    } catch {
+      return false;
+    }
+  }
+
+  #markExposureConfirmed(answer) {
+    if (!answer?.attempt) return false;
+    try {
+      const result = answer.adapter.setAnswerExposure(answer.base, 'confirmed', answer.attempt);
+      if (result?.updated === true || ['unchanged', 'no_downgrade'].includes(result?.reason)) {
+        answer.exposure = 'confirmed';
+        return true;
+      }
+    } catch {
+      // 曝光状态写入失败按未确认处理。
+    }
+    return false;
+  }
+
+  #canGenerateOutbound(answer, run, { target = null } = {}) {
+    if (this.#lifecycle === 'interrupted') return false;
+    if (!answer || !run || !answer.attempt) return false;
+    if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+    if (run.controller?.signal?.aborted) return false;
+    if (answer.cancelRequested === true) return false;
+    if (target && isMessageUnjudgeable(target)) return false;
+    let state = null;
+    try {
+      state = answer.adapter.getAnswerState(answer.base);
+    } catch {
+      return false;
+    }
+    if (!state || state.status !== 'sending' || state.attempt !== answer.attempt) return false;
+    for (const [messageId, gen] of run.changeGens ?? []) {
+      if (this.#messageChangeGenFor(run.colleagueId, messageId) !== gen) return false;
+    }
+    return true;
+  }
+
+  #canFollowUpBase(answer, run) {
+    if (this.#lifecycle === 'interrupted') return false;
+    if (!answer || !run || !answer.attempt) return false;
+    if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+    if (run.controller?.signal?.aborted) return false;
+    if (answer.cancelRequested === true) return false;
+    let state = null;
+    try {
+      state = answer.adapter.getAnswerState(answer.base);
+    } catch {
+      return false;
+    }
+    return Boolean(state && state.status === 'sent' && state.attempt === answer.attempt);
+  }
+
+  async #verifyBatchForOutbound(run, store) {
+    if (!run) return true;
+    if (this.#lifecycle === 'interrupted') return false;
+    if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+    if (run.controller?.signal?.aborted) return false;
+    const before = new Map((run.messages ?? []).map((message) => [message.messageId, {
+      version: effectiveMessageVersion(message),
+      identity: messageIdentity(message),
+    }]));
+    const sync = await this.#syncBatchFromStore(run.messages ?? [], store, {
+      colleagueId: run.colleagueId,
+      chatId: run.chatId,
+    });
+    run.messages = sync.messages;
+    if (sync.invalidIds.size > 0) {
+      const messageId = [...sync.invalidIds][0];
+      this.#handleRunInputInvalidation(run, { messageId, reason: 'store_invalid' });
+      return false;
+    }
+    for (const message of sync.messages) {
+      const previous = before.get(message.messageId);
+      if (!previous) continue;
+      if (previous.version !== effectiveMessageVersion(message)
+        || !identityEquals(previous.identity, messageIdentity(message))) {
+        this.#handleRunInputInvalidation(run, { messageId: message.messageId, reason: 'version_changed' });
+        return false;
+      }
+    }
+    for (const [messageId, gen] of run.changeGens ?? []) {
+      if (this.#messageChangeGenFor(run.colleagueId, messageId) !== gen) {
+        this.#handleRunInputInvalidation(run, { messageId, reason: 'changed' });
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async #streamRequest({ answer, run, store, target = null, includesAnswer = false, execute }) {
+    if (answer?.attempt) {
+      if (!this.#canGenerateOutbound(answer, run, { target })) {
+        return { status: 'cancelled', reasonKind: 'pre-send-local', operation: null, value: null, error: abortError() };
+      }
+      if (includesAnswer) {
+        let before = 'none';
+        try {
+          before = answer.adapter.getAnswerState(answer.base).exposure ?? 'none';
+        } catch {
+          before = 'none';
+        }
+        answer.streamBeforeExposure = before;
+        this.#markExposurePossible(answer);
+      }
+    }
+    const result = await execute();
+    if (answer?.attempt && includesAnswer) {
+      if (result.status === 'sent') {
+        this.#markExposureConfirmed(answer);
+      } else if (result.status === 'rejected' && answer.streamBeforeExposure === 'none') {
+        try {
+          answer.adapter.rollbackAnswerExposure(answer.base, answer.attempt);
+        } catch {
+          // 曝光回退失败按保持 possible 处理。
+        }
+      }
+    }
+    return result;
+  }
+
+  #createNoticeController({ answer, run, store, colleague, replyTarget, replyInThread }) {
+    const notices = new Map();
+    const providerToKey = new Map();
+    const noticeAllowed = () => {
+      if (this.#lifecycle === 'interrupted') return false;
+      if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+      if (run.controller?.signal?.aborted) return false;
+      if (answer.cancelRequested === true) return false;
+      let state = null;
+      try {
+        state = answer.adapter.getAnswerState(answer.base);
+      } catch {
+        return false;
+      }
+      if (!state || state.attempt !== answer.attempt) return false;
+      if (state.status === 'sending') {
+        for (const [messageId, gen] of run.changeGens ?? []) {
+          if (this.#messageChangeGenFor(run.colleagueId, messageId) !== gen) return false;
+        }
+        return true;
+      }
+      if (state.status === 'sent') {
+        for (const [messageId, gen] of run.changeGens ?? []) {
+          if (this.#messageChangeGenFor(run.colleagueId, messageId) !== gen) return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    const instance = answer.cardInstance ?? 0;
+    const expectedPrefix = `${answer.base}:a${answer.attempt}:i${instance}:notice:`;
+    const controller = {
+      open: async ({ index, fileName, card }) => {
+        if (!noticeAllowed()) return null;
+        const noticeKey = noticeKeyFor(answer.base, answer.attempt, instance, index);
+        const existing = notices.get(noticeKey);
+        if (existing) return { noticeKey, providerMessageId: existing.providerMessageId };
+        let intent;
+        try {
+          intent = store.createOutboxIntent({
+            dedupeKey: noticeKey,
+            chatId: answer.chatId,
+            replyToMessageId: replyTarget.messageId,
+            text: `[附件检查] ${fileName ?? ''}`,
+          });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 记录附件检查通知意图失败：${safeMessage(error)}`);
+          return null;
+        }
+        if (!intent.created) {
+          const entry = intent.entry;
+          if (entry?.providerMessageId) {
+            notices.set(noticeKey, { index, fileName, providerMessageId: entry.providerMessageId, failed: false, status: 'checking' });
+            providerToKey.set(entry.providerMessageId, noticeKey);
+            return { noticeKey, providerMessageId: entry.providerMessageId };
+          }
+          return null;
+        }
+        if (!noticeAllowed()) {
+          try {
+            store.updateOutboxStatus(intent.entry.id, 'failed', { error: 'notice_gate' });
+          } catch {
+            // 忽略
+          }
+          return null;
+        }
+        try {
+          store.updateOutboxStatus(intent.entry.id, 'sending');
+        } catch {
+          // 忽略
+        }
+        const result = await this.#callGateway('replyCard', [colleague.id, replyTarget.messageId, card, { replyInThread }]);
+        if (result.status !== 'sent') {
+          try {
+            store.updateOutboxStatus(intent.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+          } catch {
+            // 忽略
+          }
+          return null;
+        }
+        const providerMessageId = result.value?.providerMessageId ?? null;
+        try {
+          store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId });
+        } catch {
+          // 忽略
+        }
+        if (providerMessageId) this.#displayProviderIds.add(`${colleague.id}:${providerMessageId}`);
+        notices.set(noticeKey, { index, fileName, providerMessageId, failed: false, status: 'checking' });
+        if (providerMessageId) providerToKey.set(providerMessageId, noticeKey);
+        return { noticeKey, providerMessageId };
+      },
+      update: async ({ noticeKey, index, fileName, status, card }) => {
+        const info = notices.get(noticeKey);
+        if (!info || info.failed) return false;
+        if (!noticeAllowed()) return false;
+        if (!info.providerMessageId) return false;
+        const result = await this.#callGateway('updateCard', [colleague.id, info.providerMessageId, card]);
+        if (result.status !== 'sent') return false;
+        info.fileName = fileName ?? info.fileName;
+        info.index = index ?? info.index;
+        info.status = status;
+        return true;
+      },
+      fail: async ({ noticeKey, index, fileName, card }) => {
+        const info = notices.get(noticeKey);
+        if (!info) return false;
+        if (info.failed) return true;
+        if (!noticeKey.startsWith(expectedPrefix)) return false;
+        info.failed = true;
+        info.fileName = fileName ?? info.fileName;
+        if (!info.providerMessageId) return true;
+        const result = await this.#callGateway('updateCard', [colleague.id, info.providerMessageId, card]);
+        return result.status === 'sent';
+      },
+    };
+    return { controller, notices, providerToKey, noticeKeyForProvider: (providerId) => providerToKey.get(providerId) ?? null };
+  }
+
+  async #ensureProgressForTarget({ progress, item, colleague, store, replyTarget, replyVersion, replyInThread, answerBase, queuedHint = null }) {
+    const base = answerBase ?? replyBaseKey(colleague.id, replyTarget.chatId, replyTarget.messageId, replyVersion);
+    const matches = progress?.mode === 'card'
+      && progress.finished !== true
+      && progress.answerBaseKey === base
+      && progress.triggerMessageId === replyTarget.messageId
+      && progress.version === replyVersion
+      && progress.replyInThread === replyInThread;
+    if (matches) {
+      if (typeof queuedHint === 'string') {
+        progress.queuedContext = progress.queuedContext ?? { colleague, store };
+      }
+      return progress;
+    }
+    if (progress?.mode === 'card' && !progress.finished) {
+      if (progress.queuedContext) await this.#finishQueuedProgress(progress, 'cancelled');
+      else {
+        await this.#finishProgressCard({
+          progress,
+          colleague,
+          store,
+          card: this.#outcomeCard('cancelled', colleague, null),
+          text: CANCELLED_TEXT,
+          outcomeKind: 'cancelled',
+        });
+      }
+      progress = { mode: 'none' };
+    }
+    if (!this.#supportsCards()) return { mode: 'none' };
+    const next = await this.#beginProgressReply(colleague, replyTarget, store, {
+      replyInThread,
+      ...(typeof queuedHint === 'string' ? { queuedHint, queuedElapsedMs: 0, stopTitleWatcher: false } : {}),
+      version: replyVersion,
+      answerBaseKey: base,
+    });
+    if (next.mode === 'card') {
+      next.triggerMessageId = replyTarget.messageId;
+      next.targetMessageId = replyTarget.messageId;
+      next.version = replyVersion;
+      next.replyInThread = replyInThread;
+      next.answerBaseKey = base;
+      if (typeof queuedHint === 'string') next.queuedContext = { colleague, store };
+      if (item && typeof queuedHint === 'string') item.progress = next;
+    }
+    return next;
+  }
+
+  #settleUnsendingAnswer(answer, reason) {
+    if (!answer?.attempt) return { status: null, exposure: 'none' };
+    let state = null;
+    try {
+      state = answer.adapter.getAnswerState(answer.base);
+    } catch {
+      return { status: 'unknown', exposure: 'none' };
+    }
+    if (state.status !== 'sending' || state.attempt !== answer.attempt) {
+      return { status: state.status, exposure: state.exposure ?? 'none' };
+    }
+    const exposure = state.exposure ?? 'none';
+    try {
+      if (exposure === 'none') answer.adapter.markAnswerFailed(answer.base, answer.attempt, reason);
+      else answer.adapter.markAnswerUnknown(answer.base, answer.attempt, reason);
+    } catch {
+      // 终态写入失败保留 sending 由后续对账处理。
+    }
+    return { status: exposure === 'none' ? 'failed' : 'unknown', exposure };
+  }
+
+  async #settleAnswerOnAbort({ answer, run, colleague, store, progress, stream = null, outcomeKind }) {
+    if (answer?.attempt) answer.cancelRequested = true;
+    await stream?.close();
+    const settled = this.#settleUnsendingAnswer(answer, `cancelled:${outcomeKind}`);
+    if (progress?.mode === 'card' && !progress.finished) {
+      await this.#finishProgressCard({
+        progress,
+        colleague,
+        store,
+        card: this.#outcomeCard(outcomeKind, colleague, stream?.state ?? null),
+        text: this.#outcomeText(outcomeKind),
+        outcomeKind,
+      });
+    }
+    return settled;
+  }
+
+  #recheckAdminBypass(run, store, messages) {
+    const validRun = !run.inputInvalidated
+      && !run.stopOutbound
+      && this.#lifecycle !== 'interrupted'
+      && !run.controller?.signal?.aborted;
+    if (store && this.#isRealStore(store)) {
+      const rows = [];
+      for (const message of messages) {
+        let row = null;
+        try {
+          row = store.getMessage(message.messageId);
+        } catch {
+          row = null;
+        }
+        if (!row || row.deleted === true || row.purged === true || row.identityConflict === true || row.senderType === 'conflict') {
+          return { valid: false, allTrustedHuman: false, hasBotInput: true, triggerers: [] };
+        }
+        rows.push(row);
+      }
+      if (rows.length === 0) return { valid: false, allTrustedHuman: false, hasBotInput: false, triggerers: [] };
+      const allTrustedHuman = rows.every((row) => row.senderType === 'user' && row.identityConflict !== true);
+      const hasBotInput = rows.some((row) => isBotSenderType(row.senderType));
+      const triggerers = [];
+      const seen = new Set();
+      for (const row of rows) {
+        if (row.senderType !== 'user') continue;
+        const id = typeof row.senderId === 'string' ? row.senderId.trim() : '';
+        if (id === '' || seen.has(id)) continue;
+        seen.add(id);
+        triggerers.push({ id, ...(typeof row.senderName === 'string' && row.senderName.trim() !== '' ? { name: row.senderName.trim() } : {}) });
+      }
+      return { valid: validRun, allTrustedHuman, hasBotInput, triggerers };
+    }
+    const allTrustedHuman = messages.length > 0
+      && messages.every((message) => message.senderType === 'user' && message.identityConflict !== true && message.deleted !== true);
+    const hasBotInput = messages.some((message) => isBotSenderType(message.senderType));
+    const triggerers = [];
+    const seen = new Set();
+    for (const message of messages) {
+      if (message.senderType !== 'user') continue;
+      const id = typeof message.senderId === 'string' ? message.senderId.trim() : '';
+      if (id === '' || seen.has(id)) continue;
+      seen.add(id);
+      triggerers.push({ id, ...(typeof message.senderName === 'string' && message.senderName.trim() !== '' ? { name: message.senderName.trim() } : {}) });
+    }
+    return { valid: validRun, allTrustedHuman, hasBotInput, triggerers };
+  }
+
+  #titleUpdateAllowed({ answer, run, store, target }) {
+    if (this.#lifecycle === 'interrupted') return false;
+    if (run.stopOutbound === true || run.cancelRequested === true || run.inputInvalidated) return false;
+    if (run.controller?.signal?.aborted) return false;
+    if (answer.cancelRequested === true) return false;
+    let state = null;
+    try {
+      state = answer.adapter.getAnswerState(answer.base);
+    } catch {
+      return false;
+    }
+    if (!state || state.attempt !== answer.attempt) return false;
+    if (state.status === 'sending') return true;
+    if (state.status !== 'sent') return false;
+    if (target.kind === 'main') {
+      if (state.finalCarrier?.carrierKind !== 'card') return false;
+      if (state.finalCarrier?.carrierKey !== target.cardKey) return false;
+      try {
+        if (answer.adapter.isCardClosed?.(target.cardKey)) return false;
+      } catch {
+        // 忽略
+      }
+      return true;
+    }
+    if (target.kind === 'continuation') {
+      try {
+        if (answer.adapter.isCardClosed?.(target.contKey)) return false;
+      } catch {
+        // 忽略
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async #deliverMainCard({ answer, run, colleague, store, progress, card, text, state, message, replyInThread }) {
+    if (!this.#canGenerateOutbound(answer, run, { target: message })) {
+      const st = answer.adapter.getAnswerState(answer.base);
+      return { sent: false, status: st?.exposure && st.exposure !== 'none' ? 'unknown' : 'cancelled', exposure: st?.exposure ?? 'none' };
+    }
+    const inc = answer.adapter.incrementAnswerDeliveryAttempt(answer.base, answer.attempt, { maxAttempts: ANSWER_DELIVERY_MAX_ATTEMPTS });
+    if (!inc.allowed) {
+      const st = answer.adapter.getAnswerState(answer.base);
+      if ((st.exposure ?? 'none') === 'none') answer.adapter.markAnswerFailed(answer.base, answer.attempt, inc.reason ?? 'delivery_budget_exhausted');
+      else answer.adapter.markAnswerUnknown(answer.base, answer.attempt, inc.reason ?? 'delivery_budget_exhausted');
+      return { sent: false, status: 'failed', exposure: st.exposure ?? 'none', reason: inc.reason };
+    }
+    const beforeState = answer.adapter.getAnswerState(answer.base);
+    const beforeExposure = beforeState.exposure ?? 'none';
+    if (beforeExposure === 'none') {
+      const res = answer.adapter.setAnswerExposure(answer.base, 'possible', answer.attempt);
+      if (!res.updated && res.reason && !['unchanged', 'no_downgrade'].includes(res.reason)) {
+        return { sent: false, status: 'cancelled', exposure: beforeExposure };
+      }
+    }
+    answer.exposure = beforeExposure === 'confirmed' ? 'confirmed' : 'possible';
+    if (!this.#canGenerateOutbound(answer, run, { target: message })) {
+      return { sent: false, status: 'cancelled', exposure: answer.exposure };
+    }
+    let result;
+    if (progress.cardkit) {
+      const payload = { ...card, config: { ...(card.config ?? {}), update_multi: true, streaming_mode: false } };
+      result = await this.#callGateway('updateCardEntity', [colleague.id, progress.cardkit.cardId, payload, this.#nextCardKitSequence(progress)]);
+      if (result.status === 'sent' && progress.cardkit.streamingClosed !== true && typeof this.gateway.updateCardSettings === 'function') {
+        await this.#callGateway('updateCardSettings', [
+          colleague.id,
+          progress.cardkit.cardId,
+          { config: { streaming_mode: false } },
+          this.#nextCardKitSequence(progress),
+        ]);
+      }
+      if (result.status === 'sent') progress.cardkit.streamingClosed = true;
+    } else {
+      result = await this.#callGateway('updateCard', [colleague.id, progress.messageId, card]);
+    }
+    progress.finished = true;
+    if (result.status !== 'sent') {
+      this.logger.warn?.(`[colleague-agent] 更新回复卡片失败（${result.status}）：${colleague.id} / ${progress.messageId} / ${safeMessage(result.error)}`);
+    }
+    if (result.status === 'sent') {
+      try {
+        store.updateOutboxStatus(progress.intentId, 'sent', { text });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新回复卡片出站记录失败：${safeMessage(error)}`);
+      }
+      answer.adapter.markAnswerSent(answer.base, answer.attempt, {
+        carrierKind: 'card',
+        carrierKey: progress.cardKey,
+        providerMessageId: progress.messageId,
+      });
+      answer.mainSent = true;
+      answer.finalCarrier = { carrierKind: 'card', carrierKey: progress.cardKey, providerMessageId: progress.messageId };
+      answer.exposure = 'confirmed';
+      answer.cardKey = progress.cardKey;
+      return { sent: true, status: 'sent', providerMessageId: progress.messageId };
+    }
+    if (result.status === 'rejected') {
+      try {
+        store.updateOutboxStatus(progress.intentId, 'failed', { error: safeMessage(result.error) });
+      } catch {
+        // 忽略
+      }
+      if (beforeExposure === 'none') {
+        const rb = answer.adapter.rollbackAnswerExposure(answer.base, answer.attempt);
+        if (rb.updated) {
+          answer.exposure = 'none';
+          return { sent: false, status: 'rejected', exposure: 'none', canFallback: true };
+        }
+      }
+      const st = answer.adapter.getAnswerState(answer.base);
+      if ((st.exposure ?? beforeExposure) === 'none') {
+        answer.adapter.markAnswerFailed(answer.base, answer.attempt, `rejected:${safeMessage(result.error)}`);
+        return { sent: false, status: 'failed', exposure: 'none' };
+      }
+      answer.adapter.markAnswerUnknown(answer.base, answer.attempt, `rejected_after_exposure:${safeMessage(result.error)}`);
+      return { sent: false, status: 'unknown', exposure: st.exposure ?? beforeExposure };
+    }
+    try {
+      store.updateOutboxStatus(progress.intentId, 'unknown', { error: safeMessage(result.error) });
+    } catch {
+      // 忽略
+    }
+    answer.adapter.markAnswerUnknown(answer.base, answer.attempt, `unknown:${safeMessage(result.error)}`);
+    return { sent: false, status: 'unknown', exposure: answer.exposure };
+  }
+
+  async #deliverDirectTextMain({ answer, run, colleague, store, chunks, mentionNames, replyInThread, replyTarget }) {
+    const chunk = formatMentionsForText(chunks[0], mentionNames);
+    const key = directTextKey(answer.base, answer.attempt, 0);
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey: key,
+        chatId: answer.chatId,
+        replyToMessageId: replyTarget.messageId,
+        text: chunk,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录回复发送意图失败：${safeMessage(error)}`);
+      const settled = this.#settleUnsendingAnswer(answer, `intent_failed:${safeMessage(error)}`);
+      return { sent: false, status: settled.status ?? 'failed', exposure: settled.exposure };
+    }
+    if (!intent.created) {
+      const entry = intent.entry;
+      if (entry?.status === 'sent' && entry.providerMessageId) {
+        answer.adapter.markAnswerSent(answer.base, answer.attempt, {
+          carrierKind: 'text',
+          carrierKey: null,
+          providerMessageId: entry.providerMessageId,
+        });
+        answer.mainSent = true;
+        answer.finalCarrier = { carrierKind: 'text', carrierKey: null, providerMessageId: entry.providerMessageId };
+        return { sent: true, status: 'sent', providerMessageId: entry.providerMessageId, reused: true };
+      }
+      if (entry?.status === 'unknown') {
+        answer.adapter.markAnswerUnknown(answer.base, answer.attempt, 'text_unknown');
+        return { sent: false, status: 'unknown', exposure: answer.exposure };
+      }
+      if (entry?.status === 'pending' || entry?.status === 'sending') {
+        return { sent: false, status: 'pending', exposure: answer.exposure };
+      }
+    }
+    if (!this.#canGenerateOutbound(answer, run, { target: replyTarget })) {
+      const st = answer.adapter.getAnswerState(answer.base);
+      return { sent: false, status: st?.exposure && st.exposure !== 'none' ? 'unknown' : 'cancelled', exposure: st?.exposure ?? 'none' };
+    }
+    const inc = answer.adapter.incrementAnswerDeliveryAttempt(answer.base, answer.attempt, { maxAttempts: ANSWER_DELIVERY_MAX_ATTEMPTS });
+    if (!inc.allowed) {
+      const st = answer.adapter.getAnswerState(answer.base);
+      if ((st.exposure ?? 'none') === 'none') answer.adapter.markAnswerFailed(answer.base, answer.attempt, inc.reason ?? 'delivery_budget_exhausted');
+      else answer.adapter.markAnswerUnknown(answer.base, answer.attempt, inc.reason ?? 'delivery_budget_exhausted');
+      return { sent: false, status: 'failed', exposure: st.exposure ?? 'none', reason: inc.reason };
+    }
+    const beforeExposure = answer.adapter.getAnswerState(answer.base).exposure ?? 'none';
+    if (beforeExposure === 'none') {
+      answer.adapter.setAnswerExposure(answer.base, 'possible', answer.attempt);
+    }
+    answer.exposure = beforeExposure === 'confirmed' ? 'confirmed' : 'possible';
+    if (!this.#canGenerateOutbound(answer, run, { target: replyTarget })) {
+      return { sent: false, status: 'cancelled', exposure: answer.exposure };
+    }
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+    } catch {
+      // 忽略
+    }
+    const result = await this.#callGateway('replyText', [colleague.id, replyTarget.messageId, chunk, { replyInThread }]);
+    if (result.status === 'sent') {
+      const providerId = result.value?.providerMessageId ?? null;
+      try {
+        store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: providerId });
+      } catch {
+        // 忽略
+      }
+      answer.adapter.markAnswerSent(answer.base, answer.attempt, {
+        carrierKind: 'text',
+        carrierKey: null,
+        providerMessageId: providerId,
+      });
+      answer.mainSent = true;
+      answer.finalCarrier = { carrierKind: 'text', carrierKey: null, providerMessageId: providerId };
+      answer.exposure = 'confirmed';
+      return { sent: true, status: 'sent', providerMessageId: providerId, chunksSent: 1 };
+    }
+    this.logger.warn?.(`[colleague-agent] 回复发送失败（${result.status === 'rejected' ? 'failed' : 'unknown'}）：${colleague.id} / ${replyTarget.messageId} / ${safeMessage(result.error)}`);
+    try {
+      store.updateOutboxStatus(intent.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+    } catch {
+      // 忽略
+    }
+    if (result.status === 'rejected') {
+      if (beforeExposure === 'none') {
+        const rb = answer.adapter.rollbackAnswerExposure(answer.base, answer.attempt);
+        if (rb.updated) {
+          answer.exposure = 'none';
+          const st = answer.adapter.getAnswerState(answer.base);
+          if ((st.deliveryAttempts ?? 0) >= ANSWER_DELIVERY_MAX_ATTEMPTS) {
+            answer.adapter.markAnswerFailed(answer.base, answer.attempt, 'text_rejected');
+            return { sent: false, status: 'failed', exposure: 'none' };
+          }
+          return { sent: false, status: 'rejected', exposure: 'none', canFallback: true };
+        }
+      }
+      const st = answer.adapter.getAnswerState(answer.base);
+      if ((st.exposure ?? beforeExposure) === 'none') {
+        answer.adapter.markAnswerFailed(answer.base, answer.attempt, 'text_rejected');
+        return { sent: false, status: 'failed', exposure: 'none' };
+      }
+      answer.adapter.markAnswerUnknown(answer.base, answer.attempt, 'text_rejected_after_exposure');
+      return { sent: false, status: 'unknown', exposure: st.exposure ?? beforeExposure };
+    }
+    answer.adapter.markAnswerUnknown(answer.base, answer.attempt, 'text_unknown');
+    return { sent: false, status: 'unknown', exposure: answer.exposure };
+  }
+
+  async #deliverFollowUpChunks({ answer, run, colleague, store, chunks, startIndex = 1, mentionNames, replyInThread, replyTarget }) {
+    let sentAny = false;
+    for (let index = startIndex; index < chunks.length; index += 1) {
+      if (!this.#canFollowUpBase(answer, run)) break;
+      if (!(await this.#verifyBatchForOutbound(run, store))) break;
+      const chunk = formatMentionsForText(chunks[index], mentionNames);
+      const key = directTextKey(answer.base, answer.attempt, index);
+      let intent;
+      try {
+        intent = store.createOutboxIntent({
+          dedupeKey: key,
+          chatId: answer.chatId,
+          replyToMessageId: replyTarget.messageId,
+          text: chunk,
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 记录回复发送意图失败：${safeMessage(error)}`);
+        break;
+      }
+      if (!intent.created) {
+        if (intent.entry?.status === 'sent') {
+          sentAny = true;
+          continue;
+        }
+        if (intent.entry?.status === 'unknown') break;
+        if (intent.entry?.status === 'pending' || intent.entry?.status === 'sending') break;
+      }
+      if (!this.#canFollowUpBase(answer, run)) break;
+      try {
+        store.updateOutboxStatus(intent.entry.id, 'sending');
+      } catch {
+        // 忽略
+      }
+      const result = await this.#callGateway('replyText', [colleague.id, replyTarget.messageId, chunk, { replyInThread }]);
+      if (result.status === 'sent') {
+        try {
+          store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.value?.providerMessageId ?? null });
+        } catch {
+          // 忽略
+        }
+        sentAny = true;
+        continue;
+      }
+      try {
+        store.updateOutboxStatus(intent.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+      } catch {
+        // 忽略
+      }
+      this.logger.warn?.(`[colleague-agent] 回复发送失败（${result.status}）：${colleague.id} / ${replyTarget.messageId} / ${safeMessage(result.error)}`);
+      break;
+    }
+    return sentAny;
+  }
+
+  async #deliverTextReply({ answer, run, colleague, store, message, text, mentionNames, replyInThread, preChunks = null }) {
+    const chunks = Array.isArray(preChunks) ? preChunks : splitReplyText(text);
+    if (chunks.length === 0) return { sent: false, status: 'failed' };
+    let result = await this.#deliverDirectTextMain({
+      answer,
+      run,
+      colleague,
+      store,
+      chunks,
+      mentionNames,
+      replyInThread,
+      replyTarget: message,
+    });
+    let retries = 0;
+    const cancelledNow = () => Boolean(
+      answer.cancelRequested
+      || run.stopOutbound
+      || run.cancelRequested
+      || run.inputInvalidated
+      || run.controller?.signal?.aborted,
+    );
+    while (!result.sent && result.status === 'rejected' && result.exposure === 'none' && result.canFallback && retries < 1 && !cancelledNow()) {
+      retries += 1;
+      result = await this.#deliverDirectTextMain({
+        answer,
+        run,
+        colleague,
+        store,
+        chunks,
+        mentionNames,
+        replyInThread,
+        replyTarget: message,
+      });
+    }
+    if (result.sent) {
+      if (chunks.length > 1) {
+        await this.#deliverFollowUpChunks({
+          answer,
+          run,
+          colleague,
+          store,
+          chunks,
+          startIndex: 1,
+          mentionNames,
+          replyInThread,
+          replyTarget: message,
+        });
+      }
+      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
+      return { sent: true, status: 'sent' };
+    }
+    if (result.status === 'cancelled') {
+      await this.#settleAnswerOnAbort({
+        answer,
+        run,
+        colleague,
+        store,
+        progress: { mode: 'none' },
+        stream: null,
+        outcomeKind: this.#abortOutcome(run).kind,
+      });
+    } else {
+      const st = answer.adapter.getAnswerState(answer.base);
+      if (st.status === 'sending' && st.attempt === answer.attempt) {
+        if ((st.exposure ?? 'none') === 'none') answer.adapter.markAnswerFailed(answer.base, answer.attempt, result.reason ?? (cancelledNow() ? 'cancelled:input_changed' : 'text_failed'));
+        else answer.adapter.markAnswerUnknown(answer.base, answer.attempt, result.reason ?? 'text_unknown');
+      }
+    }
+    return { sent: false, status: result.status };
+  }
+
+  #canFollowUpContinuation(answer, run, store) {
+    if (!this.#canFollowUpBase(answer, run)) return false;
+    let state = null;
+    try {
+      state = answer.adapter.getAnswerState(answer.base);
+    } catch {
+      return false;
+    }
+    if (state?.finalCarrier?.carrierKind !== 'card' || !state.finalCarrier.carrierKey) return false;
+    try {
+      if (answer.adapter.isCardClosed?.(state.finalCarrier.carrierKey)) return false;
+    } catch {
+      // 忽略
+    }
+    return true;
+  }
+
+  async #deliverContinuationCard({ answer, run, colleague, store, message, part, card, index, replyInThread, mentionNames }) {
+    if (!this.#canFollowUpContinuation(answer, run, store)) return { delivered: false, stopped: true, failed: false };
+    if (!(await this.#verifyBatchForOutbound(run, store))) return { delivered: false, stopped: true, failed: false };
+    let state = answer.adapter.getAnswerState(answer.base);
+    const mainCardKey = state?.finalCarrier?.carrierKind === 'card' ? state.finalCarrier.carrierKey : (answer.cardKey ?? null);
+    if (!mainCardKey) return { delivered: false, stopped: true, failed: false };
+    const contKey = continuationKey(mainCardKey, answer.attempt, index);
+    let intent;
+    try {
+      intent = store.createOutboxIntent({
+        dedupeKey: contKey,
+        chatId: answer.chatId,
+        replyToMessageId: message.messageId,
+        text: part,
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录续卡发送意图失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      return { delivered: false, stopped: true, failed: false, contKey };
+    }
+    if (!intent.created) {
+      const entry = intent.entry;
+      if (entry?.status === 'sent') return { delivered: true, messageId: entry.providerMessageId ?? null, failed: false, contKey, reused: true };
+      if (entry?.status === 'unknown') return { delivered: false, failed: false, unknown: true, stopped: true, contKey };
+      if (entry?.status === 'pending' || entry?.status === 'sending') return { delivered: false, failed: false, stopped: true, contKey };
+    }
+    if (!this.#canFollowUpContinuation(answer, run, store)) return { delivered: false, stopped: true, failed: false, contKey };
+    try {
+      store.updateOutboxStatus(intent.entry.id, 'sending');
+    } catch {
+      // 忽略
+    }
+    const result = await this.#callGateway('replyCard', [colleague.id, message.messageId, card, { replyInThread }]);
+    if (result.status === 'sent') {
+      const providerId = result.value?.providerMessageId ?? null;
+      try {
+        store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: providerId });
+      } catch {
+        // 忽略
+      }
+      return { delivered: true, messageId: providerId, failed: false, contKey };
+    }
+    try {
+      store.updateOutboxStatus(intent.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+    } catch {
+      // 忽略
+    }
+    this.logger.warn?.(`[colleague-agent] 发送后续回复卡片失败（${result.status === 'rejected' ? 'failed' : 'unknown'}）：${colleague.id} / ${message.messageId} / ${safeMessage(result.error)}`);
+    if (result.status === 'rejected') {
+      const fallbackChunks = splitReplyText(part);
+      let sentAny = false;
+      for (let j = 0; j < fallbackChunks.length; j += 1) {
+        if (!this.#canFollowUpContinuation(answer, run, store)) break;
+        if (!(await this.#verifyBatchForOutbound(run, store))) break;
+        const chunk = formatMentionsForText(fallbackChunks[j], mentionNames);
+        const key = continuationTextKey(contKey, answer.attempt, j);
+        let textIntent;
+        try {
+          textIntent = store.createOutboxIntent({
+            dedupeKey: key,
+            chatId: answer.chatId,
+            replyToMessageId: message.messageId,
+            text: chunk,
+          });
+        } catch {
+          break;
+        }
+        if (!textIntent.created) {
+          if (textIntent.entry?.status === 'sent') {
+            sentAny = true;
+            continue;
+          }
+          if (textIntent.entry?.status === 'unknown') break;
+          if (textIntent.entry?.status === 'pending' || textIntent.entry?.status === 'sending') break;
+        }
+        try {
+          store.updateOutboxStatus(textIntent.entry.id, 'sending');
+        } catch {
+          // 忽略
+        }
+        const textResult = await this.#callGateway('replyText', [colleague.id, message.messageId, chunk, { replyInThread }]);
+        if (textResult.status === 'sent') {
+          try {
+            store.updateOutboxStatus(textIntent.entry.id, 'sent', { providerMessageId: textResult.value?.providerMessageId ?? null });
+          } catch {
+            // 忽略
+          }
+          sentAny = true;
+          continue;
+        }
+        try {
+          store.updateOutboxStatus(textIntent.entry.id, textResult.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(textResult.error) });
+        } catch {
+          // 忽略
+        }
+        break;
+      }
+      return { delivered: sentAny, failed: !sentAny, messageId: null, contKey, fallbackText: true };
+    }
+    return { delivered: false, failed: false, unknown: true, stopped: true, contKey };
+  }
+
+  async #deliverCardReply({ answer, run, colleague, store, progress, message, text, state, sessionId, replyInThread, mentionNames }) {
+    const original = typeof text === 'string' ? text.trim() : '';
+    if (original === '') return { sent: false, status: 'failed' };
+    let completedAt = this.now();
+    const initialTitle = state?.sessionTitle || '';
+    const titleState = { current: initialTitle };
+    const buildCardFor = (part, meta, title = titleState.current) => {
+      const label = title || colleague.label;
+      if (meta.index === 0) {
+        return state
+          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label, completedAt })
+          : buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
+      }
+      return buildContinuationCard({
+        label,
+        text: part,
+        colleagueLabel: colleague.label,
+        index: meta.index,
+        total: meta.total,
+      });
+    };
+    let parts = null;
+    let legacyChunks = null;
+    try {
+      const plan = await planCardParts({
+        text: original,
+        buildCard: (part, meta) => buildCardFor(part, meta),
+        llm: this.llm,
+        signal: run.controller.signal,
+        logger: this.logger,
+        timeoutMs: CARD_SPLIT_TIMEOUT_MS,
+        now: this.now,
+      });
+      parts = plan.parts;
+    } catch (error) {
+      if (run.controller.signal.aborted) {
+        await this.#settleAnswerOnAbort({
+          answer,
+          run,
+          colleague,
+          store,
+          progress,
+          stream: null,
+          outcomeKind: this.#abortOutcome(run).kind,
+        });
+        return { sent: false, status: 'cancelled' };
+      }
+      this.logger.warn?.(`[colleague-agent] 长回答拆卡失败，退回首张卡片加文本续段：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+      const chunks = splitReplyText(original);
+      if (chunks.length === 0) return { sent: false, status: 'failed' };
+      parts = [chunks[0]];
+      legacyChunks = chunks;
+    }
+    completedAt = this.now();
+    if (!Array.isArray(parts) || parts.length === 0) return { sent: false, status: 'failed' };
+    const total = parts.length;
+    const titleTargets = [];
+    const mainCard = buildCardFor(parts[0], { index: 0, total });
+    const mainResult = await this.#deliverMainCard({
+      answer,
+      run,
+      colleague,
+      store,
+      progress,
+      card: mainCard,
+      text: parts[0],
+      state,
+      message,
+      replyInThread,
+    });
+    if (mainResult.sent) {
+      titleTargets.push({
+        messageId: progress.messageId,
+        kind: 'main',
+        cardKey: progress.cardKey,
+        update: async (title) => {
+          if (!this.#titleUpdateAllowed({ answer, run, store, target: { kind: 'main', cardKey: progress.cardKey } })) return;
+          const card = buildCardFor(parts[0], { index: 0, total }, title);
+          if (progress.cardkit) {
+            await this.#callGateway('updateCardEntity', [
+              colleague.id,
+              progress.cardkit.cardId,
+              card,
+              this.#nextCardKitSequence(progress),
+            ]);
+          } else {
+            await this.#callGateway('updateCard', [colleague.id, progress.messageId, card]);
+          }
+        },
+      });
+      this.#watchCardTitle({
+        key: this.#chatKey(colleague.id, message.chatId),
+        colleague,
+        initialTitle,
+        sessionId,
+        titleState,
+        targets: titleTargets,
+      });
+      if (legacyChunks !== null) {
+        if (legacyChunks.length > 1) {
+          await this.#deliverFollowUpChunks({
+            answer,
+            run,
+            colleague,
+            store,
+            chunks: legacyChunks,
+            startIndex: 1,
+            mentionNames,
+            replyInThread,
+            replyTarget: message,
+          });
+        }
+      } else {
+        for (let index = 1; index < parts.length; index += 1) {
+          if (!this.#canFollowUpBase(answer, run)) break;
+          const usedTitle = titleState.current;
+          const card = buildCardFor(parts[index], { index, total });
+          const result = await this.#deliverContinuationCard({
+            answer,
+            run,
+            colleague,
+            store,
+            message,
+            part: parts[index],
+            card,
+            index,
+            replyInThread,
+            mentionNames,
+          });
+          if (result.delivered && result.messageId && result.contKey) {
+            const messageId = result.messageId;
+            const contKey = result.contKey;
+            const partIndex = index;
+            const target = {
+              messageId,
+              kind: 'continuation',
+              contKey,
+              update: async (title) => {
+                if (!this.#titleUpdateAllowed({ answer, run, store, target: { kind: 'continuation', contKey } })) return;
+                await this.#callGateway('updateCard', [
+                  colleague.id,
+                  messageId,
+                  buildCardFor(parts[partIndex], { index: partIndex, total }, title),
+                ]);
+              },
+            };
+            titleTargets.push(target);
+            if (titleState.current !== usedTitle) {
+              try {
+                await target.update(titleState.current);
+              } catch (error) {
+                this.logger.warn?.(`[colleague-agent] 更新后续回复卡片标题失败：${colleague.id} / ${messageId} / ${safeMessage(error)}`);
+              }
+            }
+          }
+          if (result.stopped) break;
+        }
+      }
+      return { sent: true, status: 'sent' };
+    }
+    if (mainResult.status === 'rejected' && mainResult.exposure === 'none' && mainResult.canFallback) {
+      if (answer.cancelRequested || run.stopOutbound || run.cancelRequested || run.inputInvalidated || run.controller?.signal?.aborted) {
+        const cancelledState = answer.adapter.getAnswerState(answer.base);
+        if (cancelledState.status === 'sending' && cancelledState.attempt === answer.attempt && (cancelledState.exposure ?? 'none') === 'none') {
+          answer.adapter.markAnswerFailed(answer.base, answer.attempt, 'cancelled:input_changed');
+        }
+        return { sent: false, status: 'cancelled' };
+      }
+      const stateNow = answer.adapter.getAnswerState(answer.base);
+      if ((stateNow.deliveryAttempts ?? 0) < ANSWER_DELIVERY_MAX_ATTEMPTS) {
+        const chunks = splitReplyText(original);
+        if (chunks.length > 0) {
+          const textResult = await this.#deliverTextReply({
+            answer,
+            run,
+            colleague,
+            store,
+            message,
+            text: original,
+            mentionNames,
+            replyInThread,
+            preChunks: chunks,
+          });
+          if (textResult.sent) {
+            if (progress.cardKey) {
+              try {
+                answer.adapter.closeCardInstance?.(progress.cardKey, {
+                  outcome: 'cancelled',
+                  providerMessageId: progress.messageId,
+                });
+              } catch {
+                // 关闭旧卡失败不阻断已成功送达的文本回答。
+              }
+            }
+            return { sent: true, status: 'sent' };
+          }
+          return textResult;
+        }
+      }
+      const st = answer.adapter.getAnswerState(answer.base);
+      if (st.status === 'sending' && st.attempt === answer.attempt) {
+        if ((st.exposure ?? 'none') === 'none') answer.adapter.markAnswerFailed(answer.base, answer.attempt, 'delivery_budget_exhausted');
+        else answer.adapter.markAnswerUnknown(answer.base, answer.attempt, 'delivery_budget_exhausted');
+      }
+      if (!progress.finished) {
+        await this.#finishProgressCard({
+          progress,
+          colleague,
+          store,
+          card: this.#outcomeCard('failure', colleague, state),
+          text: FAILURE_TEXT,
+          outcomeKind: 'failure',
+        });
+      }
+      return { sent: false, status: 'failed' };
+    }
+    if (mainResult.status === 'cancelled') {
+      await this.#settleAnswerOnAbort({
+        answer,
+        run,
+        colleague,
+        store,
+        progress,
+        stream: null,
+        outcomeKind: this.#abortOutcome(run).kind,
+      });
+      return { sent: false, status: 'cancelled' };
+    }
+    const st = answer.adapter.getAnswerState(answer.base);
+    if (st.status === 'sending' && st.attempt === answer.attempt) {
+      answer.adapter.markAnswerUnknown(
+        answer.base,
+        answer.attempt,
+        mainResult.status === 'rejected' ? 'main_rejected_after_exposure' : 'main_unknown',
+      );
+    }
+    progress.finished = true;
+    return { sent: false, status: 'unknown' };
+  }
+
+  async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false }) {
+    if (attachment.kind === 'image') {
+      if (typeof this.gateway.uploadImage !== 'function' || typeof this.gateway.replyMedia !== 'function') {
+        return { status: 'rejected', error: new Error('飞书网关不支持发送图片附件') };
+      }
+      let uploaded;
+      try {
+        uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
+      } catch (error) {
+        return {
+          status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+          error,
+        };
+      }
+      return await this.#callGateway('replyMedia', [colleagueId, messageId, {
+        msgType: 'image',
+        content: { image_key: uploaded.imageKey },
+      }, { replyInThread }]);
+    }
+    if (typeof this.gateway.uploadFile !== 'function' || typeof this.gateway.replyMedia !== 'function') {
+      return { status: 'rejected', error: new Error('飞书网关不支持发送文件附件') };
+    }
+    let uploaded;
+    try {
+      uploaded = attachment.kind === 'video'
+        ? await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'mp4', fileName: attachment.name })
+        : await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'stream', fileName: attachment.name });
+    } catch (error) {
+      return {
+        status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+        error,
+      };
+    }
+    return await this.#callGateway('replyMedia', [colleagueId, messageId, {
+      msgType: attachment.kind === 'video' ? 'media' : 'file',
+      content: { file_key: uploaded.fileKey },
+    }, { replyInThread }]);
+  }
+
+  async #sendAttachmentsForAnswer({ answer, run, colleague, store, message, attachments, replyInThread, noticeCtx, attachmentNotices }) {
+    let sentAny = false;
+    const failures = [];
+    const finishNotice = async (attachment, status) => {
+      const noticeId = typeof attachment.noticeMessageId === 'string' ? attachment.noticeMessageId : '';
+      if (noticeId === '') return;
+      attachmentNotices?.delete(noticeId);
+      const noticeKey = noticeCtx?.noticeKeyForProvider(noticeId) ?? null;
+      const card = buildAttachmentReviewCard({ label: colleague.label, fileName: attachment.name, status });
+      if (!noticeKey) {
+        if (this.#canFollowUpBase(answer, run)) {
+          await this.#callGateway('updateCard', [colleague.id, noticeId, card]);
+        }
+        return;
+      }
+      if (status === 'failed') {
+        await noticeCtx.controller.fail({ noticeKey, index: 0, fileName: attachment.name, card });
+      } else {
+        await noticeCtx.controller.update({ noticeKey, index: 0, fileName: attachment.name, status, card });
+      }
+    };
+    const instance = answer.cardInstance ?? 0;
+    for (let index = 0; index < attachments.length; index += 1) {
+      if (!this.#canFollowUpBase(answer, run)) {
+        failures.push({ name: attachments[index].name, error: '回答已取消或失效' });
+        break;
+      }
+      if (!(await this.#verifyBatchForOutbound(run, store))) {
+        failures.push({ name: attachments[index].name, error: '批次输入已失效' });
+        break;
+      }
+      const attachment = attachments[index];
+      const dedupeKey = attachmentKey({
+        colleagueId: colleague.id,
+        chatId: message.chatId,
+        messageId: message.messageId,
+        version: answer.version,
+        attempt: answer.attempt,
+        instance,
+        index,
+        name: attachment.name,
+      });
+      let intent;
+      try {
+        intent = store.createOutboxIntent({
+          dedupeKey,
+          chatId: message.chatId,
+          replyToMessageId: message.messageId,
+          text: `[附件] ${attachment.name}`,
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 记录附件发送意图失败：${safeMessage(error)}`);
+        failures.push({ name: attachment.name, error: safeMessage(error) });
+        await finishNotice(attachment, 'failed');
+        continue;
+      }
+      if (!intent.created) {
+        if (intent.entry?.status === 'sent') {
+          sentAny = true;
+          await finishNotice(attachment, 'sent');
+          continue;
+        }
+        if (intent.entry?.status === 'unknown') {
+          failures.push({ name: attachment.name, error: '上次发送结果未知' });
+          await finishNotice(attachment, 'failed');
+          break;
+        }
+      }
+      try {
+        store.updateOutboxStatus(intent.entry.id, 'sending');
+      } catch {
+        // 忽略
+      }
+      const result = await this.#deliverAttachment({
+        colleagueId: colleague.id,
+        messageId: message.messageId,
+        attachment,
+        replyInThread,
+      });
+      if (result.status === 'sent') {
+        const providerId = result.value?.providerMessageId ?? null;
+        try {
+          store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: providerId });
+        } catch {
+          // 忽略
+        }
+        sentAny = true;
+        this.logger.info?.(`[colleague-agent] 已发送附件（${attachment.kind}）：${colleague.id} / ${message.messageId} / ${attachment.name}`);
+        await finishNotice(attachment, 'sent');
+        continue;
+      }
+      try {
+        store.updateOutboxStatus(intent.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+      } catch {
+        // 忽略
+      }
+      failures.push({ name: attachment.name, error: safeMessage(result.error) });
+      this.logger.warn?.(`[colleague-agent] 附件发送失败（${result.status}）：${colleague.id} / ${message.messageId} / ${attachment.name} / ${safeMessage(result.error)}`);
+      await finishNotice(attachment, 'failed');
+      if (result.status !== 'rejected') break;
+    }
+    if (failures.length > 0 && this.#canFollowUpBase(answer, run) && (await this.#verifyBatchForOutbound(run, store))) {
+      const noticeText = `附件发送失败：${failures.map((item) => `「${item.name}」${item.error}`).join('；')}`.slice(0, 3800);
+      const noticeKey = noticeKeyFor(answer.base, answer.attempt, instance, 'fail');
+      let notice;
+      try {
+        notice = store.createOutboxIntent({
+          dedupeKey: noticeKey,
+          chatId: message.chatId,
+          replyToMessageId: message.messageId,
+          text: noticeText,
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 记录附件失败提示意图失败：${safeMessage(error)}`);
+      }
+      if (notice?.created) {
+        try {
+          store.updateOutboxStatus(notice.entry.id, 'sending');
+          const result = await this.#callGateway('replyText', [colleague.id, message.messageId, noticeText, { replyInThread }]);
+          if (result.status === 'sent') {
+            store.updateOutboxStatus(notice.entry.id, 'sent', { providerMessageId: result.value?.providerMessageId ?? null });
+          } else {
+            store.updateOutboxStatus(notice.entry.id, result.status === 'rejected' ? 'failed' : 'unknown', { error: safeMessage(result.error) });
+          }
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 发送附件失败提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+        }
+      }
+    }
+    return { sentAny, failures };
+  }
+
+  async #decideRequeue({ run, item, messages, store, colleagueId, chatId, chatType, threadKey, originalTargetId, originalTargetVersion, outcomeStatus, exposure, preActionInvalidated, taskCompleted }) {
+    try {
+      if (run?.abortReason?.kind === 'user') return;
+      if (run?.ownershipLost) return;
+      const colleague = this.#activeColleague(colleagueId, chatId, chatType);
+      if (!colleague || this.#lifecycle !== 'running') return;
+      const sync = await this.#syncBatchFromStore(messages, store, { colleagueId, chatId });
+      const alive = sync.messages;
+      if (alive.length === 0) return;
+      const key = this.#chatKey(colleagueId, chatId);
+      const enqueueRequeue = (list) => {
+        if (!Array.isArray(list) || list.length === 0) return;
+        let queue = this.#queues.get(key);
+        if (!queue) {
+          queue = [];
+          this.#queues.set(key, queue);
+        }
+        const lastMessage = list[list.length - 1];
+        const requeuedThreadKey = threadKey || messageThreadKey(lastMessage);
+        const newItem = {
+          key,
+          colleagueId,
+          chatId,
+          chatType,
+          threadKey: requeuedThreadKey,
+          messages: list.map((message) => ({ ...message })),
+          early: null,
+          requeued: true,
+        };
+        for (const message of list) {
+          const stateKey = this.#messageStateKey(colleagueId, message.messageId);
+          this.#botSubmittedVersions.set(stateKey, effectiveMessageVersion(message));
+          this.#botDeferredVersions.delete(stateKey);
+        }
+        queue.unshift(newItem);
+        this.#notifyActivity();
+        if (!this.#running.has(key)) {
+          this.#running.add(key);
+          const task = this.#drain(key)
+            .catch((error) => {
+              if (error?.name !== 'AbortError' && this.#lifecycle === 'running') {
+                this.logger.warn?.(`[colleague-agent] 重投队列异常（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
+              }
+            })
+            .finally(() => {
+              this.#tasks.delete(task);
+              const set = this.#tasksByColleague.get(colleagueId);
+              if (set) {
+                set.delete(task);
+                if (set.size === 0) this.#tasksByColleague.delete(colleagueId);
+              }
+            });
+          this.#tasks.add(task);
+          let set = this.#tasksByColleague.get(colleagueId);
+          if (!set) {
+            set = new Set();
+            this.#tasksByColleague.set(colleagueId, set);
+          }
+          set.add(task);
+        }
+      };
+      const finalTarget = alive.find((message) => message.messageId === originalTargetId) ?? null;
+      const targetChanged = Boolean(
+        finalTarget
+        && originalTargetVersion
+        && originalTargetVersion !== vEmpty
+        && effectiveMessageVersion(finalTarget) !== originalTargetVersion,
+      );
+      if (targetChanged) {
+        this.logger.info?.(`[colleague-agent] 重投决策④：目标版本变化，整组按新版本重判：${colleagueId} / ${chatId} / ${originalTargetId}`);
+        enqueueRequeue(alive);
+        return;
+      }
+      if (preActionInvalidated) {
+        this.logger.info?.(`[colleague-agent] 重投决策③：Action 前输入失效，按存活集合重判一次：${colleagueId} / ${chatId}`);
+        enqueueRequeue(alive);
+        return;
+      }
+      if (!originalTargetId || !originalTargetVersion || originalTargetVersion === vEmpty) {
+        // 尚未确定目标（Gate 前失败）不做整组重投。
+        return;
+      }
+      if (run?.inputInvalidated && outcomeStatus === 'failed' && exposure === 'none') {
+        this.logger.info?.(`[colleague-agent] 重投决策⑤：Action 后输入失效且未曝光，按存活集合重判一次：${colleagueId} / ${chatId}`);
+        enqueueRequeue(alive);
+        return;
+      }
+      if (outcomeStatus === 'sent' || outcomeStatus === 'unknown') {
+        const changedNonTarget = alive.filter((message) => {
+          if (message.messageId === originalTargetId) return false;
+          const stateKey = this.#messageStateKey(colleagueId, message.messageId);
+          return effectiveMessageVersion(message) !== this.#botSubmittedVersions.get(stateKey);
+        });
+        if (changedNonTarget.length > 0) {
+          this.logger.info?.(`[colleague-agent] 重投决策⑥：只交付最终仍可判断且实质变化的非目标消息：${colleagueId} / ${chatId} / ${changedNonTarget.map((message) => message.messageId).join(',')}`);
+          enqueueRequeue(changedNonTarget);
+          return;
+        }
+      }
+      this.logger.info?.(`[colleague-agent] 重投决策⑦：无实质变化，不自动重投：${colleagueId} / ${chatId} / ${originalTargetId} / ${outcomeStatus ?? 'none'}`);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 重投决策失败（已忽略）：${safeMessage(error)}`);
+    }
+  }
+
+  async #processBatch(item) {
+    const { key, colleagueId, chatId, chatType = 'group', threadKey = '', early = null, progressTask = null } = item;
+    let messages = Array.isArray(item.messages) ? [...item.messages] : [];
     const isDirect = chatType === 'p2p';
-    const batchMessageIds = messages.map((message) => message.messageId);
-    const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, batchMessageIds);
+    const clearBatchReactions = () => this.#reactions.clearMany(colleagueId, messages.map((message) => message.messageId));
     let progress = { mode: 'none' };
     if (progressTask) {
       try {
@@ -2648,12 +6038,14 @@ export class ReplyPipeline {
       }
     }
     const finishQueuedIfNeeded = async (kind) => {
-      if (progress.mode === 'card' && progress.queuedContext) await this.#finishQueuedProgress(progress, kind);
+      if (progress.mode === 'card' && progress.queuedContext) {
+        await this.#finishQueuedProgress(progress, kind);
+        progress = { mode: 'none' };
+      }
     };
     let colleague = this.#activeColleague(colleagueId, chatId, chatType);
-    if (!colleague) {
+    if (!colleague || this.#lifecycle === 'interrupted') {
       early?.controller?.abort();
-      this.logger.info?.(`[colleague-agent] 批次已取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
       await finishQueuedIfNeeded('cancelled');
       await clearBatchReactions();
       return;
@@ -2665,41 +6057,88 @@ export class ReplyPipeline {
       await clearBatchReactions();
       return;
     }
-    if (typeof store.getMessage === 'function') {
-      const liveMessages = messages.filter((message) => store.getMessage(message.messageId)?.deleted !== true);
-      if (liveMessages.length === 0) {
-        early?.controller?.abort();
-        this.logger.info?.(`[colleague-agent] 批次消息均已撤回，跳过处理：${colleagueId} / ${chatId} / ${batchMessageIds.join(',')}`);
-        await finishQueuedIfNeeded('cancelled');
-        await clearBatchReactions();
-        return;
+    if (item.botCapExceeded) {
+      try {
+        store.recordGateDecision?.({
+          chatId,
+          messageIds: messages.map((message) => message.messageId),
+          reply: false,
+          confidence: 0,
+          reason: GATE_ROUND_LIMIT_REASON,
+          closeBotThread: false,
+          botThreadClosed: false,
+          degraded: false,
+        });
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 记录 Gate 上限沉默失败（已忽略）：${safeMessage(error)}`);
       }
-      if (liveMessages.length !== messages.length) messages = liveMessages;
+      this.logger.info?.(`[colleague-agent] 机器人连续轮次达到上限，强制沉默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+      await clearBatchReactions();
+      return;
     }
-    const last = messages[messages.length - 1];
     const controller = new AbortController();
+    const initialLast = messages[messages.length - 1];
     const run = {
       key,
       colleagueId,
       chatId,
       controller,
       startedAt: this.now(),
-      triggerMessageId: last.messageId,
-      triggerMessageIds: messages
-        .map((message) => (typeof message?.messageId === 'string' ? message.messageId : ''))
-        .filter((messageId) => messageId !== ''),
-      triggerText: describeFeishuMessage(last).slice(0, 300),
-      triggerSenderId: typeof last.senderId === 'string' ? last.senderId : '',
-      triggerSenderName: typeof last.senderName === 'string' ? last.senderName : '',
+      triggerMessageId: initialLast.messageId,
+      triggerMessageIds: messages.map((message) => message.messageId),
+      messages: [...messages],
+      triggerText: describeFeishuMessage(initialLast).slice(0, 300),
+      triggerSenderId: typeof initialLast.senderId === 'string' ? initialLast.senderId : '',
+      triggerSenderName: typeof initialLast.senderName === 'string' ? initialLast.senderName : '',
       threadKey: typeof threadKey === 'string' ? threadKey : '',
       abortReason: null,
       checks: new Set(),
+      stage: 'gate',
+      changeGens: new Map(messages.map((message) => [message.messageId, this.#messageChangeGenFor(colleagueId, message.messageId)])),
+      inputInvalidated: null,
+      cancelRequested: false,
+      stopOutbound: false,
+      settled: false,
     };
     this.#runs.set(key, run);
     this.#controllers.set(key, controller);
+    // 判断前刷新机器人消息 + DB 对账
+    await this.#refreshBotMessages(messages, {
+      colleagueId,
+      chatId,
+      store,
+      batchContext: true,
+      run,
+      signal: controller.signal,
+    });
+    const syncBefore = await this.#syncBatchFromStore(messages, store, { colleagueId, chatId });
+    messages = syncBefore.messages;
+    if (messages.length === 0) {
+      early?.controller?.abort();
+      this.logger.info?.(`[colleague-agent] 批次消息均已撤回或不可判断，跳过处理：${colleagueId} / ${chatId} / ${item.messages?.map((message) => message.messageId).join(',')}`);
+      await finishQueuedIfNeeded(item.planned ? 'silent' : 'cancelled');
+      await clearBatchReactions();
+      if (this.#runs.get(key) === run) this.#runs.delete(key);
+      if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
+      return;
+    }
+    const last = messages[messages.length - 1];
+    for (const message of messages) {
+      const stateKey = this.#messageStateKey(colleagueId, message.messageId);
+      if (this.#botSubmittedVersions.get(stateKey) === undefined) {
+        this.#botSubmittedVersions.set(stateKey, effectiveMessageVersion(message));
+      }
+    }
+    run.messages = [...messages];
+    run.triggerMessageId = last.messageId;
+    run.triggerMessageIds = messages.map((message) => message.messageId);
+    run.triggerText = describeFeishuMessage(last).slice(0, 300);
+    run.triggerSenderId = typeof last.senderId === 'string' ? last.senderId : '';
+    run.triggerSenderName = typeof last.senderName === 'string' ? last.senderName : '';
+    run.changeGens = new Map(messages.map((message) => [message.messageId, this.#messageChangeGenFor(colleagueId, message.messageId)]));
     const interruptMessageIds = messages
-      .map((message) => message?.messageId)
-      .filter((messageId) => typeof messageId === 'string' && this.#interruptRequests.has(messageId));
+      .map((message) => message.messageId)
+      .filter((messageId) => this.#interruptRequests.has(messageId));
     const threadIds = [...new Set(messages
       .map((message) => (typeof message?.threadId === 'string' ? message.threadId.trim() : ''))
       .filter((value) => value !== ''))];
@@ -2734,32 +6173,48 @@ export class ReplyPipeline {
     run.threadKey = effectiveThreadKey;
     let isTopic = effectiveThreadKey !== '';
     let replyInThread = isTopic;
-    const isBotBatch = messages.every((item) => isBotSenderType(item?.senderType));
-    const hasHumanDirectMention = messages.some((item) => item.senderType === 'user' && item.mentionedAccount === true);
-    let conversationKey = this.#conversationKey(key, effectiveThreadKey);
-    const botStateKey = conversationKey;
-    let delivery = this.#deliveryState(conversationKey);
-    const humanEpoch = this.#humanEpoch.get(key) ?? 0;
-    const botThreadClosed = isBotBatch && this.#botClosed.has(conversationKey);
+    const sourceThreadKey = typeof threadKey === 'string' ? threadKey : '';
+    const conversationKeySource = this.#conversationKey(key, sourceThreadKey);
+    const sourceClosed = this.#botClosed.has(conversationKeySource);
+    const waitStart = this.#captureWaitForMoreStart(conversationKeySource, messages);
+    const humanEpochAtDecision = this.#humanEpoch.get(conversationKeySource) ?? 0;
+    const triggerers = [];
+    const seenTriggerers = new Set();
+    for (const message of messages) {
+      if (message?.senderType !== 'user' || message.identityConflict === true) continue;
+      const id = typeof message?.senderId === 'string' ? message.senderId.trim() : '';
+      if (id === '' || seenTriggerers.has(id)) continue;
+      seenTriggerers.add(id);
+      const name = typeof message?.senderName === 'string' ? message.senderName.trim() : '';
+      triggerers.push({ id, ...(name !== '' ? { name } : {}) });
+    }
+    const allTrustedHuman = messages.length > 0
+      && messages.every((message) => message?.senderType === 'user' && message.identityConflict !== true && message.deleted !== true);
+    const hasBotInput = containsBotMessage(messages);
+    let stream = null;
+    let answer = null;
+    let adapter = null;
+    let noticeCtx = null;
+    let activityId = null;
+    let decision = null;
+    let finalWaitDecision = null;
     let replyTarget = last;
-    let switchedToThread = false;
+    let replyVersion = vEmpty;
     let closeBotThread = false;
     let closeBotThreadReason = '';
     let reopenBotThread = false;
-    const triggerers = [];
-    const seenTriggerers = new Set();
-    for (const item of messages) {
-      if (isBotSenderType(item?.senderType)) continue;
-      const id = typeof item?.senderId === 'string' ? item.senderId.trim() : '';
-      if (id === '' || seenTriggerers.has(id)) continue;
-      seenTriggerers.add(id);
-      const name = typeof item?.senderName === 'string' ? item.senderName.trim() : '';
-      triggerers.push({ id, ...(name !== '' ? { name } : {}) });
-    }
-    let stream = null;
-    let activityId = null;
     const attachmentCleanupDirs = new Set();
     const attachmentNotices = new Map();
+    let leaseTimer = null;
+    let effectiveBotThreadClosed = sourceClosed;
+    let shouldCloseBase = false;
+    let replyAttempted = false;
+    let requeueDecided = false;
+    const decideRequeueOnce = async (args) => {
+      if (requeueDecided) return;
+      requeueDecided = true;
+      await this.#decideRequeue(args);
+    };
     try {
       activityId = `${key}:${last.messageId}:${this.now()}`;
       this.#activeReplies.set(activityId, {
@@ -2773,6 +6228,7 @@ export class ReplyPipeline {
         startedAt: this.now(),
       });
       this.#notifyActivity();
+      // 上下文（Gate 与 Action 共用）
       const batchIds = new Set(messages.map((message) => message.messageId));
       const sentReplies = this.#sentOutboxReplies(store, chatId);
       let contextMessages = isTopic
@@ -2816,32 +6272,79 @@ export class ReplyPipeline {
         colleagueId,
         chatId,
         messages,
-        new Set([...contextIds, ...delivery.deliveredIds]),
+        new Set([...contextIds, ...this.#deliveryState(conversationKeySource).deliveredIds]),
       );
-      if (isDirect) {
-        // 私聊消息直接发给这位同事，不再经过群聊的 Gate 意图判断。
-        this.logger.info?.(`[colleague-agent] 私聊直接进入回复（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）`);
-      } else {
-        let decision = null;
-        const earlyMatches = !isTopic
-          && early
-          && !early.controller?.signal?.aborted
-          && Array.isArray(early.messageIds)
-          && early.messageIds.length === messages.length
-          && early.messageIds.every((id, index) => id === messages[index]?.messageId);
-        if (earlyMatches) {
-          let earlyDecision = early.decision;
-          if (!earlyDecision && early.promise) {
-            try {
-              earlyDecision = await early.promise;
-            } catch {
-              earlyDecision = null;
-            }
-          }
-          if (earlyDecision && earlyDecision.degraded !== true) decision = earlyDecision;
+      // 决策：planned 快照校验 / early 复用 / Gate / 私聊直通
+      let fixedTargetId = null;
+      if (item.planned) {
+        const snapshot = item.plannedSnapshot ?? null;
+        const plannedDecision = item.plannedDecision ?? null;
+        fixedTargetId = snapshot?.targetMessageId ?? item.plannedTargetMessageId ?? null;
+        const frozenIds = snapshot?.messageIds ?? [];
+        const targetId = fixedTargetId && messages.some((message) => message.messageId === fixedTargetId) ? fixedTargetId : null;
+        const valid = Boolean(plannedDecision)
+          && item.plannedDecisionStale !== true
+          && snapshot
+          && messages.length === frozenIds.length
+          && this.#isGroupSnapshotValid({
+            snapshot,
+            frozenMessageIds: frozenIds,
+            messages,
+            target: targetId,
+            key,
+            threadKey: sourceThreadKey,
+          });
+        if (valid) {
+          decision = {
+            ...plannedDecision,
+            replyToMessageId: resolveReplyTarget({
+              messages,
+              fixedTarget: fixedTargetId,
+              decisionTarget: plannedDecision.replyToMessageId,
+            }),
+          };
+        } else {
+          item.plannedDecision = null;
         }
-        if (!decision) {
-          decision = await this.gate.judge({
+      }
+      if (!decision && !isDirect && !item.planned && early && early.consumed !== true) {
+        let earlyDecision = early.decision;
+        if (!earlyDecision && early.promise) {
+          try {
+            earlyDecision = await early.promise;
+          } catch {
+            earlyDecision = null;
+          }
+        }
+        const earlyValid = earlyDecision
+          && earlyDecision.degraded !== true
+          && this.#validateEarlySnapshot(early, messages, store, { key, threadKey: sourceThreadKey });
+        if (earlyValid) {
+          decision = earlyDecision;
+          early.consumed = true;
+        } else if (early) {
+          early.controller?.abort();
+          early.decision = null;
+          if (Array.isArray(early.messageIds)) void this.#reactions.clearMany(colleagueId, early.messageIds);
+        }
+      }
+      if (!decision) {
+        if (isDirect) {
+          decision = {
+            reply: true,
+            confidence: 1,
+            reason: '私聊直接回复',
+            closeBotThread: false,
+            waitForMore: false,
+            replyToMessageId: last.messageId,
+          };
+        } else {
+          const selfIds = this.#selfIdsFor(colleague, colleagueId);
+          const allBot = isBotOnlyBatch(messages);
+          const deterministic = this.#isDeterministicGate(messages, colleague, selfIds);
+          const targetClosed = fixedTargetId ? this.#botClosed.has(this.#conversationKey(key, fixedTargetId)) : false;
+          const hints = this.#waitForMoreHints(conversationKeySource, messages);
+          const call = () => this.gate.judge({
             colleague,
             chatId,
             batch: messages,
@@ -2849,58 +6352,106 @@ export class ReplyPipeline {
             replyContext,
             chatName: chatInfo.name,
             isTopic,
-            botThreadClosed,
+            botThreadClosed: sourceClosed || targetClosed,
             signal: controller.signal,
             now: this.now(),
-            selfIds: this.#selfIdsFor(colleague, colleagueId),
+            selfIds,
+            waitForMoreHints: hints,
           });
+          let judged;
+          if (deterministic) {
+            judged = await call();
+          } else {
+            const round = await this.#runGateRound({ key, allBotMessages: allBot, run, call });
+            if (round?.capped) {
+              try {
+                store.recordGateDecision?.({
+                  chatId,
+                  messageIds: messages.map((message) => message.messageId),
+                  reply: false,
+                  confidence: 0,
+                  reason: GATE_ROUND_LIMIT_REASON,
+                  closeBotThread: false,
+                  botThreadClosed: sourceClosed || targetClosed,
+                  degraded: false,
+                });
+              } catch {
+                // 忽略
+              }
+              this.logger.info?.(`[colleague-agent] 机器人连续轮次达到上限，强制沉默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
+              await finishQueuedIfNeeded(item.planned ? 'silent' : 'cancelled');
+              return;
+            }
+            judged = round;
+          }
+          decision = judged;
         }
-        const shouldCloseBotThread = isBotBatch && decision.closeBotThread === true;
+      }
+      if (controller.signal.aborted) throw abortError();
+      if (!decision || typeof decision !== 'object') throw new Error('Gate 未返回有效判断');
+      if (decision.waitForMore === true) decision = { ...decision, closeBotThread: false };
+      effectiveBotThreadClosed = sourceClosed || (fixedTargetId ? this.#botClosed.has(this.#conversationKey(key, fixedTargetId)) : false);
+      shouldCloseBase = !isDirect && isBotOnlyBatch(messages) && decision.closeBotThread === true && decision.waitForMore !== true;
+      if (!isDirect) {
         try {
           store.recordGateDecision?.({
             chatId,
             messageIds: messages.map((message) => message.messageId),
-            reply: decision.reply,
+            reply: decision.reply === true,
             confidence: decision.confidence,
             reason: decision.reason,
-            closeBotThread: shouldCloseBotThread,
-            botThreadClosed,
+            closeBotThread: shouldCloseBase,
+            botThreadClosed: effectiveBotThreadClosed,
             degraded: decision.degraded === true,
           });
         } catch (error) {
           this.logger.info?.(`[colleague-agent] 记录 Gate 判断失败（已忽略）：${safeMessage(error)}`);
         }
-        const stateNote = botThreadClosed ? '（已静默，重新分析新话题）' : '';
-        this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）${stateNote}：${decision.reply ? '回复' : '沉默'}${shouldCloseBotThread ? '（收尾并静默机器人对话）' : ''}（置信度 ${decision.confidence}）：${decision.reason}`);
-        if (!decision.reply) {
-          if (shouldCloseBotThread) {
-            const silenced = this.#closeBotConversation(conversationKey, decision.reason, key, humanEpoch);
-            if (silenced) {
-              this.logger.info?.(`[colleague-agent] 机器人对话收尾并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
-            }
+        const stateNote = effectiveBotThreadClosed ? '（已静默，重新分析新话题）' : '';
+        this.logger.info?.(`[colleague-agent] Gate 判断（${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}）${stateNote}：${decision.reply ? '回复' : '沉默'}${shouldCloseBase ? '（收尾并静默机器人对话）' : ''}（置信度 ${decision.confidence}）：${decision.reason}`);
+      }
+      if (decision.reply !== true) {
+        finalWaitDecision = decision;
+        if (shouldCloseBase) {
+          const silenced = this.#closeBotConversation(conversationKeySource, decision.reason, key, humanEpochAtDecision);
+          if (silenced) {
+            this.logger.info?.(`[colleague-agent] 机器人对话收尾并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
           }
-          await finishQueuedIfNeeded('cancelled');
-          return;
         }
-        if (shouldCloseBotThread) {
-          closeBotThread = true;
-          closeBotThreadReason = decision.reason;
-        } else if (botThreadClosed) {
-          reopenBotThread = true;
+        await finishQueuedIfNeeded(item.planned ? 'silent' : 'cancelled');
+        if (item.planned) {
+          item.progress = null;
+          item.progressTask = null;
         }
-        if (!isTopic && !hasHumanDirectMention) {
-          const chosen = typeof decision.replyToMessageId === 'string'
-            ? messages.find((item) => item.messageId === decision.replyToMessageId)
-            : null;
-          replyTarget = chosen ?? last;
-          effectiveThreadKey = replyTarget.messageId;
-          isTopic = true;
-          replyInThread = true;
-          conversationKey = this.#conversationKey(key, effectiveThreadKey);
-          delivery = this.#deliveryState(conversationKey);
-          switchedToThread = true;
-          this.logger.info?.(`[colleague-agent] 无真人明确 @，以话题形式回复到消息 ${replyTarget.messageId}：${colleagueId} / ${chatId}`);
-        }
+        return;
+      }
+      // 目标与路由
+      const targetId = resolveReplyTarget({
+        messages,
+        fixedTarget: fixedTargetId,
+        decisionTarget: decision.replyToMessageId,
+      }) ?? last.messageId;
+      replyTarget = messages.find((message) => message.messageId === targetId) ?? last;
+      const hasHumanDirect = messages.some((message) => message.senderType === 'user' && message.mentionedAccount === true);
+      const isTopicSource = isTopic || sourceThreadKey !== '';
+      const routeThread = isTopicSource || (chatType !== 'p2p' && !hasHumanDirect);
+      const switchedToThread = routeThread && !isTopicSource;
+      effectiveThreadKey = routeThread && !isTopicSource
+        ? replyTarget.messageId
+        : (isTopicSource ? effectiveThreadKey : sourceThreadKey);
+      isTopic = effectiveThreadKey !== '';
+      replyInThread = isTopic;
+      const conversationKey = this.#conversationKey(key, effectiveThreadKey);
+      const delivery = this.#deliveryState(conversationKey);
+      replyVersion = effectiveMessageVersion(replyTarget);
+      const answerBase = replyBaseKey(colleague.id, chatId, replyTarget.messageId, replyVersion);
+      const targetConversationKey = conversationKey;
+      effectiveBotThreadClosed = this.#botClosed.has(conversationKeySource) || this.#botClosed.has(targetConversationKey);
+      closeBotThread = shouldCloseBase;
+      closeBotThreadReason = decision.reason;
+      reopenBotThread = !shouldCloseBase && effectiveBotThreadClosed;
+      if (routeThread && !isTopicSource) {
+        this.logger.info?.(`[colleague-agent] 无真人明确 @，以话题形式回复到消息 ${replyTarget.messageId}：${colleagueId} / ${chatId}`);
       }
       for (const [id, label] of buildMentionDirectory([
         ...messages,
@@ -2918,23 +6469,36 @@ export class ReplyPipeline {
       colleague = this.#activeColleague(colleagueId, chatId, chatType);
       if (!colleague) {
         this.logger.info?.(`[colleague-agent] 回复生成前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
-        await finishQueuedIfNeeded('cancelled');
+        await this.#finishProgressCard({
+          progress,
+          colleague: this.#activeColleague(colleagueId, chatId, chatType) ?? { id: colleagueId, label: '' },
+          store,
+          card: this.#outcomeCard('cancelled', { id: colleagueId, label: '' }, null),
+          text: CANCELLED_TEXT,
+          outcomeKind: 'cancelled',
+        });
         return;
       }
+      // 最小间隔等待
       const guardWaitMs = this.#minIntervalWaitMs(key, colleague, this.now(), store);
-      if (progress.mode !== 'card' && guardWaitMs > 0) {
+      if (guardWaitMs > 0) {
         const queuedStartedAt = this.now();
         const queuedHint = this.#minIntervalQueuedHint(guardWaitMs);
-        progress = await this.#beginProgressReply(colleague, replyTarget, store, {
+        progress = await this.#ensureProgressForTarget({
+          progress,
+          item,
+          colleague,
+          store,
+          replyTarget,
+          replyVersion,
           replyInThread,
+          answerBase,
           queuedHint,
-          queuedElapsedMs: 0,
         });
         if (progress.mode === 'card') {
           this.#ensureQueuedHeartbeat(progress, colleague, { startedAt: queuedStartedAt, hint: queuedHint });
+          await this.#updateQueuedProgress(progress, colleague, queuedHint);
         }
-      } else if (progress.mode === 'card' && guardWaitMs > 0) {
-        await this.#updateQueuedProgress(progress, colleague, this.#minIntervalQueuedHint(guardWaitMs));
       }
       let startGuard;
       try {
@@ -2957,6 +6521,7 @@ export class ReplyPipeline {
             store,
             card: this.#outcomeCard(outcome.kind, colleague, null),
             text: outcome.text,
+            outcomeKind: outcome.kind,
           });
         }
         throw error;
@@ -2969,26 +6534,23 @@ export class ReplyPipeline {
           store,
           card: this.#outcomeCard('cancelled', colleague, null),
           text: CANCELLED_TEXT,
+          outcomeKind: 'cancelled',
         });
         return;
       }
       colleague = startGuard.colleague;
+      if (!(await this.#verifyBatchForOutbound(run, store))) throw abortError();
       const processingIds = new Set(
         messages
-          .filter((item) => isDirect || (item.mentionedAccount === true && !isBotSenderType(item.senderType)))
-          .map((item) => item.messageId),
+          .filter((message) => isDirect || (message.mentionedAccount === true && !isBotSenderType(message.senderType)))
+          .map((message) => message.messageId),
       );
       if (isDirect || !isBotSenderType(replyTarget.senderType)) processingIds.add(replyTarget.messageId);
       await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
-
       let memoryEntries = this.#recallMemoryEntries(store, chatId, messages);
       if (memoryEntries.length > 0 && this.memory && typeof this.memory.verifyMemorySources === 'function') {
         try {
-          const verified = await this.memory.verifyMemorySources({
-            store,
-            colleagueId,
-            memories: memoryEntries,
-          });
+          const verified = await this.memory.verifyMemorySources({ store, colleagueId, memories: memoryEntries });
           if (Array.isArray(verified?.memories)) memoryEntries = verified.memories;
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 校验记忆来源失败，本轮跳过相关记忆（${colleagueId} / ${chatId}）：${safeMessage(error)}`);
@@ -3027,18 +6589,96 @@ export class ReplyPipeline {
               .map((entry) => entry.workspace);
           }
         } catch {
-          // 读取同事列表失败时仍按工作区与 DSH 目录规则判断，不阻断回复。
+          // 读取同事列表失败时仍按工作区规则判断。
         }
       }
       if (progress.mode !== 'card') {
-        progress = await this.#beginProgressReply(colleague, replyTarget, store, { replyInThread });
+        progress = await this.#ensureProgressForTarget({
+          progress,
+          item,
+          colleague,
+          store,
+          replyTarget,
+          replyVersion,
+          replyInThread,
+          answerBase,
+        });
       }
       await this.#stopQueuedHeartbeat(progress);
       this.#stopTitleWatcher(key);
-      if (progress.mode === 'card') stream = this.#createProgressStream({ colleague, progress });
+      // 强制对账：claim 前
+      if (!(await this.#verifyBatchForOutbound(run, store))) throw abortError();
+      adapter = this.#answerAdapter(store);
+      let claim;
+      try {
+        claim = adapter.claimAnswer(answerBase, chatId, ANSWER_CLAIM_LEASE_MS, this.now());
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 回答认领异常（已忽略）：${colleagueId} / ${chatId} / ${replyTarget.messageId} / ${safeMessage(error)}`);
+        claim = { claimed: false, reason: 'claim_error' };
+      }
+      if (!claim.claimed) {
+        this.logger.info?.(`[colleague-agent] 回答认领失败（${claim.reason}）：${colleagueId} / ${chatId} / ${replyTarget.messageId}`);
+        if (progress.mode === 'card' && !progress.finished) {
+          await this.#finishProgressCard({
+            progress,
+            colleague,
+            store,
+            card: this.#outcomeCard('cancelled', colleague, null),
+            text: CANCELLED_TEXT,
+            outcomeKind: 'cancelled',
+          });
+        }
+        await clearBatchReactions();
+        return;
+      }
+      answer = {
+        base: answerBase,
+        chatId,
+        colleagueId,
+        messageId: replyTarget.messageId,
+        version: replyVersion,
+        store,
+        adapter,
+        attempt: claim.attempt,
+        exposure: 'none',
+        cancelRequested: false,
+        mainSent: false,
+        finalCarrier: null,
+        cardKey: progress.cardKey ?? null,
+        cardInstance: progress.cardInstance ?? 0,
+        target: replyTarget,
+        targetMessageId: replyTarget.messageId,
+      };
+      progress.answerBaseKey = answerBase;
+      progress.answerAttempt = claim.attempt;
+      progress.version = replyVersion;
+      progress.triggerMessageId = replyTarget.messageId;
+      progress.targetMessageId = replyTarget.messageId;
+      progress.replyInThread = replyInThread;
+      if (progress.mode === 'card') {
+        stream = this.#createProgressStream({ colleague, progress, answer, run, store });
+      }
+      noticeCtx = this.#createNoticeController({ answer, run, store, colleague, replyTarget, replyInThread });
+      leaseTimer = setInterval(() => {
+        try {
+          const renewed = adapter.renewAnswerLease(answer.base, answer.attempt);
+          if (renewed?.renewed !== true) {
+            run.ownershipLost = true;
+            run.cancelRequested = true;
+            run.stopOutbound = true;
+            answer.cancelRequested = true;
+            if (!controller.signal.aborted) controller.abort();
+            this.logger.warn?.(`[colleague-agent] 回答租约续租失败（${renewed?.reason ?? 'unknown'}），中止旧 run：${colleagueId} / ${chatId} / ${replyTarget.messageId}`);
+          }
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 回答租约续租异常（已忽略）：${safeMessage(error)}`);
+        }
+      }, this.answerRenewIntervalMs);
+      leaseTimer?.unref?.();
       const requesterName = isBotSenderType(replyTarget.senderType)
         ? `机器人 ${replyTarget.senderName || replyTarget.senderId || ''}`.trim()
         : (replyTarget.senderName || replyTarget.senderId || (chatType === 'p2p' ? '对方' : '群成员'));
+      run.stage = 'action';
       let action;
       try {
         const inboundAttachments = await this.#prepareInboundAttachments({
@@ -3081,42 +6721,92 @@ export class ReplyPipeline {
             requesterId: typeof replyTarget.senderId === 'string' ? replyTarget.senderId : '',
             triggerers,
             otherWorkspaces,
+            allTrustedHuman,
+            hasBotInput,
+            recheckAdminBypass: () => this.#recheckAdminBypass(run, store, messages),
+            ...(noticeCtx ? { notice: noticeCtx.controller } : {}),
           },
         });
       } catch (error) {
-        delivery.deliveredIds.clear();
+        const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
+        const outcome = cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
         await stream?.close();
-        if (progress.mode === 'card') {
-          const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
-          const outcome = cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
+        if (answer?.attempt) {
+          const state = adapter.getAnswerState(answer.base);
+          if (state.status === 'sending' && state.attempt === answer.attempt) {
+            if ((state.exposure ?? 'none') === 'none') {
+              adapter.markAnswerFailed(answer.base, answer.attempt, cancelled ? `cancelled:${outcome.kind}` : `failed:${safeMessage(error)}`);
+            } else {
+              adapter.markAnswerUnknown(answer.base, answer.attempt, cancelled ? `cancelled:${outcome.kind}` : `failed:${safeMessage(error)}`);
+            }
+          }
+        }
+        if (progress.mode === 'card' && !progress.finished) {
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
             card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
             text: outcome.text,
+            outcomeKind: outcome.kind,
           });
         }
+        if (!cancelled && decision) finalWaitDecision = decision;
+        const state = answer?.attempt ? adapter.getAnswerState(answer.base) : null;
+        await decideRequeueOnce({
+          run,
+          item,
+          messages,
+          store,
+          colleagueId,
+          chatId,
+          chatType,
+          threadKey,
+          originalTargetId: replyTarget.messageId,
+          originalTargetVersion: replyVersion,
+          outcomeStatus: state?.status ?? (cancelled ? null : 'failed'),
+          exposure: state?.exposure ?? 'none',
+          preActionInvalidated: false,
+          taskCompleted: false,
+        });
         throw error;
       }
       if (controller.signal.aborted) {
-        delivery.deliveredIds.clear();
+        const outcome = this.#abortOutcome(run);
         await stream?.close();
-        if (progress.mode === 'card') {
-          const outcome = this.#abortOutcome(run);
+        const settled = this.#settleUnsendingAnswer(answer, `cancelled:${outcome.kind}`);
+        if (progress.mode === 'card' && !progress.finished) {
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
             card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
             text: outcome.text,
+            outcomeKind: outcome.kind,
           });
         }
+        const preActionInvalidated = Boolean(run.inputInvalidated && !answer?.attempt);
+        await decideRequeueOnce({
+          run,
+          item,
+          messages,
+          store,
+          colleagueId,
+          chatId,
+          chatType,
+          threadKey,
+          originalTargetId: replyTarget.messageId,
+          originalTargetVersion: replyVersion,
+          outcomeStatus: settled.status,
+          exposure: settled.exposure,
+          preActionInvalidated,
+          taskCompleted: false,
+        });
         throw abortError();
       }
+      replyAttempted = true;
       const returnedSessionId = typeof action?.sessionId === 'string' && action.sessionId !== '' ? action.sessionId : null;
       if (returnedSessionId && delivery.sessionId && returnedSessionId !== delivery.sessionId) {
-        // 新会话没有旧会话的投递记录，下一轮重新补一次最近上下文。
         delivery.deliveredIds = new Set();
         delivery.sessionId = returnedSessionId;
       } else {
@@ -3145,15 +6835,34 @@ export class ReplyPipeline {
       if (text === '' && attachments.length === 0) {
         this.logger.warn?.(`[colleague-agent] 同事没有生成可发送的文字回复：${colleagueId} / ${chatId}`);
         await stream?.close();
-        if (progress.mode === 'card') {
+        const settled = this.#settleUnsendingAnswer(answer, 'empty_output');
+        if (progress.mode === 'card' && !progress.finished) {
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
             card: this.#outcomeCard('failure', colleague, stream?.state ?? null),
             text: FAILURE_TEXT,
+            outcomeKind: 'failure',
           });
         }
+        finalWaitDecision = decision;
+        await decideRequeueOnce({
+          run,
+          item,
+          messages,
+          store,
+          colleagueId,
+          chatId,
+          chatType,
+          threadKey,
+          originalTargetId: replyTarget.messageId,
+          originalTargetVersion: replyVersion,
+          outcomeStatus: settled.status ?? 'failed',
+          exposure: settled.exposure,
+          preActionInvalidated: false,
+          taskCompleted: true,
+        });
         return;
       }
       const replyText = text !== ''
@@ -3163,13 +6872,15 @@ export class ReplyPipeline {
       if (!latest) {
         this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         await stream?.close();
-        if (progress.mode === 'card') {
+        this.#settleUnsendingAnswer(answer, 'colleague_inactive');
+        if (progress.mode === 'card' && !progress.finished) {
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
             card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
+            outcomeKind: 'cancelled',
           });
         }
         return;
@@ -3191,89 +6902,194 @@ export class ReplyPipeline {
         if (error?.name === 'AbortError' || controller.signal.aborted) {
           const outcome = this.#abortOutcome(run);
           await stream?.close();
-          if (progress.mode === 'card') {
+          const settled = this.#settleUnsendingAnswer(answer, `cancelled:${outcome.kind}`);
+          if (progress.mode === 'card' && !progress.finished) {
             await this.#finishProgressCard({
               progress,
               colleague,
               store,
               card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
               text: outcome.text,
+              outcomeKind: outcome.kind,
             });
           }
+          const preActionInvalidated = Boolean(run.inputInvalidated && !answer?.attempt);
+          await decideRequeueOnce({
+            run,
+            item,
+            messages,
+            store,
+            colleagueId,
+            chatId,
+            chatType,
+            threadKey,
+            originalTargetId: replyTarget.messageId,
+            originalTargetVersion: replyVersion,
+            outcomeStatus: settled.status,
+            exposure: settled.exposure,
+            preActionInvalidated,
+            taskCompleted: false,
+          });
         }
         throw error;
       }
       if (!sendGuard.colleague) {
         this.logger.info?.(`[colleague-agent] 延后期间取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
         await stream?.close();
-        if (progress.mode === 'card') {
+        this.#settleUnsendingAnswer(answer, 'colleague_inactive');
+        if (progress.mode === 'card' && !progress.finished) {
           await this.#finishProgressCard({
             progress,
             colleague,
             store,
             card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
             text: CANCELLED_TEXT,
+            outcomeKind: 'cancelled',
           });
         }
         return;
       }
       colleague = sendGuard.colleague;
+      if (!(await this.#verifyBatchForOutbound(run, store))) throw abortError();
+      run.stage = 'delivering';
       await stream?.close();
-      const sent = progress.mode === 'card'
-        ? await this.#finishCardReply({
+      let deliveryOutcome;
+      if (progress.mode === 'card') {
+        deliveryOutcome = await this.#deliverCardReply({
+          answer,
+          run,
           colleague,
-          message: replyTarget,
-          text: replyText,
           store,
           progress,
+          message: replyTarget,
+          text: replyText,
           state: stream?.state ?? null,
           sessionId: typeof action?.sessionId === 'string' ? action.sessionId : '',
           replyInThread,
           mentionNames,
-          signal: controller.signal,
-          run,
-        })
-        : await this.#sendReply(colleague, replyTarget, replyText, store, { replyInThread, mentionNames });
-      let delivered = sent;
-      if (sent && attachments.length > 0) {
-        const attachmentResult = await this.#sendAttachments(colleague, replyTarget, attachments, store, {
-          replyInThread,
-          notices: attachmentNotices,
         });
-        if (attachmentResult.sentAny) delivered = true;
+      } else {
+        deliveryOutcome = await this.#deliverTextReply({
+          answer,
+          run,
+          colleague,
+          store,
+          message: replyTarget,
+          text: replyText,
+          mentionNames,
+          replyInThread,
+        });
       }
-      if (delivered) {
+      let stateAfter = adapter.getAnswerState(answer.base);
+      if (stateAfter.status === 'sending' && stateAfter.attempt === answer.attempt) {
+        const settled = this.#settleUnsendingAnswer(answer, 'not_sent');
+        stateAfter = adapter.getAnswerState(answer.base);
+        deliveryOutcome = { ...deliveryOutcome, ...settled };
+      }
+      const mainSent = answer.mainSent === true;
+      if (mainSent && attachments.length > 0) {
+        await this.#sendAttachmentsForAnswer({
+          answer,
+          run,
+          colleague,
+          store,
+          message: replyTarget,
+          attachments,
+          replyInThread,
+          noticeCtx,
+          attachmentNotices,
+        });
+      }
+      if (mainSent) {
         this.#recordSent(key, colleague, this.now(), store);
         this.#enqueueMemorySummary({ store, colleague, chatId, threadKey: effectiveThreadKey });
         if (closeBotThread) {
           let silenced = false;
-          for (const closedKey of new Set([botStateKey, conversationKey])) {
-            if (this.#closeBotConversation(closedKey, closeBotThreadReason, key, humanEpoch)) silenced = true;
+          for (const closedKey of new Set([conversationKeySource, targetConversationKey])) {
+            const expected = this.#humanEpoch.get(closedKey) ?? 0;
+            if (this.#closeBotConversation(closedKey, closeBotThreadReason, key, expected)) silenced = true;
           }
           if (silenced) {
             this.logger.info?.(`[colleague-agent] 机器人对话已收尾确认并静默：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
           }
         } else if (reopenBotThread) {
-          for (const closedKey of new Set([botStateKey, conversationKey])) this.#botClosed.delete(closedKey);
+          for (const closedKey of new Set([conversationKeySource, targetConversationKey])) {
+            this.#botClosed.delete(closedKey);
+            this.#bumpWaitEpoch(closedKey);
+          }
           this.logger.info?.(`[colleague-agent] 机器人对话重新开启：${colleagueId} / ${chatId} / ${messages.map((message) => message.messageId).join(',')}`);
         }
       }
+      finalWaitDecision = decision;
+      await decideRequeueOnce({
+        run,
+        item,
+        messages,
+        store,
+        colleagueId,
+        chatId,
+        chatType,
+        threadKey,
+        originalTargetId: replyTarget.messageId,
+        originalTargetVersion: replyVersion,
+        outcomeStatus: mainSent ? 'sent' : (stateAfter.status === 'unknown' ? 'unknown' : 'failed'),
+        exposure: stateAfter.exposure ?? 'none',
+        preActionInvalidated: false,
+        taskCompleted: true,
+      });
     } catch (error) {
       if (progress.mode === 'card' && !progress.finished) {
         await stream?.close();
-        const outcome = error?.name === 'AbortError' || controller.signal.aborted
-          ? this.#abortOutcome(run)
-          : { kind: 'failure', text: FAILURE_TEXT };
+        const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
+        const outcome = cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
         await this.#finishProgressCard({
           progress,
           colleague,
           store,
           card: this.#outcomeCard(outcome.kind, colleague, stream?.state ?? null),
           text: outcome.text,
+          outcomeKind: outcome.kind,
+        });
+      } else if (answer?.attempt) {
+        await stream?.close();
+      }
+      const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
+      if (answer?.attempt) {
+        const state = adapter?.getAnswerState(answer.base);
+        if (state?.status === 'sending' && state.attempt === answer.attempt) {
+          const outcome = this.#abortOutcome(run);
+          if ((state.exposure ?? 'none') === 'none') {
+            answer.adapter.markAnswerFailed(answer.base, answer.attempt, cancelled ? `cancelled:${outcome.kind}` : `failed:${safeMessage(error)}`);
+          } else {
+            answer.adapter.markAnswerUnknown(answer.base, answer.attempt, cancelled ? `cancelled:${outcome.kind}` : `failed:${safeMessage(error)}`);
+          }
+        }
+      }
+      if (!replyAttempted) {
+        const state = answer?.attempt ? adapter?.getAnswerState(answer.base) : null;
+        const preActionInvalidated = Boolean(run.inputInvalidated && !answer?.attempt);
+        const outcomeStatus = cancelled ? (state?.status === 'sent' ? 'sent' : (state?.status === 'unknown' ? 'unknown' : (answer?.attempt ? 'failed' : null))) : (state?.status ?? 'failed');
+        await decideRequeueOnce({
+          run,
+          item,
+          messages,
+          store,
+          colleagueId,
+          chatId,
+          chatType,
+          threadKey,
+          originalTargetId: replyTarget.messageId,
+          originalTargetVersion: replyVersion,
+          outcomeStatus,
+          exposure: state?.exposure ?? 'none',
+          preActionInvalidated,
+          taskCompleted: false,
         });
       }
       throw error;
     } finally {
+      run.settled = true;
+      if (leaseTimer !== null) clearInterval(leaseTimer);
       await this.#stopQueuedHeartbeat(progress);
       if (stream) await stream.close();
       await clearBatchReactions();
@@ -3290,383 +7106,108 @@ export class ReplyPipeline {
       }
       if (this.#runs.get(key) === run) this.#runs.delete(key);
       if (this.#controllers.get(key) === controller) this.#controllers.delete(key);
+      for (const message of messages) {
+        if (typeof message?.messageId === 'string') {
+          this.#maybeRecycleMessageState(colleagueId, message.messageId);
+        }
+      }
+      if (run.stopOutbound || run.cancelRequested || run.inputInvalidated || this.#lifecycle === 'interrupted') {
+        this.#stopTitleWatcher(key);
+      }
       if (activityId !== null) {
         this.#activeReplies.delete(activityId);
         this.#notifyActivity();
       }
+      if (finalWaitDecision && !run.inputInvalidated && !run.abortReason && !controller.signal.aborted && this.#lifecycle !== 'interrupted') {
+        this.#finishWaitForMore({
+          start: waitStart,
+          messages,
+          decision: finalWaitDecision,
+          conversationKey: conversationKeySource,
+        });
+      }
+      for (const [noticeKey, info] of noticeCtx?.notices ?? []) {
+        if (info.failed) continue;
+        if (info.status === 'passed' || info.status === 'sent') continue;
+        try {
+          await noticeCtx.controller.fail({
+            noticeKey,
+            index: info.index,
+            fileName: info.fileName ?? '',
+            card: buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName: info.fileName ?? '', status: 'failed' }),
+          });
+        } catch {
+          // 双收尾幂等，失败不阻断。
+        }
+      }
       for (const [messageId, fileName] of [...attachmentNotices]) {
         attachmentNotices.delete(messageId);
-        await this.#updateAttachmentNotice(colleagueId, messageId, fileName, 'failed', colleague.label);
+        const noticeKey = noticeCtx?.noticeKeyForProvider(messageId) ?? null;
+        if (!noticeKey) {
+          if (answer?.attempt && this.#lifecycle !== 'interrupted' && !run.stopOutbound) {
+            try {
+              await this.#callGateway('updateCard', [
+                colleagueId,
+                messageId,
+                buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
+              ]);
+            } catch {
+              // 忽略
+            }
+          }
+          continue;
+        }
+        try {
+          await noticeCtx.controller.fail({
+            noticeKey,
+            index: 0,
+            fileName,
+            card: buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
+          });
+        } catch {
+          // 忽略
+        }
       }
       await Promise.allSettled([...attachmentCleanupDirs].map((dir) => rm(dir, { recursive: true, force: true })));
     }
   }
 
-  async #finishCardReply({
-    colleague,
-    message,
-    text,
-    store,
-    progress,
-    state = null,
-    sessionId = '',
-    replyInThread = messageThreadKey(message) !== '',
-    mentionNames = new Map(),
-    signal = null,
-    run = null,
-  }) {
-    const original = typeof text === 'string' ? text.trim() : '';
-    if (original === '') return false;
-    let completedAt = this.now();
-    const initialTitle = state?.sessionTitle || '';
-    const titleState = { current: initialTitle };
-    const buildCardFor = (part, meta, title = titleState.current) => {
-      const label = title || colleague.label;
-      if (meta.index === 0) {
-        return state
-          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label, completedAt })
-          : buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
-      }
-      return buildContinuationCard({
-        label,
-        text: part,
-        colleagueLabel: colleague.label,
-        index: meta.index,
-        total: meta.total,
-      });
-    };
-    let parts = null;
-    let legacyChunks = null;
-    try {
-      const plan = await planCardParts({
-        text: original,
-        buildCard: (part, meta) => buildCardFor(part, meta),
-        llm: this.llm,
-        signal,
-        logger: this.logger,
-        timeoutMs: CARD_SPLIT_TIMEOUT_MS,
-        now: this.now,
-      });
-      parts = plan.parts;
-    } catch (error) {
-      if (signal?.aborted) {
-        const outcome = this.#abortOutcome(run);
-        await this.#finishProgressCard({
-          progress,
-          colleague,
-          store,
-          card: this.#outcomeCard(outcome.kind, colleague, state),
-          text: outcome.text,
-        });
-        throw error?.name === 'AbortError' ? error : abortError();
-      }
-      this.logger.warn?.(`[colleague-agent] 长回答拆卡失败，退回首张卡片加文本续段：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
-      const chunks = splitReplyText(original);
-      if (chunks.length === 0) return false;
-      parts = [chunks[0]];
-      legacyChunks = chunks;
+  #validateEarlySnapshot(early, messages, store, { key, threadKey }) {
+    if (!early || early.controller?.signal?.aborted) return false;
+    const snapshot = early.snapshot;
+    if (!snapshot) return false;
+    if (!Array.isArray(early.messageIds) || early.messageIds.length !== messages.length) return false;
+    for (let index = 0; index < messages.length; index += 1) {
+      if (messages[index]?.messageId !== early.messageIds[index]) return false;
     }
-    completedAt = this.now();
-    if (!Array.isArray(parts) || parts.length === 0) return false;
-    const total = parts.length;
-    const titleTargets = [];
-    const updated = await this.#finishProgressCard({
-      progress,
-      colleague,
-      store,
-      card: buildCardFor(parts[0], { index: 0, total }),
-      text: parts[0],
-    });
-    let sentAny = false;
-    if (updated) {
-      sentAny = true;
-      titleTargets.push({
-        messageId: progress.messageId,
-        update: async (title) => {
-          const card = buildCardFor(parts[0], { index: 0, total }, title);
-          if (progress.cardkit) await this.#updateCardKitCard(colleague, progress, card);
-          else await this.gateway.updateCard(colleague.id, progress.messageId, card);
-        },
-      });
-      this.#watchCardTitle({
-        key: this.#chatKey(colleague.id, message.chatId),
-        colleague,
-        initialTitle,
-        sessionId,
-        titleState,
-        targets: titleTargets,
-      });
-      if (legacyChunks !== null) {
-        if (legacyChunks.length > 1) {
-          const rest = await this.#sendTextChunks(colleague, message, legacyChunks, store, 1, { replyInThread, mentionNames });
-          if (rest) sentAny = true;
-        }
-      } else {
-        for (let index = 1; index < parts.length; index += 1) {
-          const usedTitle = titleState.current;
-          const card = buildCardFor(parts[index], { index, total });
-          const result = await this.#sendFollowupCard({
-            colleague,
-            message,
-            store,
-            part: parts[index],
-            card,
-            cardNumber: index + 1,
-            replyInThread,
-          });
-          if (result.delivered) sentAny = true;
-          if (result.messageId) {
-            const messageId = result.messageId;
-            const target = {
-              messageId,
-              update: async (title) => {
-                await this.gateway.updateCard(colleague.id, messageId, buildCardFor(parts[index], { index, total }, title));
-              },
-            };
-            titleTargets.push(target);
-            if (titleState.current !== usedTitle) {
-              try {
-                await target.update(titleState.current);
-              } catch (error) {
-                this.logger.warn?.(`[colleague-agent] 更新后续回复卡片标题失败：${colleague.id} / ${messageId} / ${safeMessage(error)}`);
-              }
-            }
-          }
-          if (result.failed) {
-            const fallbackChunks = splitReplyText(parts[index]);
-            if (fallbackChunks.length > 0) {
-              const rest = await this.#sendTextChunks(colleague, message, fallbackChunks, store, 0, {
-                replyInThread,
-                mentionNames,
-                keyPrefix: `reply:${colleague.id}:${message.messageId}:card:${index + 1}:text`,
-              });
-              if (rest) sentAny = true;
-            }
-          }
-        }
-      }
-    } else {
-      // 卡片更新失败：回退为文本回复，确保答案能送达。
-      this.logger.warn?.(`[colleague-agent] 卡片更新失败，改用文本回复：${colleague.id} / ${message.messageId}`);
-      sentAny = await this.#sendTextChunks(colleague, message, splitReplyText(original), store, 0, { replyInThread, mentionNames });
+    if (!Array.isArray(snapshot.messageIds) || snapshot.messageIds.length !== messages.length) return false;
+    for (let index = 0; index < snapshot.messageIds.length; index += 1) {
+      if (snapshot.messageIds[index] !== messages[index]?.messageId) return false;
     }
-    if (sentAny) {
-      const suffix = legacyChunks !== null && legacyChunks.length > 1
-        ? `${legacyChunks.length} 段`
-        : (total > 1 ? `${total} 张卡片` : '单段');
-      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${suffix}）`);
+    for (const message of messages) {
+      if (isMessageUnjudgeable(message)) return false;
+      if (effectiveMessageVersion(message) !== snapshot.versions[message.messageId]) return false;
+      if (!identityEquals(messageIdentity(message), snapshot.identity[message.messageId])) return false;
     }
-    return sentAny;
-  }
-
-  async #sendFollowupCard({ colleague, message, store, part, card, cardNumber, replyInThread }) {
-    const dedupeKey = `reply:${colleague.id}:${message.messageId}:card:${cardNumber}`;
-    let intent;
-    try {
-      intent = store.createOutboxIntent({
-        dedupeKey,
-        chatId: message.chatId,
-        replyToMessageId: message.messageId,
-        text: part,
-      });
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 记录回复卡片发送意图失败：${colleague.id} / ${message.messageId} / ${dedupeKey} / ${safeMessage(error)}`);
-      return { delivered: false, messageId: null, failed: false };
-    }
-    if (!intent.created) {
-      const messageId = typeof intent.entry?.providerMessageId === 'string' ? intent.entry.providerMessageId : null;
-      return { delivered: messageId !== null, messageId, failed: false };
-    }
-    try {
-      store.updateOutboxStatus(intent.entry.id, 'sending');
-      const result = await this.gateway.replyCard(colleague.id, message.messageId, card, { replyInThread });
-      store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-      return { delivered: true, messageId: result.providerMessageId || null, failed: false };
-    } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
-      const status = outcome === 'failed' ? 'failed' : 'unknown';
-      try {
-        store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
-      } catch (statusError) {
-        this.logger.warn?.(`[colleague-agent] 更新回复卡片发送状态失败：${safeMessage(statusError)}`);
-      }
-      this.logger.warn?.(`[colleague-agent] 发送后续回复卡片失败（${status}）：${colleague.id} / ${message.messageId} / ${dedupeKey} / ${safeMessage(error)}`);
-      return { delivered: false, messageId: null, failed: true };
-    }
-  }
-
-  async #sendReply(colleague, message, text, store, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map() } = {}) {
-    const chunks = splitReplyText(text);
-    if (chunks.length === 0) return false;
-    const sentAny = await this.#sendTextChunks(colleague, message, chunks, store, 0, { replyInThread, mentionNames });
-    if (sentAny) {
-      this.logger.info?.(`[colleague-agent] 已回复${message.chatType === 'p2p' ? '私聊' : '群消息'}：${colleague.id} / ${message.messageId}（${chunks.length > 1 ? `${chunks.length} 段` : '单段'}）`);
-    }
-    return sentAny;
-  }
-
-  async #sendTextChunks(colleague, message, chunks, store, startIndex, { replyInThread = messageThreadKey(message) !== '', mentionNames = new Map(), keyPrefix = '' } = {}) {
-    let sentAny = false;
-    const intentPrefix = keyPrefix || `reply:${colleague.id}:${message.messageId}`;
-    for (let index = startIndex; index < chunks.length; index += 1) {
-      const chunk = formatMentionsForText(chunks[index], mentionNames);
-      let intent;
-      try {
-        intent = store.createOutboxIntent({
-          dedupeKey: `${intentPrefix}:${index}`,
-          chatId: message.chatId,
-          replyToMessageId: message.messageId,
-          text: chunk,
-        });
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 记录回复发送意图失败：${safeMessage(error)}`);
-        return sentAny;
-      }
-      if (!intent.created) continue;
-      try {
-        store.updateOutboxStatus(intent.entry.id, 'sending');
-        const result = await this.gateway.replyText(colleague.id, message.messageId, chunk, {
-          replyInThread,
-        });
-        store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-        sentAny = true;
-      } catch (error) {
-        const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
-        const status = outcome === 'failed' ? 'failed' : 'unknown';
+    const conversationKey = this.#conversationKey(key, threadKey);
+    if ((this.#humanEpoch.get(conversationKey) ?? 0) !== snapshot.humanEpoch) return false;
+    if ((this.#botWaitEpochs.get(conversationKey) ?? 0) !== snapshot.waitEpoch) return false;
+    if (this.#botClosed.has(conversationKey) !== snapshot.botThreadClosed) return false;
+    if (store && this.#isRealStore(store) && typeof store.getMessage === 'function') {
+      for (const message of messages) {
+        let row = null;
         try {
-          store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
-        } catch (statusError) {
-          this.logger.warn?.(`[colleague-agent] 更新回复发送状态失败：${safeMessage(statusError)}`);
+          row = store.getMessage(message.messageId);
+        } catch {
+          row = null;
         }
-        this.logger.warn?.(`[colleague-agent] 回复发送失败（${status}）：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
-        break;
+        if (!row || row.deleted === true || row.purged === true || row.sourceReadable === false || row.source_readable === 0) return false;
+        if (row.identityConflict === true || row.senderType === 'conflict') return false;
+        if (effectiveMessageVersion(row) !== snapshot.versions[message.messageId]) return false;
+        if (!identityEquals(messageIdentity(row), snapshot.identity[message.messageId])) return false;
       }
     }
-    return sentAny;
-  }
-
-  async #deliverAttachment(colleagueId, messageId, attachment, { replyInThread = false } = {}) {
-    if (attachment.kind === 'image') {
-      if (typeof this.gateway.uploadImage !== 'function' || typeof this.gateway.replyMedia !== 'function') {
-        throw new Error('飞书网关不支持发送图片附件');
-      }
-      const uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
-      return await this.gateway.replyMedia(colleagueId, messageId, {
-        msgType: 'image',
-        content: { image_key: uploaded.imageKey },
-      }, { replyInThread });
-    }
-    if (typeof this.gateway.uploadFile !== 'function' || typeof this.gateway.replyMedia !== 'function') {
-      throw new Error('飞书网关不支持发送文件附件');
-    }
-    const uploaded = attachment.kind === 'video'
-      ? await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'mp4', fileName: attachment.name })
-      : await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'stream', fileName: attachment.name });
-    return await this.gateway.replyMedia(colleagueId, messageId, {
-      msgType: attachment.kind === 'video' ? 'media' : 'file',
-      content: { file_key: uploaded.fileKey },
-    }, { replyInThread });
-  }
-
-  async #updateAttachmentNotice(colleagueId, messageId, fileName, status, label = '') {
-    if (typeof messageId !== 'string' || messageId === '') return false;
-    if (typeof this.gateway.updateCard !== 'function') return false;
-    try {
-      await this.gateway.updateCard(
-        colleagueId,
-        messageId,
-        buildAttachmentReviewCard({ label: label || 'AI 同事', fileName, status }),
-      );
-      return true;
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 更新附件检查卡片失败：${colleagueId} / ${messageId} / ${safeMessage(error)}`);
-      return false;
-    }
-  }
-
-  async #sendAttachments(colleague, message, attachments, store, { replyInThread = messageThreadKey(message) !== '', notices = null } = {}) {
-    let sentAny = false;
-    const failures = [];
-    const finishNotice = async (attachment, status) => {
-      const noticeId = typeof attachment.noticeMessageId === 'string' ? attachment.noticeMessageId : '';
-      if (noticeId === '') return;
-      notices?.delete(noticeId);
-      await this.#updateAttachmentNotice(colleague.id, noticeId, attachment.name, status, colleague.label);
-    };
-    for (let index = 0; index < attachments.length; index += 1) {
-      const attachment = attachments[index];
-      const dedupeKey = `attachment:${colleague.id}:${message.messageId}:${index}:${attachment.name}`;
-      let intent;
-      try {
-        intent = store.createOutboxIntent({
-          dedupeKey,
-          chatId: message.chatId,
-          replyToMessageId: message.messageId,
-          text: `[附件] ${attachment.name}`,
-        });
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 记录附件发送意图失败：${safeMessage(error)}`);
-        failures.push({ name: attachment.name, error: safeMessage(error) });
-        await finishNotice(attachment, 'failed');
-        continue;
-      }
-      if (!intent.created) {
-        if (intent.entry?.status === 'sent') sentAny = true;
-        await finishNotice(attachment, intent.entry?.status === 'sent' ? 'sent' : 'failed');
-        continue;
-      }
-      try {
-        store.updateOutboxStatus(intent.entry.id, 'sending');
-        const result = await this.#deliverAttachment(colleague.id, message.messageId, attachment, { replyInThread });
-        store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-        sentAny = true;
-        this.logger.info?.(`[colleague-agent] 已发送附件（${attachment.kind}）：${colleague.id} / ${message.messageId} / ${attachment.name}`);
-        await finishNotice(attachment, 'sent');
-      } catch (error) {
-        const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
-        const status = outcome === 'failed' ? 'failed' : 'unknown';
-        try {
-          store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
-        } catch (statusError) {
-          this.logger.warn?.(`[colleague-agent] 更新附件发送状态失败：${safeMessage(statusError)}`);
-        }
-        failures.push({ name: attachment.name, error: safeMessage(error) });
-        this.logger.warn?.(`[colleague-agent] 附件发送失败（${status}）：${colleague.id} / ${message.messageId} / ${attachment.name} / ${safeMessage(error)}`);
-        await finishNotice(attachment, 'failed');
-      }
-    }
-    if (failures.length > 0) {
-      const noticeText = `附件发送失败：${failures.map((item) => `「${item.name}」${item.error}`).join('；')}`.slice(0, 3800);
-      const noticeKey = `attachment-error:${colleague.id}:${message.messageId}:${failures.map((item) => item.name).join('|')}`;
-      let notice;
-      try {
-        notice = store.createOutboxIntent({
-          dedupeKey: noticeKey,
-          chatId: message.chatId,
-          replyToMessageId: message.messageId,
-          text: noticeText,
-        });
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 记录附件失败提示意图失败：${safeMessage(error)}`);
-      }
-      if (notice?.created) {
-        try {
-          store.updateOutboxStatus(notice.entry.id, 'sending');
-          const result = await this.gateway.replyText(colleague.id, message.messageId, noticeText, { replyInThread });
-          store.updateOutboxStatus(notice.entry.id, 'sent', { providerMessageId: result.providerMessageId });
-        } catch (error) {
-          const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
-          const status = outcome === 'failed' ? 'failed' : 'unknown';
-          try {
-            store.updateOutboxStatus(notice.entry.id, status, { error: safeMessage(error) });
-          } catch (statusError) {
-            this.logger.warn?.(`[colleague-agent] 更新附件失败提示状态失败：${safeMessage(statusError)}`);
-          }
-          this.logger.warn?.(`[colleague-agent] 发送附件失败提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
-        }
-      }
-    }
-    return { sentAny, failures };
+    return true;
   }
 
   async stopColleague(colleagueId) {
@@ -3690,22 +7231,43 @@ export class ReplyPipeline {
     for (const [messageId, request] of [...this.#interruptRequests.entries()]) {
       if (request.colleagueId === colleagueId) this.#interruptRequests.delete(messageId);
     }
-    for (const key of [...this.#queues.keys()]) {
+    for (const [key, planning] of [...this.#planning.entries()]) {
       if (!key.startsWith(prefix)) continue;
-      const queue = this.#queues.get(key) ?? [];
+      planning.controller.abort();
+      this.#planning.delete(key);
+      for (const item of planning.itemRefs ?? []) item.planning = false;
+    }
+    this.#clearAllBotRechecks(colleagueId);
+    for (const [key, queue] of [...this.#queues.entries()]) {
+      if (!key.startsWith(prefix)) continue;
       this.#queues.delete(key);
       for (const item of queue) abandoned.push(this.#abandonQueuedItem(item, 'cancelled'));
-      const controller = this.#controllers.get(key);
-      if (controller) controller.abort();
-      this.#sentTimes.delete(key);
+    }
+    for (const run of [...this.#runs.values()]) {
+      if (run.colleagueId !== colleagueId) continue;
+      run.stopOutbound = true;
+      run.cancelRequested = true;
+      if (!run.controller.signal.aborted) run.controller.abort();
     }
     for (const key of [...this.#sentTimes.keys()]) {
       if (key.startsWith(prefix)) this.#sentTimes.delete(key);
     }
-    for (const map of [this.#botClosed, this.#humanEpoch]) {
+    for (const map of [this.#botClosed, this.#humanEpoch, this.#botWaitEpochs, this.#botRounds]) {
       for (const key of [...map.keys()]) {
         if (key.startsWith(prefix)) map.delete(key);
       }
+    }
+    for (const key of [...this.#botWaitForMore.keys()]) {
+      if (key.startsWith(prefix)) this.#botWaitForMore.delete(key);
+    }
+    for (const key of [...this.#botSubmittedVersions.keys()]) {
+      if (key.startsWith(prefix)) this.#botSubmittedVersions.delete(key);
+    }
+    for (const key of [...this.#botDeferredVersions.keys()]) {
+      if (key.startsWith(prefix)) this.#botDeferredVersions.delete(key);
+    }
+    for (const key of [...this.#messageChangeGen.keys()]) {
+      if (key.startsWith(prefix)) this.#messageChangeGen.delete(key);
     }
     for (const key of [...this.#deliveryStates.keys()]) {
       if (key.startsWith(prefix)) this.#deliveryStates.delete(key);
@@ -3733,9 +7295,24 @@ export class ReplyPipeline {
     });
   }
 
+  async #enterInterrupted() {
+    if (this.#lifecycle === 'interrupted') return;
+    this.#lifecycle = 'interrupted';
+    this.#shutdownInterrupted = true;
+    for (const run of [...this.#runs.values()]) {
+      run.stopOutbound = true;
+      run.cancelRequested = true;
+      if (!run.controller.signal.aborted) run.controller.abort();
+    }
+    for (const controller of [...this.#controllers.values()]) {
+      if (!controller.signal.aborted) controller.abort();
+    }
+    this.#controllers.clear();
+  }
+
   async dispose() {
-    if (this.#disposed) return;
-    this.#disposed = true;
+    if (this.#lifecycle !== 'running') return;
+    this.#lifecycle = 'draining';
     this.#reactions.stop();
     for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     for (const pending of this.#pending.values()) {
@@ -3743,6 +7320,12 @@ export class ReplyPipeline {
       pending.early?.controller?.abort();
     }
     this.#pending.clear();
+    for (const [key, planning] of [...this.#planning.entries()]) {
+      planning.controller.abort();
+      this.#planning.delete(key);
+      for (const item of planning.itemRefs ?? []) item.planning = false;
+    }
+    this.#clearAllBotRechecks();
     const queuedItems = [];
     for (const queue of this.#queues.values()) {
       if (Array.isArray(queue)) queuedItems.push(...queue);
@@ -3761,15 +7344,19 @@ export class ReplyPipeline {
       await this.#waitForOpenTasks(activeTasks, this.shutdownGraceMs);
     }
     if (this.#tasks.size > 0) {
-      this.#shutdownInterrupted = true;
-      for (const controller of [...this.#controllers.values()]) controller.abort();
-      this.#controllers.clear();
+      await this.#enterInterrupted();
       await Promise.allSettled([...this.#tasks]);
     }
     for (const key of [...this.#titleWatchers.keys()]) this.#stopTitleWatcher(key);
     this.#cardKitBackoff.clear();
     this.#botClosed.clear();
     this.#humanEpoch.clear();
+    this.#botWaitEpochs.clear();
+    this.#botWaitForMore.clear();
+    this.#botRounds.clear();
+    this.#botSubmittedVersions.clear();
+    this.#botDeferredVersions.clear();
+    this.#messageChangeGen.clear();
     this.#deliveryStates.clear();
     if (queuedCleanup.length > 0) await Promise.allSettled(queuedCleanup);
     await this.#reactions.clearAll();

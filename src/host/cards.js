@@ -8,6 +8,8 @@ export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试
 export const CANCELLED_TEXT = '已取消这次回复。';
 export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。';
 export const INTERRUPTED_BY_USER_TEXT = '已按你的要求中断这次回复，接下来按新消息继续。';
+export const MERGED_TEXT = '已并入这条回复';
+export const SILENT_TEXT = '本轮未回复';
 export const CARDKIT_ELEMENT_IDS = Object.freeze({
   status: 'status',
   statusDetail: 'status_detail',
@@ -209,6 +211,14 @@ export function buildFailureCard({ label, colleagueLabel = '', state = null }) {
 
 export function buildCancelledCard({ label, colleagueLabel = '', state = null }) {
   return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: CANCELLED_TEXT });
+}
+
+export function buildMergedCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: MERGED_TEXT });
+}
+
+export function buildSilentCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: SILENT_TEXT });
 }
 
 export function buildInterruptedCard({ label, colleagueLabel = '', state = null }) {

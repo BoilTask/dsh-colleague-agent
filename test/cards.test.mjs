@@ -9,8 +9,12 @@ import {
   CANCELLED_TEXT,
   INTERRUPTED_TEXT,
   INTERRUPTED_BY_USER_TEXT,
+  MERGED_TEXT,
+  SILENT_TEXT,
   buildAnswerCard,
   buildCancelledCard,
+  buildMergedCard,
+  buildSilentCard,
   buildInterruptedCard,
   buildInterruptedByUserCard,
   buildFailureCard,
@@ -1222,4 +1226,20 @@ test('attachment review card shows checking, passed, approval, sent and failed s
   assert.match(cardText(failed), /附件未发送/);
   const fallback = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'unknown' });
   assert.match(cardText(fallback), /正在检查附件/);
+});
+
+test('merged and silent outcome cards are grey terminal cards with distinct notices', () => {
+  assert.equal(MERGED_TEXT, '已并入这条回复');
+  assert.equal(SILENT_TEXT, '本轮未回复');
+  const merged = buildMergedCard({ label: '小同', colleagueLabel: '小同' });
+  assert.equal(merged.schema, '2.0');
+  assert.equal(merged.header.template, 'grey');
+  assert.match(cardText(merged), /已并入这条回复/);
+  assert.equal(merged.body.elements.some((element) => element.tag === 'button'), false);
+  const silent = buildSilentCard({ label: '小同', colleagueLabel: '小同' });
+  assert.equal(silent.header.template, 'grey');
+  assert.match(cardText(silent), /本轮未回复/);
+  assert.notEqual(cardText(merged), cardText(silent));
+  const cancelled = buildCancelledCard({ label: '小同' });
+  assert.match(cardText(cancelled), /已取消这次回复/);
 });
