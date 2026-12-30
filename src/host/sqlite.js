@@ -7,7 +7,7 @@ import { ensureReactionSchema } from './reaction-ledger.js';
 import { ensureCatchupSchema } from './catchup-scanner.js';
 import { ensureCredentialRetirementsSchema } from './credential-retirements.js';
 
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -193,6 +193,18 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
 );
 
 CREATE INDEX IF NOT EXISTS pending_approvals_colleague_idx ON pending_approvals(colleague_id);
+
+CREATE TABLE IF NOT EXISTS question_requests (
+  id TEXT PRIMARY KEY,
+  colleague_id TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_id TEXT,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS question_requests_colleague_idx ON question_requests(colleague_id);
 
 CREATE TABLE IF NOT EXISTS chat_summaries (
   chat_id TEXT NOT NULL,
@@ -2697,6 +2709,67 @@ export class ColleagueStore {
         if (payload && typeof payload === 'object' && typeof payload.id === 'string') entries.push(payload);
       } catch {
         // 损坏的历史审批记录不再用于恢复，避免阻塞启动。
+      }
+    }
+    return entries;
+  }
+
+  savePendingQuestion(entry) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(entry?.id, 'question.id');
+    const colleagueId = requireNonEmptyString(entry?.colleagueId, 'question.colleagueId');
+    const chatId = requireNonEmptyString(entry?.chatId, 'question.chatId');
+    const createdAt = Number(entry?.createdAt);
+    if (!Number.isFinite(createdAt)) throw new TypeError('提问时间应为毫秒时间戳');
+    const payload = {
+      id,
+      code: typeof entry.code === 'string' ? entry.code : '',
+      colleagueId,
+      colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
+      chatId,
+      replyToMessageId: typeof entry.replyToMessageId === 'string' ? entry.replyToMessageId : '',
+      replyInThread: entry.replyInThread === true,
+      requesterName: typeof entry.requesterName === 'string' ? entry.requesterName : '',
+      requesterId: typeof entry.requesterId === 'string' ? entry.requesterId : '',
+      questions: Array.isArray(entry.questions) ? entry.questions : [],
+      answers: Array.isArray(entry.answers) ? entry.answers : [],
+      authorizedIds: entry.authorizedIds instanceof Set ? [...entry.authorizedIds] : (Array.isArray(entry.authorizedIds) ? entry.authorizedIds : []),
+      authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
+      createdAt: Math.trunc(createdAt),
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+    };
+    this.db.prepare(`
+      INSERT INTO question_requests(id, colleague_id, chat_id, message_id, payload_json, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(id) DO UPDATE SET
+        colleague_id = excluded.colleague_id,
+        chat_id = excluded.chat_id,
+        message_id = excluded.message_id,
+        payload_json = excluded.payload_json,
+        created_at = excluded.created_at
+    `).run(id, colleagueId, chatId, payload.messageId, JSON.stringify(payload), payload.createdAt);
+    return payload;
+  }
+
+  deletePendingQuestion(id) {
+    this.#assertOpen();
+    const questionId = requireNonEmptyString(id, 'question.id');
+    return this.db.prepare('DELETE FROM question_requests WHERE id = ?').run(questionId).changes > 0;
+  }
+
+  listPendingQuestions(colleagueId = null) {
+    this.#assertOpen();
+    const rows = colleagueId === null
+      ? this.db.prepare('SELECT payload_json FROM question_requests ORDER BY created_at ASC, id ASC').all()
+      : this.db.prepare('SELECT payload_json FROM question_requests WHERE colleague_id = ? ORDER BY created_at ASC, id ASC')
+        .all(requireNonEmptyString(colleagueId, 'colleagueId'));
+    const entries = [];
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json);
+        if (payload && typeof payload === 'object' && typeof payload.id === 'string') entries.push(payload);
+      } catch {
+        // 损坏的历史提问记录不用于恢复，避免阻塞启动。
       }
     }
     return entries;

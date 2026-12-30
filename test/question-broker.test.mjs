@@ -347,3 +347,71 @@ test('question requests fail closed without any authorized operator', async () =
   assert.equal(gateway.cardReplies.length, 0);
   await broker.dispose();
 });
+
+test('pending questions persist card identity and partial answers, then clear on answer', async () => {
+  const saved = new Map();
+  const store = {
+    savePendingQuestion(entry) { saved.set(entry.id, entry); },
+    deletePendingQuestion(id) { saved.delete(id); },
+    listPendingQuestions() { return [...saved.values()]; },
+  };
+  const gateway = createGateway();
+  const broker = new QuestionBroker({
+    gateway, logger: { info() {}, warn() {} }, now: () => 1_700_000_000_000, storeFor: () => store,
+  });
+  const decision = broker.request(requestArgs({
+    questions: [
+      { id: 'q1', question: '选哪些？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] },
+      { id: 'q2', question: '确定吗？', options: [{ label: '是' }, { label: '否' }] },
+    ],
+  }));
+  await waitFor(() => saved.size === 1);
+  const entry = saved.values().next().value;
+  assert.equal(entry.messageId, 'om_q_1');
+  assert.equal(entry.questions.length, 2);
+  assert.deepEqual([...entry.authorizedIds].sort(), ['ou_admin', 'ou_alice']);
+  assert.ok(JSON.stringify(gateway.cardReplies[0].card).includes(entry.id), '提问卡携带持久化的 questionId');
+  const qid = entry.id;
+  const partial = await broker.decideFromCard('colleague-1', cardEvent({
+    questionId: qid, action: 'answer_question', questionIndex: 0, optionIndex: 0,
+  }));
+  assert.equal(partial.toast.type, 'success');
+  assert.deepEqual(saved.get(entry.id).answers, [['q1', { selected: ['A'], custom: '' }]]);
+  const handled = await broker.handleTextCommand(colleague, {
+    chatId: 'oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 2=否`,
+  });
+  assert.equal(handled, true);
+  assert.equal(saved.size, 0, '提交回答后清除持久记录');
+  const answer = await decision;
+  assert.deepEqual(answer.answers.find((item) => item.id === 'q1').selected, ['A']);
+  assert.deepEqual(answer.answers.find((item) => item.id === 'q2').selected, ['否']);
+  await broker.dispose();
+});
+
+test('startup recovery closes stale question cards and clears persisted rows', async () => {
+  const gateway = createGateway();
+  const stale = {
+    id: 'q_stale', code: 'ABCDEF', colleagueId: 'colleague-1', colleagueLabel: '小同', chatId: 'oc_g1',
+    replyToMessageId: 'om_1', replyInThread: false, requesterName: 'Alice', requesterId: 'ou_alice',
+    questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }, { label: '停止' }] }],
+    answers: [['q1', { selected: ['继续'], custom: '' }]],
+    authorizedIds: ['ou_admin', 'ou_alice'], authorizedPeople: [{ id: 'ou_alice', name: 'Alice' }],
+    createdAt: 1_700_000_000_000, messageId: 'om_q_stale',
+  };
+  let rows = [stale];
+  const store = {
+    listPendingQuestions() { return rows; },
+    deletePendingQuestion(id) { rows = rows.filter((row) => row.id !== id); },
+  };
+  const broker = new QuestionBroker({
+    gateway, logger: { info() {}, warn() {} }, now: () => 1_700_000_000_000, storeFor: () => store,
+  });
+  const recovered = await broker.recoverStale('colleague-1');
+  assert.equal(recovered, 1);
+  assert.equal(gateway.cardUpdates.length, 1);
+  assert.equal(gateway.cardUpdates[0].messageId, 'om_q_stale');
+  assert.match(cardText(gateway.cardUpdates[0].card), /已取消/);
+  assert.deepEqual(rows, []);
+  assert.equal(broker.pendingCount(), 0);
+  await broker.dispose();
+});

@@ -689,6 +689,11 @@ export class FeishuColleagueService {
       this.logger.warn?.(`[colleague-agent] 恢复遗留审批记录失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
     try {
+      await this.questionBroker?.recoverStale?.(colleague.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复遗留提问记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
+    try {
       await this.cardMappingObserver?.recoverAll?.([colleague]);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
@@ -1855,7 +1860,11 @@ export function apply(ctx) {
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
   });
   service.setApprovalBroker(approvalBroker);
-  const questionBroker = new QuestionBroker({ gateway: service.gateway, logger });
+  const questionBroker = new QuestionBroker({
+    gateway: service.gateway,
+    logger,
+    storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
+  });
   service.setQuestionBroker(questionBroker);
   agentRuntime.setQuestionBroker(questionBroker);
   const gate = new Gate({ llm, logger });

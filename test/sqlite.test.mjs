@@ -749,7 +749,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     assert.ok(updatedColumns.includes('mentioned_account'));
@@ -778,7 +778,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -797,7 +797,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -867,7 +867,7 @@ test('a version 11 database migrates in place to store suspicious reasons', asyn
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
     assert.ok(columns.includes('suspicious_reasons'));
     store.saveSessionProvenance('session-1', {
@@ -1055,7 +1055,7 @@ test('v14 databases migrate to v15, repair stored recalls and refuse revival', a
 
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('source_version'));
     assert.ok(columns.includes('source_readable'));
@@ -1144,7 +1144,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   raw.close();
 
   let store = openColleagueStore({ dbPath });
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
   assert.equal(store.getMessage('om_recalled').deleted, true);
   assert.equal(store.getMessage('om_purged').purgedAt, 2000);
   const generationAfterUpgrade = store.getChatSummaryState('oc_g1').generation;
@@ -1165,7 +1165,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
 
   store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     const recalled = store.getMessage('om_recalled');
     assert.equal(recalled.deleted, true);
     assert.equal(recalled.contentText, null);
@@ -1193,7 +1193,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   readOnlyDowngrade.close();
   store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 19);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
     assert.equal(store.getMessage('om_recalled').deleted, true);
     assert.equal(store.getMessage('om_purged').contentText, null);
     assert.equal(store.getChatSummaryState('oc_g1').generation, generationAfterUpgrade + 3);
@@ -1205,9 +1205,9 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   t.after(() => rm(futureDir, { recursive: true, force: true }));
   const futurePath = path.join(futureDir, 'state.sqlite');
   const futureRaw = new DatabaseSync(futurePath);
-  futureRaw.exec('PRAGMA user_version = 20');
+  futureRaw.exec('PRAGMA user_version = 21');
   futureRaw.close();
-  assert.throws(() => openColleagueStore({ dbPath: futurePath }), /高于支持的版本 19/);
+  assert.throws(() => openColleagueStore({ dbPath: futurePath }), /高于支持的版本 20/);
 });
 
 test('recall tombstones and recordMessageRecall transactions are durable and idempotent', async (t) => {
@@ -2178,4 +2178,46 @@ test('versioned answer keys accept contentVersion hex and vEmpty versions', asyn
   const emptyBase = 'reply:colleague-1:oc_hex:om_empty:vvEmpty';
   assert.equal(store.claimAnswer(emptyBase, 'oc_hex').claimed, true);
   store.close();
+});
+
+test('pending question requests persist, update partial answers and list per colleague', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-question-store-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'colleague.db') });
+  try {
+    const base = {
+      id: 'q_1',
+      code: 'ABCDEF',
+      colleagueId: 'colleague-1',
+      colleagueLabel: '小同',
+      chatId: 'oc_g1',
+      replyToMessageId: 'om_1',
+      replyInThread: false,
+      requesterName: 'Alice',
+      requesterId: 'ou_alice',
+      questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }] }],
+      answers: [],
+      authorizedIds: ['ou_admin', 'ou_alice'],
+      authorizedPeople: [{ id: 'ou_alice', name: 'Alice' }],
+      createdAt: 1_700_000_000_000,
+      messageId: 'om_card_1',
+    };
+    store.savePendingQuestion(base);
+    store.savePendingQuestion({ ...base, answers: [['q1', { selected: ['继续'], custom: '' }]] });
+    const rows = store.listPendingQuestions('colleague-1');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].messageId, 'om_card_1');
+    assert.deepEqual(rows[0].authorizedIds, ['ou_admin', 'ou_alice']);
+    assert.deepEqual(rows[0].answers, [['q1', { selected: ['继续'], custom: '' }]]);
+    assert.deepEqual(store.listPendingQuestions('colleague-2'), []);
+    assert.equal(store.listPendingQuestions().length, 1);
+    store.db.prepare('INSERT INTO question_requests(id, colleague_id, chat_id, message_id, payload_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 0)')
+      .run('q_bad', 'colleague-1', 'oc_g1', 'om_bad', 'not-json', 1);
+    assert.equal(store.listPendingQuestions('colleague-1').length, 1, '损坏记录不参与恢复');
+    assert.equal(store.deletePendingQuestion('q_1'), true);
+    assert.equal(store.deletePendingQuestion('q_1'), false);
+    assert.deepEqual(store.listPendingQuestions('colleague-1'), []);
+  } finally {
+    store.close();
+  }
 });

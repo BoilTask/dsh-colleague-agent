@@ -173,6 +173,7 @@ export class QuestionBroker {
     gateway,
     logger = console,
     now = Date.now,
+    storeFor = null,
   } = {}) {
     if (!gateway || typeof gateway.replyCard !== 'function' || typeof gateway.updateCard !== 'function') {
       throw new TypeError('QuestionBroker 需要支持卡片的 gateway');
@@ -180,6 +181,7 @@ export class QuestionBroker {
     this.gateway = gateway;
     this.logger = logger;
     this.now = typeof now === 'function' ? now : Date.now;
+    this.storeFor = typeof storeFor === 'function' ? storeFor : null;
   }
 
   #newCode() {
@@ -193,9 +195,27 @@ export class QuestionBroker {
   #remove(entry) {
     this.#pending.delete(entry.id);
     if (this.#byCode.get(entry.code) === entry) this.#byCode.delete(entry.code);
+    try {
+      this.storeFor?.(entry.colleagueId)?.deletePendingQuestion?.(entry.id);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 清理持久化提问记录失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
+    }
     if (entry.signal && entry.onAbort) {
       entry.signal.removeEventListener('abort', entry.onAbort);
       entry.onAbort = null;
+    }
+  }
+
+  #persist(entry) {
+    if (!entry.messageId || entry.settled) return;
+    try {
+      this.storeFor?.(entry.colleagueId)?.savePendingQuestion?.({
+        ...entry,
+        answers: [...entry.answers.entries()].map(([id, value]) => [id, { selected: [...value.selected], custom: value.custom ?? '' }]),
+        authorizedIds: [...entry.authorizedIds],
+      });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 保存待回答提问失败：${entry.colleagueId} / ${entry.id} / ${safeMessage(error)}`);
     }
   }
 
@@ -367,6 +387,8 @@ export class QuestionBroker {
     entry.messageId = sent?.providerMessageId ?? null;
     if (entry.settled) {
       await this.#updateCard(entry, entry.status, entry.decidedBy);
+    } else {
+      this.#persist(entry);
     }
     return decision;
   }
@@ -389,6 +411,7 @@ export class QuestionBroker {
   async #submitForm(entry, operator, formValue) {
     this.#applyFormValues(entry, formValue);
     if (!this.#allAnswered(entry)) {
+      this.#persist(entry);
       const missing = this.#missingQuestions(entry).join('、');
       return { toast: { type: 'warning', content: `还有问题未回答：第 ${missing} 题` } };
     }
@@ -445,6 +468,7 @@ export class QuestionBroker {
       if (selected.has(option.label)) selected.delete(option.label);
       else selected.add(option.label);
       entry.answers.set(question.id, { ...current, selected: [...selected] });
+      this.#persist(entry);
       return { toast: { type: 'success', content: `已更新选择：${option.label}` }, card: this.#responseCard(entry, 'pending', null) };
     }
     entry.answers.set(question.id, { selected: [option.label], custom: '' });
@@ -456,6 +480,7 @@ export class QuestionBroker {
       });
       return { toast: { type: 'success', content: '已提交回答' }, card: this.#responseCard(entry, 'answered', operator) };
     }
+    this.#persist(entry);
     return { toast: { type: 'success', content: `已记录第 ${questionIndex + 1} 题` }, card: this.#responseCard(entry, 'pending', null) };
   }
 
@@ -501,6 +526,7 @@ export class QuestionBroker {
         entry.answers.set(question.id, parseTextAnswer(question, part.text));
       }
     }
+    this.#persist(entry);
     if (this.#allAnswered(entry)) {
       await this.#settle(entry, 'answered', {
         operator: message.senderId,
@@ -517,6 +543,39 @@ export class QuestionBroker {
   pendingCount(colleagueId = null) {
     if (colleagueId === null) return this.#pending.size;
     return [...this.#pending.values()].filter((entry) => entry.colleagueId === colleagueId).length;
+  }
+
+  async recoverStale(colleagueId) {
+    if (this.#disposed) return 0;
+    const store = this.storeFor?.(colleagueId);
+    if (!store || typeof store.listPendingQuestions !== 'function') return 0;
+    let rows = [];
+    try {
+      rows = store.listPendingQuestions(colleagueId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取遗留提问记录失败：${colleagueId} / ${safeMessage(error)}`);
+      return 0;
+    }
+    let recovered = 0;
+    for (const payload of Array.isArray(rows) ? rows : []) {
+      if (!payload || typeof payload.id !== 'string' || this.#pending.has(payload.id)) continue;
+      const entry = {
+        ...payload,
+        questions: Array.isArray(payload.questions) ? payload.questions : [],
+        answers: new Map(Array.isArray(payload.answers) ? payload.answers : []),
+        authorizedIds: new Set(Array.isArray(payload.authorizedIds) ? payload.authorizedIds : []),
+        authorizedPeople: Array.isArray(payload.authorizedPeople) ? payload.authorizedPeople : [],
+      };
+      await this.#updateCard(entry, 'cancelled', null);
+      try {
+        store.deletePendingQuestion?.(payload.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理遗留提问记录失败：${colleagueId} / ${payload.id} / ${safeMessage(error)}`);
+        continue;
+      }
+      recovered += 1;
+    }
+    return recovered;
   }
 
   async cancelColleague(colleagueId) {
