@@ -251,3 +251,31 @@ test('cardkit cards persist monotonic sequence and streaming close state', () =>
   assert.equal(mapping.getCard(card.id).streamingClosed, true, '关闭标记不回退');
   assert.equal(mapping.listOpenCardkitCards('col1').length, 0);
 });
+
+test('run claims are exclusive until lease expiry and startup recovery clears them', () => {
+  const { mapping } = setup();
+  const run = start(mapping, { state: 'preparing' });
+  const first = mapping.claimRun(run.run.id, { ownerId: 'owner-1', leaseMs: 10_000, now: NOW });
+  assert.equal(first.claimed, true);
+  assert.equal(mapping.getRun(run.run.id).ownerId, 'owner-1');
+  assert.equal(mapping.getRun(run.run.id).claimToken, first.token);
+  assert.equal(mapping.getRun(run.run.id).leaseUntil, NOW + 10_000);
+  const second = mapping.claimRun(run.run.id, { ownerId: 'owner-2', leaseMs: 10_000, now: NOW + 1000 });
+  assert.equal(second.claimed, false);
+  assert.equal(mapping.renewRunLease(run.run.id, 'wrong-token', { leaseMs: 10_000, now: NOW + 1000 }), false);
+  assert.equal(mapping.renewRunLease(run.run.id, first.token, { leaseMs: 10_000, now: NOW + 5000 }), true);
+  assert.equal(mapping.getRun(run.run.id).leaseUntil, NOW + 15_000);
+  const afterExpiry = mapping.claimRun(run.run.id, { ownerId: 'owner-2', leaseMs: 10_000, now: NOW + 15_000 });
+  assert.equal(afterExpiry.claimed, true);
+  assert.equal(mapping.releaseRunClaim(run.run.id, first.token), false, '旧 token 不能释放新占用');
+  assert.equal(mapping.releaseRunClaim(run.run.id, afterExpiry.token, { now: NOW + 16_000 }), true);
+  assert.equal(mapping.getRun(run.run.id).claimToken, null);
+
+  const claimed = mapping.claimRun(run.run.id, { ownerId: 'owner-3', leaseMs: 10_000, now: NOW + 20_000 });
+  assert.equal(claimed.claimed, true);
+  mapping.recoverInterrupted({ now: NOW + 21_000 });
+  const recovered = mapping.getRun(run.run.id);
+  assert.equal(recovered.state, 'interrupted');
+  assert.equal(recovered.claimToken, null);
+  assert.equal(recovered.leaseUntil, null);
+});

@@ -341,3 +341,32 @@ test('recoverAll closes leftover CardKit streams with the next persisted sequenc
   await observer.recoverAll([colleague]);
   assert.equal(settingsCalls.length, 2, '已关闭的不再重复关闭');
 });
+
+test('duplicate runAction for the same run is rejected while the first claim is active', async (t) => {
+  let releaseFirst;
+  const gate = new Promise((resolve) => { releaseFirst = resolve; });
+  const { store, pipeline, observer, colleague, actions } = await setup(t, {
+    actionImpl: async () => {
+      await gate;
+      return { text: '完成', sessionId: 's1' };
+    },
+  });
+  const message1 = inbound('om_claim');
+  store.recordInboundMessage(message1);
+  pipeline.accept(colleague, message1, store);
+  const runId = 'reply:col1:om_claim';
+  const request = {
+    colleague, chatId: message1.chatId, chatType: 'group', store, prompt: message1.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId }, threadKey: '',
+  };
+  const firstPromise = pipeline.actions.runAction(request);
+  await waitFor(() => actions.inputs.length === 1);
+  const second = await pipeline.actions.runAction(request);
+  assert.match(second.text, /正在处理中/);
+  assert.equal(actions.inputs.length, 1, '重复执行被拒绝');
+  releaseFirst();
+  const first = await firstPromise;
+  assert.equal(first.text, '完成');
+  const mapping = observer.mappingFor(store);
+  assert.equal(mapping.getRun(runId).claimToken, null, '执行完成后释放占用');
+});

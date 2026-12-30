@@ -91,6 +91,8 @@ export function installCardMappingObserver({
   const originalAccept = typeof pipeline.accept === 'function' ? pipeline.accept.bind(pipeline) : null;
   const mappings = new WeakMap();
   const mappingStores = new WeakMap();
+  const observerId = randomUUID();
+  const RUN_CLAIM_LEASE_MS = 60_000;
   const ledgers = new WeakMap();
   const reconcilingStores = new WeakSet();
   const pendingFinalRuns = new Set();
@@ -484,6 +486,19 @@ export function installCardMappingObserver({
             const threadKey = typeof input.threadKey === 'string' ? input.threadKey : '';
             const run = ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
             markMessageState(store, triggerMessageId, { replyState: 'planning', phase: 'planning', runId: run.id });
+            const claim = mapping.claimRun(run.id, { ownerId: observerId, leaseMs: RUN_CLAIM_LEASE_MS, now: now() });
+            if (!claim.claimed) {
+              logger.warn?.(`[colleague-agent] 回复任务已被占用，跳过重复执行（${colleague.id} / ${run.id}）`);
+              return { text: '这条消息对应的任务正在处理中，请稍候再试。', sessionId: null };
+            }
+            const claimToken = claim.token;
+            const releaseClaim = () => {
+              try {
+                mapping.releaseRunClaim(run.id, claimToken, { now: now() });
+              } catch (error) {
+                logger.warn?.(`[colleague-agent] 释放回复任务占用失败（${run.id}）：${error instanceof Error ? error.message : String(error)}`);
+              }
+            };
             if (run.threadKey !== threadKey) {
               mapping.updateRun(run.id, { threadKey }, now());
               for (const card of mapping.listCardsForRun(run.id)) {
@@ -506,6 +521,7 @@ export function installCardMappingObserver({
             }
             if (resolved.blocked) {
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), { state: 'silent', interruptReason: 'continuation_notice', finishedAt: now() }, now());
+              releaseClaim();
               return { text: resolved.blocked, sessionId: null };
             }
             mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), { state: 'running', threadKey, heartbeatAt: now() }, now());
@@ -522,6 +538,7 @@ export function installCardMappingObserver({
                 }, now());
               }
               pendingFinalRuns.add(runId);
+              releaseClaim();
               return result;
             } catch (error) {
               const aborted = error?.name === 'AbortError';
@@ -532,6 +549,7 @@ export function installCardMappingObserver({
                 interruptReason: aborted ? 'agent_aborted' : 'agent_failed',
                 lastError: error instanceof Error ? error.message : String(error),
               }, now());
+              releaseClaim();
               throw error;
             }
           };
