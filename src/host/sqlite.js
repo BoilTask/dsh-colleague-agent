@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 27;
+const SCHEMA_VERSION = 28;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -91,6 +91,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 CREATE TABLE IF NOT EXISTS pending_groups (
   chat_id TEXT PRIMARY KEY,
   added_by TEXT,
+  member_version INTEGER NOT NULL DEFAULT 0,
+  added_by_event_id TEXT,
+  recorded_at INTEGER,
+  auto_enable_consumed INTEGER NOT NULL DEFAULT 0,
+  auto_enable_consumed_at INTEGER,
+  auto_enable_consumed_intent_id TEXT,
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
@@ -495,6 +501,22 @@ function mapOutbox(row) {
     lastError: row.last_error ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function mapPendingGroupRow(row) {
+  if (!row) return null;
+  return {
+    chatId: row.chat_id,
+    addedBy: row.added_by ?? null,
+    memberVersion: Number(row.member_version) || 0,
+    addedByEventId: row.added_by_event_id ?? null,
+    recordedAt: row.recorded_at ?? null,
+    autoEnableConsumed: row.auto_enable_consumed === 1,
+    autoEnableConsumedAt: row.auto_enable_consumed_at ?? null,
+    autoEnableConsumedIntentId: row.auto_enable_consumed_intent_id ?? null,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
   };
 }
 
@@ -1214,6 +1236,20 @@ function migrate(db, dbPath) {
         db.exec('ALTER TABLE pending_groups ADD COLUMN added_by TEXT');
       }
     }
+    const pendingGroupColumns = db.prepare('PRAGMA table_info(pending_groups)').all().map((row) => row.name);
+    const pendingGroupAdditions = [
+      ['member_version', 'INTEGER NOT NULL DEFAULT 0'],
+      ['added_by_event_id', 'TEXT'],
+      ['recorded_at', 'INTEGER'],
+      ['auto_enable_consumed', 'INTEGER NOT NULL DEFAULT 0'],
+      ['auto_enable_consumed_at', 'INTEGER'],
+      ['auto_enable_consumed_intent_id', 'TEXT'],
+    ];
+    for (const [column, definition] of pendingGroupAdditions) {
+      if (!pendingGroupColumns.includes(column)) {
+        db.exec(`ALTER TABLE pending_groups ADD COLUMN ${column} ${definition}`);
+      }
+    }
     if (version < 10) {
       db.exec("UPDATE memories SET scope = 'shared' WHERE scope = 'global' OR share_status = 'shared'");
       db.exec("UPDATE memories SET scope = 'colleague' WHERE scope = 'chat'");
@@ -1734,33 +1770,67 @@ export class ColleagueStore {
     return Boolean(this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(id));
   }
 
-  recordPendingGroup(chatId, { addedBy = null } = {}) {
+  recordPendingGroup(chatId, { addedBy = null, memberVersion = null, eventId = null, now = this.now() } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
-    const at = this.now();
+    const at = Math.trunc(Number(now));
+    const version = memberVersion === null || memberVersion === undefined ? null : Math.trunc(Number(memberVersion));
+    const added = optionalString(addedBy);
+    const event = optionalString(eventId);
+    const existing = this.db.prepare('SELECT * FROM pending_groups WHERE chat_id = ?').get(id);
+    if (!existing) {
+      this.db.prepare(`
+        INSERT INTO pending_groups(chat_id, added_by, member_version, added_by_event_id, recorded_at, first_seen_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, added, version ?? 0, event, at, at, at);
+      return;
+    }
+    const cycleChanged = version !== null && version !== (Number(existing.member_version) || 0);
     this.db.prepare(`
-      INSERT INTO pending_groups(chat_id, first_seen_at, last_seen_at, added_by)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(chat_id) DO UPDATE SET
-        last_seen_at = excluded.last_seen_at,
-        added_by = COALESCE(excluded.added_by, pending_groups.added_by)
-    `).run(id, at, at, optionalString(addedBy));
+      UPDATE pending_groups SET
+        last_seen_at = ?,
+        added_by = ?,
+        member_version = ?,
+        added_by_event_id = ?,
+        recorded_at = ?,
+        auto_enable_consumed = ?,
+        auto_enable_consumed_at = ?,
+        auto_enable_consumed_intent_id = ?
+      WHERE chat_id = ?
+    `).run(
+      at,
+      cycleChanged ? added : (added ?? existing.added_by ?? null),
+      cycleChanged ? version : (version ?? (Number(existing.member_version) || 0)),
+      cycleChanged ? event : (event ?? existing.added_by_event_id ?? null),
+      cycleChanged ? at : (existing.recorded_at ?? at),
+      cycleChanged ? 0 : (Number(existing.auto_enable_consumed) || 0),
+      cycleChanged ? null : (existing.auto_enable_consumed_at ?? null),
+      cycleChanged ? null : (existing.auto_enable_consumed_intent_id ?? null),
+      id,
+    );
   }
 
   getPendingGroup(chatId) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
-    const row = this.db.prepare(`
-      SELECT chat_id, added_by, first_seen_at, last_seen_at
-      FROM pending_groups WHERE chat_id = ?
-    `).get(id);
-    if (!row) return null;
-    return {
-      chatId: row.chat_id,
-      addedBy: row.added_by ?? null,
-      firstSeenAt: row.first_seen_at,
-      lastSeenAt: row.last_seen_at,
-    };
+    const row = this.db.prepare('SELECT * FROM pending_groups WHERE chat_id = ?').get(id);
+    return row ? mapPendingGroupRow(row) : null;
+  }
+
+  markPendingGroupConsumed(chatId, { memberVersion = null, intentId = null, now = this.now() } = {}) {
+    this.#assertOpen();
+    const id = requireNonEmptyString(chatId, 'chatId');
+    const at = Math.trunc(Number(now));
+    if (memberVersion !== null && memberVersion !== undefined) {
+      return this.db.prepare(`
+        UPDATE pending_groups SET auto_enable_consumed = 1, auto_enable_consumed_at = ?, auto_enable_consumed_intent_id = ?
+        WHERE chat_id = ? AND member_version = ? AND auto_enable_consumed = 0
+      `).run(at, optionalString(intentId), id, Math.trunc(Number(memberVersion))).changes > 0;
+    }
+    return this.db.prepare(`
+      UPDATE pending_groups SET auto_enable_consumed = 1, auto_enable_consumed_at = ?, auto_enable_consumed_intent_id = ?
+      WHERE chat_id = ? AND auto_enable_consumed = 0
+    `).run(at, optionalString(intentId), id).changes > 0;
   }
 
   deletePendingGroup(chatId) {
@@ -1773,16 +1843,11 @@ export class ColleagueStore {
     this.#assertOpen();
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
     return this.db.prepare(`
-      SELECT chat_id, added_by, first_seen_at, last_seen_at
+      SELECT *
       FROM pending_groups
       ORDER BY last_seen_at DESC
       LIMIT ?
-    `).all(bounded).map((row) => ({
-      chatId: row.chat_id,
-      addedBy: row.added_by ?? null,
-      firstSeenAt: row.first_seen_at,
-      lastSeenAt: row.last_seen_at,
-    }));
+    `).all(bounded).map(mapPendingGroupRow);
   }
 
   createOutboxIntent({ dedupeKey, chatId, replyToMessageId = null, text }) {

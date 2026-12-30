@@ -997,6 +997,9 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
   assert.equal(state.colleagues[0].pendingGroups[0].addedBy, 'ou_adder');
+  assert.equal(state.colleagues[0].pendingGroups[0].memberVersion, 1);
+  assert.equal(state.colleagues[0].pendingGroups[0].addedByEventId, 'evt_added_1');
+  assert.equal(state.colleagues[0].pendingGroups[0].autoEnableConsumed, false);
 
   // 其他成员在待启用群发消息：不启用、不处理。
   await service.handleMessageEvent(id, messagePayload({

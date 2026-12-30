@@ -1131,6 +1131,11 @@ export class FeishuColleagueService {
         store.deletePendingGroup(group.chatId);
         continue;
       }
+      if (group.autoEnableConsumed) continue;
+      const chatAuthForGroup = this.#chatAuth(colleagueId, store);
+      const currentChat = chatAuthForGroup?.getChat(group.chatId) ?? null;
+      if (group.memberVersion > 0 && currentChat && currentChat.memberVersion > 0
+        && group.memberVersion !== currentChat.memberVersion) continue;
       const intents = this.#enableIntents(colleagueId, store);
       const begun = intents?.begin({
         chatId: group.chatId,
@@ -1168,7 +1173,10 @@ export class FeishuColleagueService {
           try {
             const pendingChange = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? AND chat_id = ? LIMIT 1').get(colleagueId, group.chatId);
             if (pendingChange) intents.markCompensation({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
-            else intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+            else {
+              intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+              store.markPendingGroupConsumed?.(group.chatId, { memberVersion: group.memberVersion || null, intentId: begun.intent.intentId });
+            }
           } catch { /* 意图记录失败不阻塞原有失败处理 */ }
         }
         this.logger.warn?.(`[colleague-agent] 自动启用待启用群失败（${colleagueId} / ${group.chatId}）：${safeLogMessage(error)}`);
@@ -2060,6 +2068,7 @@ export class FeishuColleagueService {
       const conflict = recorded?.senderType === 'conflict' || recorded?.identityConflict === true;
       const trustedHuman = isTrustedHumanSender(message) && !conflict;
       const canEnable = trustedHuman && (requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true);
+      const pendingMemberVersion = this.#chatAuth(colleagueId, store)?.getChat(message.chatId)?.memberVersion ?? null;
       if (canEnable) {
         const intents = this.#enableIntents(colleagueId, store);
         const begun = intents?.begin({
@@ -2092,11 +2101,16 @@ export class FeishuColleagueService {
             try {
               const pendingChange = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? AND chat_id = ? LIMIT 1').get(colleagueId, message.chatId);
               if (pendingChange) intents.markCompensation({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
-              else intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+              else {
+                intents.cancel({ intentId: begun.intent.intentId, reason: safeLogMessage(error) });
+                if (!requireAddedBy) {
+                  store.markPendingGroupConsumed?.(message.chatId, { memberVersion: pendingMemberVersion, intentId: begun.intent.intentId });
+                }
+              }
             } catch { /* 意图记录失败不阻塞原有失败处理 */ }
           }
           this.logger.warn?.(`[colleague-agent] 自动启用本群失败（${colleagueId} / ${message.chatId}）：${safeLogMessage(error)}`);
-          store.recordPendingGroup(message.chatId, { addedBy });
+          store.recordPendingGroup(message.chatId, { addedBy, memberVersion: pendingMemberVersion });
           return;
         }
         const command = (message.contentText ?? '').replace(/@_user_\d+/g, '').trim();
@@ -2107,7 +2121,7 @@ export class FeishuColleagueService {
         const refreshed = this.configStore.findColleague(colleagueId);
         if (refreshed) colleague = refreshed;
       } else {
-        store.recordPendingGroup(message.chatId, { addedBy });
+        store.recordPendingGroup(message.chatId, { addedBy, memberVersion: pendingMemberVersion });
         this.logger.info?.(`[colleague-agent] 未允许的群消息，等待添加人启用：${colleagueId} / ${message.chatId}`);
         return;
       }
@@ -2327,6 +2341,7 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 更新入群授权状态失败（${colleagueId} / ${membership.chatId}）：${safeLogMessage(error)}`);
       }
     }
+    const memberVersion = chatAuth?.getChat(membership.chatId)?.memberVersion ?? null;
     if (!colleague.groups.allow.includes(membership.chatId)) {
       if (colleague.groups?.requireAddedByToEnable === false) {
         try {
@@ -2335,12 +2350,12 @@ export class FeishuColleagueService {
           this.#enqueueAutoEnabledWelcome(colleague, membership.chatId, membership.eventId, store);
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 新群自动启用失败（${colleagueId} / ${membership.chatId}）：${safeLogMessage(error)}`);
-          store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null });
+          store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null, memberVersion, eventId: membership.eventId });
           this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
         }
       } else {
         const existing = store.getPendingGroup?.(membership.chatId) ?? null;
-        store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null });
+        store.recordPendingGroup(membership.chatId, { addedBy: membership.operatorId ?? null, memberVersion, eventId: membership.eventId });
         this.logger.info?.(`[colleague-agent] 机器人加入新群，等待启用：${colleagueId} / ${membership.chatId}`);
         if (!existing) {
           this.#enqueueOnboarding(colleague, membership.chatId, membership.operatorId ?? null, membership.eventId, store);
