@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1354,12 +1354,12 @@ export class ReplyPipeline {
     const stage = run.stage ?? 'gate';
     run.inputInvalidated = { messageId, reason, at: this.now(), stage };
     if (stage === 'gate') {
-      if (!run.controller.signal.aborted) run.controller.abort();
+      if (!run.controller.signal.aborted) { try { run.controller.signal.cancelReason = { kind: 'stop' }; } catch { /* ignore */ } run.controller.abort(); }
       return;
     }
     run.cancelRequested = true;
     run.stopOutbound = true;
-    if (!run.controller.signal.aborted) run.controller.abort();
+    if (!run.controller.signal.aborted) { try { run.controller.signal.cancelReason = { kind: 'stop' }; } catch { /* ignore */ } run.controller.abort(); }
   }
 
   #deliveryState(conversationKey) {
@@ -2252,6 +2252,7 @@ export class ReplyPipeline {
       senderName: typeof message.senderName === 'string' ? message.senderName : '',
     };
     this.logger.info?.(`[colleague-agent] 收到明确中断指令，中止当前回复：${colleague.id} / ${message.chatId} / 目标 ${targetMessageId} / 当前触发 ${run.triggerMessageId} / 中断消息 ${message.messageId}`);
+    try { run.controller.signal.interruptReason = run.abortReason; } catch { /* signal 不可扩展时忽略 */ }
     run.controller.abort();
   }
 
@@ -6131,10 +6132,16 @@ export class ReplyPipeline {
     }
   }
 
-  #attachmentFingerprint(filePath) {
+  async #attachmentFingerprint(filePath) {
     try {
-      const data = readFileSync(filePath);
-      return { sha256: createHash('sha256').update(data).digest('hex'), size: data.length };
+      const hash = createHash('sha256');
+      let size = 0;
+      const stream = createReadStream(filePath);
+      for await (const chunk of stream) {
+        size += chunk.length;
+        hash.update(chunk);
+      }
+      return { sha256: hash.digest('hex'), size };
     } catch {
       return null;
     }
@@ -6154,78 +6161,131 @@ export class ReplyPipeline {
       }
       return true;
     };
-    const fingerprint = this.#attachmentFingerprint(attachment.path);
+    const fingerprint = await this.#attachmentFingerprint(attachment.path);
     const ledger = fingerprint ? this.#uploadLedger(store) : null;
-    const cached = ledger
-      ? ledger.find({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType })
+    const cacheParams = fingerprint
+      ? { colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType }
       : null;
+    const cached = ledger && cacheParams
+      ? ledger.find({ ...cacheParams, name: attachment.name })
+      : null;
+    const touchCached = () => {
+      try { ledger.touch(cacheParams); } catch { /* 仅更新使用时间 */ }
+    };
+    const recordUploaded = (key) => {
+      if (!ledger || !cacheParams || !key) return;
+      try {
+        ledger.record({ ...cacheParams, uploadKey: key, name: attachment.name });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
+      }
+    };
+    const invalidateCached = () => {
+      if (!ledger || !cacheParams) return;
+      try { ledger.remove(cacheParams); } catch { /* ignore */ }
+    };
     if (attachment.kind === 'image') {
       if (typeof this.gateway.uploadImage !== 'function' || typeof this.gateway.replyMedia !== 'function') {
         return { status: 'rejected', error: new Error('飞书网关不支持发送图片附件') };
       }
-      let uploaded;
-      if (cached) {
-        uploaded = { imageKey: cached.uploadKey };
-        try { ledger.touch({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType }); } catch { /* 仅更新使用时间 */ }
-      } else {
+      const uploadFresh = async () => {
         try {
-          uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
+          const uploaded = await this.gateway.uploadImage(colleagueId, attachment.path);
+          recordUploaded(uploaded?.imageKey);
+          return { ok: true, imageKey: uploaded.imageKey };
         } catch (error) {
           return {
-            status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
-            error,
+            ok: false,
+            result: {
+              status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+              error,
+            },
           };
         }
-        if (ledger && uploaded?.imageKey) {
-          try {
-            ledger.record({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType, uploadKey: uploaded.imageKey, name: attachment.name });
-          } catch (error) {
-            this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
-          }
-        }
+      };
+      let imageKey;
+      let fromCache = false;
+      if (cached) {
+        imageKey = cached.uploadKey;
+        fromCache = true;
+        touchCached();
+      } else {
+        const fresh = await uploadFresh();
+        if (!fresh.ok) return fresh.result;
+        imageKey = fresh.imageKey;
       }
       // 上传/复用缓存可能耗时，平台请求前再次按 FOLLOW_UP 权限与批次有效性复查。
       if (!(await ensureStillAllowed())) {
         return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
       }
-      return await this.#callGateway('replyMedia', [colleagueId, messageId, {
+      let result = await this.#callGateway('replyMedia', [colleagueId, messageId, {
         msgType: 'image',
-        content: { image_key: uploaded.imageKey },
+        content: { image_key: imageKey },
       }, { replyInThread }]);
+      if (fromCache && result.status === 'rejected') {
+        // 缓存 key 被平台拒绝（过期/失效）：作废缓存并重新上传后重试一次；unknown 不重试。
+        invalidateCached();
+        const fresh = await uploadFresh();
+        if (!fresh.ok) return result;
+        if (!(await ensureStillAllowed())) {
+          return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
+        }
+        result = await this.#callGateway('replyMedia', [colleagueId, messageId, {
+          msgType: 'image',
+          content: { image_key: fresh.imageKey },
+        }, { replyInThread }]);
+      }
+      return result;
     }
     if (typeof this.gateway.uploadFile !== 'function' || typeof this.gateway.replyMedia !== 'function') {
       return { status: 'rejected', error: new Error('飞书网关不支持发送文件附件') };
     }
-    let uploaded;
-    if (cached) {
-      uploaded = { fileKey: cached.uploadKey };
-      try { ledger.touch({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType }); } catch { /* 仅更新使用时间 */ }
-    } else {
+    const uploadFresh = async () => {
       try {
-        uploaded = attachment.kind === 'video'
+        const uploaded = attachment.kind === 'video'
           ? await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'mp4', fileName: attachment.name })
           : await this.gateway.uploadFile(colleagueId, attachment.path, { fileType: 'stream', fileName: attachment.name });
+        recordUploaded(uploaded?.fileKey);
+        return { ok: true, fileKey: uploaded.fileKey };
       } catch (error) {
         return {
-          status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
-          error,
+          ok: false,
+          result: {
+            status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+            error,
+          },
         };
       }
-      if (ledger && uploaded?.fileKey) {
-        try {
-          ledger.record({ colleagueId, kind: attachment.kind, sha256: fingerprint.sha256, size: fingerprint.size, fileType, uploadKey: uploaded.fileKey, name: attachment.name });
-        } catch (error) {
-          this.logger.warn?.(`[colleague-agent] 记录附件上传结果失败：${safeMessage(error)}`);
-        }
-      }
+    };
+    let fileKey;
+    let fromCache = false;
+    if (cached) {
+      fileKey = cached.uploadKey;
+      fromCache = true;
+      touchCached();
+    } else {
+      const fresh = await uploadFresh();
+      if (!fresh.ok) return fresh.result;
+      fileKey = fresh.fileKey;
     }
     if (!(await ensureStillAllowed())) {
       return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
     }
-    return await this.#callGateway('replyMedia', [colleagueId, messageId, {
+    const mediaPayload = (key) => ({
       msgType: attachment.kind === 'video' ? 'media' : 'file',
-      content: { file_key: uploaded.fileKey },
-    }, { replyInThread }]);
+      content: { file_key: key },
+    });
+    let result = await this.#callGateway('replyMedia', [colleagueId, messageId, mediaPayload(fileKey), { replyInThread }]);
+    if (fromCache && result.status === 'rejected') {
+      invalidateCached();
+      const fresh = await uploadFresh();
+      if (!fresh.ok) return result;
+      if (!(await ensureStillAllowed())) {
+        return { status: 'rejected', reasonKind: 'pre-send-local', error: new Error('附件发送前已失效') };
+      }
+      result = await this.#callGateway('replyMedia', [colleagueId, messageId, mediaPayload(fresh.fileKey), { replyInThread }]);
+    }
+    return result;
   }
 
   async #sendAttachmentsForAnswer({ answer, run, colleague, store, message, attachments, replyInThread, noticeCtx, attachmentNotices }) {
@@ -7708,7 +7768,7 @@ export class ReplyPipeline {
       if (run.colleagueId !== colleagueId) continue;
       run.stopOutbound = true;
       run.cancelRequested = true;
-      if (!run.controller.signal.aborted) run.controller.abort();
+      if (!run.controller.signal.aborted) { try { run.controller.signal.cancelReason = { kind: 'stop' }; } catch { /* ignore */ } run.controller.abort(); }
     }
     for (const key of [...this.#sentTimes.keys()]) {
       if (key.startsWith(prefix)) this.#sentTimes.delete(key);
@@ -7764,7 +7824,7 @@ export class ReplyPipeline {
     for (const run of [...this.#runs.values()]) {
       run.stopOutbound = true;
       run.cancelRequested = true;
-      if (!run.controller.signal.aborted) run.controller.abort();
+      if (!run.controller.signal.aborted) { try { run.controller.signal.cancelReason = { kind: 'stop' }; } catch { /* ignore */ } run.controller.abort(); }
     }
     for (const controller of [...this.#controllers.values()]) {
       if (!controller.signal.aborted) controller.abort();

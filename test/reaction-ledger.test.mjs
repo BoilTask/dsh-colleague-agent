@@ -17,7 +17,7 @@ test('reaction ledger records add/active/remove lifecycle', () => {
   assert.equal(begin.add, true);
   assert.equal(begin.row.state, 'add_pending');
   const again = ledger.beginAdd({ colleagueId: 'col1', messageId: 'om_1', emojiType: 'OnIt', now: NOW });
-  assert.equal(again.add, true);
+  assert.equal(again.add, false, '添加中/结果未知的记录不重复添加');
   const active = ledger.markAddSuccess(begin.row.id, { reactionId: 're_1', now: NOW + 1 });
   assert.equal(active.state, 'active');
   assert.equal(active.reactionId, 're_1');
@@ -33,6 +33,8 @@ test('reaction ledger unknown add is frozen and startup reconcile removes active
   const { ledger } = setup();
   const unknown = ledger.beginAdd({ colleagueId: 'col1', messageId: 'om_u', emojiType: 'OnIt' });
   ledger.markAddFailed(unknown.row.id, { error: 'timeout', unknown: true });
+  assert.equal(ledger.getByMessageEmoji('col1', 'om_u', 'OnIt').state, 'unknown');
+  assert.equal(ledger.beginAdd({ colleagueId: 'col1', messageId: 'om_u', emojiType: 'OnIt' }).add, false, '结果未知后不重新添加');
   assert.equal(ledger.getByMessageEmoji('col1', 'om_u', 'OnIt').state, 'unknown');
 
   const active = ledger.beginAdd({ colleagueId: 'col1', messageId: 'om_a', emojiType: 'OnIt' });

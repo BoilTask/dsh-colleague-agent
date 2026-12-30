@@ -74,14 +74,18 @@ export class ReactionLedger {
   beginAdd({ colleagueId, messageId, emojiType, now = this.now() }) {
     const at = Math.trunc(now);
     const existing = this.getByMessageEmoji(colleagueId, messageId, emojiType);
-    if (existing && existing.state === 'active') return { add: false, row: existing };
+    if (existing) {
+      if (existing.state === 'active') return { add: false, row: existing };
+      // add_pending/unknown 表示上次添加可能已在平台生效或结果未知，绝不重新添加；只有失败/已删除/已丢失才允许重加。
+      if (!['failed', 'removed', 'lost'].includes(existing.state)) return { add: false, row: existing };
+    }
     this.db.prepare(`
       INSERT INTO message_reactions (
         colleague_id, message_id, emoji_type, desired, state, attempts, created_at, updated_at
       ) VALUES (?, ?, ?, 'present', 'add_pending', 0, ?, ?)
       ON CONFLICT(colleague_id, message_id, emoji_type) DO UPDATE SET
         desired = 'present', state = 'add_pending', attempts = 0, next_attempt_at = NULL, last_error = NULL,
-        reaction_id = CASE WHEN message_reactions.state IN ('removed','lost','failed') THEN NULL ELSE message_reactions.reaction_id END,
+        reaction_id = NULL,
         updated_at = excluded.updated_at
     `).run(colleagueId, messageId, emojiType, at, at);
     return { add: true, row: this.getByMessageEmoji(colleagueId, messageId, emojiType) };

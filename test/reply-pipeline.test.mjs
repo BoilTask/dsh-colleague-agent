@@ -4420,6 +4420,57 @@ test('repeated attachment sends reuse the recorded upload key for identical file
   assert.match(rows[0].sha256, /^[0-9a-f]{64}$/);
 });
 
+test('cached attachment key rejected by platform is invalidated and re-uploaded once', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-upload-invalid-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const htmlPath = path.join(directory, 'report.html');
+  await writeFile(htmlPath, '<h1>报告</h1>');
+  const gateway = createGateway();
+  gateway.mediaReplies = [];
+  let uploads = 0;
+  gateway.uploadFile = async () => {
+    uploads += 1;
+    return { fileKey: `file_${uploads}` };
+  };
+  let rejectNext = false;
+  gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
+    gateway.mediaReplies.push({ replyTo, payload, options });
+    if (rejectNext) {
+      rejectNext = false;
+      throw new FeishuGatewayError('invalid file_key', { outcome: 'failed' });
+    }
+    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+  };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const actions = createActions(() => ({
+    text: `回答 ${actions.calls.length}`,
+    sessionId: 'session-upload-invalid',
+    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12 }],
+  }));
+  const store = new FakeStore();
+  store.db = new DatabaseSync(':memory:');
+  const { pipeline, scheduler, state } = setup(t, { gateway, colleague, actions, store });
+  pipeline.accept(state.colleague, message({ messageId: 'om_inv_1', mentionedAccount: true }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.mediaReplies.length === 1);
+  assert.equal(uploads, 1);
+  rejectNext = true;
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_inv_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.mediaReplies.length === 3);
+  assert.equal(uploads, 2, '缓存 key 被拒绝后重新上传一次');
+  assert.deepEqual(gateway.mediaReplies.map((item) => item.payload.content), [
+    { file_key: 'file_1' },
+    { file_key: 'file_1' },
+    { file_key: 'file_2' },
+  ]);
+  const rows = store.db.prepare('SELECT upload_key FROM attachment_uploads').all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].upload_key, 'file_2');
+});
+
 test('explicit user interrupt aborts the in-flight reply and continues with the new message', async (t) => {
   const gateway = createCardGateway();
   let firstSignal = null;
