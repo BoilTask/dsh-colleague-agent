@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { INTERRUPTED_BY_USER_TEXT, INTERRUPTED_TEXT } from '../src/host/cards.js';
+import { InterruptDetector } from '../src/host/interrupt-intent.js';
 import { ReplyPipeline, buildActionPrompt, buildRecallTerms, splitReplyText } from '../src/host/reply-pipeline.js';
 
 function cardText(card) {
@@ -4695,6 +4696,64 @@ test('messages in another topic or quoting another message cannot interrupt the 
   assert.equal(detector.calls[0].activeReply.threadKey, 'om_root_a');
   assert.equal(detector.calls[0].activeReply.triggerText, '写报告');
   assert.equal(detector.calls[0].activeReply.triggerSenderName, 'Alice');
+  await waitFor(() => pipeline.getActivity().idle === true);
+});
+
+test('topic thread messages whose parent is the topic root can still interrupt the active reply', async (t) => {
+  const gateway = createGateway();
+  let firstSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const actions = createActions((request) => {
+    if (actions.calls.length === 1) {
+      firstSignal = request.signal;
+      markStarted();
+      return new Promise((resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+    return { text: '后续回复' };
+  });
+  let modelCalls = 0;
+  const detector = new InterruptDetector({
+    llm: {
+      async complete() {
+        modelCalls += 1;
+        return '{"interrupt": false, "confidence": 0, "reason": "不应调用"}';
+      },
+    },
+    logger: { warn() {} },
+  });
+  const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
+  const { pipeline, scheduler, state } = setup(t, { gateway, actions, interruptDetector: detector, colleague, now: 1_000_000 });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_trigger',
+    rootId: 'om_topic_root',
+    threadId: 'om_thread_root',
+    parentId: 'om_topic_root',
+    chatMode: 'topic',
+    contentText: '写报告',
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await started;
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_topic_stop',
+    rootId: 'om_topic_root',
+    threadId: 'om_thread_root',
+    parentId: 'om_topic_root',
+    chatMode: 'topic',
+    contentText: '@_user_1 停止',
+    mentionedAccount: true,
+  }), null);
+  await waitFor(() => firstSignal.aborted);
+  assert.equal(modelCalls, 0);
+  await scheduler.runPending();
   await waitFor(() => pipeline.getActivity().idle === true);
 });
 

@@ -1068,7 +1068,7 @@ export class ReplyPipeline {
       ? run.triggerMessageIds
       : [run.triggerMessageId];
     const targetMessageId = typeof result.targetMessageId === 'string' ? result.targetMessageId.trim() : '';
-    const quotedParentId = typeof message?.parentId === 'string' ? message.parentId.trim() : '';
+    const quotedParentId = this.#quotedParentId(message, run);
     if (targetMessageId === '' || !activeIds.includes(targetMessageId) || (quotedParentId !== '' && quotedParentId !== targetMessageId)) {
       this.logger.info?.(`[colleague-agent] 忽略中断判定：目标消息不属于当前回复：${colleague.id} / ${message.chatId} / 当前触发 ${run.triggerMessageId} / 判定目标 ${targetMessageId || '未提供'} / 消息 ${message.messageId}`);
       return;
@@ -1096,12 +1096,19 @@ export class ReplyPipeline {
     if (!message || !run) return false;
     const runThreadKey = typeof run.threadKey === 'string' ? run.threadKey : '';
     if (messageThreadKey(message) !== runThreadKey) return false;
-    const parentId = typeof message.parentId === 'string' ? message.parentId.trim() : '';
-    if (parentId === '') return true;
+    const quotedParentId = this.#quotedParentId(message, run);
+    if (quotedParentId === '') return true;
     const activeIds = Array.isArray(run.triggerMessageIds) && run.triggerMessageIds.length > 0
       ? run.triggerMessageIds
       : [run.triggerMessageId];
-    return activeIds.includes(parentId);
+    return activeIds.includes(quotedParentId);
+  }
+
+  #quotedParentId(message, run) {
+    const parentId = typeof message?.parentId === 'string' ? message.parentId.trim() : '';
+    if (parentId === '') return '';
+    const threadKey = typeof run?.threadKey === 'string' ? run.threadKey : '';
+    return threadKey !== '' && parentId === threadKey ? '' : parentId;
   }
 
   #enqueue(item) {
