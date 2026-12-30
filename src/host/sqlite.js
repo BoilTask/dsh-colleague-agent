@@ -1136,27 +1136,28 @@ function backupBeforeMigration(db, dbPath, version) {
   if (!dbPath || dbPath === ':memory:' || version === 0 || !existsSync(dbPath)) return null;
   const backupPath = `${dbPath}.v${version}.bak`;
   try {
-    if (existsSync(backupPath)) {
-      const probe = new DatabaseSync(backupPath, { readOnly: true });
-      let ok = false;
-      try {
-        const check = probe.prepare('PRAGMA quick_check').get();
-        const ver = probe.prepare('PRAGMA user_version').get();
-        ok = check?.quick_check === 'ok' || Number(check?.quick_check ?? 0) === 1;
-        ok = ok && Number(ver?.user_version ?? -1) === version;
-      } finally {
-        probe.close();
-      }
-      if (ok) return backupPath;
-      unlinkSync(backupPath);
-    }
+    if (existsSync(backupPath)) unlinkSync(backupPath);
     db.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`);
-    const check = db.prepare('PRAGMA quick_check').get();
-    if (!(check?.quick_check === 'ok' || Number(check?.quick_check ?? 0) === 1)) {
-      throw new Error('迁移前备份校验失败');
+    const probe = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      const check = probe.prepare('PRAGMA quick_check').get();
+      const ver = probe.prepare('PRAGMA user_version').get();
+      const ok = (check?.quick_check === 'ok' || Number(check?.quick_check ?? 0) === 1)
+        && Number(ver?.user_version ?? -1) === version;
+      for (const table of ['messages', 'outbox']) {
+        const existsInSource = Boolean(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
+        if (!existsInSource) continue;
+        const sourceCount = Number(db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count ?? 0);
+        const backupCount = Number(probe.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count ?? 0);
+        if (sourceCount !== backupCount) throw new Error(`迁移前备份行数不一致（${table}）`);
+      }
+      if (!ok) throw new Error('迁移前备份完整性或版本校验失败');
+    } finally {
+      probe.close();
     }
     return backupPath;
   } catch (error) {
+    try { if (existsSync(backupPath)) unlinkSync(backupPath); } catch { /* best-effort cleanup */ }
     throw new Error(`迁移前备份失败（${dbPath}）：${error instanceof Error ? error.message : String(error)}`);
   }
 }

@@ -35,11 +35,31 @@ function humanMessage(overrides = {}) {
   });
 }
 
+function addOutbound(gateway) {
+  const wrap = (operation, fn) => async (...args) => {
+    try {
+      const value = await fn(...args);
+      return { status: 'sent', reasonKind: null, operation, value, error: null };
+    } catch (error) {
+      return {
+        status: error?.outcome === 'failed' ? 'rejected' : 'unknown',
+        reasonKind: null, operation, value: null, error,
+      };
+    }
+  };
+  gateway.outbound = {
+    replyCard: wrap('replyCard', (...args) => gateway.replyCard(...args)),
+    updateCard: wrap('updateCard', (...args) => gateway.updateCard(...args)),
+    replyText: wrap('replyText', (...args) => gateway.replyText(...args)),
+  };
+  return gateway;
+}
+
 test('real pipeline reply is mapped to a final card and run', async (t) => {
   const store = await createRealStore(t);
   const first = humanMessage({ messageId: 'om_map_1' });
   recordRows(store, [first]);
-  const gateway = createCardGateway();
+  const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
   const actions = createActions({ text: '可以，部署正常。', sessionId: 'session-map-1' });
   const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
@@ -67,7 +87,7 @@ test('real pipeline reply is mapped to a final card and run', async (t) => {
 
 test('real pipeline continue creates a new linked card and injects old task context', async (t) => {
   const store = await createRealStore(t);
-  const gateway = createCardGateway();
+  const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
   const actions = createActions({ text: '我接着把发布清单整理完了。', sessionId: 'session-continue-1' });
   const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
@@ -115,4 +135,45 @@ test('real pipeline continue creates a new linked card and injects old task cont
   // Old card is not rewritten as final; a new card message was sent instead.
   assert.equal(gateway.cardCalls.length >= 1, true);
   assert.equal(gateway.updates.some((entry) => entry.messageId === 'om_old_card'), false);
+});
+
+test('real outbound unknown final update marks run delivery unknown and blocks regeneration', async (t) => {
+  const store = await createRealStore(t);
+  const first = humanMessage({ messageId: 'om_unknown_outbound' });
+  recordRows(store, [first]);
+  const gateway = addOutbound(createCardGateway());
+  let updateCalls = 0;
+  gateway.outbound.updateCard = async (...args) => {
+    updateCalls += 1;
+    if (updateCalls === 1) {
+      return { status: 'unknown', reasonKind: 'timeout', operation: 'updateCard', value: null, error: new Error('timeout') };
+    }
+    return { status: 'sent', reasonKind: null, operation: 'updateCard', value: { messageId: args[1] }, error: null };
+  };
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
+  const actions = createActions({ text: '这是最终回答', sessionId: 'session-unknown' });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
+  const observer = installCardMappingObserver({
+    pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
+  });
+  const mapping = observer.mappingFor(store);
+  ctx.pipeline.accept(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  const runId = 'reply:colleague-test:om_unknown_outbound';
+  await waitFor(() => mapping.getRun(runId)?.deliveryUnknown === true);
+  const run = mapping.getRun(runId);
+  assert.equal(run.deliveryUnknown, true);
+  assert.equal(run.state, 'failed');
+  const card = mapping.listCardsForRun(runId).find((item) => item.kind === 'progress');
+  assert.equal(card.state, 'delivery_unknown');
+  assert.equal(card.finalWriteState, 'uncertain');
+  assert.equal(card.finalUnknownSeen, true);
+  // Quoting the unknown card with 继续 must send one fixed notice, not call Agent again.
+  const next = humanMessage({ messageId: 'om_unknown_continue', contentText: '@_user_1 继续', parentId: card.cardMessageId, createdAt: NOW + 1, updateTime: NOW + 1 });
+  recordRows(store, [next]);
+  ctx.pipeline.accept(ctx.state.colleague, next, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(actions.calls.length, 1);
+  assert.equal(gateway.calls.length, 1);
+  assert.match(gateway.calls[0].text, /结果尚未确认/);
 });

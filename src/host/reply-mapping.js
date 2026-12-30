@@ -49,6 +49,7 @@ const CARD_PATCH_COLUMNS = {
   writeKind: 'write_kind',
   continuedFromCardId: 'continued_from_card_id',
   continuedFromRunId: 'continued_from_run_id',
+  threadKey: 'thread_key',
   sessionId: 'session_id',
   answerExcerpt: 'answer_excerpt',
   lastError: 'last_error',
@@ -455,8 +456,10 @@ export class ReplyMapping {
       .all(runId).map(mapCard);
   }
 
-  listRecentCards({ colleagueId, chatId, threadKey = '', limit = 10, includeNotice = false } = {}) {
+  listRecentCards({ colleagueId, chatId, threadKey = '', anyThread = false, limit = 10, includeNotice = false } = {}) {
     const noticeFilter = includeNotice ? '' : "AND c.kind != 'notice'";
+    const threadFilter = anyThread ? '' : 'AND c.thread_key = ?';
+    const threadParams = anyThread ? [] : [threadKey];
     return this.db.prepare(`
       SELECT c.*, r.state AS run_state, r.delivery_unknown AS run_delivery_unknown,
              r.continuation_claimed_by AS run_continuation_claimed_by,
@@ -465,9 +468,9 @@ export class ReplyMapping {
              r.request_excerpt AS run_request_excerpt, r.answer_excerpt AS run_answer_excerpt,
              r.finished_at AS run_finished_at
       FROM reply_cards c JOIN reply_runs r ON r.id = c.run_id
-      WHERE c.colleague_id = ? AND c.chat_id = ? AND c.thread_key = ? ${noticeFilter}
+      WHERE c.colleague_id = ? AND c.chat_id = ? ${threadFilter} ${noticeFilter}
       ORDER BY c.updated_at DESC, c.id DESC LIMIT ?
-    `).all(colleagueId, chatId, threadKey, Math.max(1, Math.min(50, Math.trunc(limit)))).map(mapCard);
+    `).all(colleagueId, chatId, ...threadParams, Math.max(1, Math.min(50, Math.trunc(limit)))).map(mapCard);
   }
 
   listContinuationCandidates({ colleagueId, chatId, threadKey = '', anyThread = false, now = this.now(), limit = 5 } = {}) {

@@ -10,8 +10,9 @@ import {
   isNegativeOrSwitch,
 } from './card-continuation.js';
 import { CARD_CONTINUATION_TTL_MS, ReplyMapping, replyRunIdFor } from './reply-mapping.js';
-import { INTERRUPTED_TEXT, INTERRUPTED_BY_USER_TEXT } from './cards.js';
+import { CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT, INTERRUPTED_BY_USER_TEXT } from './cards.js';
 import { FeishuGatewayError } from './feishu-gateway.js';
+import { messageThreadKey } from './topic.js';
 
 const UNKNOWN_NOTICE_TEXT = '上次的回复结果尚未确认，为避免重复发送我没有自动重试；如确认要重新生成请明确说明。';
 const CONFLICT_NOTICE_TEXT = '这个未完成任务已经在另一条消息里接续处理，本次没有重复执行。';
@@ -61,10 +62,17 @@ function quotedCardIdOf(message) {
   const parentId = typeof message.parentId === 'string' ? message.parentId.trim() : '';
   if (parentId === '') return '';
   const threadId = typeof message.threadId === 'string' ? message.threadId.trim() : '';
-  const rootId = typeof message.rootId === 'string' ? message.rootId.trim() : '';
   if (threadId !== '' && parentId === threadId) return '';
-  if (rootId !== '' && parentId === rootId && threadId === '') return '';
   return parentId;
+}
+
+function cardCarriesAnswer(card) {
+  try {
+    const text = JSON.stringify(card);
+    return text.includes('"element_id":"answer"');
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -112,7 +120,7 @@ export function installCardMappingObserver({
     const message = typeof store?.getMessage === 'function' ? store.getMessage(triggerMessageId) : null;
     const chatId = message?.chatId ?? '';
     const chatType = message?.chatType ?? (message?.chatId?.startsWith?.('oc_') ? 'group' : 'p2p');
-    const threadKey = typeof message?.threadId === 'string' ? message.threadId : (typeof message?.rootId === 'string' ? message.rootId : '');
+    const threadKey = message ? messageThreadKey(message) : '';
     const created = mapping.startRun({
       id, colleagueId, chatId, chatType, threadKey, triggerMessageId,
       triggerMessageIds: [triggerMessageId], replyToMessageId: triggerMessageId,
@@ -136,13 +144,18 @@ export function installCardMappingObserver({
     const triggerId = message?.messageId ?? '';
     const run = ensureRunForTrigger(mapping, store, colleague.id, triggerId, { state: 'silent' });
     const chatId = run.chatId || '';
-    const created = mapping.createCard({
+    let created = mapping.createCard({
       dedupeKey, runId: run.id, colleagueId: colleague.id, chatId, chatType: run.chatType || 'group',
       threadKey: run.threadKey || '', triggerMessageId: triggerId, replyToMessageId: triggerId,
       mode: 'text', kind: 'notice', messageState: 'sending', state: 'active', finalWriteState: 'inflight',
       requestExcerpt: run.requestExcerpt || '', now: now(),
     });
-    if (!created.created) return null;
+    if (!created.created) {
+      const existing = mapping.getCardByDedupeKey(dedupeKey);
+      if (!existing || existing.state !== 'failed') return null;
+      mapping.updateCard(existing.id, { state: 'active', messageState: 'sending', finalWriteState: 'inflight', lastError: null }, now());
+      created = { created: true, card: mapping.getCard(existing.id) };
+    }
     const cardRow = created.card;
     try {
       const result = await originalGateway.replyText(colleague.id, triggerId, text, {
@@ -157,36 +170,28 @@ export function installCardMappingObserver({
     }
   };
 
-  const latestUnknownGuard = ({ mapping, mappingStore, colleague, message, chatId, threadKey, text }) => {
-    const quotedId = quotedCardIdOf(message);
-    if (quotedId !== '') {
-      const quoted = mapping.getCardByMessageId(colleague.id, quotedId);
-      if (quoted) {
-        const quotedRun = mapping.getRun(quoted.runId);
-        if (quotedRun?.deliveryUnknown === true || quoted.state === 'delivery_unknown' || quoted.finalUnknownSeen === true) {
-          return quotedRun?.id ?? quoted.runId;
-        }
-      }
-      if (quoted && quoted.kind !== 'notice' && quoted.state === 'final') return null;
+  const pruneProbes = () => {
+    const cutoff = now() - 30 * 60 * 1000;
+    for (const [key, value] of probes) {
+      if (!value || value.createdAt < cutoff) probes.delete(key);
     }
-    if (quotedId !== '') return null;
-    if (!isExplicitContinue(text) && !hasContinuationSignal(text)) return null;
-    const recent = mapping.listRecentCards({ colleagueId: colleague.id, chatId, threadKey: threadKey || '', limit: 5 });
-    const first = recent.find((card) => card.kind !== 'notice') ?? null;
-    if (first && first.run?.deliveryUnknown === true) return first.runId;
-    return null;
+    while (probes.size > 500) probes.delete(probes.keys().next().value);
   };
 
-  const candidateForMessage = ({ mapping, colleague, message, chatId, threadKey }) => {
-    const quotedId = quotedCardIdOf(message);
-    if (quotedId !== '') {
-      const quoted = mapping.getCardByMessageId(colleague.id, quotedId);
-      return { quotedCard: quoted, candidates: quoted && quoted.kind !== 'notice' ? [quoted] : [], quotedId };
+  const latestBusinessCard = ({ mapping, colleague, chatId, threadKey }) => {
+    const recent = mapping.listRecentCards({ colleagueId: colleague.id, chatId, threadKey: threadKey || '', limit: 10 });
+    return recent.find((card) => card.kind !== 'notice') ?? null;
+  };
+
+  const classifyLatestCard = ({ mapping, latest }) => {
+    if (!latest) return { kind: 'none' };
+    const run = mapping.getRun(latest.runId);
+    if (run?.deliveryUnknown === true || latest.state === 'delivery_unknown' || latest.finalUnknownSeen === true) {
+      return { kind: 'unknown', runId: run?.id ?? latest.runId };
     }
-    const exact = mapping.listContinuationCandidates({ colleagueId: colleague.id, chatId, threadKey: threadKey || '', now: now(), limit: 5 });
-    if (exact.length > 0) return { quotedCard: null, candidates: exact, quotedId: '' };
-    const anyThread = mapping.listContinuationCandidates({ colleagueId: colleague.id, chatId, threadKey: threadKey || '', anyThread: true, now: now(), limit: 5 });
-    return { quotedCard: null, candidates: anyThread, quotedId: '' };
+    if (run?.continuationClaimedBy) return { kind: 'claimed', runId: run.id };
+    if (isContinuableCard(latest, now())) return { kind: 'continuable', card: latest, runId: latest.runId };
+    return { kind: 'other', runId: latest.runId };
   };
 
   if (originalAccept) {
@@ -198,37 +203,51 @@ export function installCardMappingObserver({
             const text = messageTextOf(message);
             const chatType = message.chatType === 'p2p' ? 'p2p' : 'group';
             const chatId = typeof message.chatId === 'string' ? message.chatId : '';
-            const threadKey = typeof message.threadId === 'string' ? message.threadId : (typeof message.rootId === 'string' ? message.rootId : '');
-            if (!isNegativeOrSwitch(text) && (isContinuationLike(text) || quotedCardIdOf(message) !== '')) {
-              const unknownRunId = latestUnknownGuard({ mapping, mappingStore: store, colleague, message, chatId, threadKey, text });
-              if (unknownRunId) {
-                void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:notice:${unknownRunId}`, text: UNKNOWN_NOTICE_TEXT }).catch(() => {});
-                return;
-              }
-              if (isContinuationLike(text)) {
-                const { quotedCard, candidates } = candidateForMessage({ mapping, colleague, message, chatId, threadKey });
-                const quotedBad = quotedCard && !isContinuableCard(quotedCard, now());
-                if (!quotedBad) {
-                  const target = quotedCard && isContinuableCard(quotedCard, now()) ? quotedCard : candidates.find((card) => isContinuableCard(card, now()));
-                  if (target) {
-                    const targetRun = mapping.getRun(target.runId);
-                    if (targetRun && (targetRun.continuationClaimedBy || targetRun.deliveryUnknown)) {
-                      void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:conflict:${targetRun.id}:${message.messageId}`, text: targetRun.deliveryUnknown ? UNKNOWN_NOTICE_TEXT : CONFLICT_NOTICE_TEXT }).catch(() => {});
-                      return;
-                    }
-                    probes.set(`${colleague.id}:${message.messageId}`, {
-                      cardId: target.id,
-                      runId: target.runId,
-                      runIdSnapshot: target.runId,
-                      candidateIds: candidates.slice(0, 5).map((card) => card.id),
-                      quotedId: quotedCardIdOf(message),
-                      triggerMessageId: message.messageId,
-                      chatId,
-                      threadKey,
-                      createdAt: now(),
-                    });
+            const threadKey = messageThreadKey(message);
+            if (!isNegativeOrSwitch(text) && isContinuationLike(text)) {
+              pruneProbes();
+              const quotedId = quotedCardIdOf(message);
+              const quotedCard = quotedId ? mapping.getCardByMessageId(colleague.id, quotedId) : null;
+              let target = null;
+              if (quotedCard) {
+                if (quotedCard.kind === 'notice') { /* 说明文本不作为任务 */ }
+                else {
+                  const classification = classifyLatestCard({ mapping, latest: quotedCard });
+                  if (classification.kind === 'unknown') {
+                    void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:notice:${classification.runId}`, text: UNKNOWN_NOTICE_TEXT }).catch((error) => logger.warn?.(`[colleague-agent] 发送未知交付说明失败：${error instanceof Error ? error.message : String(error)}`));
+                    return;
                   }
+                  if (classification.kind === 'claimed') {
+                    void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:conflict:${classification.runId}`, text: CONFLICT_NOTICE_TEXT }).catch((error) => logger.warn?.(`[colleague-agent] 发送重复接续说明失败：${error instanceof Error ? error.message : String(error)}`));
+                    return;
+                  }
+                  if (classification.kind === 'continuable') target = classification.card;
                 }
+              } else {
+                const latest = latestBusinessCard({ mapping, colleague, chatId, threadKey });
+                const classification = classifyLatestCard({ mapping, latest });
+                if (classification.kind === 'unknown') {
+                  void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:notice:${classification.runId}`, text: UNKNOWN_NOTICE_TEXT }).catch((error) => logger.warn?.(`[colleague-agent] 发送未知交付说明失败：${error instanceof Error ? error.message : String(error)}`));
+                  return;
+                }
+                if (classification.kind === 'claimed') {
+                  void sendDedupedNotice({ store, mapping, colleague, message, dedupeKey: `mapping:conflict:${classification.runId}`, text: CONFLICT_NOTICE_TEXT }).catch((error) => logger.warn?.(`[colleague-agent] 发送重复接续说明失败：${error instanceof Error ? error.message : String(error)}`));
+                  return;
+                }
+                if (classification.kind === 'continuable') target = classification.card;
+              }
+              if (target) {
+                probes.set(`${colleague.id}:${message.messageId}`, {
+                  cardId: target.id,
+                  runId: target.runId,
+                  runIdSnapshot: target.runId,
+                  candidateIds: [target.id],
+                  quotedId,
+                  triggerMessageId: message.messageId,
+                  chatId,
+                  threadKey,
+                  createdAt: now(),
+                });
               }
             }
           }
@@ -240,42 +259,31 @@ export function installCardMappingObserver({
     };
   }
 
-  const resolveContinuationInRun = async ({ mapping, store, colleague, input, triggerMessageId, message, text, injectedContext }) => {
+  const resolveContinuationInRun = async ({ mapping, store, colleague, input, triggerMessageId, probe, message, text, injectedContext }) => {
     const chatId = input.chatId;
     const threadKey = typeof input.threadKey === 'string' ? input.threadKey : '';
-    const probe = probes.get(`${colleague.id}:${triggerMessageId}`) ?? null;
-    probes.delete(`${colleague.id}:${triggerMessageId}`);
+    if (!probe) return { injectedContext, blocked: null };
     if (isNegativeOrSwitch(text)) return { injectedContext, blocked: null };
     const quotedId = quotedCardIdOf(message);
     const explicit = isExplicitContinue(text);
     const signal = hasContinuationSignal(text);
-    if (!probe && !quotedId && !explicit && !signal) return { injectedContext, blocked: null };
+    if (!explicit && !signal && quotedId === '') return { injectedContext, blocked: null };
 
     let quotedCard = quotedId ? mapping.getCardByMessageId(colleague.id, quotedId) : null;
-    if (quotedCard && (quotedCard.state === 'delivery_unknown' || quotedCard.run?.deliveryUnknown === true)) {
-      return { injectedContext, blocked: UNKNOWN_NOTICE_TEXT };
+    if (quotedCard) {
+      const quotedRun = mapping.getRun(quotedCard.runId);
+      if (quotedRun?.deliveryUnknown || quotedCard.state === 'delivery_unknown' || quotedCard.finalUnknownSeen) {
+        return { injectedContext, blocked: UNKNOWN_NOTICE_TEXT };
+      }
     }
     let candidateCards = [];
-    if (probe) {
-      candidateCards = [];
-      for (const id of probe.candidateIds ?? []) {
-        const card = mapping.getCard(id);
-        if (card) candidateCards.push(card);
-      }
-      if (candidateCards.length === 0) {
-        const target = mapping.getCard(probe.cardId);
-        if (target) candidateCards = [target];
-      }
-    } else if (quotedCard) {
-      candidateCards = [quotedCard];
-    } else if (explicit || signal) {
-      const exact = mapping.listContinuationCandidates({ colleagueId: colleague.id, chatId, threadKey, now: now(), limit: 5 });
-      const any = exact.length > 0 ? exact : mapping.listContinuationCandidates({ colleagueId: colleague.id, chatId, threadKey, anyThread: true, now: now(), limit: 5 });
-      candidateCards = any;
-      if (!quotedCard && any.length > 0) {
-        const first = any[0];
-        if (first.run?.deliveryUnknown === true) return { injectedContext, blocked: UNKNOWN_NOTICE_TEXT };
-      }
+    for (const id of probe.candidateIds ?? []) {
+      const card = mapping.getCard(id);
+      if (card) candidateCards.push(card);
+    }
+    if (candidateCards.length === 0) {
+      const target = mapping.getCard(probe.cardId);
+      if (target) candidateCards = [target];
     }
     const quotedUsable = quotedCard && isContinuableCard(quotedCard, now()) ? quotedCard : null;
     const rule = decideContinuationByRule({ text, quotedCard: quotedUsable, candidates: candidateCards, now: now() });
@@ -342,20 +350,34 @@ export function installCardMappingObserver({
               ? approvalContext.replyToMessageId
               : (sourceIds[sourceIds.length - 1] ?? ''));
             if (!triggerMessageId) return await target.runAction.call(target, input);
-            const lastUserId = sourceIds[sourceIds.length - 1] ?? triggerMessageId;
-            const message = typeof store.getMessage === 'function' ? store.getMessage(lastUserId) : null;
+            const probeMessageId = sourceIds.find((id) => probes.has(`${colleague.id}:${id}`)) ?? null;
+            const probeKey = probeMessageId ? `${colleague.id}:${probeMessageId}` : null;
+            const probe = probeKey ? probes.get(probeKey) : null;
+            if (probeKey) probes.delete(probeKey);
+            const decisionMessageId = probeMessageId ?? (sourceIds[sourceIds.length - 1] ?? triggerMessageId);
+            const message = typeof store.getMessage === 'function' ? store.getMessage(decisionMessageId) : null;
             const text = messageTextOf(message);
             const threadKey = typeof input.threadKey === 'string' ? input.threadKey : '';
-            ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
+            const run = ensureRunForTrigger(mapping, store, colleague.id, triggerMessageId, { state: 'preparing', requestText: text });
+            if (run.threadKey !== threadKey) {
+              mapping.updateRun(run.id, { threadKey }, now());
+              for (const card of mapping.listCardsForRun(run.id)) {
+                if (card.threadKey !== threadKey) mapping.updateCard(card.id, { threadKey }, now());
+              }
+            }
+            const suspect = Boolean(probe) || (!isNegativeOrSwitch(text)
+              && (quotedCardIdOf(message) !== '' || isExplicitContinue(text) || hasContinuationSignal(text)));
             let resolved;
             try {
               resolved = await resolveContinuationInRun({
-                mapping, store, colleague, input: { ...input, chatId, threadKey }, triggerMessageId, message, text,
+                mapping, store, colleague, input: { ...input, chatId, threadKey }, triggerMessageId, probe, message, text,
                 injectedContext: injectedContext ?? [],
               });
             } catch (error) {
-              logger.warn?.(`[colleague-agent] 接续判定失败（按正常消息处理）：${error instanceof Error ? error.message : String(error)}`);
-              resolved = { injectedContext: injectedContext ?? [], blocked: null };
+              logger.warn?.(`[colleague-agent] 接续判定失败：${error instanceof Error ? error.message : String(error)}`);
+              resolved = suspect
+                ? { injectedContext: injectedContext ?? [], blocked: UNCERTAIN_PROBE_TEXT }
+                : { injectedContext: injectedContext ?? [], blocked: null };
             }
             if (resolved.blocked) {
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), { state: 'silent', interruptReason: 'continuation_notice', finishedAt: now() }, now());
@@ -378,6 +400,7 @@ export function installCardMappingObserver({
               return result;
             } catch (error) {
               const aborted = error?.name === 'AbortError';
+              pendingFinalRuns.delete(replyRunIdFor(colleague.id, triggerMessageId));
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), {
                 state: aborted ? 'interrupted' : 'failed',
                 finishedAt: now(),
@@ -401,8 +424,8 @@ export function installCardMappingObserver({
     return { store, mapping };
   };
 
-  const handleFinalUpdateFailure = (mapping, row, error) => {
-    const outcome = errorOutcome(error);
+  const handleFinalUpdateFailure = (mapping, row, error, status = null) => {
+    const outcome = status === 'rejected' ? 'failed' : (status === 'unknown' ? 'unknown' : errorOutcome(error));
     const message = error instanceof Error ? error.message : String(error);
     if (outcome === 'failed') {
       mapping.updateCard(row.id, {
@@ -421,6 +444,29 @@ export function installCardMappingObserver({
   };
 
   const handleFinalUpdateSuccess = (mapping, row, card) => {
+    const text = extractCardText(card);
+    if (text.includes(INTERRUPTED_TEXT) || text.includes(INTERRUPTED_BY_USER_TEXT)) {
+      mapping.updateCard(row.id, {
+        state: 'interrupted', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
+      }, now());
+      mapping.updateRun(row.runId, { state: 'interrupted', interruptReason: 'pipeline_interrupted', finishedAt: now() }, now());
+      pendingFinalRuns.delete(row.runId);
+      return;
+    }
+    if (text.includes(FAILURE_TEXT) || text.includes(CANCELLED_TEXT)) {
+      const cancelled = text.includes(CANCELLED_TEXT);
+      mapping.updateCard(row.id, {
+        state: cancelled ? 'cancelled' : 'failed', finalWriteState: 'none',
+        interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
+      }, now());
+      mapping.updateRun(row.runId, {
+        state: cancelled ? 'cancelled' : 'failed',
+        interruptReason: cancelled ? 'cancelled' : 'empty_or_failure',
+        finishedAt: now(),
+      }, now());
+      pendingFinalRuns.delete(row.runId);
+      return;
+    }
     mapping.updateCard(row.id, {
       finalWriteState: 'confirmed', state: 'final', answerExposure: 'confirmed',
       writeState: 'idle', lastError: null, answerExcerpt: extractCardText(card), finishedAt: now(),
@@ -432,11 +478,26 @@ export function installCardMappingObserver({
   const handleProgressUpdateSuccess = (mapping, row, card) => {
     if (row.state === 'final' || row.finalWriteState === 'confirmed' || row.state === 'delivery_unknown') return;
     const text = extractCardText(card);
+    if (cardCarriesAnswer(card)) {
+      mapping.updateCard(row.id, { answerExposure: 'possible' }, now());
+    }
     if (text.includes(INTERRUPTED_TEXT) || text.includes(INTERRUPTED_BY_USER_TEXT)) {
       mapping.updateCard(row.id, {
         state: 'interrupted', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
       }, now());
       mapping.updateRun(row.runId, { state: 'interrupted', interruptReason: 'pipeline_interrupted', finishedAt: now() }, now());
+      return;
+    }
+    if (text.includes(FAILURE_TEXT) || text.includes(CANCELLED_TEXT)) {
+      const cancelled = text.includes(CANCELLED_TEXT);
+      mapping.updateCard(row.id, {
+        state: cancelled ? 'cancelled' : 'failed', interruptedAt: now(), continuationUntil: now() + CARD_CONTINUATION_TTL_MS,
+      }, now());
+      mapping.updateRun(row.runId, {
+        state: cancelled ? 'cancelled' : 'failed',
+        interruptReason: cancelled ? 'cancelled' : 'failure',
+        finishedAt: now(),
+      }, now());
     }
   };
 
@@ -445,7 +506,7 @@ export function installCardMappingObserver({
       const { store, mapping } = mappingContext(colleagueId);
       if (!mapping) return await originalGateway.replyCard(colleagueId, replyToMessageId, card, options);
       const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'preparing' });
-      const isFinal = pendingFinalRuns.has(run.id);
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
       const kind = isFinal ? 'followup' : 'progress';
       const existingFollowups = isFinal ? mapping.listCardsForRun(run.id).filter((item) => item.kind === 'followup').length : 0;
       const created = mapping.createCard({
@@ -478,7 +539,7 @@ export function installCardMappingObserver({
       const { store, mapping } = mappingContext(colleagueId);
       if (!mapping) return await originalGateway.replyCardEntity(colleagueId, replyToMessageId, cardId, options);
       const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'preparing' });
-      const isFinal = pendingFinalRuns.has(run.id);
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
       const kind = isFinal ? 'followup' : 'progress';
       const existingFollowups = isFinal ? mapping.listCardsForRun(run.id).filter((item) => item.kind === 'followup').length : 0;
       const created = mapping.createCard({
@@ -541,7 +602,7 @@ export function installCardMappingObserver({
       const { store, mapping } = mappingContext(colleagueId);
       if (!mapping) return await originalGateway.replyText(colleagueId, replyToMessageId, text, options);
       const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'finalizing' });
-      const isFinal = pendingFinalRuns.has(run.id);
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
       const existingText = mapping.listCardsForRun(run.id).filter((item) => item.kind === 'text').length;
       const created = mapping.createCard({
         dedupeKey: `mapping:${run.id}:text:${existingText}:${randomUUID()}`,
@@ -577,8 +638,155 @@ export function installCardMappingObserver({
     },
   };
 
+  const originalOutbound = originalGateway?.outbound ?? null;
+  const errorTextOfResult = (result) => (result?.error instanceof Error ? result.error.message : String(result?.error ?? result?.reasonKind ?? '发送失败'));
+  const applySendResult = (mapping, row, result, { isFinal = false, runId = null, colleagueId = null } = {}) => {
+    if (!result) {
+      mapping.markCardSendUnknown(row.id, { error: 'missing outbound result', now: now() });
+      if (isFinal && runId) mapping.updateRun(runId, { deliveryUnknown: true, state: 'failed', lastError: 'missing outbound result', finishedAt: now() }, now());
+      return;
+    }
+    if (result.status === 'sent') {
+      mapping.markCardSent(row.id, { messageId: result.value?.providerMessageId ?? result.value?.messageId ?? null, now: now() });
+      return;
+    }
+    if (result.status === 'rejected') {
+      mapping.markCardSendFailed(row.id, { error: errorTextOfResult(result), now: now() });
+      if (isFinal && runId) mapping.updateRun(runId, { state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
+      return;
+    }
+    mapping.markCardSendUnknown(row.id, { error: errorTextOfResult(result), now: now() });
+    if (isFinal && runId) mapping.updateRun(runId, { deliveryUnknown: true, state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
+    void colleagueId;
+  };
+  const outboundOverrides = originalOutbound ? {
+    async replyCard(colleagueId, replyToMessageId, card, options = {}) {
+      const { store, mapping } = mappingContext(colleagueId);
+      if (!mapping) return await originalOutbound.replyCard(colleagueId, replyToMessageId, card, options);
+      const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'preparing' });
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
+      const kind = isFinal ? 'followup' : 'progress';
+      const existingFollowups = isFinal ? mapping.listCardsForRun(run.id).filter((item) => item.kind === 'followup').length : 0;
+      const created = mapping.createCard({
+        dedupeKey: `mapping:${run.id}:${kind}:${randomUUID()}`,
+        runId: run.id, colleagueId, chatId: run.chatId || '', chatType: run.chatType || 'group',
+        threadKey: run.threadKey || '', triggerMessageId: replyToMessageId, replyToMessageId,
+        mode: 'patch', kind, partIndex: isFinal ? existingFollowups + 1 : 0,
+        messageState: 'sending', state: 'active',
+        finalWriteState: isFinal ? 'inflight' : 'none',
+        answerExposure: isFinal ? 'possible' : 'none',
+        requestExcerpt: run.requestExcerpt || '', ...continuationLinkFor(mapping, run), now: now(),
+      });
+      const row = created.card;
+      if (!created.created) return await originalOutbound.replyCard(colleagueId, replyToMessageId, card, options);
+      const result = await originalOutbound.replyCard(colleagueId, replyToMessageId, card, options);
+      applySendResult(mapping, row, result, { isFinal, runId: run.id, colleagueId });
+      return result;
+    },
+    async replyCardEntity(colleagueId, replyToMessageId, cardId, options = {}) {
+      const { store, mapping } = mappingContext(colleagueId);
+      if (!mapping) return await originalOutbound.replyCardEntity(colleagueId, replyToMessageId, cardId, options);
+      const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'preparing' });
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
+      const kind = isFinal ? 'followup' : 'progress';
+      const existingFollowups = isFinal ? mapping.listCardsForRun(run.id).filter((item) => item.kind === 'followup').length : 0;
+      const created = mapping.createCard({
+        dedupeKey: `mapping:${run.id}:${kind}:${randomUUID()}`,
+        runId: run.id, colleagueId, chatId: run.chatId || '', chatType: run.chatType || 'group',
+        threadKey: run.threadKey || '', triggerMessageId: replyToMessageId, replyToMessageId,
+        mode: 'cardkit', kind, partIndex: isFinal ? existingFollowups + 1 : 0, cardkitCardId: cardId,
+        messageState: 'sending', state: 'active',
+        finalWriteState: isFinal ? 'inflight' : 'none',
+        answerExposure: isFinal ? 'possible' : 'none',
+        requestExcerpt: run.requestExcerpt || '', ...continuationLinkFor(mapping, run), now: now(),
+      });
+      const row = created.card;
+      if (!created.created) return await originalOutbound.replyCardEntity(colleagueId, replyToMessageId, cardId, options);
+      const result = await originalOutbound.replyCardEntity(colleagueId, replyToMessageId, cardId, options);
+      applySendResult(mapping, row, result, { isFinal, runId: run.id, colleagueId });
+      return result;
+    },
+    async updateCard(colleagueId, messageId, card, options = {}) {
+      const { mapping } = mappingContext(colleagueId);
+      const row = mapping ? mapping.getCardByMessageId(colleagueId, messageId) : null;
+      const result = await originalOutbound.updateCard(colleagueId, messageId, card, options);
+      if (!row || !result) return result;
+      const isFinal = pendingFinalRuns.has(row.runId);
+      if (result.status === 'sent') {
+        if (isFinal) handleFinalUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
+        else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
+      } else if (isFinal) {
+        handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, result.error ?? new Error(errorTextOfResult(result)), result.status);
+      }
+      return result;
+    },
+    async updateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
+      const { mapping } = mappingContext(colleagueId);
+      const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      const result = await originalOutbound.updateCardEntity(colleagueId, cardId, card, sequence, options);
+      if (!row || !result) return result;
+      const isFinal = pendingFinalRuns.has(row.runId);
+      if (result.status === 'sent') {
+        if (isFinal) handleFinalUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
+        else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
+      } else if (isFinal) {
+        handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, result.error ?? new Error(errorTextOfResult(result)), result.status);
+      }
+      return result;
+    },
+    async updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
+      const { mapping } = mappingContext(colleagueId);
+      const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      if (row && String(content ?? '').trim() !== '') {
+        mapping.updateCard(row.id, { answerExposure: row.answerExposure === 'confirmed' ? 'confirmed' : 'possible' }, now());
+      }
+      const result = await originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options);
+      if (row && result?.status === 'sent') {
+        mapping.updateCard(row.id, { answerExposure: 'confirmed' }, now());
+      }
+      return result;
+    },
+    async replyText(colleagueId, replyToMessageId, text, options = {}) {
+      const { store, mapping } = mappingContext(colleagueId);
+      if (!mapping) return await originalOutbound.replyText(colleagueId, replyToMessageId, text, options);
+      const run = ensureRunForTrigger(mapping, store, colleagueId, replyToMessageId, { state: 'finalizing' });
+      const isFinal = pendingFinalRuns.has(run.id) || run.state === 'replied';
+      const existingText = mapping.listCardsForRun(run.id).filter((item) => item.kind === 'text').length;
+      const created = mapping.createCard({
+        dedupeKey: `mapping:${run.id}:text:${existingText}:${randomUUID()}`,
+        runId: run.id, colleagueId, chatId: run.chatId || '', chatType: run.chatType || 'group',
+        threadKey: run.threadKey || '', triggerMessageId: replyToMessageId, replyToMessageId,
+        mode: 'text', kind: 'text', partIndex: isFinal ? 1 : 0, subIndex: existingText,
+        messageState: 'sending', state: 'active', finalWriteState: 'inflight',
+        answerExposure: 'possible', requestExcerpt: run.requestExcerpt || '', ...continuationLinkFor(mapping, run), now: now(),
+      });
+      const row = created.card;
+      if (!created.created) return await originalOutbound.replyText(colleagueId, replyToMessageId, text, options);
+      const result = await originalOutbound.replyText(colleagueId, replyToMessageId, text, options);
+      applySendResult(mapping, row, result, { isFinal, runId: run.id, colleagueId });
+      if (result?.status === 'sent' && isFinal) {
+        const currentRun = mapping.getRun(run.id);
+        if (currentRun && !currentRun.deliveryUnknown) mapping.updateRun(run.id, { state: 'replied', finishedAt: now() }, now());
+        pendingFinalRuns.delete(run.id);
+      } else if (result?.status === 'unknown' && isFinal) {
+        pendingFinalRuns.delete(run.id);
+      }
+      return result;
+    },
+  } : null;
+  const wrappedOutbound = originalOutbound && outboundOverrides
+    ? new Proxy(originalOutbound, {
+      get(target, prop) {
+        if (Object.prototype.hasOwnProperty.call(outboundOverrides, prop)) return outboundOverrides[prop];
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    })
+    : null;
+
   const wrappedGateway = new Proxy(originalGateway, {
     get(target, prop) {
+      if (prop === 'outbound' && wrappedOutbound) return wrappedOutbound;
       if (Object.prototype.hasOwnProperty.call(gatewayOverrides, prop)) return gatewayOverrides[prop];
       const value = Reflect.get(target, prop);
       return typeof value === 'function' ? value.bind(target) : value;
