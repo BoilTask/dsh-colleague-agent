@@ -8,6 +8,7 @@ import {
   GROUP_ID_PATTERN,
   generateColleagueId,
   mergeColleaguePatch,
+  nextAppSecretRef,
   normalizeColleague,
 } from '../shared/config.js';
 import { ApiError, installAdminApi } from './admin-api.js';
@@ -34,6 +35,7 @@ import { InterruptDetector } from './interrupt-intent.js';
 import { installCardMappingObserver } from './card-mapping-observer.js';
 import { ReplyMapping } from './reply-mapping.js';
 import { CatchupScanner } from './catchup-scanner.js';
+import { CredentialRetirementLedger } from './credential-retirements.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -50,6 +52,7 @@ const PREVIEW_LENGTH = 160;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const MEMORY_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const CATCHUP_SWEEP_INTERVAL_MS = 15 * 1000;
+const CREDENTIAL_RETIRE_DELAY_MS = 7 * 24 * 60 * 60 * 1000;
 const CHAT_INFO_TTL_MS = 5 * 60 * 1000;
 const CHAT_INFO_FAILURE_TTL_MS = 60 * 1000;
 const CHAT_INFO_CACHE_LIMIT = 500;
@@ -208,12 +211,20 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 清理到期原文失败（已忽略）：${safeLogMessage(error)}`);
     }
+    try {
+      await this.retireExpiredCredentials();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 退役到期旧凭据失败（已忽略）：${safeLogMessage(error)}`);
+    }
     this.#memorySweepTimer = this.setIntervalFn(() => {
       try {
         this.purgeExpiredOriginals();
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 定期清理到期原文失败（已忽略）：${safeLogMessage(error)}`);
       }
+      void this.retireExpiredCredentials().catch((error) => {
+        this.logger.warn?.(`[colleague-agent] 定期退役旧凭据失败（已忽略）：${safeLogMessage(error)}`);
+      });
     }, MEMORY_SWEEP_INTERVAL_MS);
     this.#memorySweepTimer?.unref?.();
     this.#catchupTimer = this.setIntervalFn(() => {
@@ -382,6 +393,40 @@ export class FeishuColleagueService {
       }
     }
     return { purged: total };
+  }
+
+  #credentialLedger(colleagueId) {
+    const store = this.#tryStore(colleagueId);
+    if (!store || !store.db) return null;
+    return new CredentialRetirementLedger({ db: store.db, now: this.now });
+  }
+
+  async retireExpiredCredentials({ colleagueId = null } = {}) {
+    const colleagues = this.configStore.snapshot().colleagues ?? [];
+    const targets = colleagueId ? [{ id: colleagueId }] : colleagues;
+    let retired = 0;
+    for (const colleague of targets) {
+      const ledger = this.#credentialLedger(colleague.id);
+      if (!ledger) continue;
+      const currentRef = this.configStore.findColleague(colleague.id)?.feishu?.appSecretRef ?? null;
+      let due = [];
+      try { due = ledger.listDue({ colleagueId: colleague.id, now: this.now() }); } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取凭据退役义务失败（${colleague.id}）：${safeLogMessage(error)}`);
+        continue;
+      }
+      for (const row of due) {
+        if (row.ref === currentRef) continue;
+        try {
+          await this.credentials.remove(row.ref);
+          ledger.markRetired({ colleagueId: colleague.id, ref: row.ref });
+          retired += 1;
+        } catch (error) {
+          try { ledger.markFailed({ colleagueId: colleague.id, ref: row.ref, error: safeLogMessage(error), now: this.now() }); } catch { /* ignore */ }
+          this.logger.warn?.(`[colleague-agent] 退役旧凭据引用失败（${colleague.id} / ${row.ref}）：${safeLogMessage(error)}`);
+        }
+      }
+    }
+    return { retired };
   }
 
   async resetConversation(colleagueId, chatId, store = null) {
@@ -996,14 +1041,15 @@ export class FeishuColleagueService {
       throw new ApiError(400, '首次保存需要填写 App Secret');
     }
 
-    const ref = normalized.feishu.appSecretRef;
-    let previousSecret = null;
+    const oldRef = existing?.feishu?.appSecretRef ?? null;
+    let newSecretRef = null;
     if (secretInput !== '') {
-      previousSecret = await this.credentials.resolve(ref).catch((error) => {
-        throw new ApiError(500, `读取现有凭据失败：${safeLogMessage(error)}`);
-      });
+      newSecretRef = existing
+        ? nextAppSecretRef(id, oldRef ?? normalized.feishu.appSecretRef)
+        : normalized.feishu.appSecretRef;
+      normalized.feishu.appSecretRef = newSecretRef;
       try {
-        await this.credentials.save(ref, secretInput);
+        await this.credentials.save(newSecretRef, secretInput);
       } catch (error) {
         throw new ApiError(500, `保存 App Secret 失败：${safeLogMessage(error)}`);
       }
@@ -1011,16 +1057,31 @@ export class FeishuColleagueService {
     try {
       await this.configStore.upsertColleague(normalized);
     } catch (error) {
-      if (secretInput !== '') {
+      if (newSecretRef) {
         try {
-          if (previousSecret) await this.credentials.save(ref, previousSecret);
-          else await this.credentials.remove(ref);
-        } catch (restoreError) {
-          this.logger.warn?.(`[colleague-agent] 回滚凭据失败（${normalized.id}）：${safeLogMessage(restoreError)}`);
+          await this.credentials.remove(newSecretRef);
+        } catch (removeError) {
+          try {
+            this.#credentialLedger(normalized.id)?.record({
+              colleagueId: normalized.id, ref: newSecretRef, reason: 'unactivated_new',
+              retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS, now: this.now(),
+            });
+          } catch { /* ignore */ }
+          this.logger.warn?.(`[colleague-agent] 回滚新凭据引用失败（${normalized.id}）：${safeLogMessage(removeError)}`);
         }
       }
       if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
       throw error;
+    }
+    if (newSecretRef && oldRef && oldRef !== newSecretRef) {
+      try {
+        this.#credentialLedger(normalized.id)?.record({
+          colleagueId: normalized.id, ref: oldRef, reason: 'old',
+          retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS, now: this.now(),
+        });
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 登记旧凭据退役义务失败（${normalized.id}）：${safeLogMessage(error)}`);
+      }
     }
 
     const workspaceBindingChanged = Boolean(existing) && (
@@ -1096,6 +1157,20 @@ export class FeishuColleagueService {
       await this.credentials.remove(existing.feishu.appSecretRef);
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 移除凭据失败（${existing.id}）：${safeLogMessage(error)}`);
+    }
+    try {
+      const ledger = this.#credentialLedger(existing.id);
+      for (const row of ledger?.listPending(existing.id) ?? []) {
+        if (row.ref === existing.feishu.appSecretRef) continue;
+        try {
+          await this.credentials.remove(row.ref);
+          ledger.markRetired({ colleagueId: existing.id, ref: row.ref });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 移除历史凭据引用失败（${existing.id} / ${row.ref}）：${safeLogMessage(error)}`);
+        }
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取历史凭据退役义务失败（${existing.id}）：${safeLogMessage(error)}`);
     }
     this.logger.info?.(`[colleague-agent] 已移除同事配置：${existing.id}（本地数据库和工作区保留）`);
     return this.getState();
@@ -1371,21 +1446,48 @@ export class FeishuColleagueService {
     if (colleague.feishu.appId !== appId) throw new Error('扫码返回的 App ID 与目标同事不一致');
     const ref = colleague.feishu.appSecretRef;
     let secretUpdated = false;
+    let updatedColleague = colleague;
     try {
       const current = await this.credentials.resolve(ref);
       if (current !== appSecret) {
-        await this.credentials.save(ref, appSecret);
+        const nextRef = nextAppSecretRef(colleague.id, ref);
+        await this.credentials.save(nextRef, appSecret);
+        updatedColleague = { ...colleague, feishu: { ...colleague.feishu, appSecretRef: nextRef } };
+        try {
+          await this.configStore.upsertColleague(updatedColleague);
+        } catch (error) {
+          try {
+            await this.credentials.remove(nextRef);
+          } catch (removeError) {
+            try {
+              this.#credentialLedger(colleague.id)?.record({
+                colleagueId: colleague.id, ref: nextRef, reason: 'unactivated_new',
+                retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS, now: this.now(),
+              });
+            } catch { /* ignore */ }
+            this.logger.warn?.(`[colleague-agent] 清理未激活的新凭据引用失败（${colleague.id}）：${safeLogMessage(removeError)}`);
+          }
+          throw error;
+        }
+        try {
+          this.#credentialLedger(colleague.id)?.record({
+            colleagueId: colleague.id, ref, reason: 'old',
+            retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS, now: this.now(),
+          });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 登记旧凭据退役义务失败（${colleague.id}）：${safeLogMessage(error)}`);
+        }
         secretUpdated = true;
       }
     } catch (error) {
       throw new Error(`保存补齐权限后的凭据失败：${safeLogMessage(error)}`);
     }
-    if (colleague.enabled) {
+    if (updatedColleague.enabled) {
       // 新增事件订阅/权限后重建长连接，确保后续事件使用新配置；未启用时只保存凭据。
       await this.gateway.disconnect(colleague.id).catch((error) => {
         this.logger.warn?.(`[colleague-agent] 补齐权限后断开旧连接失败（${colleague.id}）：${safeLogMessage(error)}`);
       });
-      this.#scheduleConnection(colleague);
+      this.#scheduleConnection(updatedColleague);
     }
     this.logger.info?.(`[colleague-agent] 扫码补齐权限完成：${colleague.id} / ${appId}${secretUpdated ? '（凭据已更新）' : ''}`);
     return {

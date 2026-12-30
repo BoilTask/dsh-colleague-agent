@@ -814,7 +814,11 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   await waitFor(() => service.getRegistration().state === 'qr_ready');
   resolveRegistration({ client_id: 'cli_manual123', client_secret: 'secret-rotated', user_info: { tenant_brand: 'feishu' } });
   await waitFor(() => service.getRegistration().state === 'succeeded');
-  assert.equal(secrets.get(ref), 'secret-rotated');
+  current = await service.getState();
+  const ref2 = current.colleagues[0].feishu.appSecretRef;
+  assert.equal(ref2, `${ref}:v2`);
+  assert.equal(secrets.get(ref2), 'secret-rotated');
+  assert.equal(secrets.get(ref), 'secret-original', '旧引用保留供在途请求与回退窗口使用');
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
   // App ID 不一致：拒绝保存，不覆盖凭据，不新增同事。
@@ -823,7 +827,8 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   await waitFor(() => service.getRegistration().state === 'qr_ready');
   resolveRegistration({ client_id: 'cli_other999', client_secret: 'secret-evil', user_info: { tenant_brand: 'feishu' } });
   await waitFor(() => service.getRegistration().state === 'error');
-  assert.equal(secrets.get(ref), 'secret-rotated');
+  assert.equal(secrets.get(ref2), 'secret-rotated');
+  assert.equal(secrets.has(`${ref}:v3`), false);
   current = await service.getState();
   assert.equal(current.colleagues.length, 1);
 
@@ -835,7 +840,10 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   await waitFor(() => service.getRegistration().state === 'qr_ready');
   resolveRegistration({ client_id: 'cli_manual123', client_secret: 'secret-disabled', user_info: { tenant_brand: 'feishu' } });
   await waitFor(() => service.getRegistration().state === 'succeeded');
-  assert.equal(secrets.get(ref), 'secret-disabled');
+  current = await service.getState();
+  const ref3 = current.colleagues[0].feishu.appSecretRef;
+  assert.equal(ref3, `${ref}:v3`);
+  assert.equal(secrets.get(ref3), 'secret-disabled');
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(connectCalls(), connectsWhileDisabled);
   assert.equal(gateway.getStatus(id).state, 'stopped');
@@ -1807,4 +1815,102 @@ test('service saves plugin default methodology and releases colleague sessions o
   assert.equal(stopped.length, ids.length * 2);
   assert.equal(released.length, ids.length * 2);
   await assert.rejects(() => service.saveDefaults({ methodology: 123 }), /defaults\.methodology/);
+});
+
+test('secret rotation versions refs, retires old credentials after a delay and rolls back failed saves', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-cred-'));
+  const secrets = new Map();
+  const provider = {
+    failUnset: new Set(),
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) {
+      if (provider.failUnset.has(ref)) {
+        provider.failUnset.delete(ref);
+        throw new Error('unset failed');
+      }
+      secrets.delete(ref);
+    },
+  };
+  let clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials: provider,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => clock,
+    setIntervalFn: (fn, delay) => ({ fn, delay, unref() {} }),
+    clearIntervalFn() {},
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_rot123' }, appSecret: 'secret-1',
+  });
+  const id = created.colleagues[0].id;
+  const baseRef = created.colleagues[0].feishu.appSecretRef;
+  assert.equal(baseRef, `DSH_COLLEAGUE_${id.replaceAll('-', '_').toUpperCase()}_APP_SECRET`);
+  assert.equal(secrets.get(baseRef), 'secret-1');
+
+  const rotated = await service.saveColleague({ id, appSecret: 'secret-2' });
+  const ref2 = rotated.colleagues[0].feishu.appSecretRef;
+  assert.equal(ref2, `${baseRef}:v2`);
+  assert.equal(secrets.get(ref2), 'secret-2');
+  assert.equal(secrets.get(baseRef), 'secret-1', '旧引用保留供在途请求与回退窗口使用');
+  const store = service.getColleagueStore(id);
+  let rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].ref, baseRef);
+  assert.equal(rows[0].reason, 'old');
+  assert.equal(rows[0].retire_after, clock + 7 * 24 * 60 * 60 * 1000);
+
+  const edited = await service.saveColleague({ id, persona: '保持人设' });
+  assert.equal(edited.colleagues[0].feishu.appSecretRef, ref2, '保存其他配置保留版本化引用');
+  assert.equal(secrets.get(ref2), 'secret-2');
+
+  clock += 7 * 24 * 60 * 60 * 1000 - 1;
+  assert.deepEqual(await service.retireExpiredCredentials(), { retired: 0 });
+  assert.equal(secrets.has(baseRef), true);
+  clock += 1;
+  assert.deepEqual(await service.retireExpiredCredentials(), { retired: 1 });
+  assert.equal(secrets.has(baseRef), false);
+  assert.equal(secrets.get(ref2), 'secret-2');
+  rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
+  assert.equal(rows.length, 0);
+
+  const originalUpsert = service.configStore.upsertColleague.bind(service.configStore);
+  service.configStore.upsertColleague = async () => { throw new Error('disk full'); };
+  await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-3' }), /disk full/);
+  assert.equal(secrets.has(`${baseRef}:v3`), false, '配置保存失败时移除未激活的新引用');
+  assert.equal((await service.getState()).colleagues[0].feishu.appSecretRef, ref2);
+  assert.equal(secrets.get(ref2), 'secret-2');
+
+  provider.failUnset.add(`${baseRef}:v3`);
+  await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-4' }), /disk full/);
+  assert.equal(secrets.get(`${baseRef}:v3`), 'secret-4');
+  rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].ref, `${baseRef}:v3`);
+  assert.equal(rows[0].reason, 'unactivated_new');
+  assert.equal(rows[0].retire_after, clock + 7 * 24 * 60 * 60 * 1000);
+  service.configStore.upsertColleague = originalUpsert;
+  clock += 7 * 24 * 60 * 60 * 1000;
+  assert.deepEqual(await service.retireExpiredCredentials(), { retired: 1 });
+  assert.equal(secrets.has(`${baseRef}:v3`), false);
+  assert.equal(secrets.get(ref2), 'secret-2');
+
+  const again = await service.saveColleague({ id, appSecret: 'secret-5' });
+  const ref3 = again.colleagues[0].feishu.appSecretRef;
+  assert.equal(ref3, `${baseRef}:v3`);
+  assert.equal(secrets.get(ref3), 'secret-5');
+  await service.removeColleague({ id });
+  assert.equal(secrets.has(ref3), false, '删除同事移除当前引用');
+  assert.equal(secrets.has(ref2), false, '删除同事同时清理历史退役义务引用');
+  rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
+  assert.equal(rows.length, 0);
 });

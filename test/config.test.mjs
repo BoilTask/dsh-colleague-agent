@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  appSecretRefVersion,
   ConfigValidationError,
   generateColleagueId,
   makeAppSecretRef,
   mergeColleaguePatch,
+  nextAppSecretRef,
   normalizeColleague,
   normalizeConfig,
 } from '../src/shared/config.js';
@@ -145,6 +147,26 @@ test('makeAppSecretRef and generateColleagueId produce usable identifiers', () =
   const id = generateColleagueId(existing);
   assert.match(id, /^[a-z0-9][a-z0-9-]{0,31}$/);
   assert.equal(existing.includes(id), false);
+});
+
+test('versioned app secret refs are kept only for the same colleague', () => {
+  const base = 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET';
+  assert.equal(appSecretRefVersion('xiaotong', base), 1);
+  assert.equal(appSecretRefVersion('xiaotong', `${base}:v2`), 2);
+  assert.equal(appSecretRefVersion('xiaotong', `${base}:v0`), null);
+  assert.equal(appSecretRefVersion('xiaotong', `${base}:v01`), null);
+  assert.equal(appSecretRefVersion('xiaotong', 'OTHER_SECRET'), null);
+  assert.equal(appSecretRefVersion('other', `${base}:v2`), null);
+  assert.equal(nextAppSecretRef('xiaotong', base), `${base}:v2`);
+  assert.equal(nextAppSecretRef('xiaotong', `${base}:v2`), `${base}:v3`);
+  assert.equal(nextAppSecretRef('xiaotong', 'OTHER_SECRET'), `${base}:v2`);
+
+  const kept = normalizeColleague(baseColleague({ feishu: { appId: 'cli_abc123', appSecretRef: `${base}:v2` } }));
+  assert.equal(kept.feishu.appSecretRef, `${base}:v2`);
+  const foreign = normalizeColleague(baseColleague({ feishu: { appId: 'cli_abc123', appSecretRef: 'DSH_COLLEAGUE_OTHER_APP_SECRET:v2' } }));
+  assert.equal(foreign.feishu.appSecretRef, base);
+  const merged = mergeColleaguePatch(kept, { persona: '新的人设' });
+  assert.equal(normalizeColleague(merged).feishu.appSecretRef, `${base}:v2`, '保存其他配置不应回退到旧引用');
 });
 
 test('mergeColleaguePatch preserves identity and nested settings while allowing partial updates', () => {

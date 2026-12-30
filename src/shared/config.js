@@ -124,6 +124,20 @@ export function makeAppSecretRef(colleagueId) {
   return `DSH_COLLEAGUE_${colleagueId.replaceAll('-', '_').toUpperCase()}_APP_SECRET`;
 }
 
+export function appSecretRefVersion(colleagueId, ref) {
+  const base = makeAppSecretRef(colleagueId);
+  if (typeof ref !== 'string') return null;
+  if (ref === base) return 1;
+  const match = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:v([1-9][0-9]*)$`).exec(ref);
+  return match ? Number(match[1]) : null;
+}
+
+export function nextAppSecretRef(colleagueId, currentRef) {
+  const base = makeAppSecretRef(colleagueId);
+  const version = appSecretRefVersion(colleagueId, currentRef) ?? 1;
+  return `${base}:v${version + 1}`;
+}
+
 export function generateColleagueId(existingIds = []) {
   const taken = new Set(existingIds);
   for (let attempt = 0; attempt < 16; attempt += 1) {
@@ -228,6 +242,9 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     throw new ConfigValidationError('context.historyMode', '首版只支持 on-demand');
   }
 
+  const baseSecretRef = makeAppSecretRef(id);
+  const candidateSecretRef = input.feishu?.appSecretRef;
+  const secretRef = appSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
   return {
     id,
     label,
@@ -235,7 +252,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     feishu: {
       brand,
       appId,
-      appSecretRef: makeAppSecretRef(id),
+      appSecretRef: secretRef,
     },
     persona: optionalString(input.persona, 'persona', { max: 6000 }),
     methodology: optionalString(input.methodology, 'methodology', { max: MAX_METHODOLOGY_LENGTH }),
