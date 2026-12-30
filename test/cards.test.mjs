@@ -1084,7 +1084,45 @@ test('subagent progress shows compact subtask activity instead of only wait_agen
   assert.equal(finalSubtasks.expanded, false);
   assert.match(finalSubtasks.elements[0].content, /\*\*reviewer\*\* · 审查改动 · <font color='grey'>完成<\/font>/);
   assert.match(finalSubtasks.elements[0].content, /\*\*tester\*\* · 补充测试 · <font color='red'>未完成<\/font>/);
+  assert.ok(
+    finalSubtasks.elements[0].content.indexOf('reviewer') < finalSubtasks.elements[0].content.indexOf('tester'),
+    '子任务应按启动顺序正序展示',
+  );
   assert.equal(final.body.elements.at(-1).content, '结论');
+});
+
+test('subtask panel selects the latest ended subtasks but lists them in start order', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  for (let index = 1; index <= 5; index += 1) {
+    clock += 1;
+    state.apply({ type: 'subtask-start', id: `child-${index}`, name: `worker-${index}`, label: `任务 ${index}` });
+  }
+  for (let index = 1; index <= 5; index += 1) {
+    clock += 1;
+    state.apply({ type: 'subtask-end', id: `child-${index}`, status: 'completed' });
+  }
+  const card = buildProgressCard({ label: '小同', state });
+  const content = panelById(card, 'subtasks_panel').elements[0].content;
+  assert.match(content, /另有 1 个子任务已省略/);
+  const names = content.split('\n').filter((line) => line.startsWith('- ')).map((line) => /worker-(\d+)/.exec(line)?.[1]);
+  assert.deepEqual(names, ['2', '3', '4', '5']);
+});
+
+test('subtask panel keeps start order when running and ended subtasks are mixed', () => {
+  let clock = 2000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  for (let index = 1; index <= 3; index += 1) {
+    clock += 1;
+    state.apply({ type: 'subtask-start', id: `child-${index}`, name: `worker-${index}`, label: `任务 ${index}` });
+  }
+  clock += 1;
+  state.apply({ type: 'subtask-end', id: 'child-1', status: 'completed' });
+  const card = buildProgressCard({ label: '小同', state });
+  const content = panelById(card, 'subtasks_panel').elements[0].content;
+  const names = content.split('\n').filter((line) => line.startsWith('- ')).map((line) => /worker-(\d+)/.exec(line)?.[1]);
+  assert.deepEqual(names, ['1', '2', '3']);
+  assert.match(content, /\*\*worker-1\*\* · 任务 1 · <font color='grey'>完成<\/font>/);
 });
 
 test('subtask panel stays bounded when many subagents run and finished', () => {

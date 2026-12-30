@@ -701,7 +701,8 @@ function visibleSubtasks(state) {
   const ended = subtasks
     .filter((item) => item.status !== 'running')
     .sort((left, right) => (right.touchedAt ?? 0) - (left.touchedAt ?? 0));
-  return [...running, ...ended].slice(0, SUBTASK_VISIBLE_IN_PANEL);
+  const shown = new Set([...running, ...ended].slice(0, SUBTASK_VISIBLE_IN_PANEL));
+  return subtasks.filter((item) => shown.has(item));
 }
 
 function subtaskLine(subtask) {
