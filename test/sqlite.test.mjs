@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -357,6 +357,38 @@ test('migration backups are recorded in a manifest and pruned after retention', 
   assert.equal(pruneExpiredBackups(dbPath, { now: backups[0].expiresAt }), 1);
   assert.equal(existsSync(backupPath), false);
   assert.deepEqual(listMigrationBackups(dbPath), []);
+});
+
+test('rollback drill restores the pre-migration backup to a usable old-version database', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-rollback-drill-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec('CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, note TEXT)');
+  raw.exec("INSERT INTO legacy_marker(id, note) VALUES (1, 'before')");
+  raw.exec('PRAGMA user_version = 1');
+  raw.close();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath });
+  store.close();
+  const backupPath = `${dbPath}.v1.bak`;
+  assert.equal(existsSync(backupPath), true);
+  const drillPath = path.join(dir, 'rollback-drill.sqlite');
+  copyFileSync(backupPath, drillPath);
+  const restored = new DatabaseSync(drillPath, { readOnly: true });
+  try {
+    assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(restored.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+    assert.deepEqual(restored.prepare('SELECT id, note FROM legacy_marker').all().map((row) => ({ ...row })), [{ id: 1, note: 'before' }]);
+  } finally {
+    restored.close();
+  }
+  const reopened = openColleagueStore({ dbPath });
+  try {
+    assert.ok(reopened.db.prepare('PRAGMA user_version').get().user_version >= 31);
+  } finally {
+    reopened.close();
+  }
 });
 
 test('startup outbox reconciliation marks in-flight sends unknown without resending', async (t) => {
