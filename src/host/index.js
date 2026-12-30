@@ -143,6 +143,7 @@ export class FeishuColleagueService {
   #memorySweepTimer = null;
   #catchupTimer = null;
   #catchupScanners = new Map();
+  #startupRecovered = new Set();
   #cleanupRegistryInstance = null;
   #lifecycle = 'running';
 
@@ -1054,20 +1055,26 @@ export class FeishuColleagueService {
       this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
       return;
     }
-    try {
-      await this.approvalBroker?.recoverStale?.(colleague.id);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 恢复遗留审批记录失败（${colleague.id}）：${safeLogMessage(error)}`);
-    }
-    try {
-      await this.questionBroker?.recoverStale?.(colleague.id);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 恢复遗留提问记录失败（${colleague.id}）：${safeLogMessage(error)}`);
-    }
-    try {
-      await this.cardMappingObserver?.recoverAll?.([colleague]);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+    // 启动恢复（中断 run/卡片/审批提问/已接收消息）只在每个同事本次进程首次连接时执行一次；
+    // 保存配置/群允许等触发的重复连接不得把正在运行的回复误标为中断或重复回放。
+    const firstRecovery = !this.#startupRecovered.has(colleague.id);
+    if (firstRecovery) {
+      this.#startupRecovered.add(colleague.id);
+      try {
+        await this.approvalBroker?.recoverStale?.(colleague.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 恢复遗留审批记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+      try {
+        await this.questionBroker?.recoverStale?.(colleague.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 恢复遗留提问记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+      try {
+        await this.cardMappingObserver?.recoverAll?.([colleague]);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 恢复遗留卡片/表情记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
     }
     const chatAuth = this.#chatAuth(colleague.id);
     if (chatAuth) {
@@ -1088,10 +1095,12 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 启动成员核验失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
-    try {
-      await this.#recoverAcceptedMessages(colleague.id);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 恢复待处理消息失败（${colleague.id}）：${safeLogMessage(error)}`);
+    if (firstRecovery) {
+      try {
+        await this.#recoverAcceptedMessages(colleague.id);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 恢复待处理消息失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
     }
     this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
     await this.#autoEnablePendingGroups(colleague.id);

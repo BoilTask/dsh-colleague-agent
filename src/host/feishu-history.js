@@ -31,7 +31,8 @@ export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId 
   const senderId = pickSenderId(item.sender) || 'unknown';
   const senderType = normalizeSenderType(item.sender?.sender_type) || 'unknown';
   const senderName = trimmedString(item.sender?.sender_name) || null;
-  const createdAt = timestampMs(item.create_time) ?? Date.now();
+  const createTime = timestampMs(item.create_time);
+  const createdAt = createTime ?? Date.now();
   const updateTime = timestampMs(item.update_time) ?? createdAt;
   const mentions = Array.isArray(item.mentions)
     ? item.mentions.map((mention) => normalizeMention(mention)).filter(Boolean)
@@ -57,6 +58,7 @@ export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId 
     mentionedAccount: false,
     createdAt,
     updateTime,
+    timeTrusted: createTime !== null,
   };
   return canonicalizeInboundMessage(historyMessage, { botOpenId, appId });
 }

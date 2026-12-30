@@ -190,7 +190,9 @@ export class CatchupScanner {
       return;
     }
     const fresh = result?.inserted === true;
-    const eligible = fresh && message.createdAt >= now - CATCHUP_TTL_MS && message.createdAt >= scanStartAt
+    // 原始 create_time 缺失/非法时 normalize 会用 Date.now() 兜底（timeTrusted=false），不得据此判断“新鲜”。
+    const eligible = fresh && message.timeTrusted !== false
+      && message.createdAt >= now - CATCHUP_TTL_MS && message.createdAt >= scanStartAt
       && message.senderType === 'user'
       && (chatType === 'p2p' || message.mentionedAccount === true);
     if (eligible && typeof this.onEligible === 'function') {

@@ -1505,6 +1505,8 @@ export class ReplyPipeline {
     const isDirect = message.chatType === 'p2p';
     if (!isDirect && message.chatType !== 'group') return;
     if (!isDirect && !colleague.groups?.allow?.includes(message.chatId)) return;
+    // 同一消息已在本管线 pending/队列/计划/run 中时，重复准入或启动恢复回放不得再次入队。
+    if (this.#locateMessage(colleague.id, message.messageId)) return;
     const key = this.#chatKey(colleague.id, message.chatId);
     const threadKey = messageThreadKey(message);
     if (!isDirect) this.#noteHumanMessage(key, threadKey);
@@ -1697,7 +1699,17 @@ export class ReplyPipeline {
       }
     } else {
       this.#invalidateEarlyGate(pending);
-      pending.messages.push(record);
+      const existingIndex = pending.messages.findIndex((entry) => entry?.messageId === message.messageId);
+      if (existingIndex !== -1) {
+        const previous = pending.messages[existingIndex];
+        pending.messages[existingIndex] = {
+          ...this.#mergeMessageRecord(previous, record),
+          __receivedAt: receivedAt,
+          __firstReceivedAt: previous.__firstReceivedAt ?? receivedAt,
+        };
+      } else {
+        pending.messages.push(record);
+      }
     }
     this.#recomputePending(pending, pendingKey, colleague, { allowImmediateFlush: false });
     return pending;

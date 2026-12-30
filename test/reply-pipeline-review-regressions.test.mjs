@@ -16,6 +16,7 @@ import {
   settle,
   waitFor,
 } from './reply-pipeline-test-helpers.mjs';
+import { normalizeHistoryMessage } from '../src/host/feishu-history.js';
 
 function colleagueFast() {
   return { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
@@ -159,4 +160,41 @@ test('attachment delivery re-checks follow-up guard after upload and stops when 
   await settle();
   await waitFor(() => gateway.uploadedFiles.length === 1);
   assert.equal(gateway.mediaReplies.length, 0, '上传完成后批次已失效，不得再调用 replyMedia');
+});
+
+test('replaying the same human message via accept does not duplicate the pending batch', async (t) => {
+  const gate = createGate({ reply: false, confidence: 0.95, reason: '无需回复', closeBotThread: false, waitForMore: false });
+  const ctx = setup(t, { gate, colleague: colleagueFast(), now: 1_700_000_000_000 });
+  const msg = message({
+    messageId: 'om_dup_human',
+    contentText: '启动恢复窗口内的重复消息',
+    threadId: null,
+    createdAt: 1_700_000_000_000,
+    updateTime: 1_700_000_000_000,
+  });
+  ctx.pipeline.accept(ctx.state.colleague, msg, ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, msg, ctx.store);
+  assert.equal(ctx.pipeline.getStateStats().pending, 1);
+  assert.equal(ctx.pipeline.getStateStats().humanEpoch, 1);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gate.calls[0].batch.length, 1);
+  assert.equal(gate.calls.length, 1);
+});
+
+test('history normalization marks missing or invalid create_time as untrusted (no Date.now freshness bypass)', () => {
+  const base = {
+    message_id: 'om_time_check',
+    msg_type: 'text',
+    body: { content: JSON.stringify({ text: '普通消息' }) },
+    sender: { id: 'ou_a', sender_type: 'user', sender_name: 'A' },
+  };
+  const missing = normalizeHistoryMessage({ ...base }, 'oc_g1');
+  assert.equal(missing.timeTrusted, false);
+  const invalid = normalizeHistoryMessage({ ...base, create_time: 'not-a-time' }, 'oc_g1');
+  assert.equal(invalid.timeTrusted, false);
+  const valid = normalizeHistoryMessage({ ...base, create_time: '1700000000000' }, 'oc_g1');
+  assert.equal(valid.timeTrusted, true);
+  assert.equal(valid.createdAt, 1_700_000_000_000);
 });
