@@ -1272,14 +1272,14 @@ export class DshAgentRuntime {
     }
     let notice = null;
     const noticeGateway = context.gateway ?? context.approvalBroker?.gateway ?? null;
-    const showNotice = async () => {
+    const showNotice = async (reviewId = '') => {
       if (notice || !noticeGateway || typeof noticeGateway.replyCard !== 'function') return;
       if (typeof context.replyToMessageId !== 'string' || context.replyToMessageId === '') return;
       try {
         const sent = await noticeGateway.replyCard(
           context.colleague.id,
           context.replyToMessageId,
-          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status: 'checking' }),
+          buildAttachmentReviewCard({ label: context.colleague.label, fileName: name, status: 'checking', reviewId }),
           { replyInThread: context.replyInThread === true },
         );
         if (typeof sent?.providerMessageId === 'string' && sent.providerMessageId !== '') {
@@ -1354,14 +1354,54 @@ export class DshAgentRuntime {
         let reviewAttempted = false;
         const runReview = async ({ text, minConfidence }) => {
           reviewAttempted = true;
-          await showNotice();
-          return await this.#runAttachmentReview({
+          const approvalBroker = context.approvalBroker;
+          const override = approvalBroker && typeof approvalBroker.beginReviewOverride === 'function'
+            ? approvalBroker.beginReviewOverride({
+              colleague: context.colleague,
+              chatId: context.chatId,
+              fileName: name,
+              replyInThread: context.replyInThread === true,
+              signal: context.signal ?? null,
+            })
+            : null;
+          await showNotice(override?.id ?? '');
+          if (override && notice?.messageId) override.attachMessage(notice.messageId);
+          const reviewController = new AbortController();
+          const abortReview = () => reviewController.abort();
+          if (context.signal?.aborted) reviewController.abort();
+          else context.signal?.addEventListener('abort', abortReview, { once: true });
+          const reviewPromise = this.#runAttachmentReview({
             fileName: name,
             chatType: context.chatType === 'p2p' ? 'p2p' : 'group',
             text,
             provenance: provenanceForReview,
             minConfidence,
+            signal: reviewController.signal,
           });
+          try {
+            if (!override) return await reviewPromise;
+            const overridePromise = override.decision.then((outcome) => {
+              reviewController.abort();
+              return { kind: 'override', outcome };
+            });
+            const winner = await Promise.race([
+              reviewPromise.then((result) => ({ kind: 'review', result })),
+              overridePromise,
+            ]);
+            if (winner.kind === 'override') {
+              if (winner.outcome === 'allowed') {
+                return { decision: 'allow', sensitive: false, confidence: 1, categories: [], reason: '管理员已确认可以发送' };
+              }
+              return { decision: 'approve', sensitive: null, confidence: 0, categories: [], reason: '自动审核已取消，需要管理员审批' };
+            }
+            const finalOutcome = override.cancel();
+            if (finalOutcome === 'allowed') {
+              return { decision: 'allow', sensitive: false, confidence: 1, categories: [], reason: '管理员已确认可以发送' };
+            }
+            return winner.result;
+          } finally {
+            context.signal?.removeEventListener('abort', abortReview);
+          }
         };
         if (classification.kind === 'outside') {
           approvalReason = '文件在当前聊天工作区之外，需要管理员确认是否发送';

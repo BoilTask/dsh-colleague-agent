@@ -1235,17 +1235,32 @@ const ATTACHMENT_REVIEW_STATES = Object.freeze({
   },
 });
 
-export function buildAttachmentReviewCard({ label, fileName = '', status = 'checking' } = {}) {
+export function buildAttachmentReviewCard({ label, fileName = '', status = 'checking', reviewId = '' } = {}) {
   const colleagueLabel = safeInline(label || 'AI 同事', 60);
   const name = safeInline(fileName || '未命名文件', 120);
   const state = ATTACHMENT_REVIEW_STATES[status] ?? ATTACHMENT_REVIEW_STATES.checking;
+  const elements = [{
+    tag: 'markdown',
+    content: `**${state.title}**：「${name}」\n<font color='grey'>${state.detail}</font>`,
+  }];
+  if (status === 'checking' && typeof reviewId === 'string' && reviewId !== '') {
+    elements.push(
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '管理员确认可发送' },
+        type: 'primary',
+        behaviors: [{ type: 'callback', value: { action: 'approve_attachment_review', reviewId } }],
+      },
+      {
+        tag: 'markdown',
+        content: '仅管理员可操作；其他成员点击会提示无权限。',
+      },
+    );
+  }
   return buildCardWithElements({
     label: colleagueLabel,
     subtitle: state.subtitle,
-    elements: [{
-      tag: 'markdown',
-      content: `**${state.title}**：「${name}」\n<font color='grey'>${state.detail}</font>`,
-    }],
+    elements,
     template: state.template,
   });
 }

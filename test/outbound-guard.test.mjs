@@ -260,6 +260,60 @@ test('attachment review notice card is sent before the review resolves and updat
   await cleanupAttachments(result);
 });
 
+test('an admin can confirm sending from the review card while non-admins are told they lack permission', async (t) => {
+  let markReviewStarted;
+  const reviewStarted = new Promise((resolve) => { markReviewStarted = resolve; });
+  const toolResults = [];
+  const harness = await createHarness(t, {
+    reviewer: {
+      async review(input) {
+        markReviewStarted();
+        await new Promise((_resolve, reject) => {
+          if (input.signal?.aborted) {
+            reject(new Error('aborted'));
+            return;
+          }
+          input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      },
+    },
+    behavior: async ({ tools, finish }) => {
+      const task = tools.get(ATTACHMENT_TOOL_NAME).execute({ path: 'report.md' });
+      await reviewStarted;
+      const notice = noticeCards(harness.gateway)[0];
+      const button = notice.card.body.elements.find((element) => element.tag === 'button');
+      assert.ok(button, '审核卡片应有管理员确认按钮');
+      const value = button.behaviors[0].value;
+      const click = (operator) => harness.broker.decideFromCard('colleague-1', {
+        schema: '2.0',
+        event: {
+          operator: { open_id: operator },
+          action: { value },
+          context: { open_chat_id: 'oc_g1', open_message_id: notice.messageId },
+        },
+      });
+      const denied = await click('ou_guest');
+      assert.equal(denied.toast.type, 'error');
+      assert.match(denied.toast.content, /无权限/);
+      const allowed = await click('ou_admin');
+      assert.equal(allowed.toast.type, 'success');
+      toolResults.push(await task);
+      finish('已发送');
+    },
+  });
+  await writeFile(path.join(harness.workspace, 'report.md'), '# 周报\n公开内容');
+  const result = await harness.runAction(guestTriggerer);
+  assert.equal(toolResults[0].queued, true);
+  assert.equal(approvalCards(harness.gateway).length, 0);
+  const notices = noticeCards(harness.gateway);
+  assert.equal(notices.length, 1);
+  assert.equal(
+    harness.gateway.cardUpdates.some((entry) => entry.messageId === notices[0].messageId && /附件检查通过/.test(cardText(entry.card))),
+    true,
+  );
+  await cleanupAttachments(result);
+});
+
 test('a queued attachment notice card is updated to failed when the run fails before returning', async (t) => {
   const harness = await createHarness(t, {
     reviewer: {

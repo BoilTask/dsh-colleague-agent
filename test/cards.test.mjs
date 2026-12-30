@@ -957,6 +957,14 @@ test('attachment review card shows checking, passed, approval, sent and failed s
   assert.equal(checking.header.template, 'wathet');
   assert.match(cardText(checking), /正在检查附件/);
   assert.match(cardText(checking), /report\.html/);
+  assert.equal(checking.body.elements.some((element) => element.tag === 'button'), false);
+  const actionable = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'checking', reviewId: 'review-1' });
+  const button = actionable.body.elements.find((element) => element.tag === 'button');
+  assert.ok(button);
+  assert.equal(button.text.content, '管理员确认可发送');
+  assert.deepEqual(button.behaviors[0].value, { action: 'approve_attachment_review', reviewId: 'review-1' });
+  assert.match(cardText(actionable), /仅管理员可操作/);
+  assert.match(cardText(actionable), /其他成员点击会提示无权限/);
   const passed = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'passed' });
   assert.equal(passed.header.template, 'green');
   assert.match(cardText(passed), /附件检查通过/);
@@ -968,6 +976,7 @@ test('attachment review card shows checking, passed, approval, sent and failed s
   const sent = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'sent' });
   assert.equal(sent.header.template, 'green');
   assert.match(cardText(sent), /附件已发出/);
+  assert.equal(sent.body.elements.some((element) => element.tag === 'button'), false);
   const failed = buildAttachmentReviewCard({ label: '小同', fileName: 'report.html', status: 'failed' });
   assert.equal(failed.header.template, 'grey');
   assert.match(cardText(failed), /附件未发送/);

@@ -23,6 +23,7 @@ function cardEvent(payload) {
 export class ApprovalBroker {
   #pending = new Map();
   #byCode = new Map();
+  #reviewOverrides = new Map();
   #disposed = false;
 
   constructor({
@@ -216,6 +217,70 @@ export class ApprovalBroker {
     return decision;
   }
 
+  beginReviewOverride({
+    colleague,
+    chatId,
+    fileName = '',
+    replyInThread = false,
+    signal = null,
+  } = {}) {
+    if (this.#disposed) return null;
+    if (!colleague?.id || typeof chatId !== 'string' || chatId === '') return null;
+    if (signal?.aborted) return null;
+    const authorization = buildAuthorization(colleague, [], { adminsOnly: true });
+    if (authorization.ids.size === 0) return null;
+    const entry = {
+      id: randomUUID(),
+      colleagueId: colleague.id,
+      chatId,
+      fileName: typeof fileName === 'string' ? fileName : '',
+      replyInThread: Boolean(replyInThread),
+      authorizedIds: authorization.ids,
+      authorizedPeople: authorization.list,
+      messageId: null,
+      settled: false,
+      outcome: null,
+      decidedBy: null,
+      signal,
+      onAbort: null,
+      resolve: null,
+    };
+    const decision = new Promise((resolve) => {
+      entry.resolve = resolve;
+    });
+    this.#reviewOverrides.set(entry.id, entry);
+    if (signal) {
+      entry.onAbort = () => {
+        this.#settleReviewOverride(entry, 'cancelled');
+      };
+      signal.addEventListener('abort', entry.onAbort, { once: true });
+    }
+    return {
+      id: entry.id,
+      decision,
+      attachMessage: (messageId) => {
+        entry.messageId = typeof messageId === 'string' && messageId !== '' ? messageId : null;
+      },
+      cancel: () => this.#settleReviewOverride(entry, 'cancelled'),
+    };
+  }
+
+  #settleReviewOverride(entry, outcome, decidedBy = null) {
+    if (!entry) return null;
+    if (entry.settled) return entry.outcome;
+    entry.settled = true;
+    entry.outcome = outcome;
+    entry.decidedBy = decidedBy;
+    if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
+    this.#reviewOverrides.delete(entry.id);
+    try {
+      entry.resolve(outcome);
+    } catch {
+      // resolve 不应失败。
+    }
+    return outcome;
+  }
+
   async decideFromCard(colleagueId, payload) {
     if (this.#disposed) return { toast: { type: 'info', content: '审批功能已停止' } };
     const event = cardEvent(payload);
@@ -223,6 +288,21 @@ export class ApprovalBroker {
     const value = event?.action?.value;
     const chatId = event?.context?.open_chat_id ?? event?.open_chat_id ?? null;
     const action = value !== null && typeof value === 'object' ? value : null;
+    if (action?.action === 'approve_attachment_review') {
+      if (!operator) return { toast: { type: 'warning', content: '无法识别的审批操作' } };
+      const reviewId = typeof action.reviewId === 'string' ? action.reviewId : '';
+      const entry = reviewId === '' ? null : this.#reviewOverrides.get(reviewId);
+      if (!entry || entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
+        return { toast: { type: 'info', content: '这条附件检查已结束或已失效' } };
+      }
+      if (!entry.authorizedIds.has(operator)) {
+        this.logger.info?.(`[colleague-agent] 无权限成员尝试确认附件发送，已忽略：${colleagueId} / ${entry.fileName} / ${operator}`);
+        return { toast: { type: 'error', content: '无权限：仅管理员可操作' } };
+      }
+      this.#settleReviewOverride(entry, 'allowed', operator);
+      this.logger.info?.(`[colleague-agent] 管理员在审核期间确认附件可发送：${colleagueId} / ${entry.fileName} / ${operator}`);
+      return { toast: { type: 'success', content: '已确认可以发送，附件将在本轮回复后发出' } };
+    }
     if (!operator || !action || typeof action.approvalId !== 'string') {
       return { toast: { type: 'warning', content: '无法识别的审批操作' } };
     }
@@ -285,6 +365,9 @@ export class ApprovalBroker {
   async cancelColleague(colleagueId) {
     const entries = [...this.#pending.values()].filter((entry) => entry.colleagueId === colleagueId);
     await Promise.allSettled(entries.map((entry) => this.#settle(entry, 'cancelled', { status: 'cancelled' })));
+    for (const entry of [...this.#reviewOverrides.values()]) {
+      if (entry.colleagueId === colleagueId) this.#settleReviewOverride(entry, 'cancelled');
+    }
   }
 
   async recoverStale(colleagueId) {
@@ -324,6 +407,9 @@ export class ApprovalBroker {
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const entry of [...this.#reviewOverrides.values()]) {
+      this.#settleReviewOverride(entry, 'cancelled');
+    }
     const entries = [...this.#pending.values()];
     await Promise.allSettled(entries.map((entry) => this.#settle(entry, 'cancelled', { status: 'cancelled' })));
   }

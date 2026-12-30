@@ -178,6 +178,25 @@ test('AttachmentReviewer times out into admin approval instead of hanging', asyn
   assert.match(result.reason, /自动审核失败/);
 });
 
+test('AttachmentReviewer stops quietly when the external signal aborts', async () => {
+  const controller = new AbortController();
+  const warnings = [];
+  const llm = {
+    complete({ signal }) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    },
+  };
+  const reviewer = new AttachmentReviewer({ llm, logger: { warn(message) { warnings.push(message); } } });
+  const pending = reviewer.review({ fileName: 'report.md', text: 'content', signal: controller.signal });
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.decision, 'approve');
+  assert.match(result.reason, /已取消/);
+  assert.equal(warnings.length, 0);
+});
+
 test('buildAttachmentReviewPrompt describes private target, full text, large file and non-extractable content', () => {
   const full = buildAttachmentReviewPrompt({ fileName: 'a.txt', chatType: 'p2p', text: 'abc' });
   assert.match(full, /与个人的私聊/);

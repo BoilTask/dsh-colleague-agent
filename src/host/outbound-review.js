@@ -188,6 +188,7 @@ export class AttachmentReviewer {
     text = null,
     provenance = null,
     minConfidence = null,
+    signal = null,
   } = {}) {
     if (!this.llm || typeof this.llm.complete !== 'function') {
       this.logger.warn?.('[colleague-agent] 附件自动审核模型不可用，转管理员审批');
@@ -208,6 +209,9 @@ export class AttachmentReviewer {
     const threshold = Number.isFinite(minConfidence) ? minConfidence : this.minConfidence;
     const fullTextProvided = hasText && text.length <= REVIEW_FULL_TEXT_CHARS;
     const controller = new AbortController();
+    const abortFromExternal = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener('abort', abortFromExternal, { once: true });
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer?.unref?.();
     try {
@@ -293,10 +297,14 @@ export class AttachmentReviewer {
       }
       return verdict('approve', { reason: '自动审核未在步数上限内得出结论，需要管理员审批' });
     } catch (error) {
+      if (signal?.aborted) {
+        return verdict('approve', { reason: '自动审核已取消，需要管理员审批' });
+      }
       this.logger.warn?.(`[colleague-agent] 附件自动审核失败，转管理员审批：${safeMessage(error)}`);
       return verdict('approve', { reason: '自动审核失败，需要管理员审批' });
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abortFromExternal);
     }
   }
 }

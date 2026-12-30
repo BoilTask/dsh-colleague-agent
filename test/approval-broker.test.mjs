@@ -179,6 +179,46 @@ test('request sends an approval card and only a whitelisted card click grants on
   assert.equal(late.toast.type, 'info');
 });
 
+test('attachment review override lets only admins confirm during review and cancels with the colleague', async (t) => {
+  const { broker } = createBroker();
+  t.after(() => broker.dispose());
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+    schema: '2.0',
+    event: {
+      operator: { open_id: operator },
+      action: { value: { action: 'approve_attachment_review', reviewId } },
+      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+    },
+  });
+  const first = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+  assert.ok(first?.id);
+  first.attachMessage('om_review_1');
+  const denied = await broker.decideFromCard('colleague-1', reviewEvent({ operator: 'ou_other', reviewId: first.id }));
+  assert.equal(denied.toast.type, 'error');
+  assert.match(denied.toast.content, /无权限/);
+  assert.match(denied.toast.content, /仅管理员可操作/);
+  assert.equal(first.cancel(), 'cancelled');
+  assert.equal(await first.decision, 'cancelled');
+
+  const second = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id, chatId: 'oc_other' }));
+  assert.equal(wrongChat.toast.type, 'info');
+  const allowed = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id }));
+  assert.equal(allowed.toast.type, 'success');
+  assert.match(allowed.toast.content, /已确认可以发送/);
+  assert.equal(await second.decision, 'allowed');
+  assert.equal(second.cancel(), 'allowed');
+  const late = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id }));
+  assert.equal(late.toast.type, 'info');
+  assert.match(late.toast.content, /已结束|已失效/);
+
+  const third = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'chart.png' });
+  await broker.cancelColleague('colleague-1');
+  assert.equal(await third.decision, 'cancelled');
+  assert.equal(broker.beginReviewOverride({ colleague: { ...colleague, approvals: { whitelist: [] } }, chatId: 'oc_g1' }), null);
+  assert.equal(broker.beginReviewOverride({ colleague, chatId: '' }), null);
+});
+
 test('text fallback commands approve or reject only from whitelisted members in the same chat', async (t) => {
   const { broker, gateway } = createBroker();
   t.after(() => broker.dispose());
