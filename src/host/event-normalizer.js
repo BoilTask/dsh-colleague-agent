@@ -1,4 +1,13 @@
-import { parseFeishuContent } from './feishu-content.js';
+import {
+  canonicalizeInboundMessage,
+  describeFeishuMessage,
+  normalizeMention,
+  normalizeMentions,
+  parseFeishuContent,
+  stripMentionAndPlaceholderText,
+} from './feishu-content.js';
+
+export { normalizeMention, normalizeMentions };
 
 export class EventNormalizationError extends Error {
   constructor(message) {
@@ -12,19 +21,35 @@ function identifier(value) {
 }
 
 const BOT_SENDER_TYPES = new Set(['app', 'bot']);
+const BOT_TRIGGER_TYPES = new Set(['text', 'post', 'interactive']);
 
-export function isBotSenderType(senderType) {
-  return BOT_SENDER_TYPES.has(senderType);
+export function normalizeSenderType(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
+export function isBotSenderType(senderType) {
+  return BOT_SENDER_TYPES.has(normalizeSenderType(senderType));
+}
+
+export function isBotMessageTrigger(message) {
+  if (!message || typeof message !== 'object') return false;
+  if (!isBotSenderType(message.senderType)) return false;
+  if (!BOT_TRIGGER_TYPES.has(message.msgType)) return false;
+  const text = describeFeishuMessage(message);
+  if (text.trim() === '') return false;
+  const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+  return stripMentionAndPlaceholderText(text, mentions).trim() !== '';
+}
+
+// 旧导出保留旧语义，待 index/reply-pipeline 全部迁移到 isBotMessageTrigger 后移除。
 export function isBotMentionTrigger(message) {
   if (!isBotSenderType(message?.senderType)) return false;
   if (message.mentionedAccount !== true) return false;
   if (message.msgType !== 'text') return false;
-  const text = typeof message.contentText === 'string'
-    ? message.contentText.replace(/@_user_\d+/g, ' ').trim()
-    : '';
-  return text !== '';
+  const text = describeFeishuMessage(message);
+  if (text.trim() === '') return false;
+  const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+  return stripMentionAndPlaceholderText(text, mentions).trim() !== '';
 }
 
 function unwrap(payload) {
@@ -45,17 +70,7 @@ function unwrap(payload) {
 function parseMentions(rawMentions) {
   if (rawMentions === undefined || rawMentions === null) return [];
   if (!Array.isArray(rawMentions)) throw new EventNormalizationError('message.mentions 应为数组');
-  const mentions = [];
-  for (const item of rawMentions) {
-    const key = identifier(item?.key);
-    const id = identifier(item?.id?.open_id) ?? identifier(item?.id?.union_id) ?? identifier(item?.id?.user_id) ?? identifier(item?.id);
-    if (!key || !id) continue;
-    const mention = { id, key };
-    const name = identifier(item?.name);
-    if (name) mention.name = name;
-    mentions.push(mention);
-  }
-  return mentions;
+  return normalizeMentions(rawMentions);
 }
 
 function parseTextContent(messageType, rawContent) {
@@ -87,10 +102,11 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
   const chatId = identifier(message.chat_id);
   const chatType = identifier(message.chat_type);
   const messageType = identifier(message.message_type);
-  const senderType = identifier(sender.sender_type);
+  const senderType = normalizeSenderType(sender.sender_type);
   const senderId = identifier(sender.sender_id?.open_id)
     ?? identifier(sender.sender_id?.user_id)
-    ?? identifier(sender.sender_id?.union_id);
+    ?? identifier(sender.sender_id?.union_id)
+    ?? identifier(sender.sender_id);
   if (!messageId || !chatId || !chatType || !messageType || !senderType || !senderId) {
     throw new EventNormalizationError('消息事件缺少 message_id、chat_id、chat_type、message_type 或发送者');
   }
@@ -104,8 +120,7 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
   const contentText = parseTextContent(messageType, rawContent);
   const mentions = parseMentions(message.mentions);
   const appId = identifier(header?.app_id) ?? identifier(body.app_id);
-  const mentionedIds = new Set([botOpenId, appId].filter((value) => typeof value === 'string' && value !== ''));
-  return {
+  const messageEvent = {
     kind: 'message',
     eventId,
     eventType: eventType ?? 'im.message.receive_v1',
@@ -123,9 +138,10 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
     contentText,
     rawContent,
     mentions,
-    mentionedAccount: mentions.some((mention) => mentionedIds.has(mention.id)),
+    mentionedAccount: false,
     createdAt: Math.trunc(createdAt),
   };
+  return canonicalizeInboundMessage(messageEvent, { botOpenId, appId });
 }
 
 export function normalizeRecallEvent(payload) {

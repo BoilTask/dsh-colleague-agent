@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   EventNormalizationError,
+  isBotMessageTrigger,
   isBotMentionTrigger,
   isBotSenderType,
+  normalizeMention,
   normalizeBotMembershipEvent,
   normalizeChatUpdatedEvent,
   normalizeMessageEvent,
   normalizeRecallEvent,
+  normalizeSenderType,
 } from '../src/host/event-normalizer.js';
 
 function flatMessage(overrides = {}) {
@@ -35,7 +38,10 @@ function flatMessage(overrides = {}) {
 
 test('normalizeMessageEvent handles flattened Feishu WS payloads and marks mentions', () => {
   const message = normalizeMessageEvent(flatMessage(), { botOpenId: 'ou_bot' });
-  assert.deepEqual(message, {
+  assert.match(message.contentVersion, /^[0-9a-f]{12}$/);
+  const { contentVersion, sourceVersion, ...rest } = message;
+  assert.equal(sourceVersion, contentVersion);
+  assert.deepEqual(rest, {
     kind: 'message',
     eventId: 'evt_1',
     eventType: 'im.message.receive_v1',
@@ -58,6 +64,7 @@ test('normalizeMessageEvent handles flattened Feishu WS payloads and marks menti
   });
   const selfMention = normalizeMessageEvent(flatMessage(), { botOpenId: 'ou_other' });
   assert.equal(selfMention.mentionedAccount, false);
+  assert.equal(selfMention.contentVersion, contentVersion);
 });
 
 test('bot senders are recognized and a bot mention can match the app id', () => {
@@ -80,6 +87,12 @@ test('bot senders are recognized and a bot mention can match the app id', () => 
   assert.equal(isBotMentionTrigger({ ...message, mentionedAccount: false }), false);
   assert.equal(isBotMentionTrigger({ ...message, msgType: 'post', contentText: null }), false);
   assert.equal(isBotMentionTrigger({ ...message, senderType: 'user' }), false);
+  assert.equal(isBotMessageTrigger({ ...message, mentionedAccount: false }), true);
+  assert.equal(isBotMessageTrigger({ ...message, contentText: '@_user_1   ' }), false);
+  assert.equal(isBotMessageTrigger({ ...message, msgType: 'post', contentText: '富文本正文' }), true);
+  assert.equal(isBotMessageTrigger({ ...message, msgType: 'post', contentText: null }), false);
+  assert.equal(isBotMessageTrigger({ ...message, msgType: 'image', contentText: '[图片]' }), false);
+  assert.equal(isBotMessageTrigger({ ...message, senderType: 'user' }), false);
 });
 
 test('normalizeMessageEvent accepts an event envelope and handles non-text messages', () => {
@@ -106,7 +119,7 @@ test('normalizeMessageEvent accepts an event envelope and handles non-text messa
     },
   });
   assert.equal(image.msgType, 'image');
-  assert.equal(image.contentText, '[图片]');
+  assert.equal(image.contentText, null);
   assert.equal(image.rawContent, JSON.stringify({ image_key: 'img_abc' }));
   assert.deepEqual(image.mentions, []);
 });
@@ -123,13 +136,13 @@ test('normalizeMessageEvent describes file, media and rich-text messages for pro
     message_type: 'file',
     content: JSON.stringify({ file_key: 'file_html', file_name: '报告.html' }),
   });
-  assert.equal(file.contentText, '[文件：报告.html]');
+  assert.equal(file.contentText, null);
   const media = normalize({
     message_id: 'om_media',
     message_type: 'media',
     content: JSON.stringify({ file_key: 'file_video', image_key: 'img_cover', file_name: '演示.mp4', duration: 8000 }),
   });
-  assert.equal(media.contentText, '[视频：演示.mp4]');
+  assert.equal(media.contentText, null);
   const post = normalize({
     message_id: 'om_post',
     message_type: 'post',
@@ -145,6 +158,87 @@ test('normalizeMessageEvent describes file, media and rich-text messages for pro
     }),
   });
   assert.equal(post.contentText, '发布说明\n看下 文档 (https://example.com/doc)[图片]');
+});
+
+test('normalizeMessageEvent supports interactive cards, explicit card at mentions and code masking', () => {
+  const card = {
+    title: '发布提醒',
+    elements: [[
+      { tag: 'text', text: '请查看 ' },
+      { tag: 'a', text: '文档', href: 'https://example.com/secret' },
+      { tag: 'at', user_id: 'ou_bot', user_name: '小同' },
+    ]],
+  };
+  const message = normalizeMessageEvent(flatMessage({
+    message: {
+      message_id: 'om_card',
+      message_type: 'interactive',
+      content: JSON.stringify(card),
+      mentions: undefined,
+    },
+  }), { botOpenId: 'ou_bot' });
+  assert.equal(message.msgType, 'interactive');
+  assert.equal(message.contentText, '发布提醒\n请查看 文档@ou_bot');
+  assert.equal(message.mentionedAccount, true);
+  assert.deepEqual(message.mentions, [{ id: 'ou_bot' }]);
+  assert.equal(message.rawContent, JSON.stringify(card));
+
+  const markdownCard = {
+    schema: '2.0',
+    body: {
+      elements: [{
+        tag: 'markdown',
+        content: '看下 <at user_id="ou_bot">小同</at>\n```\n<at user_id="ou_code">假</at>\n```\n`<at id="ou_inline">`',
+      }],
+    },
+  };
+  const markdown = normalizeMessageEvent(flatMessage({
+    message: {
+      message_id: 'om_card_md',
+      message_type: 'interactive',
+      content: JSON.stringify(markdownCard),
+      mentions: undefined,
+    },
+  }), { botOpenId: 'ou_bot' });
+  assert.equal(markdown.mentionedAccount, true);
+  assert.match(markdown.contentText, /@ou_bot/);
+  assert.equal(markdown.contentText.includes('ou_code'), true);
+  assert.equal(markdown.contentText.includes('ou_inline'), true);
+});
+
+test('normalizeMessageEvent normalizes mentions and sender types consistently', () => {
+  const message = normalizeMessageEvent(flatMessage({
+    root: {
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: ' USER ', sender_name: 'Alice' },
+    },
+    message: {
+      mentions: [
+        { key: '@_user_1', id: 'ou_bot', id_type: 'open_id', name: '小同' },
+        { key: '@_user_2', id: { open_id: 'ou_other', user_id: 'u_other' }, name: '其他人' },
+        { key: '@_all', id: { open_id: 'all' }, name: '所有人' },
+        { key: '@_user_3', id: { open_id: '@_all' }, name: '所有人' },
+        { key: '@_user_4', id: { open_id: '' }, name: '空' },
+      ],
+    },
+  }), { botOpenId: 'ou_bot' });
+  assert.equal(message.senderType, 'user');
+  assert.deepEqual(message.mentions, [
+    { id: 'ou_bot', key: '@_user_1', name: '小同' },
+    { id: 'ou_other', key: '@_user_2', name: '其他人' },
+  ]);
+  assert.equal(message.mentionedAccount, true);
+  assert.equal(normalizeSenderType(' APP '), 'app');
+  assert.equal(normalizeSenderType(undefined), '');
+  assert.equal(normalizeMention({ key: '@_all', id: 'all' }), null);
+  assert.deepEqual(normalizeMention({ key: '@_user_1', id: { user_id: 'u1', union_id: 'on_1' }, id_type: 'user_id', name: '甲' }), {
+    id: 'u1',
+    key: '@_user_1',
+    name: '甲',
+  });
+  assert.deepEqual(normalizeMention({ key: '@_user_1', id: { open_id: 'ou_1', user_id: 'u1' } }), {
+    id: 'ou_1',
+    key: '@_user_1',
+  });
 });
 
 test('normalizeMessageEvent rejects malformed payloads without echoing secrets', () => {

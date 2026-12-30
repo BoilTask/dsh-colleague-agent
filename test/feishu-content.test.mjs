@@ -72,10 +72,10 @@ test('parseFeishuContent renders rich text and collects inline media', () => {
 
 test('describeFeishuMessage falls back for legacy rows and unknown types', () => {
   assert.equal(describeFeishuMessage({ msgType: 'image', rawContent: JSON.stringify({ image_key: 'img_1' }) }), '[图片]');
-  assert.equal(describeFeishuMessage({ msgType: 'interactive', contentText: null, rawContent: '{}' }), '[interactive 消息，内容未展开]');
+  assert.equal(describeFeishuMessage({ msgType: 'interactive', contentText: null, rawContent: '{}' }), '[卡片消息]');
   assert.equal(describeFeishuMessage({ msgType: 'text', contentText: '已有正文' }), '已有正文');
   assert.equal(isSupportedMessageType('post'), true);
-  assert.equal(isSupportedMessageType('interactive'), false);
+  assert.equal(isSupportedMessageType('interactive'), true);
   assert.deepEqual(extractMessageAttachments({
     msgType: 'file',
     rawContent: JSON.stringify({ file_key: 'file_1', file_name: 'a.pdf' }),
