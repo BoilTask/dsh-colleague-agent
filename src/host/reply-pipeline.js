@@ -3276,10 +3276,6 @@ export class ReplyPipeline {
       return { result, degraded: true };
     }
     const applied = await this.#applyFetchResult({ colleagueId, chatId, store, result, reason });
-    // 只有有效版本/可判断性发生变化才失效运行态；仅样式或原始内容变化（canonical 版本不变）不得触发失效重判，
-    // 否则对活跃 run 的周期性重查会无条件取消回复并耗尽机器人轮次。
-    const semanticChange = applied.invalidated === true;
-    if (semanticChange) this.#noteMessageChanged(colleagueId, messageId, reason === 'recheck' ? 'recheck_updated' : 'refreshed');
     let finalRow = applied.row;
     if (!finalRow) {
       try {
@@ -3288,6 +3284,16 @@ export class ReplyPipeline {
         finalRow = null;
       }
     }
+    const stateKey = this.#messageStateKey(colleagueId, messageId);
+    const submittedVersion = this.#botSubmittedVersions.get(stateKey);
+    const finalVersion = finalRow ? effectiveMessageVersion(finalRow) : null;
+    const versionDiffersFromSubmitted = Boolean(
+      finalRow && submittedVersion !== undefined && finalVersion !== submittedVersion,
+    );
+    // 只有有效版本/可判断性发生变化，或库内最终有效版本已不同于已交付版本（外部写入 v2 但本次 updated=false）
+    // 才失效/重判；仅样式或原始内容变化（canonical 版本不变）不得使活跃 run 失效，否则周期重查会无条件取消回复并耗尽机器人轮次。
+    const semanticChange = applied.invalidated === true || versionDiffersFromSubmitted;
+    if (semanticChange) this.#noteMessageChanged(colleagueId, messageId, reason === 'recheck' ? 'recheck_updated' : 'refreshed');
     if (result.status === 'deleted' || !finalRow || finalRow.deleted === true || finalRow.purged === true) {
       this.#handleStoreDeletion(colleagueId, messageId, chatId, store, { reason: 'deleted', batchContext, run });
       return { result, row: finalRow, deleted: true };

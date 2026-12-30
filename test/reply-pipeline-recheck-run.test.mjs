@@ -209,3 +209,47 @@ test('effective bot message edit during Action still invalidates and re-judges o
   const latest = gate.calls.find((call) => call.batch.some((item) => item.contentText.includes('补充了新的复审范围')));
   assert.ok(latest, '有效编辑后应以新内容重判');
 });
+
+test('external DB edit to v2 is delivered once even when the recheck write reports unchanged (submittedVersion compare)', async (t) => {
+  const store = await createRealStore(t);
+  const first = botMessage({ messageId: 'om_bot_external_v2', contentText: '旧内容' });
+  recordRows(store, [first]);
+  let fetches = 0;
+  const gateway = createCardGateway();
+  gateway.getStatus = () => ({ botOpenId: 'cli_self', appId: 'cli_app' });
+  gateway.getMessage = async (colleagueId, messageId) => {
+    fetches += 1;
+    return fetchedTextItem({ messageId, content: '旧内容', updateTime: first.updateTime, seq: fetches });
+  };
+  const gate = createGate({ reply: false, confidence: 0.92, reason: '过程播报', closeBotThread: false, waitForMore: false });
+  const ctx = setup(t, { store, gateway, gate, colleague: colleagueFast(), now: 1_700_000_000_000 });
+  ctx.pipeline.admitBotMessage(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gate.calls.length === 1);
+  await settle();
+  assert.equal(gate.calls[0].batch[0].contentText, '旧内容');
+
+  // 外部工具直接把 DB 改为 v2，不通知管线；随后重查返回同一 v2，updateInboundMessage 返回 updated=false（unchanged）。
+  const newer = '外部工具写入的新内容';
+  const written = store.updateInboundMessage('om_bot_external_v2', {
+    outcome: 'readable',
+    contentText: newer,
+    updateTime: first.updateTime + 3000,
+    seq: fetches + 1,
+  });
+  assert.equal(written.updated, true);
+  const v2Fetches = fetches + 2;
+  gateway.getMessage = async (colleagueId, messageId) => fetchedTextItem({
+    messageId,
+    content: newer,
+    updateTime: first.updateTime + 3000,
+    seq: v2Fetches,
+  });
+  ctx.state.now = first.createdAt + 45_000;
+  await ctx.scheduler.runPending();
+  await waitFor(() => ctx.scheduler.pending.length > 0);
+  await ctx.scheduler.runPending();
+  await waitFor(() => gate.calls.some((call) => call.batch.some((item) => item.contentText === newer)));
+  const delivered = gate.calls.filter((call) => call.batch.some((item) => item.contentText === newer));
+  assert.equal(delivered.length, 1);
+});
