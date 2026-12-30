@@ -431,3 +431,23 @@ test('user interrupt persists a stop request and marks the run cancelled', async
   assert.ok(run.stopRequestedAt > 0);
   assert.equal(run.claimToken, null);
 });
+
+test('recoverAll marks the message of a stopped run as cancelled', async (t) => {
+  const { store, observer, colleague } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const now = Date.now();
+  const message = inbound('om_stopped');
+  store.recordInboundMessage(message);
+  store.updateMessageReplyState(message.messageId, { replyState: 'planning', phase: 'planning' });
+  const run = mapping.startRun({
+    colleagueId: 'col1', chatId: message.chatId, chatType: 'group', triggerMessageId: message.messageId,
+    requestExcerpt: '任务', state: 'running', now,
+  });
+  assert.equal(mapping.requestRunStop(run.run.id, { reason: 'user_interrupt', now }), true);
+  await observer.recoverAll([colleague]);
+  const recovered = mapping.getRun(run.run.id);
+  assert.equal(recovered.state, 'cancelled');
+  assert.equal(recovered.interruptReason, 'user_interrupt');
+  assert.equal(store.getMessage(message.messageId).replyState, 'cancelled');
+  assert.equal(store.getMessage(message.messageId).inboundPhase, 'recovered');
+});

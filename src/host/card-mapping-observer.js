@@ -1063,7 +1063,7 @@ export function installCardMappingObserver({
         if (mapping) {
           for (const run of mapping.listStartupInterruptedRuns(colleague.id)) {
             markMessageState(store, run.triggerMessageId, {
-              replyState: run.state === 'failed' ? 'failed' : 'interrupted',
+              replyState: run.state === 'failed' ? 'failed' : (run.state === 'cancelled' ? 'cancelled' : 'interrupted'),
               phase: 'recovered',
               runId: run.id,
             });

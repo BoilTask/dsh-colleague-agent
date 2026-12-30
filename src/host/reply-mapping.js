@@ -891,7 +891,10 @@ export class ReplyMapping {
   listStartupInterruptedRuns(colleagueId) {
     return this.db.prepare(`
       SELECT * FROM reply_runs
-      WHERE colleague_id = ? AND interrupt_reason = 'startup_recovery' AND state IN ('interrupted', 'failed')
+      WHERE colleague_id = ? AND (
+        (interrupt_reason = 'startup_recovery' AND state IN ('interrupted', 'failed'))
+        OR (state = 'cancelled' AND stop_requested_at IS NOT NULL)
+      )
       ORDER BY updated_at DESC
     `).all(colleagueId).map(mapRun);
   }
