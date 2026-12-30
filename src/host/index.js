@@ -46,6 +46,7 @@ import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
+import { extractPermissionScopes, PERMISSION_DENIED_CODE, REGISTRATION_SCOPES } from './permissions.js';
 import { openColleagueStore, pruneExpiredBackups } from './sqlite.js';
 import { loadKnownSecretValues, redactSensitiveText } from './outbound-policy.js';
 import { messageThreadKey } from './topic.js';
@@ -1034,6 +1035,89 @@ export class FeishuColleagueService {
     }
   }
 
+  #rememberScopeBaseline(colleagueId) {
+    try {
+      const store = this.#tryStore(colleagueId);
+      if (!store) return;
+      store.setMeta('permissions.scopes', JSON.stringify([...REGISTRATION_SCOPES]));
+      store.setMeta('permissions.audit_issue', null);
+      this.gateway.clearPermissionIssue?.(colleagueId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 记录权限基线失败（${colleagueId}）：${safeLogMessage(error)}`);
+    }
+  }
+
+  #recordAuditIssue(colleagueId, store, error) {
+    try {
+      const message = safeLogMessage(error);
+      const code = typeof error?.code === 'number' ? error.code : null;
+      const scopes = extractPermissionScopes(message);
+      store.setMeta('permissions.audit_issue', JSON.stringify({
+        code,
+        scopes,
+        message: message.slice(0, 300),
+        at: this.now(),
+      }));
+    } catch (metaError) {
+      this.logger.warn?.(`[colleague-agent] 记录成员核验告警失败（${colleagueId}）：${safeLogMessage(metaError)}`);
+    }
+  }
+
+  #permissionNotice(colleague, store) {
+    if (!store?.db) return null;
+    try {
+      let baselineRaw = store.getMeta('permissions.scopes', null);
+      if (baselineRaw === null) {
+        // 旧数据没有权限基线：按当前清单初始化，避免对老同事误报；运行时的权限错误仍会单独提示。
+        baselineRaw = JSON.stringify([...REGISTRATION_SCOPES]);
+        store.setMeta('permissions.scopes', baselineRaw);
+      }
+      let baseline = [];
+      try {
+        const parsed = JSON.parse(baselineRaw);
+        if (Array.isArray(parsed)) baseline = parsed.filter((scope) => typeof scope === 'string');
+      } catch {
+        baseline = [];
+      }
+      const missing = REGISTRATION_SCOPES.filter((scope) => !baseline.includes(scope));
+      if (missing.length > 0) {
+        return {
+          kind: 'scopes-updated',
+          scopes: missing,
+          detail: '插件更新了所需权限，请补齐权限并在飞书完成发布或管理员审批',
+        };
+      }
+      const status = this.gateway.getStatus(colleague.id);
+      if (status.permissionError) {
+        return {
+          kind: 'permission-error',
+          scopes: Array.isArray(status.permissionError.scopes) ? status.permissionError.scopes : [],
+          detail: typeof status.permissionError.message === 'string' ? status.permissionError.message : '',
+        };
+      }
+      const auditRaw = store.getMeta('permissions.audit_issue', null);
+      if (auditRaw) {
+        let issue = null;
+        try {
+          issue = JSON.parse(auditRaw);
+        } catch {
+          issue = null;
+        }
+        if (issue && typeof issue === 'object') {
+          const scopes = Array.isArray(issue.scopes) ? issue.scopes.filter((scope) => typeof scope === 'string') : [];
+          return {
+            kind: 'audit-error',
+            scopes,
+            detail: typeof issue.message === 'string' ? issue.message : '',
+          };
+        }
+      }
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取权限提示失败（${colleague.id}）：${safeLogMessage(error)}`);
+    }
+    return null;
+  }
+
   #scheduleConnection(colleague) {
     if (this.disposed) return;
     this.#track(this.#connectColleague(colleague), `connect:${colleague.id}`);
@@ -1353,6 +1437,7 @@ export class FeishuColleagueService {
     if (!store?.db) return { audited: 0, failed: 0 };
     const chatAuth = this.#chatAuth(colleagueId, store);
     if (!chatAuth) return { audited: 0, failed: 0 };
+    chatAuth.recoverRoutineAudits({ now: this.now() });
     let audited = 0;
     let failed = 0;
     for (const chat of chatAuth.listMembershipCandidates({ now: this.now() })) {
@@ -1364,10 +1449,16 @@ export class FeishuColleagueService {
       } catch (error) {
         chatAuth.failMembershipAudit({ chatId: chat.chatId, now: this.now() });
         failed += 1;
+        this.#recordAuditIssue(colleagueId, store, error);
         this.logger.warn?.(`[colleague-agent] 成员回源核验失败（${colleagueId} / ${chat.chatId}）：${safeLogMessage(error)}`);
         continue;
       }
       const outcome = chatAuth.completeMembershipAudit({ chatId: chat.chatId, inGroup, now: this.now() });
+      try {
+        store.setMeta('permissions.audit_issue', null);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清除成员核验告警失败（${colleagueId} / ${chat.chatId}）：${safeLogMessage(error)}`);
+      }
       try {
         if (inGroup) {
           if (outcome.chat && outcome.chat.allowedConfig === false) {
@@ -1507,6 +1598,7 @@ export class FeishuColleagueService {
         secretConfigured,
         secretSource,
         status: this.gateway.getStatus(colleague.id),
+        permissionNotice: this.#permissionNotice(colleague, store),
         pendingGroups,
         recentMessages,
       });
@@ -2197,6 +2289,7 @@ export class FeishuColleagueService {
     });
     const created = state.colleagues.find((entry) => entry.feishu.appId === appId);
     if (!created) throw new Error('保存后未找到新建同事');
+    this.#rememberScopeBaseline(created.id);
     this.logger.info?.(`[colleague-agent] 扫码创建机器人完成：${created.id} / ${appId} / ${created.label}`);
     return { colleagueId: created.id, label: created.label, brand: created.feishu.brand };
   }
@@ -2251,6 +2344,7 @@ export class FeishuColleagueService {
       });
       this.#scheduleConnection(updatedColleague);
     }
+    this.#rememberScopeBaseline(colleague.id);
     this.logger.info?.(`[colleague-agent] 扫码补齐权限完成：${colleague.id} / ${appId}${secretUpdated ? '（凭据已更新）' : ''}`);
     return {
       colleagueId: colleague.id,

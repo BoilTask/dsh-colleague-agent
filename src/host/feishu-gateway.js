@@ -1,6 +1,7 @@
 import * as defaultSdk from '@larksuiteoapi/node-sdk';
 import { createReadStream } from 'node:fs';
 import { parseFeishuContent } from './feishu-content.js';
+import { extractPermissionScopes, PERMISSION_DENIED_CODE } from './permissions.js';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -315,6 +316,7 @@ function emptyStatus() {
     botName: null,
     botOpenId: null,
     appId: null,
+    permissionError: null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -383,6 +385,12 @@ export class FeishuGateway {
     return status ? { ...status } : emptyStatus();
   }
 
+  clearPermissionIssue(colleagueId) {
+    if (this.#statuses.get(colleagueId)?.permissionError) {
+      this.#setStatus(colleagueId, { permissionError: null });
+    }
+  }
+
   getStatuses() {
     return Object.fromEntries(Array.from(this.#statuses.entries(), ([id, status]) => [id, { ...status }]));
   }
@@ -442,6 +450,7 @@ export class FeishuGateway {
       botName: null,
       botOpenId: null,
       appId: colleague.feishu.appId,
+      permissionError: null,
     });
 
     let verified;
@@ -868,14 +877,24 @@ export class FeishuGateway {
         appSecret: entry.appSecret,
       });
     } catch (error) {
-      if (error instanceof FeishuGatewayError && error.outbound) return this.#outboundFailure(error);
+      if (error instanceof FeishuGatewayError && error.outbound) {
+        if (error.code === PERMISSION_DENIED_CODE) this.#recordPermissionIssue(colleagueId, error.message);
+        return this.#outboundFailure(error);
+      }
+      const platformError = extractPlatformError(error);
+      if (platformError && platformError.code === PERMISSION_DENIED_CODE) {
+        this.#recordPermissionIssue(colleagueId, platformError.msg);
+      }
       return this.#outboundFailure(this.#classifyPlatformError(operation, label, error, entry.appSecret));
     }
     try {
       const value = extract(response, prepared);
       return this.#outboundResult(operation, 'sent', { value, code: 0 });
     } catch (error) {
-      if (error instanceof FeishuGatewayError && error.outbound) return this.#outboundFailure(error);
+      if (error instanceof FeishuGatewayError && error.outbound) {
+        if (error.code === PERMISSION_DENIED_CODE) this.#recordPermissionIssue(colleagueId, error.message);
+        return this.#outboundFailure(error);
+      }
       const message = error instanceof FeishuGatewayError
         ? error.message
         : `${label}：${sanitizeText(error, entry.appSecret)}`;
@@ -890,6 +909,20 @@ export class FeishuGateway {
       return this.#platformRejected(operation, `${label}（code ${info.code}）：${message}`, info.code);
     }
     return this.#outboundUnknown(operation, `${label}：${sanitizeText(error, appSecret)}`, { cause: error });
+  }
+
+  #recordPermissionIssue(colleagueId, message) {
+    const text = typeof message === 'string' ? message.replace(/\s+/g, ' ').trim() : '';
+    const scopes = extractPermissionScopes(text);
+    this.#setStatus(colleagueId, {
+      permissionError: {
+        code: PERMISSION_DENIED_CODE,
+        scopes,
+        message: text.slice(0, 300) || '飞书返回权限不足',
+        at: new Date().toISOString(),
+      },
+    });
+    this.logger.warn?.(`[colleague-agent] 飞书权限不足，需要补齐权限（${colleagueId}）${scopes.length ? `：${scopes.join(', ')}` : ''}`);
   }
 
   async #invokePlatform(operation, label, invoke, { timeoutMs = null, signal = null } = {}) {

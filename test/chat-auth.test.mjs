@@ -14,8 +14,8 @@ test('chat auth tracks allow changes, eligibility windows and trusted member eve
   let result = auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
   assert.equal(result.changed, true);
   assert.equal(result.chat.authorized, true);
-  assert.equal(result.chat.eligibleFrom, 0, '首次允许保留历史补读资格');
-  assert.equal(auth.checkEligibility({ chatId: 'oc_g', createdAt: NOW - 1000 }).allowed, true);
+  assert.equal(result.chat.eligibleFrom, NOW, '首次允许只处理允许之后创建的消息');
+  assert.equal(auth.checkEligibility({ chatId: 'oc_g', createdAt: NOW - 1000 }).reason, 'before_eligible');
   assert.equal(auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW }).changed, false);
 
   result = auth.setAllowedConfig({ chatId: 'oc_g', allowed: false, now: NOW + 10 });
@@ -73,22 +73,29 @@ test('chat auth tracks allow changes, eligibility windows and trusted member eve
   assert.equal(removedAudit.chat.eligibleFrom, 0);
 });
 
-test('chat auth keeps pending verification across direct member events until audit completes', () => {
+test('routine audit keeps authorization while event-triggered verification stays fail-closed', () => {
   const db = new DatabaseSync(':memory:');
   const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
   auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
-  auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW });
-  const pending = auth.getChat('oc_g');
-  assert.equal(pending.membershipVerificationPending, true);
-  assert.equal(pending.authorized, false);
-  assert.equal(pending.membershipVerifyReason, 'audit');
-  assert.equal(pending.membershipRequiresNewCycle, false);
+  const audited = auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW });
+  assert.equal(audited.membershipVerificationPending, false);
+  assert.equal(audited.membershipVerifyReason, null);
+  assert.equal(audited.authorized, true, '例行审计不临时撤权');
 
-  const added = auth.applyMemberEvent({ chatId: 'oc_g', kind: 'bot_added', eventTime: NOW + 10, now: NOW + 10 });
+  auth.applyMemberEvent({ chatId: 'oc_g', kind: 'bot_removed', eventTime: NOW + 100, now: NOW + 100 });
+  const outOfOrder = auth.applyMemberEvent({ chatId: 'oc_g', kind: 'bot_added', eventTime: NOW + 50, now: NOW + 200 });
+  assert.equal(outOfOrder.applied, false);
+  assert.equal(outOfOrder.chat.membershipVerificationPending, true);
+  assert.equal(outOfOrder.chat.membershipRequiresNewCycle, true);
+  assert.equal(outOfOrder.chat.membershipVerifyReason, 'event');
+  assert.equal(outOfOrder.chat.authorized, false);
+
+  const added = auth.applyMemberEvent({ chatId: 'oc_g', kind: 'bot_added', eventTime: NOW + 300, now: NOW + 300 });
   assert.equal(added.applied, true);
-  assert.equal(added.chat.inGroup, true);
   assert.equal(added.chat.membershipVerificationPending, true);
-  assert.equal(added.chat.authorized, false, '待核验期间不恢复授权');
+  assert.equal(added.chat.authorized, false, '待事件核验期间不恢复授权');
+  auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW + 301 });
+  assert.equal(auth.getChat('oc_g').authorized, false);
 });
 
 test('membership audit candidates schedule by next audit time and failures back off', () => {
@@ -97,15 +104,16 @@ test('membership audit candidates schedule by next audit time and failures back 
   auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
   assert.deepEqual(auth.listMembershipCandidates({ now: NOW }).map((chat) => chat.chatId), ['oc_g']);
   const began = auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW });
-  assert.equal(began.membershipVerificationPending, true);
-  assert.equal(began.authorized, false);
-  assert.equal(began.membershipVerifyReason, 'audit');
+  assert.equal(began.membershipVerificationPending, false);
+  assert.equal(began.authorized, true);
+  assert.equal(began.membershipVerifyReason, null);
   assert.equal(auth.listMembershipCandidates({ now: NOW + 1 }).length, 1);
 
   const failed = auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + 10 });
   assert.equal(failed.failures, 1);
   assert.equal(failed.backoff, 30_000);
-  assert.equal(failed.chat.authorized, false);
+  assert.equal(failed.chat.authorized, true, '核验失败保留原有授权');
+  assert.equal(failed.chat.membershipVerificationPending, false);
   assert.equal(failed.chat.membershipAuditNextAt, NOW + 10 + 30_000);
   assert.equal(failed.chat.membershipVerifyGeneration, began.membershipVerifyGeneration);
   assert.deepEqual(auth.listMembershipCandidates({ now: NOW + 10 + 29_999 }), []);
@@ -119,4 +127,67 @@ test('membership audit candidates schedule by next audit time and failures back 
   assert.equal(completed.chat.authorized, true);
   assert.equal(auth.listMembershipCandidates({ now: NOW + 900_000 + 5 * 60 * 1000 - 1 }).length, 0);
   assert.equal(auth.listMembershipCandidates({ now: NOW + 900_000 + 5 * 60 * 1000 }).length, 1);
+});
+
+test('failed routine audit keeps authorization while a definitive negative result revokes it', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
+  for (let i = 0; i < 3; i += 1) {
+    auth.beginMembershipAudit({ chatId: 'oc_g', now: NOW + i });
+    const failed = auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + i });
+    assert.equal(failed.chat.authorized, true);
+    assert.equal(failed.chat.membershipVerificationPending, false);
+  }
+  assert.equal(auth.getChat('oc_g').membershipAuditFailures, 3);
+
+  const removed = auth.completeMembershipAudit({ chatId: 'oc_g', inGroup: false, now: NOW + 1000 });
+  assert.equal(removed.chat.inGroup, false);
+  assert.equal(removed.chat.authorized, false);
+  assert.equal(removed.chat.eligibleFrom, 0);
+  assert.equal(removed.chat.membershipAuditFailures, 0);
+});
+
+test('legacy routine audit pending rows recover authorization without a successful verification', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
+  const markLegacy = () => db.prepare(`
+    UPDATE chat_auth
+    SET membership_verification_pending = 1, membership_verify_reason = 'audit',
+        membership_requires_new_cycle = 0, authorized = 0, in_group = 1
+    WHERE chat_id = 'oc_g'
+  `).run();
+
+  markLegacy();
+  assert.equal(auth.recoverRoutineAudits({ now: NOW + 10 }), 1);
+  let row = auth.getChat('oc_g');
+  assert.equal(row.membershipVerificationPending, false);
+  assert.equal(row.membershipVerifyReason, null);
+  assert.equal(row.authorized, true);
+
+  markLegacy();
+  const failed = auth.failMembershipAudit({ chatId: 'oc_g', now: NOW + 20 });
+  assert.equal(failed.chat.membershipVerificationPending, false);
+  assert.equal(failed.chat.authorized, true);
+  assert.equal(failed.chat.membershipAuditFailures, 1);
+});
+
+test('member event without trusted time fails closed and requires a new cycle', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  auth.setAllowedConfig({ chatId: 'oc_g', allowed: true, now: NOW });
+  const result = auth.applyMemberEvent({ chatId: 'oc_g', kind: 'bot_added', eventTime: null, now: NOW + 10 });
+  assert.equal(result.applied, false);
+  assert.equal(result.reason, 'missing_time');
+  assert.equal(result.chat.membershipVerificationPending, true);
+  assert.equal(result.chat.membershipRequiresNewCycle, true);
+  assert.equal(result.chat.membershipVerifyReason, 'event');
+  assert.equal(result.chat.authorized, false);
+  assert.equal(result.chat.membershipVerifyGeneration, 1);
+  assert.equal(result.chat.membershipAuditNextAt, null);
+  assert.equal(auth.checkEligibility({ chatId: 'oc_g', createdAt: NOW + 20 }).reason, 'membership_pending');
+  const audit = auth.completeMembershipAudit({ chatId: 'oc_g', inGroup: true, now: NOW + 30 });
+  assert.equal(audit.chat.authorized, true);
+  assert.equal(audit.chat.membershipVerificationPending, false);
 });

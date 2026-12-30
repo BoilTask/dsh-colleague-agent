@@ -1,6 +1,9 @@
 import QRCode from 'qrcode';
 import { registerApp as defaultRegisterApp } from '@larksuiteoapi/node-sdk';
 import { APP_ID_PATTERN, ConfigValidationError } from '../shared/config.js';
+import { REGISTRATION_SCOPES } from './permissions.js';
+
+export { REGISTRATION_SCOPES } from './permissions.js';
 
 const ACTIVE_STATES = new Set([
   'starting',
@@ -26,20 +29,6 @@ const NETWORK_ERROR_CODES = new Set([
   'ETIMEDOUT',
   'ENOTFOUND',
   'EAI_AGAIN',
-]);
-
-// 收发群消息（含其他机器人消息）与私聊、处理中表情回应、撤回/历史读取，以及收发图片和文件所需的最小权限集。
-export const REGISTRATION_SCOPES = Object.freeze([
-  'im:message.group_msg',
-  'im:message.group_msg.include_bot:read',
-  'im:message.p2p_msg:readonly',
-  'im:message.reactions:write_only',
-  'im:message:readonly',
-  'im:message:send_as_bot',
-  'im:chat:readonly',
-  'contact:user.base:readonly',
-  'cardkit:card:write',
-  'im:resource',
 ]);
 
 export const REGISTRATION_EVENTS = Object.freeze([

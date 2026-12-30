@@ -821,6 +821,8 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   assert.equal(completed.label, '小同');
   assert.equal(completed.error, null);
   assert.equal(secrets.get(ref), 'secret-original');
+  const baselineStore = service.getColleagueStore(id);
+  assert.equal(baselineStore.getMeta('permissions.scopes', null), JSON.stringify([...REGISTRATION_SCOPES]));
   let current = await service.getState();
   assert.equal(current.colleagues.length, 1);
   assert.equal(current.colleagues[0].id, id);
@@ -2653,7 +2655,7 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
     async unset(ref) { secrets.delete(ref); },
   };
   const gateway = new FakeGateway();
-  const clock = 1_800_000_000_000;
+  let clock = 1_800_000_000_000;
   const service = new FeishuColleagueService({
     dataDir,
     credentials,
@@ -2675,8 +2677,12 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  await waitFor(() => chatAuth.getChat('oc_group1')?.membershipLastAuditedAt != null);
   chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: false, now: clock });
-  chatAuth.beginMembershipAudit({ chatId: 'oc_group1', now: clock });
+  chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_removed', eventTime: clock + 100, now: clock });
+  const pendingEvent = chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_added', eventTime: clock + 50, now: clock });
+  assert.equal(pendingEvent.chat.membershipVerificationPending, true);
+  assert.equal(pendingEvent.chat.membershipRequiresNewCycle, true);
   store.recordPendingGroup('oc_group1', { addedBy: 'ou_old', memberVersion: 1, eventId: 'evt_old', now: clock });
   gateway.isInChatHandler = async () => true;
   await service.toggleColleague({ id, enabled: false });
@@ -2692,8 +2698,8 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
   assert.equal(pending.memberVersion, row.memberVersion);
   assert.equal(pending.autoEnableConsumed, false);
 
-  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: true, now: clock + 1000 });
-  chatAuth.beginMembershipAudit({ chatId: 'oc_group1', now: clock + 1000 });
+  clock += 5 * 60 * 1000 + 1000;
+  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: true, now: clock });
   gateway.isInChatHandler = async () => false;
   await service.toggleColleague({ id, enabled: false });
   await service.toggleColleague({ id, enabled: true });
@@ -2821,4 +2827,74 @@ test('saving a colleague with both secret rotation and group allow changes uses 
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
   assert.equal(chatAuth.getChat('oc_group1').allowedConfig, true);
   assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
+});
+
+test('permission notices report scope additions, runtime permission errors and audit failures', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-permission-notice-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  gateway.isInChatHandler = async () => {
+    throw new FeishuGatewayError(
+      '查询机器人在群状态失败（code 99991672）：Access denied. One of the following scopes is required: [im:chat.members:read, im:chat]',
+      { outcome: 'failed', code: 99991672 },
+    );
+  };
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_notice1' },
+    appSecret: 'secret-notice',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  await waitFor(() => store.getMeta('permissions.audit_issue', null) != null);
+  assert.equal(chatAuth.getChat('oc_group1').authorized, true, '核验失败保留授权');
+  let state = await service.getState();
+  let notice = state.colleagues.find((colleague) => colleague.id === id).permissionNotice;
+  assert.equal(notice.kind, 'audit-error');
+  assert.deepEqual(notice.scopes, ['im:chat.members:read', 'im:chat']);
+
+  gateway.statuses.set(id, {
+    ...gateway.getStatus(id),
+    permissionError: { code: 99991672, scopes: ['im:message:send_as_bot'], message: '发送失败' },
+  });
+  state = await service.getState();
+  notice = state.colleagues.find((colleague) => colleague.id === id).permissionNotice;
+  assert.equal(notice.kind, 'permission-error');
+  assert.deepEqual(notice.scopes, ['im:message:send_as_bot']);
+  gateway.statuses.set(id, { ...gateway.getStatus(id), permissionError: null });
+
+  store.setMeta('permissions.scopes', JSON.stringify(REGISTRATION_SCOPES.filter((scope) => scope !== 'im:chat.members:read')));
+  state = await service.getState();
+  notice = state.colleagues.find((colleague) => colleague.id === id).permissionNotice;
+  assert.equal(notice.kind, 'scopes-updated');
+  assert.deepEqual(notice.scopes, ['im:chat.members:read']);
+
+  store.setMeta('permissions.scopes', null);
+  state = await service.getState();
+  notice = state.colleagues.find((colleague) => colleague.id === id).permissionNotice;
+  assert.equal(notice.kind, 'audit-error', '老数据没有基线时先初始化，不误报缺权限');
+  assert.equal(store.getMeta('permissions.scopes', null), JSON.stringify([...REGISTRATION_SCOPES]));
 });

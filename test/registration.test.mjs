@@ -64,7 +64,9 @@ test('start lets the scan page choose an existing app or create a new one with p
   assert.deepEqual(captured.addons.scopes.tenant, [...REGISTRATION_SCOPES]);
   assert.equal(REGISTRATION_SCOPES.includes('im:message.p2p_msg:readonly'), true);
   assert.equal(REGISTRATION_SCOPES.includes('im:message.group_msg.include_bot:read'), true);
-  assert.equal(REGISTRATION_SCOPES.includes('im:chat:readonly'), true);
+  assert.equal(REGISTRATION_SCOPES.includes('im:chat:read'), true);
+  assert.equal(REGISTRATION_SCOPES.includes('im:chat.members:read'), true);
+  assert.equal(REGISTRATION_SCOPES.includes('im:chat:readonly'), false);
   assert.equal(REGISTRATION_SCOPES.includes('contact:user.base:readonly'), true);
   assert.equal(REGISTRATION_SCOPES.includes('cardkit:card:write'), true);
   assert.equal(REGISTRATION_EVENTS.includes('im.chat.updated_v1'), true);

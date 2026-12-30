@@ -201,6 +201,9 @@ window.__ModuleLoader__.load({
       notice: { saved: '已保存配置。', enabled: '已启用连接。', disabled: '已暂停连接。', tested: '连接测试通过。', testedDisabled: '凭据验证通过；当前已暂停，未建立长连接。', allowed: '已允许这个群。', removed: '已移除同事配置；本地数据库和工作区保留。' },
       confirmRemove: '移除只删除插件配置和 App Secret，不删除本地数据库与工作区。确定移除吗？',
       connectionError: '连接错误：',
+      permissionNoticeScopes: '权限不完整：{scopes}。请点击“补齐权限”扫码申请，并在飞书完成发布或管理员审批后生效。',
+      permissionNoticeGeneric: '飞书应用权限不完整，请点击“补齐权限”扫码申请，并在飞书完成发布或管理员审批后生效。',
+      permissionNoticeAudit: '飞书成员核验失败，已保留原有授权并自动重试；如持续失败，请检查权限或跨租户群限制。',
       qr: {
         open: '扫码添加应用',
         title: '扫码添加应用',
@@ -448,6 +451,9 @@ window.__ModuleLoader__.load({
       notice: { saved: 'Configuration saved.', enabled: 'Connection enabled.', disabled: 'Connection paused.', tested: 'Connection test passed.', testedDisabled: 'Credentials are valid; the colleague is paused, so no long connection was opened.', allowed: 'Group allowed.', removed: 'Colleague removed; local database and workspace were kept.' },
       confirmRemove: 'Removal deletes only the plugin configuration and App Secret. The local database and workspace are kept. Remove anyway?',
       connectionError: 'Connection error: ',
+      permissionNoticeScopes: 'Permissions incomplete: {scopes}. Click “补齐权限” (add permissions) to scan, then complete publishing or admin approval in Feishu.',
+      permissionNoticeGeneric: 'The Feishu app is missing required permissions. Click “补齐权限” (add permissions) to scan, then complete publishing or admin approval in Feishu.',
+      permissionNoticeAudit: 'Feishu membership verification failed; existing authorization was kept and will retry automatically. If it keeps failing, check permissions or cross-tenant chat limits.',
       qr: {
         open: 'Add app with QR code',
         title: 'Add an app by scanning',
@@ -518,6 +524,12 @@ window.__ModuleLoader__.load({
       return String(template).replace(/\{(\w+)\}/g, (match, key) => (
         Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : match
       ));
+    }
+
+    function formatPermissionNotice(notice, t) {
+      const scopes = Array.isArray(notice.scopes) ? notice.scopes.filter((scope) => typeof scope === 'string' && scope) : [];
+      if (scopes.length > 0) return interpolate(t('permissionNoticeScopes'), { scopes: scopes.join(', ') });
+      return notice.kind === 'audit-error' ? t('permissionNoticeAudit') : t('permissionNoticeGeneric');
     }
 
     async function apiRequest(path, options = {}) {
@@ -1754,6 +1766,7 @@ window.__ModuleLoader__.load({
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.groups')), h('span', { className: 'fcol-mono fcol-break' }, colleague.groups.allow.length ? colleague.groups.allow.join(', ') : t('meta.noGroups')))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.approvers')), h('span', { className: 'fcol-mono fcol-break' }, colleague.approvals?.whitelist?.length ? interpolate(t('meta.approversCount'), { count: colleague.approvals.whitelist.length }) : t('meta.noApprovers'))),
             status.error ? h('div', { className: 'fcol-inline-error', role: 'alert' }, `${t('connectionError')}${status.error}`) : null,
+            colleague.permissionNotice ? h('div', { className: 'fcol-inline-error', role: 'alert' }, formatPermissionNotice(colleague.permissionNotice, t)) : null,
             colleague.diagnosticEcho ? h('div', { className: 'fcol-hint fcol-section-note' }, t('diagHint')) : null,
             removeArmed === colleague.id ? h('div', { className: 'fcol-confirm', role: 'alert' },
               h('span', null, t('confirmRemove')),

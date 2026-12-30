@@ -82,11 +82,13 @@ export class ChatAuthStore {
     const allowed = allowedConfig ? 1 : 0;
     const inGroupValue = inGroup ? 1 : 0;
     const authorized = allowed && inGroupValue ? 1 : 0;
+    const at = Math.trunc(now);
+    const eligibleFrom = allowed && inGroupValue ? at : 0;
     this.db.prepare(`
       INSERT INTO chat_auth(chat_id, colleague_id, chat_type, allowed_config, in_group, authorized, auth_epoch,
         member_version, eligible_from, enable_eligible_from, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, 0, ?)
-    `).run(chatId, this.colleagueId, chatType, allowed, inGroupValue, authorized, Math.trunc(now));
+      VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, 0, ?)
+    `).run(chatId, this.colleagueId, chatType, allowed, inGroupValue, authorized, eligibleFrom, at);
     return this.getChat(chatId);
   }
 
@@ -155,7 +157,18 @@ export class ChatAuthStore {
     const row = existing ?? this.#insert({ chatId, chatType: 'group', allowedConfig: false, inGroup: kind === 'bot_added', now: at });
     const trustedTime = trusted && Number.isFinite(Number(eventTime)) && Number(eventTime) > 0;
     if (!trustedTime) {
-      return { applied: false, reason: 'missing_time', chat: row };
+      const pending = this.#update(chatId, {
+        authorized: 0,
+        membership_verification_pending: 1,
+        membership_verify_generation: row.membershipVerificationPending
+          ? row.membershipVerifyGeneration
+          : row.membershipVerifyGeneration + 1,
+        membership_requires_new_cycle: 1,
+        membership_verify_reason: 'event',
+        member_order_boundary_at: Math.max(row.memberOrderBoundaryAt, at),
+        membership_audit_next_at: null,
+      }, at);
+      return { applied: false, reason: 'missing_time', chat: pending };
     }
     const time = Math.trunc(Number(eventTime));
     if (time <= row.memberOrderBoundaryAt) {
@@ -167,6 +180,7 @@ export class ChatAuthStore {
           membership_requires_new_cycle: 1,
           membership_verify_reason: 'event',
           member_order_boundary_at: Math.max(row.memberOrderBoundaryAt, at),
+          membership_audit_next_at: null,
         }, at)
         : row;
       return { applied: false, reason: 'out_of_order', chat: pending };
@@ -199,14 +213,8 @@ export class ChatAuthStore {
   beginMembershipAudit({ chatId, now = this.now() }) {
     const existing = this.ensureChat({ chatId, now });
     if (existing.membershipVerificationPending) return existing;
-    return this.#update(chatId, {
-      membership_verification_pending: 1,
-      membership_verify_generation: existing.membershipVerifyGeneration + 1,
-      membership_requires_new_cycle: 0,
-      membership_verify_reason: 'audit',
-      membership_audit_next_at: null,
-      authorized: 0,
-    }, now);
+    // 例行审计是复核，不是成员事件：保持当前授权，等回源给出明确结果再决定是否撤销。
+    return existing;
   }
 
   completeMembershipAudit({ chatId, inGroup, now = this.now() }) {
@@ -244,28 +252,50 @@ export class ChatAuthStore {
     `).all(this.colleagueId, at).map(mapRow);
   }
 
+  recoverRoutineAudits({ now = this.now() } = {}) {
+    const rows = this.db.prepare(`
+      SELECT * FROM chat_auth
+      WHERE colleague_id = ? AND chat_type = 'group'
+        AND membership_verification_pending = 1
+        AND membership_verify_reason = 'audit'
+        AND membership_requires_new_cycle = 0
+    `).all(this.colleagueId).map(mapRow);
+    for (const row of rows) {
+      this.#update(row.chatId, {
+        membership_verification_pending: 0,
+        membership_verify_reason: null,
+        authorized: row.allowedConfig && row.inGroup ? 1 : 0,
+      }, now);
+    }
+    return rows.length;
+  }
+
   failMembershipAudit({ chatId, now = this.now() }) {
     const row = this.ensureChat({ chatId, now });
     const at = Math.trunc(now);
     const failures = (row.membershipAuditFailures ?? 0) + 1;
     const backoff = failures >= 3 ? 10 * 60 * 1000 : (failures === 2 ? 2 * 60 * 1000 : 30 * 1000);
-    const chat = this.#update(chatId, {
-      authorized: 0,
-      membership_verification_pending: 1,
-      membership_verify_generation: row.membershipVerificationPending
-        ? row.membershipVerifyGeneration
-        : row.membershipVerifyGeneration + 1,
-      membership_requires_new_cycle: row.membershipRequiresNewCycle ? 1 : 0,
-      membership_verify_reason: row.membershipVerifyReason ?? 'audit',
+    const patch = {
       membership_audit_failures: failures,
       membership_audit_next_at: at + backoff,
-    }, at);
+    };
+    const legacyRoutineAudit = row.membershipVerificationPending
+      && row.membershipVerifyReason === 'audit'
+      && !row.membershipRequiresNewCycle;
+    if (legacyRoutineAudit) {
+      // 旧版本例行审计会先撤权；依赖故障无法核验时按最近已知成员状态恢复授权，后续审计成功仍会纠偏。
+      patch.membership_verification_pending = 0;
+      patch.membership_verify_reason = null;
+      patch.authorized = row.allowedConfig && row.inGroup ? 1 : 0;
+    }
+    const chat = this.#update(chatId, patch, at);
     return { failures, backoff, chat };
   }
 
   checkEligibility({ chatId, createdAt, now = this.now() }) {
     const chat = this.getChat(chatId);
     if (!chat) return { allowed: true, reason: 'untracked', chat: null };
+    if (chat.membershipVerificationPending) return { allowed: false, reason: 'membership_pending', chat };
     if (!chat.authorized) return { allowed: false, reason: 'unauthorized', chat };
     const created = Number(createdAt);
     if (Number.isFinite(created) && created < chat.eligibleFrom) {

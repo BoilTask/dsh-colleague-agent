@@ -60,6 +60,7 @@
 | 接需求、定方案、写实施记录 | `docs/plan/README.md` |
 | 查待办、临时需求、缺陷 | `docs/issue/README.md` |
 | 查约定、维护规则、登记索引 | `docs/agent/README.md` |
+| 增删飞书权限、处理缺权限/权限错误 | `docs/agent/permission-policy.md` |
 | 查外部来源原文 | `docs/other/README.md` |
 
 ## 技能

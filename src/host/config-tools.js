@@ -264,6 +264,7 @@ function sanitizeColleague(colleague) {
   const replyGuard = isRecord(colleague?.replyGuard) ? colleague.replyGuard : {};
   const context = isRecord(colleague?.context) ? colleague.context : {};
   const pendingGroups = Array.isArray(colleague?.pendingGroups) ? colleague.pendingGroups : [];
+  const notice = isRecord(colleague?.permissionNotice) ? colleague.permissionNotice : null;
   return {
     id: colleague.id,
     label: colleague.label,
@@ -272,6 +273,11 @@ function sanitizeColleague(colleague) {
     appId: colleague.feishu?.appId ?? '',
     secretConfigured: colleague.secretConfigured === true,
     connection: colleague.status?.state ?? 'stopped',
+    permissionNotice: notice ? {
+      kind: typeof notice.kind === 'string' ? notice.kind : '',
+      scopes: Array.isArray(notice.scopes) ? notice.scopes.filter((scope) => typeof scope === 'string') : [],
+      detail: typeof notice.detail === 'string' ? notice.detail.slice(0, 300) : '',
+    } : null,
     persona: colleague.persona ?? '',
     methodology: colleague.methodology ?? '',
     workspaceId: colleague.workspaceId ?? '',

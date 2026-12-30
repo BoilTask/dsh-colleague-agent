@@ -1390,3 +1390,31 @@ test('outbound classifies empty, incomplete, timeout and network outcomes as unk
   await delay(20);
   assert.deepEqual(unhandled, []);
 });
+
+test('outbound permission errors record the missing scopes on status until reconnect', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  const colleague = testColleague();
+  await gateway.ensureConnected(colleague, 'secret-value');
+  assert.equal(gateway.getStatus(colleague.id).permissionError, null);
+
+  state.replyResponder = () => ({
+    code: 99991672,
+    msg: 'Access denied. One of the following scopes is required: [im:message:send_as_bot, im:message]',
+  });
+  const result = await gateway.outbound.replyText(colleague.id, 'om_1', '你好');
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.error.code, 99991672);
+  const status = gateway.getStatus(colleague.id);
+  assert.equal(status.state, 'connected');
+  assert.equal(status.permissionError?.code, 99991672);
+  assert.deepEqual(status.permissionError?.scopes, ['im:message:send_as_bot', 'im:message']);
+  assert.match(status.permissionError?.message ?? '', /send_as_bot/);
+  assert.ok(status.permissionError?.at);
+
+  state.replyResponder = null;
+  await gateway.disconnect(colleague.id);
+  await gateway.ensureConnected(colleague, 'secret-value');
+  assert.equal(gateway.getStatus(colleague.id).permissionError, null);
+});
