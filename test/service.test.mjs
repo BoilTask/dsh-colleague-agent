@@ -7,6 +7,7 @@ import { FeishuColleagueService } from '../src/host/index.js';
 import { REGISTRATION_SCOPES } from '../src/host/registration.js';
 import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { isBotMessageTrigger } from '../src/host/event-normalizer.js';
+import { CleanupRegistry, configFingerprint } from '../src/host/cleanup-registry.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -1913,4 +1914,181 @@ test('secret rotation versions refs, retires old credentials after a delay and r
   assert.equal(secrets.has(ref2), false, '删除同事同时清理历史退役义务引用');
   rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
   assert.equal(rows.length, 0);
+});
+
+test('deleting a colleague records cleanup intent, commit marker and lifecycle metadata', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-delete-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const NOW = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => NOW,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_del123' },
+    appSecret: 'secret-del',
+    context: { originalRetentionDays: 7 },
+  });
+  const id = created.colleagues[0].id;
+  const ref = created.colleagues[0].feishu.appSecretRef;
+  const store = service.getColleagueStore(id);
+  store.setMeta('identity_epoch', '3');
+  await service.removeColleague({ id });
+
+  const registry = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
+  assert.equal(registry.entries.length, 1);
+  const entry = registry.entries[0];
+  assert.equal(entry.status, 'finished');
+  assert.equal(entry.colleagueId, id);
+  assert.equal(entry.appId, 'cli_del123');
+  assert.equal(entry.credentialRef, ref);
+  assert.equal(entry.identity_epoch_at_delete, 3);
+  assert.equal(entry.retention_days, 7);
+  assert.equal(entry.retain_until, NOW + 7 * 24 * 60 * 60 * 1000);
+  assert.equal(entry.deleting_lifecycle_epoch, 1);
+  assert.ok(entry.db_instance_id);
+  assert.equal(entry.deletedAt, NOW);
+  const marker = JSON.parse(await readFile(path.join(dataDir, 'cleanup-commits', `${entry.changeId}.json`), 'utf8'));
+  assert.equal(marker.changeId, entry.changeId);
+  assert.equal(marker.colleagueId, id);
+  assert.equal(marker.db_instance_id, entry.db_instance_id);
+  assert.equal(marker.config_fingerprint_after, 'absent');
+  assert.equal(marker.config_fingerprint_before, entry.config_fingerprint_before);
+  assert.equal(store.getMeta('lifecycle_state'), 'deleted');
+  assert.equal(store.getMeta('lifecycle_epoch'), '1');
+  assert.equal(store.getMeta('deleting_change_id'), entry.changeId);
+  assert.equal(store.getMeta('deleted_at'), String(NOW));
+  assert.equal(secrets.has(ref), false);
+});
+
+test('failed config removal rolls back delete preparation and keeps the colleague', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-delete-fail-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同', feishu: { brand: 'feishu', appId: 'cli_delfail' }, appSecret: 'secret-keep',
+  });
+  const id = created.colleagues[0].id;
+  const store = service.getColleagueStore(id);
+  const original = service.configStore.removeColleague.bind(service.configStore);
+  service.configStore.removeColleague = async () => { throw new Error('disk full'); };
+  await assert.rejects(() => service.removeColleague({ id }), /disk full/);
+  service.configStore.removeColleague = original;
+
+  const registry = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
+  assert.deepEqual(registry.entries, []);
+  assert.equal(store.getMeta('lifecycle_state'), 'active');
+  assert.equal(store.getMeta('deleting_change_id', null), null);
+  assert.equal(store.getMeta('lifecycle_epoch', '0'), '1', '生命周期代次单调递增，回滚不回退');
+  assert.ok((await service.getState()).colleagues.some((colleague) => colleague.id === id));
+  assert.equal(secrets.has(created.colleagues[0].feishu.appSecretRef), true);
+});
+
+test('startup reconciliation finishes committed deletions and rolls back uncommitted preparation', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-reconcile-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const NOW = 1_800_000_000_000;
+  const makeService = () => new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway: new FakeGateway(),
+    now: () => NOW,
+  });
+  const first = makeService();
+  await first.start();
+  const state = await first.saveColleague({ label: '小同', feishu: { brand: 'feishu', appId: 'cli_rec1' }, appSecret: 'secret-a' });
+  const idA = state.colleagues[0].id;
+  const refA = state.colleagues[0].feishu.appSecretRef;
+  const second = await first.saveColleague({ label: '小蓝', feishu: { brand: 'feishu', appId: 'cli_rec2' }, appSecret: 'secret-b' });
+  const idB = second.colleagues.find((colleague) => colleague.id !== idA).id;
+  const colleagueB = second.colleagues.find((colleague) => colleague.id === idB);
+  const storeA = first.getColleagueStore(idA);
+  const storeB = first.getColleagueStore(idB);
+
+  const registry = new CleanupRegistry({ dataDir, now: () => NOW });
+  await registry.load();
+  const entryA = await registry.beginDelete({
+    colleagueId: idA, appId: 'cli_rec1', brand: 'feishu', credentialRef: refA,
+    configFingerprintBefore: configFingerprint(state.colleagues[0]), dbInstanceId: 'db-a',
+    deletingLifecycleEpoch: 1, retentionDays: 30,
+  });
+  storeA.setMeta('lifecycle_state', 'deleting');
+  storeA.setMeta('lifecycle_epoch', '1');
+  storeA.setMeta('deleting_change_id', entryA.changeId);
+  await registry.writeCommitMarker({
+    changeId: entryA.changeId, colleagueId: idA, dbInstanceId: 'db-a',
+    configFingerprintBefore: entryA.config_fingerprint_before, configFingerprintAfter: 'absent', deletedAt: NOW,
+  });
+  await first.configStore.removeColleague(idA);
+
+  const entryB = await registry.beginDelete({
+    colleagueId: idB, appId: 'cli_rec2', brand: 'feishu', credentialRef: colleagueB.feishu.appSecretRef,
+    configFingerprintBefore: configFingerprint(colleagueB), dbInstanceId: 'db-b',
+    deletingLifecycleEpoch: 1, retentionDays: 30,
+  });
+  storeB.setMeta('lifecycle_state', 'deleting');
+  storeB.setMeta('lifecycle_epoch', '1');
+  storeB.setMeta('deleting_change_id', entryB.changeId);
+  await first.dispose();
+
+  const restarted = makeService();
+  t.after(async () => {
+    await restarted.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await restarted.start();
+  const recovered = JSON.parse(await readFile(path.join(dataDir, 'cleanup-registry.json'), 'utf8'));
+  assert.equal(recovered.entries.length, 1);
+  assert.equal(recovered.entries[0].changeId, entryA.changeId);
+  assert.equal(recovered.entries[0].status, 'finished');
+  const reopenedA = restarted.getColleagueStore(idA);
+  const reopenedB = restarted.getColleagueStore(idB);
+  assert.equal(reopenedA.getMeta('lifecycle_state'), 'deleted');
+  assert.equal(reopenedB.getMeta('lifecycle_state'), 'active');
+  assert.equal(reopenedB.getMeta('deleting_change_id', null), null);
+  assert.equal(secrets.has(refA), false);
+  assert.equal(secrets.has(colleagueB.feishu.appSecretRef), true);
+  const config = await restarted.getState();
+  assert.deepEqual(config.colleagues.map((colleague) => colleague.id), [idB]);
 });

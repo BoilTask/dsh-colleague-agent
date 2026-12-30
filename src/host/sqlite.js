@@ -7,7 +7,7 @@ import { ensureReactionSchema } from './reaction-ledger.js';
 import { ensureCatchupSchema } from './catchup-scanner.js';
 import { ensureCredentialRetirementsSchema } from './credential-retirements.js';
 
-const SCHEMA_VERSION = 20;
+const SCHEMA_VERSION = 21;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -205,6 +205,11 @@ CREATE TABLE IF NOT EXISTS question_requests (
 );
 
 CREATE INDEX IF NOT EXISTS question_requests_colleague_idx ON question_requests(colleague_id);
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 
 CREATE TABLE IF NOT EXISTS chat_summaries (
   chat_id TEXT NOT NULL,
@@ -2773,6 +2778,26 @@ export class ColleagueStore {
       }
     }
     return entries;
+  }
+
+  getMeta(key, fallback = null) {
+    this.#assertOpen();
+    const name = requireNonEmptyString(key, 'meta.key');
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(name);
+    return row && row.value !== null && row.value !== undefined ? row.value : fallback;
+  }
+
+  setMeta(key, value) {
+    this.#assertOpen();
+    const name = requireNonEmptyString(key, 'meta.key');
+    if (value === null || value === undefined) {
+      this.db.prepare('DELETE FROM meta WHERE key = ?').run(name);
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO meta(key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(name, String(value));
   }
 
   listChatMessages(chatId, { before = null, after = null, limit = 20 } = {}) {

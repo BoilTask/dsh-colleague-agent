@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import {
   COLLEAGUE_ID_PATTERN,
@@ -36,6 +37,7 @@ import { installCardMappingObserver } from './card-mapping-observer.js';
 import { ReplyMapping } from './reply-mapping.js';
 import { CatchupScanner } from './catchup-scanner.js';
 import { CredentialRetirementLedger } from './credential-retirements.js';
+import { CleanupRegistry, configFingerprint } from './cleanup-registry.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -136,6 +138,7 @@ export class FeishuColleagueService {
   #memorySweepTimer = null;
   #catchupTimer = null;
   #catchupScanners = new Map();
+  #cleanupRegistryInstance = null;
   #lifecycle = 'running';
 
   constructor({
@@ -206,6 +209,11 @@ export class FeishuColleagueService {
     this.started = true;
     await this.configStore.load();
     void this.publishActivity();
+    try {
+      await this.reconcileCleanupRegistry();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复删除登记失败（已忽略）：${safeLogMessage(error)}`);
+    }
     try {
       this.purgeExpiredOriginals();
     } catch (error) {
@@ -399,6 +407,125 @@ export class FeishuColleagueService {
     const store = this.#tryStore(colleagueId);
     if (!store || !store.db) return null;
     return new CredentialRetirementLedger({ db: store.db, now: this.now });
+  }
+
+  #cleanupRegistry() {
+    if (!this.#cleanupRegistryInstance) {
+      this.#cleanupRegistryInstance = new CleanupRegistry({
+        dataDir: this.dataDir,
+        now: this.now,
+        logger: this.logger,
+      });
+    }
+    return this.#cleanupRegistryInstance;
+  }
+
+  #existingStore(colleagueId) {
+    const dbPath = path.join(this.dataDir, 'colleagues', colleagueId, 'state.sqlite');
+    if (!existsSync(dbPath)) return null;
+    return this.#tryStore(colleagueId);
+  }
+
+  async #rollbackDeletePreparation(entry, colleagueId) {
+    const store = this.#existingStore(colleagueId);
+    if (store?.db && store.getMeta('deleting_change_id') === entry.changeId) {
+      store.setMeta('lifecycle_state', 'active');
+      store.setMeta('deleting_change_id', null);
+      store.setMeta('deleting_colleague_id', null);
+      store.setMeta('deleting_config_fingerprint_before', null);
+      store.setMeta('deleting_identity_epoch', null);
+    }
+    const registry = this.#cleanupRegistry();
+    await registry.load();
+    await registry.remove(entry.changeId);
+  }
+
+  async #finishCleanupEntry(entry, registry) {
+    try {
+      await this.credentials.remove(entry.credentialRef);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 移除凭据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+    }
+    const store = this.#existingStore(entry.colleagueId);
+    if (store?.db) {
+      try {
+        const ledger = new CredentialRetirementLedger({ db: store.db, now: this.now });
+        for (const row of ledger.listPending(entry.colleagueId)) {
+          if (row.ref === entry.credentialRef) continue;
+          try {
+            await this.credentials.remove(row.ref);
+            ledger.markRetired({ colleagueId: entry.colleagueId, ref: row.ref });
+          } catch (error) {
+            this.logger.warn?.(`[colleague-agent] 移除历史凭据引用失败（${entry.colleagueId} / ${row.ref}）：${safeLogMessage(error)}`);
+          }
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取历史凭据退役义务失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+      }
+      try {
+        store.setMeta('lifecycle_state', 'deleted');
+        store.setMeta('deleted_at', String(this.now()));
+        store.setMeta('lifecycle_epoch', String(entry.deleting_lifecycle_epoch));
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新删除生命周期元数据失败（${entry.colleagueId}）：${safeLogMessage(error)}`);
+      }
+    }
+    try {
+      await registry.markFinished(entry.changeId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 更新清理登记失败（${entry.changeId}）：${safeLogMessage(error)}`);
+    }
+  }
+
+  async reconcileCleanupRegistry() {
+    let registry;
+    try {
+      registry = this.#cleanupRegistry();
+      await registry.load();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取清理登记失败（已冻结）：${safeLogMessage(error)}`);
+      return { recovered: 0, frozen: 1 };
+    }
+    let recovered = 0;
+    let frozen = 0;
+    for (const entry of registry.list()) {
+      if (entry.status === 'finished') continue;
+      try {
+        const configHas = (this.configStore.snapshot().colleagues ?? []).some((item) => item.id === entry.colleagueId);
+        let marker = null;
+        let markerError = null;
+        try {
+          marker = await registry.readCommitMarker(entry.changeId);
+        } catch (error) {
+          markerError = error;
+        }
+        if (markerError) {
+          frozen += 1;
+          this.logger.warn?.(`[colleague-agent] 删除提交标记异常，已冻结等待处理（${entry.changeId} / ${entry.colleagueId}）：${safeLogMessage(markerError)}`);
+          continue;
+        }
+        if (entry.status === 'preparing') {
+          if (!configHas && marker) {
+            await registry.markCommitted(entry.changeId, { configFingerprintAfter: 'absent' });
+            await registry.markCleaning(entry.changeId);
+          } else if (configHas && !marker) {
+            await this.#rollbackDeletePreparation(entry, entry.colleagueId);
+            recovered += 1;
+            continue;
+          } else {
+            frozen += 1;
+            this.logger.warn?.(`[colleague-agent] 删除登记与配置/提交证据不一致，已冻结（${entry.changeId} / ${entry.colleagueId}）`);
+            continue;
+          }
+        }
+        await this.#finishCleanupEntry(entry, registry);
+        recovered += 1;
+      } catch (error) {
+        frozen += 1;
+        this.logger.warn?.(`[colleague-agent] 恢复清理登记失败（${entry.changeId}）：${safeLogMessage(error)}`);
+      }
+    }
+    return { recovered, frozen };
   }
 
   async retireExpiredCredentials({ colleagueId = null } = {}) {
@@ -1150,33 +1277,83 @@ export class FeishuColleagueService {
     await this.pipeline?.stopColleague?.(existing.id);
     await this.agentRuntime?.releaseColleague?.(existing.id);
     await this.gateway.disconnect(existing.id);
+    const registry = this.#cleanupRegistry();
+    const fingerprintBefore = configFingerprint(existing);
+    let entry;
+    try {
+      await registry.load();
+      const store = this.#tryStore(existing.id);
+      let dbInstanceId = null;
+      let lifecycleEpoch = 0;
+      let identityEpoch = 0;
+      if (store?.db) {
+        dbInstanceId = store.getMeta('db_instance_id', null);
+        if (!dbInstanceId) {
+          dbInstanceId = randomUUID();
+          store.setMeta('db_instance_id', dbInstanceId);
+        }
+        lifecycleEpoch = Number(store.getMeta('lifecycle_epoch', '0')) || 0;
+        identityEpoch = Number(store.getMeta('identity_epoch', '0')) || 0;
+      }
+      const retentionDays = Math.min(Math.max(Math.trunc(Number(existing.context?.originalRetentionDays) || 30), 1), 365);
+      entry = await registry.beginDelete({
+        colleagueId: existing.id,
+        appId: existing.feishu.appId,
+        brand: existing.feishu.brand,
+        credentialRef: existing.feishu.appSecretRef,
+        identityEpoch,
+        configFingerprintBefore: fingerprintBefore,
+        dbInstanceId,
+        deletingLifecycleEpoch: lifecycleEpoch + 1,
+        retentionDays,
+      });
+      if (store?.db) {
+        store.setMeta('lifecycle_state', 'deleting');
+        store.setMeta('lifecycle_epoch', String(entry.deleting_lifecycle_epoch));
+        store.setMeta('deleting_change_id', entry.changeId);
+        store.setMeta('deleting_colleague_id', existing.id);
+        store.setMeta('deleting_config_fingerprint_before', fingerprintBefore);
+        store.setMeta('deleting_identity_epoch', String(identityEpoch));
+      }
+    } catch (error) {
+      throw new ApiError(500, `登记删除意图失败：${safeLogMessage(error)}`);
+    }
     let removed;
     try {
       removed = await this.configStore.removeColleague(existing.id);
     } catch (error) {
+      try {
+        await this.#rollbackDeletePreparation(entry, existing.id);
+      } catch (rollbackError) {
+        this.logger.warn?.(`[colleague-agent] 回滚删除登记失败（${existing.id}）：${safeLogMessage(rollbackError)}`);
+      }
       if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
       throw error;
     }
-    if (!removed) throw new ApiError(404, `找不到同事：${existing.id}`);
-    try {
-      await this.credentials.remove(existing.feishu.appSecretRef);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 移除凭据失败（${existing.id}）：${safeLogMessage(error)}`);
-    }
-    try {
-      const ledger = this.#credentialLedger(existing.id);
-      for (const row of ledger?.listPending(existing.id) ?? []) {
-        if (row.ref === existing.feishu.appSecretRef) continue;
-        try {
-          await this.credentials.remove(row.ref);
-          ledger.markRetired({ colleagueId: existing.id, ref: row.ref });
-        } catch (error) {
-          this.logger.warn?.(`[colleague-agent] 移除历史凭据引用失败（${existing.id} / ${row.ref}）：${safeLogMessage(error)}`);
-        }
+    if (!removed) {
+      try {
+        await this.#rollbackDeletePreparation(entry, existing.id);
+      } catch (rollbackError) {
+        this.logger.warn?.(`[colleague-agent] 回滚删除登记失败（${existing.id}）：${safeLogMessage(rollbackError)}`);
       }
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 读取历史凭据退役义务失败（${existing.id}）：${safeLogMessage(error)}`);
+      throw new ApiError(404, `找不到同事：${existing.id}`);
     }
+    try {
+      await registry.writeCommitMarker({
+        changeId: entry.changeId,
+        colleagueId: existing.id,
+        dbInstanceId: entry.db_instance_id,
+        configFingerprintBefore: fingerprintBefore,
+        configFingerprintAfter: 'absent',
+        deletedAt: this.now(),
+      });
+      await registry.markCommitted(entry.changeId, { configFingerprintAfter: 'absent' });
+      await registry.markCleaning(entry.changeId);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 写入删除提交标记失败（${existing.id}）：${safeLogMessage(error)}`);
+      throw new ApiError(500, `配置已移除，但删除提交标记写入失败，等待启动恢复：${safeLogMessage(error)}`);
+    }
+    await this.#finishCleanupEntry(entry, registry);
     this.logger.info?.(`[colleague-agent] 已移除同事配置：${existing.id}（本地数据库和工作区保留）`);
     return this.getState();
   }
