@@ -36,6 +36,11 @@ import { planCardParts } from './card-split.js';
 import { messageThreadKey } from './topic.js';
 import { buildMemoryTerms } from './memory.js';
 import {
+  isMessageVisibleForModel,
+  isTombstonedMessage,
+  memoryHasForbiddenSource,
+} from './memory-tools.js';
+import {
   THINKING_TEXT,
   QUEUED_TEXT,
   FAILURE_TEXT,
@@ -1951,7 +1956,8 @@ export class ReplyPipeline {
     let contextMessages = [];
     if (store && typeof store.listRecentChatMessages === 'function') {
       try {
-        contextMessages = store.listRecentChatMessages(message.chatId, 10)
+        contextMessages = store.listRecentChatMessages(message.chatId, 40)
+          .filter((item) => isMessageVisibleForModel(store, item))
           .filter((item) => item && item.messageId !== message.messageId)
           .filter((item) => messageThreadKey(item) === run.threadKey)
           .slice(-6);
@@ -2685,13 +2691,14 @@ export class ReplyPipeline {
       if (!message || typeof message.messageId !== 'string') return;
       if (message.chatId !== chatId) return;
       if (message.deleted === true || excludeIds.has(message.messageId)) return;
+      if (!isMessageVisibleForModel(store, message)) return;
       if (!recalled.has(message.messageId)) recalled.set(message.messageId, message);
     };
     const terms = buildRecallTerms(batch);
     let candidates = 0;
     if (terms.length > 0 && typeof store.searchMessagesInChat === 'function') {
       try {
-        const results = store.searchMessagesInChat(chatId, terms, 5);
+        const results = store.searchMessagesInChat(chatId, terms, 50);
         if (Array.isArray(results)) {
           candidates = results.length;
           for (const message of results) add(message);
@@ -2712,13 +2719,15 @@ export class ReplyPipeline {
     try {
       const terms = buildMemoryTerms(messages);
       if (terms.length === 0) return [];
-      const found = store.searchMemories({ chatId, terms, limit: 8, includeCrossChat: true });
+      const found = store.searchMemories({ chatId, terms, limit: 50, includeCrossChat: true });
       if (!Array.isArray(found)) return [];
-      const current = found.filter((memory) => memory && memory.chatId === chatId).slice(0, 4);
-      const cross = found.filter((memory) => memory && memory.chatId !== chatId).slice(0, 2);
+      // 自动注入与记忆检索共用统一可见性：引用已撤回/已删除消息或非最终展示卡来源的记忆不得进入上下文。
+      const usable = found.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
+      const current = usable.filter((memory) => memory.chatId === chatId).slice(0, 4);
+      const cross = usable.filter((memory) => memory.chatId !== chatId).slice(0, 2);
       const allowed = new Set([...current, ...cross].map((memory) => memory.id));
-      return found
-        .filter((memory) => memory && allowed.has(memory.id))
+      return usable
+        .filter((memory) => allowed.has(memory.id))
         .slice(0, 5)
         .map((memory) => ({
           ...memory,
@@ -2806,9 +2815,9 @@ export class ReplyPipeline {
   }
 
   #recentContextMessages(store, chatId, excludeIds, sentReplies = null) {
-    const recent = typeof store.listRecentChatMessages === 'function'
-      ? store.listRecentChatMessages(chatId, 20)
-      : [];
+    const recent = (typeof store.listRecentChatMessages === 'function'
+      ? store.listRecentChatMessages(chatId, 60)
+      : []).filter((message) => isMessageVisibleForModel(store, message)).slice(-20);
     const replies = Array.isArray(sentReplies) ? sentReplies : this.#sentOutboxReplies(store, chatId);
     return mergeContextMessages(recent, replies, excludeIds, 20);
   }
@@ -2857,7 +2866,7 @@ export class ReplyPipeline {
             this.logger.info?.(`[colleague-agent] 读取父消息失败（已忽略）：${safeMessage(error)}`);
           }
         }
-        if (found && (found.deleted === true || found.chatId !== chatId)) found = null;
+        if (found && (found.deleted === true || found.chatId !== chatId || isTombstonedMessage(store, messageId))) found = null;
         if (!found) {
           const fetched = await fetchMessageFromSource({
             gateway: this.gateway,
@@ -2870,7 +2879,7 @@ export class ReplyPipeline {
             purpose: '读取被回复',
           });
           found = fetched.status === 'ok' ? fetched.message : null;
-          if (found && (found.deleted === true || found.chatId !== chatId)) found = null;
+          if (found && (found.deleted === true || found.chatId !== chatId || isTombstonedMessage(store, messageId))) found = null;
         }
       }
       resolved.set(messageId, found ?? null);
@@ -3467,6 +3476,7 @@ export class ReplyPipeline {
     const add = (message) => {
       if (!message || typeof message.messageId !== 'string') return;
       if (message.chatId !== chatId || message.deleted === true || batchIds.has(message.messageId)) return;
+      if (!isMessageVisibleForModel(store, message)) return;
       if (!collected.has(message.messageId)) collected.set(message.messageId, message);
     };
     if (typeof store.listThreadMessages === 'function') {
@@ -3474,7 +3484,7 @@ export class ReplyPipeline {
         for (const item of store.listThreadMessages(chatId, {
           threadId: threadIds[0] ?? null,
           rootId: rootIds[0] ?? threadKey,
-          limit,
+          limit: 50,
         })) add(item);
       } catch (error) {
         this.logger.info?.(`[colleague-agent] 话题上下文读取失败（已忽略）：${safeMessage(error)}`);

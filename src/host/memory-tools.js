@@ -194,7 +194,7 @@ function storeDb(store) {
   return store && store.db && typeof store.db.prepare === 'function' ? store.db : null;
 }
 
-function isTombstonedMessage(store, messageId) {
+export function isTombstonedMessage(store, messageId) {
   if (typeof store?.isMessageTombstoned === 'function') {
     try {
       return store.isMessageTombstoned(messageId) === true;
@@ -213,7 +213,7 @@ function isTombstonedMessage(store, messageId) {
 }
 
 // 返回 none（非本同事出站载体）、visible（合法最终载体/回答组成部分）或 hidden（禁止进入模型上下文）。
-function ownProviderVisibility(store, messageId, chatId = null) {
+export function ownProviderVisibility(store, messageId, chatId = null) {
   const db = storeDb(store);
   if (!db) {
     if (typeof store?.listSentOutbox === 'function' && typeof chatId === 'string' && chatId !== '') {
@@ -241,14 +241,14 @@ function ownProviderVisibility(store, messageId, chatId = null) {
   }
 }
 
-function isMessageVisibleForModel(store, message) {
+export function isMessageVisibleForModel(store, message) {
   if (!message || typeof message.messageId !== 'string' || message.messageId === '') return false;
   if (message.deleted === true) return false;
   if (isTombstonedMessage(store, message.messageId)) return false;
   return ownProviderVisibility(store, message.messageId, message.chatId ?? null) !== 'hidden';
 }
 
-function isForbiddenReferenceId(store, messageId, chatId = null) {
+export function isForbiddenReferenceId(store, messageId, chatId = null) {
   if (isTombstonedMessage(store, messageId)) return true;
   if (ownProviderVisibility(store, messageId, chatId) === 'hidden') return true;
   if (typeof store?.getMessage === 'function') {
@@ -262,7 +262,7 @@ function isForbiddenReferenceId(store, messageId, chatId = null) {
   return false;
 }
 
-function memoryHasForbiddenSource(store, memory) {
+export function memoryHasForbiddenSource(store, memory) {
   const ids = Array.isArray(memory?.sourceMessageIds) ? memory.sourceMessageIds : [];
   for (const id of ids) {
     if (typeof id !== 'string' || id === '') continue;
@@ -342,8 +342,10 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const terms = built.length > 0 ? built : [query.toLowerCase()];
       const store = context.store;
       const chatId = context.chatId;
+      // 先在更大候选集上过滤禁止来源，再截断到 limit，避免隐藏记忆挤占返回名额。
+      const candidateLimit = Math.min(Math.max(limit * 4, 20), 50);
       let memories = typeof store.searchMemories === 'function'
-        ? store.searchMemories({ chatId, terms, limit, includeCrossChat: true })
+        ? store.searchMemories({ chatId, terms, limit: candidateLimit, includeCrossChat: true })
         : [];
       // 已知撤回/删除/非最终展示卡来源的记忆不再返回，也不送入来源回源。
       memories = memories.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
@@ -361,6 +363,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
         }
       }
       memories = memories.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
+      memories = memories.slice(0, limit);
       // 摘要检索只读 active；stale/pending_rebuild 作用域触发重建，不把旧摘要注入上下文。
       const staleScopes = [];
       if (typeof store.listChatSummaries === 'function') {
@@ -494,7 +497,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       } else if (typeof input.query === 'string' && input.query.trim() !== '') {
         const terms = buildMemoryTerms(input.query);
         const candidates = typeof store.searchMessagesInChat === 'function'
-          ? store.searchMessagesInChat(chatId, terms.length > 0 ? terms : input.query.trim(), 20)
+          ? store.searchMessagesInChat(chatId, terms.length > 0 ? terms : input.query.trim(), 50)
           : [];
         // 先按统一可见性过滤，再按相关性取前 limit 条，最后按时间从旧到新展示。
         messages = (Array.isArray(candidates) ? candidates : [])
