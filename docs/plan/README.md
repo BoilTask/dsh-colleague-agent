@@ -10,5 +10,5 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-记忆机制设计.md](feishu-ai-colleague/design/feishu-ai-colleague-记忆机制设计.md) | 已确认（分批实现中） | 实现、评审或排查记忆相关逻辑前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-AI配置设计.md](feishu-ai-colleague/design/feishu-ai-colleague-AI配置设计.md) | 已确认并实现 | 修改 AI 配置按钮、配置工具或同事 Agent 工具隔离前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-Agent代发设计.md](feishu-ai-colleague/design/feishu-ai-colleague-Agent代发设计.md) | 已实现 | 修改 `colleague_send_message`、`allowAgentSend` 或 `agent_outbox` 前读 |
-| [feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md](feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md) | 草案（待确认） | 实现异常退出、重载、断网恢复，修改任务状态、出站投递、卡片或表情清理前读 |
+| [feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md](feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md) | 草案（第 0 批卡片映射与接续已实现，其余待确认） | 实现异常退出、重载、断网恢复，修改任务状态、出站投递、卡片或表情清理前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-机器人消息与排队分组设计.md](feishu-ai-colleague/design/feishu-ai-colleague-机器人消息与排队分组设计.md) | 已实现（修订 32，2026-12-31） | 实现、评审或排查机器人消息入口、卡片消息解析、Gate 机器人判断、排队合并判断与按组出卡前读 |
