@@ -816,6 +816,7 @@ test('expired message bodies and indexes are purged while metadata stays', async
   const old = store.getMessage('om_old');
   assert.equal(old.contentText, null);
   assert.equal(old.rawContent, null);
+  assert.equal(old.mentionsJson, '[]', '过期清理同时清空提及名单');
   assert.equal(old.purgedAt, 1_700_000_300_000);
   assert.deepEqual(store.searchMessagesInChat('oc_group1', '旧消息正文'), []);
   assert.deepEqual(store.searchMessagesInChat('oc_group1', '新消息正文').map((entry) => entry.messageId), ['om_new']);

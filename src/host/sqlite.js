@@ -3390,7 +3390,7 @@ export class ColleagueStore {
       const at = this.now();
       const update = this.db.prepare(`
         UPDATE messages
-        SET content_text = NULL, raw_content = NULL, purged_at = ?
+        SET content_text = NULL, raw_content = NULL, mentions_json = '[]', purged_at = ?
         WHERE message_id = ?
       `);
       for (const row of rows) {
@@ -3411,7 +3411,7 @@ export class ColleagueStore {
       const counts = {};
       counts.messages = this.db.prepare(`
         UPDATE messages
-        SET content_text = NULL, raw_content = NULL, purged_at = COALESCE(purged_at, ?)
+        SET content_text = NULL, raw_content = NULL, mentions_json = '[]', purged_at = COALESCE(purged_at, ?)
         WHERE content_text IS NOT NULL OR raw_content IS NOT NULL
       `).run(at).changes;
       counts.fts = this.db.prepare('DELETE FROM messages_fts').run().changes;
