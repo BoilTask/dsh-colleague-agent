@@ -1,8 +1,9 @@
 import { MAX_INBOUND_IMAGES } from './attachments.js';
 import { extractMessageAttachments } from './feishu-content.js';
 import { downloadMessageAttachments } from './inbound-media.js';
+import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
 
-export const MESSAGE_MEDIA_TOOL_NAME = 'colleague_read_attachments';
+export { MESSAGE_MEDIA_TOOL_NAME };
 
 const KIND_LABELS = Object.freeze({
   image: '图片',

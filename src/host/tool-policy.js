@@ -2,8 +2,8 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
-import { MESSAGE_MEDIA_TOOL_NAME } from './message-media-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
+import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
 export const PRESET_TOOL_NAMES = Object.freeze([

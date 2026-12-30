@@ -3942,7 +3942,67 @@ test('inbound image messages are downloaded to the workspace and injected as ima
   assert.equal(entry.images[0].path.endsWith('.png'), true);
   assert.equal(entry.images[0].path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'om_img')), true);
   assert.deepEqual(await readFile(entry.images[0].path), png);
-  assert.match(entry.text, /用户发送的图片\/文件附件/);
+  assert.match(entry.text, /用户发送的附件/);
+  assert.match(call.prompt, /〔附件1个：1 图片；按需读取：colleague_read_attachments\(message_id="om_img"\)〕/);
+});
+
+test('current-turn non-image attachments are not downloaded before the agent runs; only the hint is injected', async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'colleague-pipeline-deferred-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const gateway = createGateway();
+  gateway.downloadCalls = [];
+  gateway.downloadMessageResource = async (colleagueId, messageId, key, options) => {
+    gateway.downloadCalls.push({ colleagueId, messageId, key, options });
+    return { stream: Readable.from([Buffer.from('%PDF-1.4')]) };
+  };
+  const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
+  const { pipeline, scheduler, actions, state } = setup(t, {
+    gateway,
+    colleague,
+    resolveWorkspace: async () => ({ mainDirectory: workspace }),
+  });
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_pdf',
+    msgType: 'file',
+    contentText: '[文件：季度报告.pdf]',
+    rawContent: JSON.stringify({ file_key: 'file_pdf', file_name: '季度报告.pdf' }),
+    mentionedAccount: true,
+  }), null);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+  const call = actions.calls[0];
+  assert.deepEqual(gateway.downloadCalls, []);
+  assert.match(call.prompt, /〔附件1个：1 文件「季度报告\.pdf」；按需读取：colleague_read_attachments\(message_id="om_pdf"\)〕/);
+  const entry = call.injectedContext.find((item) => Array.isArray(item.images) && item.images.length > 0);
+  assert.equal(entry, undefined);
+});
+
+test('buildActionPrompt appends attachment hints to current batch, context and recalled messages', () => {
+  const imageMessage = (messageId, overrides = {}) => message({
+    messageId,
+    msgType: 'image',
+    contentText: '[图片]',
+    rawContent: JSON.stringify({ image_key: `key_${messageId}` }),
+    ...overrides,
+  });
+  const hint = (messageId) => new RegExp(`〔附件1个：1 图片；按需读取：colleague_read_attachments\\(message_id="${messageId}"\\)〕`);
+  const result = buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [imageMessage('om_now', { mentionedAccount: true })],
+    contextMessages: [imageMessage('om_ctx', { createdAt: 1_000 })],
+    recalledMessages: [imageMessage('om_recall', { createdAt: 500 })],
+    now: 1_700_000_010_000,
+  });
+  assert.match(result.prompt, hint('om_now'));
+  const injected = result.injectedContext.map((item) => item.text).join('\n');
+  assert.match(injected, hint('om_ctx'));
+  assert.match(injected, hint('om_recall'));
+  const plain = buildActionPrompt({
+    chatId: 'oc_g1',
+    batch: [message({ messageId: 'om_text' })],
+    now: 1_700_000_010_000,
+  });
+  assert.equal(plain.prompt.includes('colleague_read_attachments'), false);
 });
 
 test('agent attachments are delivered after the text reply with the right Feishu message types and outbox records', async (t) => {

@@ -1,5 +1,5 @@
 import { isBotSenderType } from './event-normalizer.js';
-import { describeFeishuMessage, isSupportedMessageType } from './feishu-content.js';
+import { describeFeishuMessage, describeMessageAttachments, isSupportedMessageType } from './feishu-content.js';
 
 const GATE_SYSTEM_PROMPT = [
   '你是一个飞书群聊中的 AI 同事的发言判断器。',
@@ -53,7 +53,7 @@ export function hasActionableDirectMention(batch) {
   return batch.some(isActionableDirectMention);
 }
 
-export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {}) {
+export function formatMessageForPrompt(message, { maxContentChars = 1500, attachmentHint = false } = {}) {
   const rawSender = message.senderName || message.senderId || '未知发送者';
   const sender = message.senderType === 'self'
     ? '[这位同事自己此前的发言]'
@@ -61,6 +61,10 @@ export function formatMessageForPrompt(message, { maxContentChars = 1500 } = {})
   const mention = message.mentionedAccount ? ' [直接@了这位同事]' : '';
   let content = describeFeishuMessage(message);
   if (content.length > maxContentChars) content = `${content.slice(0, maxContentChars)}…（内容已截断）`;
+  if (attachmentHint) {
+    const hint = describeMessageAttachments(message);
+    if (hint !== '') content = `${content} ${hint}`;
+  }
   return `- [${message.messageId}] ${formatTime(message.createdAt)} ${sender}${mention}: ${content}`;
 }
 

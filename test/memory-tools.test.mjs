@@ -202,3 +202,28 @@ test('colleague_history_search only reads the current chat and supports keywords
   assert.match(otherChat.message, /om_other/);
   assert.equal(otherChat.message.includes('om_old'), false);
 });
+
+test('colleague_history_search appends attachment hints for image and file messages', async (t) => {
+  const { store, tools } = await setup(t);
+  store.recordInboundMessage(inbound({
+    messageId: 'om_img',
+    eventId: 'e1',
+    chatId: 'oc_a',
+    msgType: 'image',
+    contentText: '[图片]',
+    rawContent: JSON.stringify({ image_key: 'img_1' }),
+    createdAt: 1_000,
+  }));
+  store.recordInboundMessage(inbound({
+    messageId: 'om_file',
+    eventId: 'e2',
+    chatId: 'oc_a',
+    msgType: 'file',
+    contentText: '[文件：报告.pdf]',
+    rawContent: JSON.stringify({ file_key: 'file_1', file_name: '报告.pdf' }),
+    createdAt: 2_000,
+  }));
+  const result = await tools.get('colleague_history_search').execute({ message_ids: ['om_img', 'om_file'] });
+  assert.match(result.message, /om_img.*〔附件1个：1 图片；按需读取：colleague_read_attachments\(message_id="om_img"\)〕/);
+  assert.match(result.message, /om_file.*〔附件1个：1 文件「报告\.pdf」；按需读取：colleague_read_attachments\(message_id="om_file"\)〕/);
+});

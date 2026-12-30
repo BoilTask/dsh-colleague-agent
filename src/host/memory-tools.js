@@ -1,4 +1,4 @@
-import { describeFeishuMessage } from './feishu-content.js';
+import { describeFeishuMessage, describeMessageAttachments } from './feishu-content.js';
 import { isBotSenderType } from './event-normalizer.js';
 import { buildMemoryTerms } from './memory.js';
 
@@ -55,7 +55,8 @@ function senderLabel(message) {
 }
 
 function formatHistoryLine(message, suffix = '') {
-  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}${suffix}`;
+  const hint = describeMessageAttachments(message);
+  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}${hint === '' ? '' : ` ${hint}`}${suffix}`;
 }
 
 function membershipMessage(store, chatId, ids) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt, buildDelegatedContextText } from '../src/host/agent-runtime.js';
 import { COLLEAGUE_DENIED_TOOL_NAMES } from '../src/host/config-tools.js';
@@ -95,6 +96,7 @@ function createHarness({
       },
       session,
       ctx: {
+        tools: ctx.tools,
         systemPrompt: {
           contexts: [],
           getContextOrder(name) { return name === 'SUBAGENT_DELEGATION' ? 50 : 100; },
@@ -646,7 +648,80 @@ test('runAction attaches inbound images as DSH image blocks and falls back to te
   assert.equal(saved[0].name, 'photo.png');
   assert.match(buildActionSystemPrompt(colleague, 'group'), /read_image/);
   assert.match(buildActionSystemPrompt(colleague, 'group'), /附件/);
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /colleague_read_attachments/);
   await runtime.dispose();
+});
+
+test('runAction registers colleague_read_attachments and it can fetch images through the active run context', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  const saved = [];
+  const attachments = {
+    async saveImage(input) {
+      saved.push(input);
+      return { attachmentId: 'sha256:tool', mediaType: input.mediaType, bytes: input.data.length, width: 1, height: 1, name: input.name };
+    },
+  };
+  const downloads = [];
+  const gateway = {
+    async downloadMessageResource(colleagueId, messageId, key, options) {
+      downloads.push({ colleagueId, messageId, key, options });
+      return { stream: Readable.from([png]) };
+    },
+  };
+  const store = createStore();
+  store.getMessagesByIds = () => [{
+    messageId: 'om_1',
+    chatId: 'oc_g1',
+    msgType: 'image',
+    deleted: false,
+    rawContent: JSON.stringify({ image_key: 'img_1' }),
+  }];
+  let toolResult = null;
+  const { runtime } = createHarness({
+    setupCtx,
+    attachments,
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get('colleague_read_attachments');
+      assert.ok(tool);
+      toolResult = await tool.execute({ message_id: 'om_1', indices: [1] });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '看到了。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '看看图',
+    injectedContext: [],
+    approvalContext: { gateway },
+  });
+  assert.equal(result.text, '看到了。');
+  assert.equal(registeredTools.has('colleague_read_attachments'), true);
+  assert.deepEqual(downloads.map((call) => [call.colleagueId, call.messageId, call.key, call.options.type]), [
+    ['colleague-1', 'om_1', 'img_1', 'image'],
+  ]);
+  assert.equal(toolResult.images.length, 1);
+  assert.equal(toolResult.images[0].attachmentId, 'sha256:tool');
+  assert.match(toolResult.message, /已直接展示给你查看/);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].name, '图片');
+  assert.deepEqual(saved[0].data, png);
 });
 
 test('runAction removes unclaimed injected context when followup fails', async (t) => {

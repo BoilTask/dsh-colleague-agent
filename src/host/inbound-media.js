@@ -313,7 +313,7 @@ export function buildInboundContextEntries({ messages, attachments }) {
     const items = byMessage.get(message?.messageId);
     if (!items || items.length === 0) continue;
     const sender = message.senderName || message.senderId || '未知发送者';
-    const lines = ['【用户发送的图片/文件附件】', `- 消息 ${message.messageId}（${sender}）：`];
+    const lines = ['【用户发送的附件】', `- 消息 ${message.messageId}（${sender}）：`];
     const images = [];
     for (const item of items) {
       const label = item.kind === 'image'

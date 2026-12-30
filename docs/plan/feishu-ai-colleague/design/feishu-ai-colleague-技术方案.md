@@ -206,13 +206,21 @@ sharedKnowledge: []   # 由你在后台维护，所有同事只读
 ### 特殊消息与附件实现说明（2026-12-29）
 
 - 入站解析（`src/host/feishu-content.js`）：`text` 保留正文；`post` 提取标题、正文、链接与 `@`，并收集内嵌 `img` / `media`；`image`、`file`、`media`、`audio`、`sticker` 生成可读描述（如 `[图片]`、`[文件：报告.html]`、`[视频：演示.mp4]`），供 Gate、上下文摘要、召回与提示词使用；旧的只有 `raw_content` 的记录也会按同样规则补出描述。
-- 入站下载（`src/host/inbound-media.js`）：Gate 通过后、调用 Agent 前，仅对本批新消息解析附件，经 `im.v1.messageResource.get` 下载到当前聊天工作区的 `.colleague-agent/inbound/<message_id>/`；图片与视频封面下载后识别 PNG/JPEG/GIF/WebP，文件、视频（含封面）、语音保存到工作区并在注入上下文给出绝对路径、大小与查看建议；单文件上限 50MB、单条消息最多 6 张图片；单个附件下载失败只把错误写入上下文并记日志，不中断整轮。
+- 入站下载（`src/host/inbound-media.js`）：Gate 通过后、调用 Agent 前，仅自动下载本轮触发消息里的图片（`post` 内嵌 `img` 与 `image` 消息），经 `im.v1.messageResource.get` 下载到当前聊天工作区的 `.colleague-agent/inbound/<message_id>/`；识别 PNG/JPEG/GIF/WebP 后作为图片内容块注入。文件、视频、语音以及上下文、话题、历史召回与历史检索结果里的附件不再自动下载，改由消息行尾的清单提示与 `colleague_read_attachments` 工具按需获取（见下文“附件按需读取实现说明”）；单文件上限 50MB、单次最多 6 张图片或视频封面；单个附件下载失败只把错误写入结果并记日志，不中断整轮。
 - 入站图片注入（`src/host/agent-runtime.js`）：上下文条目中的图片路径由 `ctx.attachments.saveImage` 存入 DSH 附件服务，作为 `image` 内容块随上下文消息 `agent.inject` 注入，模型可直接查看；保存失败或格式不受支持时退化为文本说明并保留原路径。`read_image` 已加入同事工具集，可读取工作区图片（要求当前模型支持图片输入）。
 - 出站工具（`src/host/agent-runtime.js` + `src/host/tool-policy.js`）：新增 Agent 作用域工具 `colleague_send_attachment(path)`；路径相对当前 cwd 或为可读取的绝对路径，执行 `realpath` 与 `stat` 校验、去重、单轮最多 5 个附件；按扩展名分类并校验飞书限制：图片（png/jpg/jpeg/webp/gif/bmp/ico/tif/tiff/heic）≤10MB 为 `image`，超过 10MB 但 ≤30MB 自动退回 `file`，MP4 为 `media`（≤30MB），HTML、PDF、压缩包、文档等为 `file`（≤30MB）；超出限制直接返回工具错误，让模型压缩或改用其他方式。开发期默认模式（`unrestrictedAccess=true`）下任意可读路径直接登记发送；受控模式下工作区内文件自动登记、工作区外文件走白名单审批，DSH 配置目录与其他同事工作区直接拒绝。
 - 出站发送（`src/host/feishu-gateway.js` + `src/host/reply-pipeline.js`）：`DshAgentRuntime.runAction` 把本轮登记的附件随结果返回；回复管道先完成最终文字/卡片（仅附件无文字时补一句“已生成附件：…”），再按原触发消息或原话题调用 `uploadImage`/`uploadFile` 后以 `replyMedia` 发送 `image`、`file`、`media` 消息；每条附件用独立 outbox 键（`attachment:<同事>:<消息>:<序号>:<文件名>`）记录发送意图与状态，避免重发；单条失败不阻止其余附件，并在末尾补发一条失败说明；长回答、话题回传与限频逻辑沿用原链路。
 - HTML 交付边界：`.html` 通过 `file_type=stream` 作为文件消息发送，接收方可下载后用浏览器打开；飞书聊天内不直接渲染任意 HTML，也不自动托管到公网。需要“点开即网页”时，应另将页面部署到可访问地址后发送链接。
 - 权限与依赖：复用已有 `im:resource`（消息资源下载与图片/文件上传）与 `im:message:send_as_bot`，不新增 scope、不新增依赖；早期未申请 `im:resource` 的应用需要通过“补齐权限”扫码增量申请并完成发布/审批。
 - 自动化测试：`test/feishu-content.test.mjs`、`test/inbound-media.test.mjs`、`test/attachments.test.mjs`、`test/feishu-gateway.test.mjs`、`test/workspace-runtime.test.mjs`、`test/reply-pipeline.test.mjs`、`test/agent-runtime.test.mjs` 覆盖解析、下载、图片注入、工具校验与策略、上传/发送参数、话题回传、outbox 记录与失败说明。
+
+### 附件按需读取实现说明（2026-12-30）
+
+- 清单提示（`src/host/feishu-content.js` 的 `describeMessageAttachments`）：只根据消息已存的 `rawContent` 解析附件，不发起下载；生成形如 `〔附件2个：1 图片、2 文件「报告.pdf」；按需读取：colleague_read_attachments(message_id="om_xxx")〕` 的简短提示。应用于当前轮 prompt、最近群聊/私聊上下文（含被压缩的更早摘要）、话题上下文、历史召回，以及 `colleague_history_search` 返回的每条历史消息；Gate 判定仍只看文本占位，不注入附件提示。
+- 按需读取工具（`src/host/message-media-tools.js`，Agent 作用域注册，前置策略自动放行且视为只读）：`colleague_read_attachments(message_id, indices?)`。不传 `indices` 只返回附件清单且不下载；传入从 1 开始的序号数组才下载所选附件，保存到当前聊天工作区的 `.colleague-agent/inbound/<message_id>/`，已存在且非空的同名文件直接复用。图片与视频封面经 DSH 附件服务 `saveImage` 作为 `image` 内容块随工具结果直接展示（格式不受支持或附件服务不可用时退化为路径与 `read_image` 提示）；文件、视频、语音返回工作区路径、大小与查看提示。仅允许当前聊天内未撤回且原文未清理的消息，模型只传消息 ID 与序号，resource key 由插件从已存原文解析；沿用单文件 50MB、单次最多 6 张图片或视频封面；单个附件失败只在结果中说明，不阻断其他附件。
+- 系统提示词（`src/host/agent-runtime.js` 的 `buildActionSystemPrompt`）：说明附件不会全部自动下载，当前轮图片会尽量直接附上，其他附件与上下文/历史附件只带清单提示；需要依据附件内容回答时先调用 `colleague_read_attachments`，不能只凭 `[图片]`、`[文件]` 占位符猜测，也不能声称看过未实际获取的附件。
+- 当前轮触发消息只自动下载图片，文件、视频、语音（含视频封面）改为清单提示与按需获取；出站附件流程不变。
+- 自动化测试：`test/message-media-tools.test.mjs` 覆盖清单不下载、按序号取图并返回图片块、视频与封面、文件、缓存复用、逐项失败与图片保存失败降级、跨聊天/撤回/原文清理/越界序号拒绝；`test/feishu-content.test.mjs`、`test/memory-tools.test.mjs`、`test/reply-pipeline.test.mjs` 覆盖清单提示与当前轮非图片不再自动下载；`test/tool-policy.test.mjs` 覆盖工具放行与摘要。
 
 ### 群聊回复分流实现说明（2026-12-29）
 

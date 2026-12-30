@@ -1,3 +1,5 @@
+import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
+
 const SUPPORTED_CONTENT_TYPES = new Set(['text', 'post', 'image', 'file', 'media', 'audio', 'sticker']);
 
 function nonEmptyString(value) {
@@ -165,4 +167,27 @@ export function describeFeishuMessage(message) {
 
 export function extractMessageAttachments(message) {
   return parseFeishuContent(message?.msgType, message?.rawContent).attachments;
+}
+
+const ATTACHMENT_KIND_LABELS = Object.freeze({
+  image: '图片',
+  video: '视频',
+  audio: '语音',
+  file: '文件',
+});
+
+export function describeMessageAttachments(message) {
+  const attachments = extractMessageAttachments(message);
+  const messageId = typeof message?.messageId === 'string' ? message.messageId.trim() : '';
+  if (attachments.length === 0 || messageId === '') return '';
+  const items = attachments.map((attachment, index) => {
+    const label = ATTACHMENT_KIND_LABELS[attachment.kind] ?? '附件';
+    const rawName = typeof attachment.name === 'string' ? attachment.name.trim() : '';
+    const chars = Array.from(rawName);
+    const name = rawName !== '' && rawName !== label
+      ? `「${chars.length > 20 ? `${chars.slice(0, 19).join('')}…` : rawName}」`
+      : '';
+    return `${index + 1} ${label}${name}`;
+  });
+  return `〔附件${attachments.length}个：${items.join('、')}；按需读取：${MESSAGE_MEDIA_TOOL_NAME}(message_id="${messageId}")〕`;
 }

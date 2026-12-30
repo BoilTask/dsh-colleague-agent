@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   describeFeishuMessage,
+  describeMessageAttachments,
   extractMessageAttachments,
   isSupportedMessageType,
   parseFeishuContent,
@@ -79,4 +80,34 @@ test('describeFeishuMessage falls back for legacy rows and unknown types', () =>
     msgType: 'file',
     rawContent: JSON.stringify({ file_key: 'file_1', file_name: 'a.pdf' }),
   }), [{ kind: 'file', resourceKey: 'file_1', resourceType: 'file', name: 'a.pdf' }]);
+});
+
+test('describeMessageAttachments lists rich-text, image and file attachments with the read tool hint', () => {
+  const post = {
+    messageId: 'om_post',
+    msgType: 'post',
+    rawContent: JSON.stringify({
+      zh_cn: {
+        content: [[
+          { tag: 'img', image_key: 'img_a' },
+          { tag: 'media', file_key: 'file_v', image_key: 'img_cover' },
+        ]],
+      },
+    }),
+  };
+  assert.equal(
+    describeMessageAttachments(post),
+    '〔附件2个：1 图片、2 视频；按需读取：colleague_read_attachments(message_id="om_post")〕',
+  );
+  const file = {
+    messageId: 'om_file',
+    msgType: 'file',
+    rawContent: JSON.stringify({ file_key: 'file_1', file_name: '季度报告.pdf' }),
+  };
+  assert.equal(
+    describeMessageAttachments(file),
+    '〔附件1个：1 文件「季度报告.pdf」；按需读取：colleague_read_attachments(message_id="om_file")〕',
+  );
+  assert.equal(describeMessageAttachments({ messageId: 'om_text', msgType: 'text', rawContent: JSON.stringify({ text: '你好' }) }), '');
+  assert.equal(describeMessageAttachments({ messageId: '', msgType: 'image', rawContent: JSON.stringify({ image_key: 'img_1' }) }), '');
 });

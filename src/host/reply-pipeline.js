@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { formatMessageForPrompt, hasActionableDirectMention, isActionableDirectMention } from './gate.js';
 import { isBotMentionTrigger, isBotSenderType } from './event-normalizer.js';
-import { describeFeishuMessage, extractMessageAttachments } from './feishu-content.js';
+import { describeFeishuMessage, describeMessageAttachments, extractMessageAttachments } from './feishu-content.js';
 import { buildInboundContextEntries, prepareInboundAttachments } from './inbound-media.js';
 import { MAX_OUTBOUND_ATTACHMENTS } from './attachments.js';
 import { planCardParts } from './card-split.js';
@@ -415,7 +415,8 @@ function pendingSenderLabel(message) {
 
 function formatPendingForUserPrompt(batch, { direct = false } = {}) {
   return (Array.isArray(batch) ? batch : []).map((message) => {
-    const content = cleanUserMessageText(message);
+    const hint = describeMessageAttachments(message);
+    const content = hint === '' ? cleanUserMessageText(message) : `${cleanUserMessageText(message)} ${hint}`;
     if (direct && !isBotSenderType(message?.senderType)) return content;
     return `${pendingSenderLabel(message)}：${content}`;
   }).join('\n');
@@ -482,7 +483,9 @@ function summarizeMessageForBudget(message, maxChars) {
   const described = describeFeishuMessage(message);
   const content = described.replace(/\s+/g, ' ').trim();
   const chars = Array.from(content);
-  return `- ${sender}: ${chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : content}`;
+  const text = chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : content;
+  const hint = describeMessageAttachments(message);
+  return `- ${sender}: ${text}${hint === '' ? '' : ` ${hint}`}`;
 }
 
 function formatMessagesWithinBudget(messages, {
@@ -498,7 +501,7 @@ function formatMessagesWithinBudget(messages, {
   let used = 0;
   let firstIncluded = ordered.length;
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
-    const line = formatMessageForPrompt(ordered[index], { maxContentChars });
+    const line = formatMessageForPrompt(ordered[index], { maxContentChars, attachmentHint: true });
     if (lines.length === 0 && line.length > maxChars) {
       lines.unshift(`${line.slice(0, Math.max(1, maxChars - 1))}…`);
       used = lines[0].length;
@@ -2289,8 +2292,10 @@ export class ReplyPipeline {
         colleague,
         workspaceRoot,
         messages,
+        kinds: ['image'],
         signal,
         logger: this.logger,
+        reuseExisting: true,
       });
     } catch (error) {
       if (error?.name === 'AbortError' || signal?.aborted) throw error;
