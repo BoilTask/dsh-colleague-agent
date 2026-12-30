@@ -27,6 +27,19 @@ function cardText(card) {
   return parts.join('\n');
 }
 
+function panelById(card, elementId) {
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.tag === 'collapsible_panel' && node.element_id === elementId) return node;
+    for (const child of Array.isArray(node.elements) ? node.elements : []) {
+      const found = visit(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(card.body);
+}
+
 const baseColleague = {
   id: 'colleague-1',
   label: '小同',
@@ -2812,7 +2825,8 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   const streaming = gateway.updates[0];
   assert.equal(streaming.messageId, 'om_card_1');
   assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\*<font color='grey'>·<\/font>$/);
-  assert.equal(streaming.card.body.elements[1].content, "<font color='grey'>已用时 1 秒</font>");
+  assert.equal(streaming.card.body.elements[1].content, "<font color='grey'>正在组织回答…</font>");
+  assert.equal(streaming.card.body.elements[2].content, "<font color='grey'>已用时 1 秒</font>");
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
   assert.equal(final.messageId, 'om_card_1');
@@ -2833,6 +2847,44 @@ test('streaming progress updates the card while the agent runs and finalizes wit
   assert.equal(ctx.store.entries()[0].text, '你好');
   assert.equal(ctx.store.entries()[0].status, 'sent');
   assert.equal(ctx.gate.calls.length, 1);
+});
+
+test('progress cards preview reasoning after the heartbeat throttle and never keep it in the final card', async (t) => {
+  const gateway = createCardGateway();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const actions = createActions(async () => {
+    await gate;
+    return { text: '最终回答' };
+  });
+  const ctx = setup(t, { gateway, actions });
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_reasoning' }), ctx.store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => actions.calls.length === 1);
+  const onProgress = actions.calls[0].onProgress;
+
+  onProgress({ type: 'assistant-start', turn: 1, step: 1 });
+  onProgress({ type: 'reasoning-delta', delta: '先确认卡片固定骨架的来源，再决定修改位置。' });
+  await settle();
+  assert.equal(gateway.updates.length, 0);
+
+  ctx.state.now += 1600;
+  await ctx.scheduler.runIntervals();
+  await waitFor(() => gateway.updates.length >= 1);
+  const thinkingCard = gateway.updates.at(-1).card;
+  assert.ok(thinkingCard.body.elements.some((element) => (
+    element.tag === 'markdown' && element.content.includes("思考：先确认卡片固定骨架的来源")
+  )));
+  assert.equal(cardText(thinkingCard).includes('<at'), false);
+
+  release();
+  await waitFor(() => gateway.reactionsRemoved.length === 1);
+  const final = gateway.updates.at(-1).card;
+  assert.equal(lastMarkdownContent(final), '最终回答');
+  assert.equal(cardText(final).includes('思考：'), false);
+  assert.equal(cardText(final).includes('先确认卡片固定骨架的来源'), false);
+  assert.equal(ctx.store.entries()[0].text, '最终回答');
 });
 
 test('progress card heartbeat refreshes elapsed status while the agent is busy', async (t) => {
@@ -2894,9 +2946,9 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.ok(contents.some((content) => /搜索文件内容.*部署.*进行中/.test(content)));
   assert.ok(contents.some((content) => content.includes('我先查一下')));
   const runningThinking = gateway.updates
-    .map((update) => update.card.body.elements.find((element) => element.element_id === 'thinking_panel'))
+    .map((update) => panelById(update.card, 'notes_panel'))
     .find(Boolean);
-  assert.equal(runningThinking.expanded, true);
+  assert.equal(runningThinking.expanded, false);
   assert.match(runningThinking.elements[0].content, /我先查一下/);
   const finalCard = gateway.updates.at(-1).card;
   assert.equal(finalCard.header.template, 'blue');
@@ -2991,7 +3043,10 @@ test('CardKit flow creates a streaming card, updates the final card, closes stre
   assert.equal(initial.schema, '2.0');
   assert.equal(initial.config.update_multi, true);
   assert.equal(initial.config.streaming_mode, true);
-  assert.deepEqual(initial.body.elements.map((element) => element.element_id), ['status']);
+  assert.deepEqual(
+    initial.body.elements.map((element) => element.element_id),
+    ['status', 'status_detail', 'status_meta'],
+  );
   assert.equal(gateway.entityReplies.length, 1);
   assert.equal(gateway.entityReplies[0].cardId, 'card_1');
   assert.equal(gateway.entityReplies[0].replyTo, 'om_ck1');

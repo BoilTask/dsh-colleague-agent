@@ -1920,7 +1920,7 @@ export class ReplyPipeline {
       onEvent: (event) => {
         if (closed) return;
         state.apply(event);
-        const important = !['text-delta', 'assistant-start', 'assistant-end'].includes(event?.type);
+        const important = !['text-delta', 'reasoning-delta', 'assistant-start', 'assistant-end'].includes(event?.type);
         requestUpdate({ immediate: important });
       },
       close: async () => {

@@ -823,14 +823,14 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   });
   assert.equal(result.text, '结论是 A。');
   assert.deepEqual(progress.map((event) => event.type), [
-    'assistant-start', 'text-delta', 'tool-call-streaming', 'assistant-end', 'assistant-message', 'tool-call', 'paused', 'resumed', 'tool-result',
+    'assistant-start', 'text-delta', 'reasoning-delta', 'tool-call-streaming', 'assistant-end', 'assistant-message', 'tool-call', 'paused', 'resumed', 'tool-result',
   ]);
   assert.equal(progress[1].delta, '先查一下');
-  assert.equal(progress[4].hasToolCalls, true);
-  assert.equal(progress[5].name, 'search_messages');
-  assert.equal(progress[8].callId, 'c1');
-  assert.equal(progress[8].isError, false);
-  assert.equal(progress.some((event) => event.type === 'reasoning-delta'), false);
+  assert.equal(progress[2].delta, '内部推理');
+  assert.equal(progress[5].hasToolCalls, true);
+  assert.equal(progress[6].name, 'search_messages');
+  assert.equal(progress[9].callId, 'c1');
+  assert.equal(progress[9].isError, false);
   assert.equal(handles[0].agent.listenerCount('agent/assistant-stream'), 0);
   assert.equal(handles[0].agent.listenerCount('session/event'), 0);
   assert.equal(handles[0].agent.listenerCount('agent/paused'), 0);

@@ -2060,6 +2060,8 @@ export class DshAgentRuntime {
             const chunk = frame.chunk;
             if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
               emit({ type: 'text-delta', delta: redactSensitiveText(chunk.text, knownSecrets).text, turn: frame.turn, step: frame.step });
+            } else if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
+              emit({ type: 'reasoning-delta', delta: redactSensitiveText(chunk.text, knownSecrets).text, turn: frame.turn, step: frame.step });
             } else if (chunk?.type === 'tool-call-delta') {
               emit({ type: 'tool-call-streaming', turn: frame.turn, step: frame.step });
             }

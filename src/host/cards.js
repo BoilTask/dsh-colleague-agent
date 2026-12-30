@@ -16,7 +16,6 @@ export const CARDKIT_ELEMENT_IDS = Object.freeze({
   subtasks: 'subtasks_panel',
   steps: 'steps_panel',
   notes: 'notes_panel',
-  thinking: 'thinking_panel',
   answer: 'answer',
 });
 export const CARDKIT_STREAMING_CONFIG = Object.freeze({
@@ -35,6 +34,21 @@ const PROCESS_PANEL_VISIBLE_STEPS = 20;
 const PROCESS_PANEL_VISIBLE_PROGRESS_NOTES = 6;
 const PROGRESS_NOTE_STORED_MAX_CHARS = 2000;
 const PROGRESS_NOTE_EXCERPT_MAX_CHARS = 300;
+const STATUS_MIN_VISIBLE_MS = 1500;
+const STATUS_DETAIL_MAX_WIDTH = 48;
+const PROCESS_ENTRY_TITLE_MAX_WIDTH = 48;
+const REASONING_BUFFER_MAX_CHARS = 1200;
+const REASONING_PREVIEW_MIN_WIDTH = 16;
+const REASONING_PREVIEW_PREFIX = '思考：';
+const RECENT_NOTE_EXCERPT_MAX_WIDTH = 80;
+const STATUS_DETAIL_HINTS = Object.freeze({
+  thinking: '正在理解问题，规划下一步…',
+  tool: '正在准备工具调用…',
+  toolRunning: '正在执行这一步…',
+  answering: '正在组织回答…',
+  finalizing: '正在整理回答…',
+  'waiting-approval': '等待你的确认后继续',
+});
 // 卡片 JSON 与可读性都有限：保留完整任务总数，只展示少量子任务的最新状态。
 const SUBTASK_VISIBLE_IN_PANEL = 4;
 const SUBTASK_LIST_LIMIT = 12;
@@ -52,6 +66,52 @@ function clampChars(text, maxChars) {
 
 function normalizeProgressNote(value) {
   return clampChars(normalizeText(value), PROGRESS_NOTE_STORED_MAX_CHARS);
+}
+
+function charDisplayWidth(ch) {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code > 0xffff) return 2;
+  return /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/u.test(ch) ? 2 : 1;
+}
+
+function displayWidth(text) {
+  let width = 0;
+  for (const ch of Array.from(String(text ?? ''))) width += charDisplayWidth(ch);
+  return width;
+}
+
+function clampDisplayWidth(text, maxWidth) {
+  const chars = Array.from(String(text ?? ''));
+  const totalWidth = chars.reduce((sum, ch) => sum + charDisplayWidth(ch), 0);
+  if (totalWidth <= maxWidth) return chars.join('');
+  const ellipsis = '…';
+  const limit = Math.max(0, maxWidth - charDisplayWidth(ellipsis));
+  let width = 0;
+  let kept = '';
+  for (const ch of chars) {
+    const next = charDisplayWidth(ch);
+    if (width + next > limit) break;
+    kept += ch;
+    width += next;
+  }
+  return `${kept}${ellipsis}`;
+}
+
+function appendRecentText(buffer, delta, maxChars) {
+  const combined = `${buffer}${delta}`;
+  const chars = Array.from(combined);
+  return chars.length > maxChars ? chars.slice(-maxChars).join('') : combined;
+}
+
+function mutedDetail(text) {
+  return `<font color='grey'>${text}</font>`;
+}
+
+function sanitizeStatusText(value) {
+  return neutralizeMentions(String(value ?? ''))
+    .replace(/`/g, '｀')
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞');
 }
 
 function neutralizeMentions(text) {
@@ -112,7 +172,7 @@ export function buildThinkingCard({ label, spinnerImageKey = '' }) {
     label,
     template: 'wathet',
     subtitle: '正在处理',
-    elements: buildStatusElements({ action: `**${THINKING_TEXT}**`, spinnerImageKey }),
+    elements: initialStatusElements({ spinnerImageKey }),
   });
 }
 
@@ -198,6 +258,9 @@ export class ProgressState {
     this.currentStep = null;
     this.waiting = 0;
     this.suppressText = false;
+    this.reasoningBuffer = '';
+    this.recentNote = '';
+    this.statusDisplay = null;
     this.subtasks = [];
     this.subtaskTotal = 0;
     this.now = typeof now === 'function' ? now : Date.now;
@@ -232,6 +295,33 @@ export class ProgressState {
       if (step === null || note.step === null || note.step === step) return index;
     }
     return -1;
+  }
+
+  #rawStatusView() {
+    const action = currentStatusText(this).replace(/…$/, '');
+    const detail = resolveStatusDetail(this);
+    return {
+      action,
+      detail,
+      bypassHold: this.status === 'waiting-approval',
+      key: `${action}\u0000${detail}`,
+    };
+  }
+
+  presentStatus() {
+    const now = this.now();
+    const raw = this.#rawStatusView();
+    const current = this.statusDisplay;
+    if (!current) {
+      this.statusDisplay = { ...raw, shownAt: now };
+      return this.statusDisplay;
+    }
+    if (raw.key === current.key) return current;
+    const canSwitch = raw.bypassHold
+      || current.bypassHold
+      || now - current.shownAt >= STATUS_MIN_VISIBLE_MS;
+    if (canSwitch) this.statusDisplay = { ...raw, shownAt: now };
+    return this.statusDisplay;
   }
 
   #subtaskOf(id) {
@@ -277,19 +367,32 @@ export class ProgressState {
         if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         this.currentText = '';
         this.suppressText = false;
+        this.reasoningBuffer = '';
         this.#recomputeStatus();
         break;
       case 'text-delta':
         if (this.suppressText) break;
         if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         if (typeof event.delta === 'string' && event.delta !== '') {
+          this.reasoningBuffer = '';
+          if (this.currentText.trim() === '') this.recentNote = '';
           this.currentText += event.delta;
           if (this.waiting === 0) this.status = 'answering';
         }
         break;
+      case 'reasoning-delta':
+        if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
+        if (typeof event.delta === 'string' && event.delta !== '') {
+          this.reasoningBuffer = appendRecentText(this.reasoningBuffer, event.delta, REASONING_BUFFER_MAX_CHARS);
+        }
+        break;
       case 'tool-call-streaming': {
         const step = this.#stepOf(event);
-        if (this.currentText.trim() !== '') this.#keepDraftProgressNote(this.currentText, step);
+        if (this.currentText.trim() !== '') {
+          this.#keepDraftProgressNote(this.currentText, step);
+          this.recentNote = normalizeText(this.currentText);
+        }
+        this.reasoningBuffer = '';
         this.suppressText = true;
         this.currentText = '';
         if (this.waiting === 0) this.#recomputeStatus();
@@ -300,11 +403,17 @@ export class ProgressState {
         if (Number.isSafeInteger(event.step)) this.currentStep = event.step;
         if (event.hasToolCalls) {
           const text = typeof event.text === 'string' && event.text.trim() !== '' ? event.text : this.currentText;
-          if (text.trim() !== '') this.#foldProgressNote(text, step);
+          if (text.trim() !== '') {
+            this.#foldProgressNote(text, step);
+            this.recentNote = normalizeText(text);
+          }
+          this.reasoningBuffer = '';
           this.currentText = '';
           this.suppressText = true;
           this.status = this.waiting > 0 ? 'waiting-approval' : 'tool';
         } else if (typeof event.text === 'string' && event.text.trim() !== '') {
+          this.reasoningBuffer = '';
+          this.recentNote = '';
           this.currentText = event.text;
           this.suppressText = false;
           if (this.waiting === 0) this.status = 'finalizing';
@@ -315,6 +424,7 @@ export class ProgressState {
         const callId = typeof event.callId === 'string' ? event.callId : '';
         const name = sanitizeToolName(event.name);
         const described = describeToolCall(name, event.arguments);
+        this.reasoningBuffer = '';
         this.suppressText = true;
         this.steps.push({
           callId,
@@ -334,6 +444,7 @@ export class ProgressState {
         let step = callId ? this.steps.find((item) => item.callId === callId && item.status === 'running') : null;
         if (!step) step = [...this.steps].reverse().find((item) => item.status === 'running');
         if (step) step.status = event.isError ? 'failed' : 'done';
+        if (!this.steps.some((item) => item.status === 'running')) this.reasoningBuffer = '';
         if (this.waiting === 0) {
           this.status = this.steps.some((item) => item.status === 'running')
             ? 'tool'
@@ -366,6 +477,9 @@ export class ProgressState {
         this.currentText = '';
         this.currentStep = null;
         this.suppressText = false;
+        this.reasoningBuffer = '';
+        this.recentNote = '';
+        this.statusDisplay = null;
         for (const step of this.steps) {
           if (step.name === 'colleague_switch_workspace' && step.status === 'running') step.status = 'done';
         }
@@ -379,6 +493,7 @@ export class ProgressState {
       }
       case 'turn-end':
         this.finishedAt = this.now();
+        this.reasoningBuffer = '';
         if (this.waiting === 0 && this.status !== 'tool') this.status = 'finalizing';
         break;
       case 'subtask-start': {
@@ -502,6 +617,70 @@ function currentStatusText(state) {
   return STATUS_LABELS[state.status] ?? STATUS_LABELS.thinking;
 }
 
+function formatStatusDetail(step) {
+  const targetRaw = sanitizeStatusText(step?.target ?? '');
+  if (targetRaw === '') return '';
+  const targetText = clampDisplayWidth(targetRaw, STATUS_DETAIL_MAX_WIDTH);
+  let detail = step.targetAsCode ? `\`${targetText}\`` : targetText;
+  const extraRaw = sanitizeStatusText(step.targetExtra ?? '');
+  if (extraRaw !== '' && !targetText.endsWith('…')) {
+    const remaining = STATUS_DETAIL_MAX_WIDTH - displayWidth(targetText) - 1;
+    if (remaining > 4) detail += ` ${clampDisplayWidth(extraRaw, remaining)}`;
+  }
+  return detail;
+}
+
+function activeSubtaskDetail(state) {
+  const running = visibleSubtasks(state).filter((item) => item.status === 'running');
+  if (running.length === 0) return '';
+  const parts = running.map((item) => {
+    const name = safeInline(item.name || item.id.slice(0, 12), 24);
+    const label = safeInline(item.label, 24);
+    return label === '' ? name : `${name} · ${label}`;
+  });
+  return clampDisplayWidth(parts.join('、'), STATUS_DETAIL_MAX_WIDTH);
+}
+
+function reasoningPreview(state) {
+  const sentences = String(state.reasoningBuffer ?? '')
+    .split(/[\r\n。！？!?；;]+/)
+    .map(normalizeText)
+    .filter((item) => item !== '');
+  const latest = sentences.at(-1) ?? '';
+  if (latest === '') return '';
+  const safe = sanitizeStatusText(latest);
+  if (displayWidth(safe) < REASONING_PREVIEW_MIN_WIDTH) return '';
+  return `${REASONING_PREVIEW_PREFIX}${clampDisplayWidth(
+    safe,
+    STATUS_DETAIL_MAX_WIDTH - displayWidth(REASONING_PREVIEW_PREFIX),
+  )}`;
+}
+
+function resolveStatusDetail(state) {
+  if (state.status === 'waiting-approval') {
+    const waitingStep = runningStep(state);
+    const target = waitingStep ? formatStatusDetail(waitingStep) : '';
+    return target !== '' ? target : mutedDetail(STATUS_DETAIL_HINTS['waiting-approval']);
+  }
+  if (isWaitingForSubtasks(state)) {
+    const active = activeSubtaskDetail(state);
+    if (active !== '') return active;
+  }
+  const running = state.status === 'tool' ? runningStep(state) : null;
+  const target = running ? formatStatusDetail(running) : '';
+  if (target !== '') return target;
+  if (state.status === 'tool') {
+    return mutedDetail(running ? STATUS_DETAIL_HINTS.toolRunning : STATUS_DETAIL_HINTS.tool);
+  }
+  if (state.status === 'answering' || state.status === 'finalizing') {
+    return mutedDetail(STATUS_DETAIL_HINTS[state.status]);
+  }
+  const preview = reasoningPreview(state);
+  if (preview !== '') return mutedDetail(preview);
+  const hint = STATUS_DETAIL_HINTS[state.status] ?? STATUS_DETAIL_HINTS.thinking;
+  return mutedDetail(clampDisplayWidth(hint, STATUS_DETAIL_MAX_WIDTH));
+}
+
 function formatStepTarget(step) {
   if (!step?.target) return '';
   const target = step.targetAsCode ? `\`${step.target}\`` : step.target;
@@ -602,17 +781,6 @@ function buildCompletionNote(completedAt) {
   };
 }
 
-function buildProgressNotesPanel(state) {
-  const progressNotes = Array.isArray(state?.progressNotes) ? state.progressNotes : [];
-  if (progressNotes.length === 0) return null;
-  return buildCollapsiblePanel({
-    elementId: CARDKIT_ELEMENT_IDS.thinking,
-    title: `**思考过程** · <font color='grey'>${progressNotes.length} 条</font>`,
-    expanded: true,
-    elements: [markdownElement(buildProgressNoteLines(progressNotes).join('\n'))],
-  });
-}
-
 function stepSummaryText(steps) {
   const done = steps.filter((step) => step.status === 'done').length;
   const failed = steps.filter((step) => step.status === 'failed').length;
@@ -647,6 +815,17 @@ function subtaskSummaryText(state) {
   return parts.join('、');
 }
 
+function compactSubtaskSummaryText(state) {
+  const subtasks = Array.isArray(state.subtasks) ? state.subtasks : [];
+  const subtaskTotal = Number.isSafeInteger(state.subtaskTotal) ? state.subtaskTotal : subtasks.length;
+  const active = activeSubtaskCount(state);
+  const ended = Math.max(0, subtaskTotal - active);
+  const parts = [];
+  if (active > 0) parts.push(`${active} 进行中`);
+  if (ended > 0) parts.push(`${ended} 已结束`);
+  return parts.join('、');
+}
+
 function subtaskLines(state) {
   const subtasks = Array.isArray(state.subtasks) ? state.subtasks : [];
   const subtaskTotal = Number.isSafeInteger(state.subtaskTotal) ? state.subtaskTotal : subtasks.length;
@@ -658,54 +837,33 @@ function subtaskLines(state) {
   return lines;
 }
 
-function buildSubtaskPanel(state) {
-  const subtasks = Array.isArray(state?.subtasks) ? state.subtasks : [];
-  const subtaskTotal = Number.isSafeInteger(state?.subtaskTotal) ? state.subtaskTotal : subtasks.length;
-  if (subtasks.length === 0 && subtaskTotal === 0) return null;
-  const summary = subtaskSummaryText(state);
-  return buildCollapsiblePanel({
-    elementId: CARDKIT_ELEMENT_IDS.subtasks,
-    title: summary === '' ? '**子任务**' : `**子任务** · <font color='grey'>${summary}</font>`,
-    expanded: activeSubtaskCount(state) > 0,
-    elements: [markdownElement(subtaskLines(state).join('\n'))],
-  });
-}
-
 function buildProcessPanel(state, { final = false } = {}) {
   const progressNotes = Array.isArray(state.progressNotes) ? state.progressNotes : [];
   const subtasks = Array.isArray(state.subtasks) ? state.subtasks : [];
   const subtaskTotal = Number.isSafeInteger(state.subtaskTotal) ? state.subtaskTotal : subtasks.length;
-  if (!final) {
-    if (state.steps.length === 0 && state.notes.length === 0) return null;
-    const summary = stepSummaryText(state.steps);
-    const lines = [...stepLines(state.steps)];
-    if (state.notes.length > 0) {
-      if (lines.length > 0) lines.push('');
-      for (const note of state.notes.slice(-3)) lines.push(`> ${note.slice(0, 240)}`);
-    }
-    return buildCollapsiblePanel({
-      elementId: CARDKIT_ELEMENT_IDS.process,
-      title: summary === '' ? '**执行过程**' : `**执行过程** · <font color='grey'>${summary}</font>`,
-      expanded: false,
-      elements: [markdownElement(lines.join('\n'))],
-    });
-  }
-  const includesProgressNotes = progressNotes.length > 0;
-  if (state.steps.length === 0 && subtasks.length === 0 && state.notes.length === 0 && !includesProgressNotes) return null;
+  const hasNotes = Array.isArray(state.notes) && state.notes.length > 0;
+  if (state.steps.length === 0 && subtaskTotal === 0 && progressNotes.length === 0 && !hasNotes) return null;
   const summary = [];
   const stepsSummary = stepSummaryText(state.steps);
   if (stepsSummary !== '') summary.push(stepsSummary);
   if (subtaskTotal > 0) {
-    const subtaskSummary = subtaskSummaryText(state);
+    const subtaskSummary = final ? subtaskSummaryText(state) : compactSubtaskSummaryText(state);
     if (subtaskSummary !== '') summary.push(`子任务 ${subtaskSummary}`);
   }
-  if (includesProgressNotes) summary.push(`思考 ${progressNotes.length} 条`);
-  const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
-  if (elapsed !== '') summary.push(`用时 ${elapsed}`);
-  const summaryText = summary.join(' · ');
-  const headerContent = summaryText === ''
+  if (progressNotes.length > 0) summary.push(`思考 ${progressNotes.length} 条`);
+  if (final) {
+    const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
+    if (elapsed !== '') summary.push(`用时 ${elapsed}`);
+  }
+  const summaryText = summary.join(final ? ' · ' : '·');
+  let headerContent = summaryText === ''
     ? '**执行过程**'
     : `**执行过程** · <font color='grey'>${summaryText}</font>`;
+  if (!final && summaryText !== '') {
+    const prefix = '执行过程 · ';
+    const visible = clampDisplayWidth(`${prefix}${summaryText}`, PROCESS_ENTRY_TITLE_MAX_WIDTH);
+    headerContent = `**执行过程** · <font color='grey'>${visible.slice(prefix.length)}</font>`;
+  }
   const elements = [];
   if (subtasks.length > 0 || subtaskTotal > 0) {
     const subtaskSummary = subtaskSummaryText(state);
@@ -725,7 +883,7 @@ function buildProcessPanel(state, { final = false } = {}) {
       elements: [markdownElement(stepLines(state.steps).join('\n'))],
     }));
   }
-  if (includesProgressNotes) {
+  if (progressNotes.length > 0) {
     elements.push(buildCollapsiblePanel({
       elementId: CARDKIT_ELEMENT_IDS.notes,
       title: `**思考过程** · <font color='grey'>${progressNotes.length} 条</font>`,
@@ -733,7 +891,7 @@ function buildProcessPanel(state, { final = false } = {}) {
       elements: [markdownElement(buildProgressNoteLines(progressNotes).join('\n'))],
     }));
   }
-  if (state.notes.length > 0) {
+  if (hasNotes) {
     elements.push(markdownElement(state.notes.slice(-3).map((note) => `> ${note.slice(0, 240)}`).join('\n')));
   }
   return buildCollapsiblePanel({
@@ -745,22 +903,21 @@ function buildProcessPanel(state, { final = false } = {}) {
 }
 
 function buildStatusParts(state) {
+  const displayed = state.presentStatus();
   const elapsed = Math.max(0, state.now() - state.startedAt);
-  const base = currentStatusText(state).replace(/…$/, '');
+  const base = displayed.action;
   // 固定三个点，只移动加粗位置，保证后续命令文字的水平位置不随动画跳动。
   const lit = 1 + (Math.floor(elapsed / 700) % 3);
   const pulse = lit === 3
     ? `**${base}···**`
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
-  const running = state.status === 'tool' ? runningStep(state) : null;
-  const detail = running ? formatStepTarget(running) : '';
   const done = state.steps.filter((step) => step.status === 'done').length;
   const meta = [];
   if (done > 0) meta.push(`已完成 ${done} 步`);
   meta.push(`已用时 ${formatElapsed(elapsed)}`);
   return {
     action: pulse,
-    detail,
+    detail: displayed.detail,
     meta: `<font color='grey'>${meta.join(' · ')}</font>`,
   };
 }
@@ -826,6 +983,25 @@ function buildStatusElements({
   return elements;
 }
 
+function initialStatusElements({ spinnerImageKey = '', markdownId = null, detailId = null, metaId = null } = {}) {
+  return buildStatusElements({
+    action: `**${THINKING_TEXT}**`,
+    detail: mutedDetail(STATUS_DETAIL_HINTS.thinking),
+    meta: "<font color='grey'>已用时 0 秒</font>",
+    spinnerImageKey,
+    markdownId,
+    detailId,
+    metaId,
+  });
+}
+
+function buildRecentNoteExcerpt(state) {
+  const note = normalizeText(state?.recentNote ?? '');
+  if (note === '') return '';
+  const excerpt = clampDisplayWidth(sanitizeStatusText(note), RECENT_NOTE_EXCERPT_MAX_WIDTH);
+  return mutedDetail(`最近说明：${excerpt}`);
+}
+
 function buildDenialNotice(state) {
   const denials = Array.isArray(state?.denials) ? state.denials : [];
   if (denials.length === 0) return null;
@@ -853,14 +1029,13 @@ export function buildProgressCard({ label, state, colleagueLabel = '', spinnerIm
   const elements = [];
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
-  const subtaskPanel = buildSubtaskPanel(state);
-  if (subtaskPanel) elements.push(subtaskPanel);
-  const progressNotesPanel = buildProgressNotesPanel(state);
-  if (progressNotesPanel) elements.push(progressNotesPanel);
   elements.push(...buildStatusElements({ ...buildStatusParts(state), spinnerImageKey }));
   const current = state.currentText.trim();
   if (current !== '') {
     elements.push({ tag: 'markdown', content: neutralizeMentions(truncateForCard(current, 3500)) });
+  } else {
+    const excerpt = buildRecentNoteExcerpt(state);
+    if (excerpt !== '') elements.push(markdownElement(excerpt));
   }
   return buildCardWithElements({
     label: title,
@@ -883,10 +1058,11 @@ export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
     label,
     subtitle: '正在处理',
     template: 'wathet',
-    elements: buildStatusElements({
-      action: `**${THINKING_TEXT}**`,
+    elements: initialStatusElements({
       spinnerImageKey,
       markdownId: CARDKIT_ELEMENT_IDS.status,
+      detailId: CARDKIT_ELEMENT_IDS.statusDetail,
+      metaId: CARDKIT_ELEMENT_IDS.statusMeta,
     }),
   });
 }
@@ -910,10 +1086,6 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '', sp
   const elements = [];
   const panel = buildProcessPanel(state);
   if (panel) elements.push(panel);
-  const subtaskPanel = buildSubtaskPanel(state);
-  if (subtaskPanel) elements.push(subtaskPanel);
-  const progressNotesPanel = buildProgressNotesPanel(state);
-  if (progressNotesPanel) elements.push(progressNotesPanel);
   elements.push(...buildStatusElements({
     ...buildStatusParts(state),
     spinnerImageKey,
@@ -928,6 +1100,9 @@ export function buildCardKitProgressCard({ label, state, colleagueLabel = '', sp
       element_id: CARDKIT_ELEMENT_IDS.answer,
       content: neutralizeMentions(truncateForCard(current, 3500)),
     });
+  } else {
+    const excerpt = buildRecentNoteExcerpt(state);
+    if (excerpt !== '') elements.push(markdownElement(excerpt));
   }
   return buildCardKitCard({
     label: title,
