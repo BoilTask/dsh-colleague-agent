@@ -10,6 +10,7 @@ import {
   normalizeConfig,
   normalizeSharedKnowledge,
 } from '../shared/config.js';
+import { configFingerprint } from './cleanup-registry.js';
 
 export class ConfigStoreError extends Error {
   constructor(message) {
@@ -184,6 +185,44 @@ export class ConfigStore {
       await this.#writeConfig(next);
       this.#config = next;
       return structuredClone(next.defaults ?? { methodology: '' });
+    });
+  }
+
+  colleagueFingerprint(id) {
+    const colleague = this.#config.colleagues.find((entry) => entry.id === id) ?? null;
+    return configFingerprint(colleague);
+  }
+
+  async compareAndWriteColleague(id, expectedFingerprint, change) {
+    return this.#enqueue(async () => {
+      const current = this.#config.colleagues.find((entry) => entry.id === id) ?? null;
+      const fingerprint = configFingerprint(current);
+      if (fingerprint !== expectedFingerprint) {
+        return { applied: false, reason: 'fingerprint_changed', fingerprint };
+      }
+      const nextValue = typeof change === 'function' ? await change(current ? structuredClone(current) : null) : change;
+      const colleagues = [...this.#config.colleagues];
+      const index = colleagues.findIndex((entry) => entry.id === id);
+      let written = null;
+      if (nextValue === null || nextValue === undefined) {
+        if (index === -1) return { applied: false, reason: 'not_found', fingerprint };
+        colleagues.splice(index, 1);
+      } else {
+        const normalized = normalizeColleague(nextValue, { defaultWorkspace: this.defaultWorkspace });
+        if (normalized.id !== id) throw new ConfigValidationError('id', '不能修改同事 ID');
+        if (index === -1) colleagues.push(normalized);
+        else colleagues[index] = normalized;
+        written = normalized;
+      }
+      const next = normalizeConfig({
+        version: CONFIG_VERSION,
+        colleagues,
+        sharedKnowledge: this.#config.sharedKnowledge,
+        defaults: this.#config.defaults,
+      }, { defaultWorkspace: this.defaultWorkspace });
+      await this.#writeConfig(next);
+      this.#config = next;
+      return { applied: true, fingerprint: configFingerprint(written) };
     });
   }
 

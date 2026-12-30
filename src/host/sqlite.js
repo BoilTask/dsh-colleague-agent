@@ -8,8 +8,9 @@ import { ensureCatchupSchema } from './catchup-scanner.js';
 import { ensureCredentialRetirementsSchema } from './credential-retirements.js';
 import { ensureAttachmentUploadSchema } from './attachment-uploads.js';
 import { ensureChatAuthSchema } from './chat-auth.js';
+import { ensureConfigChangesSchema } from './config-changes.js';
 
-const SCHEMA_VERSION = 23;
+const SCHEMA_VERSION = 24;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -1258,6 +1259,7 @@ function migrate(db, dbPath) {
     ensureCredentialRetirementsSchema(db);
     ensureAttachmentUploadSchema(db);
     ensureChatAuthSchema(db);
+    ensureConfigChangesSchema(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {

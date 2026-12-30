@@ -275,6 +275,13 @@ export function installCardMappingObserver({
             logger.info?.(`[colleague-agent] 跳过身份变更前创建的旧消息（${colleague.id} / ${message.messageId}）`);
             return;
           }
+          if (typeof store.db.prepare === 'function') {
+            const pending = store.db.prepare('SELECT change_id FROM pending_config_change WHERE colleague_id = ? LIMIT 1').get(colleague.id);
+            if (pending) {
+              logger.warn?.(`[colleague-agent] 配置变更待恢复，暂时冻结并跳过消息（${colleague.id} / ${message.messageId}）`);
+              return;
+            }
+          }
           if (message.chatType !== 'p2p') {
             const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: colleague.id, now });
             const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });

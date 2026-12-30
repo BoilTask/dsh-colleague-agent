@@ -39,6 +39,7 @@ import { CatchupScanner } from './catchup-scanner.js';
 import { CredentialRetirementLedger } from './credential-retirements.js';
 import { CleanupRegistry, configFingerprint } from './cleanup-registry.js';
 import { ChatAuthStore } from './chat-auth.js';
+import { ConfigChangeLedger } from './config-changes.js';
 import { DirectLlm } from './llm-client.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
@@ -214,6 +215,11 @@ export class FeishuColleagueService {
       await this.reconcileCleanupRegistry();
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 恢复删除登记失败（已忽略）：${safeLogMessage(error)}`);
+    }
+    try {
+      await this.reconcileConfigChanges();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 恢复配置变更记录失败（已忽略）：${safeLogMessage(error)}`);
     }
     try {
       this.purgeExpiredOriginals();
@@ -567,6 +573,52 @@ export class FeishuColleagueService {
     return { recovered, frozen };
   }
 
+  async reconcileConfigChanges() {
+    const config = this.configStore.snapshot();
+    let recovered = 0;
+    let frozen = 0;
+    for (const colleague of config.colleagues ?? []) {
+      const store = this.#tryStore(colleague.id);
+      if (!store?.db) continue;
+      let pending = null;
+      try {
+        pending = new ConfigChangeLedger({ db: store.db, colleagueId: colleague.id, now: this.now }).getPending();
+      } catch (error) {
+        frozen += 1;
+        this.logger.warn?.(`[colleague-agent] 读取配置待恢复记录失败（${colleague.id}）：${safeLogMessage(error)}`);
+        continue;
+      }
+      if (!pending) continue;
+      try {
+        const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: colleague.id, now: this.now });
+        const currentFingerprint = configFingerprint(colleague);
+        if (currentFingerprint === pending.newFingerprint) {
+          ledger.confirm(pending.changeId);
+          recovered += 1;
+          continue;
+        }
+        if (currentFingerprint === pending.oldFingerprint) {
+          const operation = pending.operation ?? {};
+          if (pending.scope === 'group' && typeof operation.chatId === 'string' && typeof operation.oldAllowed === 'boolean') {
+            const chatAuth = this.#chatAuth(colleague.id, store);
+            if (chatAuth) {
+              chatAuth.setAllowedConfig({ chatId: operation.chatId, allowed: operation.oldAllowed, chatType: 'group', now: this.now() });
+            }
+          }
+          ledger.cancel(pending.changeId);
+          recovered += 1;
+          continue;
+        }
+        frozen += 1;
+        this.logger.warn?.(`[colleague-agent] 配置待恢复记录与当前配置不一致，已冻结（${colleague.id} / ${pending.changeId}）`);
+      } catch (error) {
+        frozen += 1;
+        this.logger.warn?.(`[colleague-agent] 恢复配置变更记录失败（${colleague.id} / ${pending.changeId}）：${safeLogMessage(error)}`);
+      }
+    }
+    return { recovered, frozen };
+  }
+
   async retireExpiredCredentials({ colleagueId = null } = {}) {
     const colleagues = this.configStore.snapshot().colleagues ?? [];
     const targets = colleagueId ? [{ id: colleagueId }] : colleagues;
@@ -869,7 +921,10 @@ export class FeishuColleagueService {
       const latestForAuth = this.configStore.findColleague(colleague.id) ?? colleague;
       for (const chatId of latestForAuth.groups?.allow ?? []) {
         try {
-          chatAuth.syncFromConfig({ chatId, allowed: true, now: this.now() });
+          // 连接就绪只补齐缺失的授权记录，不覆盖进行中的配置变更；已有记录由配置变更路径维护。
+          if (!chatAuth.getChat(chatId)) {
+            chatAuth.setAllowedConfig({ chatId, allowed: true, chatType: 'group', now: this.now() });
+          }
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 同步聊天授权状态失败（${colleague.id} / ${chatId}）：${safeLogMessage(error)}`);
         }
@@ -1249,6 +1304,18 @@ export class FeishuColleagueService {
       throw new ConfigValidationError('id', '格式不正确');
     }
     const existing = requestedId ? current.colleagues.find((entry) => entry.id === requestedId) ?? null : null;
+    if (existing) {
+      const pendingStore = this.#tryStore(existing.id);
+      if (pendingStore?.db) {
+        try {
+          const pending = new ConfigChangeLedger({ db: pendingStore.db, colleagueId: existing.id, now: this.now }).getPending();
+          if (pending) throw new ApiError(409, `该同事存在未解析的配置变更，暂时冻结：${existing.id}`);
+        } catch (error) {
+          if (error instanceof ApiError) throw error;
+          this.logger.warn?.(`[colleague-agent] 读取配置待恢复记录失败（${existing.id}）：${safeLogMessage(error)}`);
+        }
+      }
+    }
     const id = requestedId ?? generateColleagueId(current.colleagues.map((entry) => entry.id));
     const raw = existing
       ? mergeColleaguePatch(existing, { ...input, id })
@@ -1654,24 +1721,75 @@ export class FeishuColleagueService {
     }, {
       defaultWorkspace: this.defaultWorkspace,
     });
-    try {
-      await this.configStore.upsertColleague(normalized);
-    } catch (error) {
-      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
-      throw error;
-    }
     const store = this.#tryStore(existing.id);
-    if (store) {
-      store.deletePendingGroup(chatId);
-      if (!allowed) store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
+    const ledger = store?.db
+      ? new ConfigChangeLedger({ db: store.db, colleagueId: existing.id, now: this.now })
+      : null;
+    if (ledger?.getPending()) {
+      throw new ApiError(409, `该同事存在未解析的配置变更，暂时冻结：${existing.id}`);
     }
     const chatAuth = this.#chatAuth(existing.id);
+    const oldFingerprint = configFingerprint(existing);
+    const newFingerprint = configFingerprint(normalized);
+    const previousAllowed = existing.groups.allow.includes(chatId);
+    let pendingChange = null;
+    if (ledger) {
+      try {
+        pendingChange = ledger.begin({
+          scope: 'group',
+          chatId,
+          oldFingerprint,
+          newFingerprint,
+          operation: { type: 'group_allowed', chatId, oldAllowed: previousAllowed, newAllowed: allowed },
+          targetAuthEpoch: chatAuth?.getChat(chatId)?.authEpoch ?? null,
+          eligibleFrom: this.now(),
+        });
+      } catch (error) {
+        throw new ApiError(409, `登记配置变更失败：${safeLogMessage(error)}`);
+      }
+    }
     if (chatAuth) {
       try {
         chatAuth.setAllowedConfig({ chatId, allowed, chatType: 'group', now: this.now() });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 更新聊天授权状态失败（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
       }
+    }
+    let written;
+    try {
+      written = await this.configStore.compareAndWriteColleague(existing.id, oldFingerprint, () => normalized);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 保存群配置失败，保留待恢复记录（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    if (!written.applied) {
+      if (chatAuth) {
+        try {
+          chatAuth.setAllowedConfig({ chatId, allowed: previousAllowed, chatType: 'group', now: this.now() });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 回滚聊天授权状态失败（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
+        }
+      }
+      if (ledger && pendingChange) {
+        try {
+          ledger.cancel(pendingChange.changeId);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 取消配置变更记录失败（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
+        }
+      }
+      throw new ApiError(409, '配置已被其他变更修改，请重试');
+    }
+    if (ledger && pendingChange) {
+      try {
+        ledger.confirm(pendingChange.changeId);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 确认配置变更记录失败（${existing.id} / ${chatId}）：${safeLogMessage(error)}`);
+      }
+    }
+    if (store) {
+      store.deletePendingGroup(chatId);
+      if (!allowed) store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
     }
     if (allowed) {
       this.#track(this.#backfillGroupHistory(existing.id, chatId), `backfill:${existing.id}:${chatId}`);

@@ -14,6 +14,7 @@ import {
 } from './reply-pipeline-test-helpers.mjs';
 import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
+import { ConfigChangeLedger } from '../src/host/config-changes.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -245,4 +246,12 @@ test('group messages outside chat authorization or eligibility window are droppe
   await ctx.scheduler.runPending();
   await waitFor(() => store.getAnswerState(baseKeyFor(newIdentity, 'colleague-test')).status === 'sent');
   assert.equal(actions.calls.length, 2);
+
+  const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
+  ledger.begin({ scope: 'group', chatId: 'oc_g1', oldFingerprint: 'a', newFingerprint: 'b', now: ctx.state.now });
+  const frozen = humanMessage({ messageId: 'om_auth_5', createdAt: NOW + 30_000, updateTime: NOW + 30_000 });
+  recordRows(store, [frozen]);
+  ctx.pipeline.accept(ctx.state.colleague, frozen, store);
+  await ctx.scheduler.runPending();
+  assert.equal(actions.calls.length, 2, '存在待恢复配置变更时冻结消息');
 });

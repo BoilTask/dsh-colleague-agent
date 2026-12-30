@@ -317,3 +317,24 @@ test('normalizeConfig accepts plugin defaults and ConfigStore preserves them acr
   assert.equal('defaults' in store.snapshot(), false);
   assert.equal('defaults' in JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')), false);
 });
+
+test('ConfigStore compareAndWriteColleague applies only when the colleague fingerprint matches', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-config-cas-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir: dir, defaultWorkspace: (id) => `C:/colleagues/${id}` });
+  await store.load();
+  const initial = normalizeColleague(baseColleague({ persona: '旧人设' }));
+  await store.upsertColleague(initial);
+  const fp = store.colleagueFingerprint(initial.id);
+  const applied = await store.compareAndWriteColleague(initial.id, fp, (current) => ({ ...current, persona: '新人设' }));
+  assert.equal(applied.applied, true);
+  assert.notEqual(applied.fingerprint, fp);
+  assert.equal(store.findColleague(initial.id).persona, '新人设');
+  const stale = await store.compareAndWriteColleague(initial.id, fp, (current) => ({ ...current, persona: '旧人设' }));
+  assert.equal(stale.applied, false);
+  assert.equal(stale.reason, 'fingerprint_changed');
+  assert.equal(store.findColleague(initial.id).persona, '新人设');
+  const removed = await store.compareAndWriteColleague(initial.id, store.colleagueFingerprint(initial.id), () => null);
+  assert.equal(removed.applied, true);
+  assert.equal(store.findColleague(initial.id), null);
+});

@@ -9,6 +9,7 @@ import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 import { isBotMessageTrigger } from '../src/host/event-normalizer.js';
 import { CleanupRegistry, configFingerprint } from '../src/host/cleanup-registry.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
+import { ConfigChangeLedger } from '../src/host/config-changes.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -2329,4 +2330,107 @@ test('startup membership audit corrects missing bot membership and re-add restor
   assert.equal(row.authorized, true);
   assert.equal(row.eligibleFrom, clock);
   assert.equal(row.memberVersion, 3);
+});
+
+test('failed group config write keeps pending change frozen and reconcile rolls it back', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-config-freeze-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_cfg1' },
+    appSecret: 'secret-cfg',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  const pendingRows = () => store.db.prepare('SELECT * FROM pending_config_change WHERE colleague_id = ?').all(id);
+  const original = service.configStore.compareAndWriteColleague.bind(service.configStore);
+  service.configStore.compareAndWriteColleague = async () => { throw new Error('disk full'); };
+  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false }), /disk full/);
+  service.configStore.compareAndWriteColleague = original;
+  assert.equal(pendingRows().length, 1);
+  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, false, '预应用的授权变更保留到恢复');
+  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'oc_group2', allowed: true }), /冻结/);
+  await assert.rejects(() => service.saveColleague({ id, persona: '新人设' }), /冻结/);
+  const result = await service.reconcileConfigChanges();
+  assert.equal(result.recovered, 1);
+  assert.equal(pendingRows().length, 0);
+  const row = chatAuth.getChat('oc_group1');
+  assert.equal(row.allowedConfig, true);
+  assert.equal(row.authorized, true);
+});
+
+test('reconcile confirms a pending change when config already matches the target', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-config-confirm-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const clock = 1_800_000_000_000;
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+    now: () => clock,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_cfg2' },
+    appSecret: 'secret-cfg2',
+    groups: { allow: ['oc_group1'] },
+  });
+  const id = created.colleagues[0].id;
+  await waitFor(() => gateway.getStatus(id).state === 'connected');
+  const store = service.getColleagueStore(id);
+  const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
+  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false });
+  const current = service.configStore.findColleague(id);
+  const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: id, now: () => clock });
+  ledger.begin({
+    scope: 'group',
+    chatId: 'oc_group1',
+    oldFingerprint: 'old-fp',
+    newFingerprint: configFingerprint(current),
+    operation: { chatId: 'oc_group1', oldAllowed: true },
+    now: clock,
+  });
+  const result = await service.reconcileConfigChanges();
+  assert.equal(result.recovered, 1);
+  assert.equal(ledger.getPending(), null);
+  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, false);
+  assert.equal(chatAuth.getChat('oc_group1').authorized, false);
 });
