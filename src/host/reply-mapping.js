@@ -47,6 +47,8 @@ const CARD_PATCH_COLUMNS = {
   writeUncertain: 'write_uncertain',
   writeToken: 'write_token',
   writeKind: 'write_kind',
+  continuedFromCardId: 'continued_from_card_id',
+  continuedFromRunId: 'continued_from_run_id',
   sessionId: 'session_id',
   answerExcerpt: 'answer_excerpt',
   lastError: 'last_error',
@@ -392,6 +394,12 @@ export class ReplyMapping {
     return mapCard(this.db.prepare('SELECT * FROM reply_cards WHERE dedupe_key = ?').get(dedupeKey));
   }
 
+  getCardByCardkitId(colleagueId, cardkitCardId) {
+    return mapCard(this.db.prepare(
+      'SELECT * FROM reply_cards WHERE colleague_id = ? AND cardkit_card_id = ? ORDER BY updated_at DESC LIMIT 1',
+    ).get(colleagueId, cardkitCardId));
+  }
+
   createCard({
     id = null, dedupeKey, runId, colleagueId, chatId, chatType = 'group', threadKey = '', triggerMessageId,
     replyToMessageId = null, sessionId = null, mode = 'patch', kind = 'progress', partIndex = 0, subIndex = 0,
@@ -462,8 +470,10 @@ export class ReplyMapping {
     `).all(colleagueId, chatId, threadKey, Math.max(1, Math.min(50, Math.trunc(limit)))).map(mapCard);
   }
 
-  listContinuationCandidates({ colleagueId, chatId, threadKey = '', now = this.now(), limit = 5 } = {}) {
+  listContinuationCandidates({ colleagueId, chatId, threadKey = '', anyThread = false, now = this.now(), limit = 5 } = {}) {
     const at = Math.trunc(now);
+    const threadFilter = anyThread ? '' : 'AND c.thread_key = ?';
+    const threadParams = anyThread ? [] : [threadKey];
     return this.db.prepare(`
       SELECT c.*, r.state AS run_state, r.delivery_unknown AS run_delivery_unknown,
              r.continuation_claimed_by AS run_continuation_claimed_by,
@@ -472,7 +482,7 @@ export class ReplyMapping {
              r.request_excerpt AS run_request_excerpt, r.answer_excerpt AS run_answer_excerpt,
              r.finished_at AS run_finished_at
       FROM reply_cards c JOIN reply_runs r ON r.id = c.run_id
-      WHERE c.colleague_id = ? AND c.chat_id = ? AND c.thread_key = ?
+      WHERE c.colleague_id = ? AND c.chat_id = ? ${threadFilter}
         AND c.kind != 'notice'
         AND c.state IN ('interrupted','failed','cancelled','expired')
         AND c.message_state = 'confirmed' AND c.card_message_id IS NOT NULL
@@ -482,7 +492,7 @@ export class ReplyMapping {
         AND c.interrupted_at IS NOT NULL AND c.continuation_until > ? AND c.retention_until > ?
         AND r.delivery_unknown = 0 AND r.continuation_claimed_by IS NULL
       ORDER BY c.interrupted_at DESC, c.id DESC LIMIT ?
-    `).all(colleagueId, chatId, threadKey, at, at, Math.max(1, Math.min(10, Math.trunc(limit)))).map(mapCard);
+    `).all(colleagueId, chatId, ...threadParams, at, at, Math.max(1, Math.min(10, Math.trunc(limit)))).map(mapCard);
   }
 
   beginCardWrite(cardId, { token, kind = 'progress', answerCarried = false, now = this.now() } = {}) {

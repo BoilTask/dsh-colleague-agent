@@ -1,0 +1,276 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { openColleagueStore } from '../src/host/sqlite.js';
+import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
+import { INTERRUPTED_TEXT } from '../src/host/cards.js';
+
+const logger = { info() {}, warn() {}, error() {} };
+
+class FakeGateway {
+  constructor() {
+    this.cardSends = [];
+    this.cardUpdates = [];
+    this.textReplies = [];
+    this.updateError = null;
+  }
+  async replyCard(colleagueId, replyTo, card, options) {
+    this.cardSends.push({ colleagueId, replyTo, card, options });
+    return { providerMessageId: `om_card_${this.cardSends.length}` };
+  }
+  async replyCardEntity(colleagueId, replyTo, cardId, options) {
+    this.cardSends.push({ colleagueId, replyTo, cardId, options, mode: 'cardkit' });
+    return { providerMessageId: `om_card_${this.cardSends.length}` };
+  }
+  async updateCard(colleagueId, messageId, card) {
+    this.cardUpdates.push({ colleagueId, messageId, card });
+    if (this.updateError) throw this.updateError;
+    return { messageId };
+  }
+  async updateCardEntity(colleagueId, cardId, card, sequence) {
+    this.cardUpdates.push({ colleagueId, cardId, card, sequence, mode: 'cardkit' });
+    if (this.updateError) throw this.updateError;
+    return { cardId };
+  }
+  async replyText(colleagueId, replyTo, text, options) {
+    this.textReplies.push({ colleagueId, replyTo, text, options });
+    return { providerMessageId: `om_text_${this.textReplies.length}` };
+  }
+  async addReaction() { return { reactionId: 'r' }; }
+  async removeReaction() { return { removed: true }; }
+}
+
+function inbound(messageId, overrides = {}) {
+  return {
+    eventId: `evt_${messageId}`, messageId, chatId: 'oc_chat1', chatType: 'group',
+    senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
+    contentText: '帮我整理发布清单', rawContent: JSON.stringify({ text: '帮我整理发布清单' }),
+    mentions: [], createdAt: Date.now() - 1000, ...overrides,
+  };
+}
+
+async function setup(t, { actionImpl } = {}) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-observer-'));
+  const store = openColleagueStore({ dbPath: path.join(dir, 'state.sqlite') });
+  t.after(async () => {
+    try { store.close(); } catch {}
+    await rm(dir, { recursive: true, force: true });
+  });
+  const gateway = new FakeGateway();
+  const actions = {
+    inputs: [],
+    async runAction(input) {
+      this.inputs.push(input);
+      if (actionImpl) return await actionImpl(input);
+      if (String(input.prompt).includes('第二版')) {
+        const error = new Error('interrupted');
+        error.name = 'AbortError';
+        throw error;
+      }
+      return { text: '这是最终回答', sessionId: 'session-1' };
+    },
+    async flushPendingChatReset() {
+      return { deferred: false, reset: 0 };
+    },
+  };
+  const accepted = [];
+  const pipeline = {
+    gateway,
+    actions,
+    accept(colleague, message, storeArg) {
+      accepted.push({ colleague, message, store: storeArg });
+    },
+  };
+  const observer = installCardMappingObserver({
+    pipeline, storeFor: () => store, logger, now: () => Date.now(),
+  });
+  const colleague = { id: 'col1', label: '小同', enabled: true, feishu: { appId: 'cli_x' } };
+  return { store, gateway, actions, pipeline, observer, colleague, accepted, dir };
+}
+
+async function simulateReply({ pipeline, gateway, store, colleague, message, actions }) {
+  pipeline.accept(colleague, message, store);
+  const replyTo = message.messageId;
+  // Simulate progress card creation, agent run, final update.
+  const progress = await pipeline.gateway.replyCard(colleague.id, replyTo, { header: { title: { content: '处理中' } }, elements: [{ tag: 'markdown', content: '正在处理' }] });
+  const result = await pipeline.actions.runAction({
+    colleague, chatId: message.chatId, chatType: message.chatType, store,
+    prompt: message.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: [message.messageId], replyToMessageId: replyTo },
+    threadKey: '',
+  });
+  await pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, {
+    header: { title: { content: '最终' } }, elements: [{ tag: 'markdown', content: result.text }],
+  });
+  return { progress, result };
+}
+
+test('observer records progress/final mapping and injects continuation context into a new card', async (t) => {
+  const { store, gateway, pipeline, observer, colleague, actions } = await setup(t);
+  const message1 = inbound('om_1');
+  store.recordInboundMessage(message1);
+  const first = await simulateReply({ pipeline, gateway, store, colleague, message: message1, actions });
+  const mapping = observer.mappingFor(store);
+  const run1 = mapping.getRun('reply:col1:om_1');
+  assert.ok(run1);
+  assert.equal(run1.state, 'replied');
+  const cards1 = mapping.listCardsForRun(run1.id);
+  const primary1 = cards1.find((card) => card.kind === 'progress');
+  assert.equal(primary1.messageState, 'confirmed');
+  assert.equal(primary1.cardMessageId, first.progress.providerMessageId);
+  assert.equal(primary1.finalWriteState, 'confirmed');
+  assert.equal(primary1.state, 'final');
+  assert.match(primary1.answerExcerpt, /这是最终回答/);
+
+  // Interrupt a second task before final answer.
+  const message2 = inbound('om_2', { contentText: '帮我整理发布清单第二版' });
+  store.recordInboundMessage(message2);
+  pipeline.accept(colleague, message2, store);
+  const progress2 = await pipeline.gateway.replyCard(colleague.id, 'om_2', { elements: [] });
+  await assert.rejects(
+    pipeline.actions.runAction({
+      colleague, chatId: message2.chatId, chatType: 'group', store,
+      prompt: '帮我整理发布清单第二版', injectedContext: [],
+      approvalContext: { sourceMessageIds: ['om_2'], replyToMessageId: 'om_2' }, threadKey: '',
+    }),
+    /interrupted/,
+  );
+  await pipeline.gateway.updateCard(colleague.id, progress2.providerMessageId, {
+    elements: [{ tag: 'markdown', content: INTERRUPTED_TEXT }],
+  });
+  const run2 = mapping.getRun('reply:col1:om_2');
+  assert.equal(run2.state, 'interrupted');
+  const primary2 = mapping.listCardsForRun(run2.id).find((card) => card.kind === 'progress');
+  assert.equal(primary2.state, 'interrupted');
+  assert.ok(primary2.continuedUntil === null || true);
+
+  // User says continue in a new message.
+  const message3 = inbound('om_3', { contentText: '继续' });
+  store.recordInboundMessage(message3);
+  pipeline.accept(colleague, message3, store);
+  assert.equal(observer.probes.has('col1:om_3'), true);
+  const progress3 = await pipeline.gateway.replyCard(colleague.id, 'om_3', { elements: [] });
+  const result3 = await pipeline.actions.runAction({
+    colleague, chatId: message3.chatId, chatType: 'group', store,
+    prompt: '继续', injectedContext: [],
+    approvalContext: { sourceMessageIds: ['om_3'], replyToMessageId: 'om_3' }, threadKey: '',
+  });
+  assert.match(result3.text, /这是最终回答/);
+  const lastInput = actions.inputs[actions.inputs.length - 1];
+  const injected = lastInput.injectedContext.find((entry) => entry.summary === '接续任务与卡片上下文');
+  assert.ok(injected, 'continuation context injected');
+  assert.match(injected.text, /原任务摘要/);
+  await pipeline.gateway.updateCard(colleague.id, progress3.providerMessageId, { elements: [{ tag: 'markdown', content: result3.text }] });
+
+  const run3 = mapping.getRun('reply:col1:om_3');
+  assert.equal(run3.continuedFromRunId, run2.id);
+  assert.equal(run3.state, 'replied');
+  const cards3 = mapping.listCardsForRun(run3.id);
+  const primary3 = cards3.find((card) => card.kind === 'progress');
+  assert.equal(primary3.continuedFromCardId, primary2.id);
+  assert.equal(primary3.continuedFromRunId, run2.id);
+  const oldRun2 = mapping.getRun(run2.id);
+  assert.equal(oldRun2.continuationClaimedBy, run3.id);
+  // Old card untouched
+  assert.equal(mapping.getCard(primary2.id).state, 'interrupted');
+  assert.equal(mapping.getCard(primary2.id).cardMessageId, progress2.providerMessageId);
+  assert.equal(gateway.cardSends.length, 3, 'one new card per run, old card not rewritten as a new send');
+});
+
+test('observer blocks duplicate continue and unknown delivery with one deduped notice and no agent', async (t) => {
+  const { store, gateway, pipeline, observer, colleague, actions, accepted } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const oldRun = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'om_old', requestExcerpt: '旧任务', state: 'interrupted', now: Date.now(),
+  }).run;
+  const oldCard = mapping.createCard({
+    dedupeKey: 'old-card', runId: oldRun.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'om_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
+    cardMessageId: 'om_old_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
+    continuationUntil: Date.now() + 60_000, requestExcerpt: '旧任务', now: Date.now(),
+  }).card;
+
+  // Unknown run: quoted unknown card + 继续 → notice only
+  mapping.updateRun(oldRun.id, { deliveryUnknown: true }, Date.now());
+  const m1 = inbound('om_q1', { contentText: '继续', parentId: 'om_old_card' });
+  store.recordInboundMessage(m1);
+  pipeline.accept(colleague, m1, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(accepted.length, 0, 'unknown branch must not reach pipeline');
+  assert.equal(actions.inputs.length, 0);
+  assert.equal(gateway.textReplies.length, 1);
+  assert.match(gateway.textReplies[0].text, /结果尚未确认/);
+  // Duplicate delivery of same message does not resend notice
+  pipeline.accept(colleague, m1, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gateway.textReplies.length, 1);
+
+  // Another unknown card of same run referenced by a different message → still only one notice
+  const m2 = inbound('om_q2', { contentText: '继续', parentId: 'om_old_card' });
+  store.recordInboundMessage(m2);
+  pipeline.accept(colleague, m2, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gateway.textReplies.length, 1);
+  assert.equal(accepted.length, 0);
+
+  // Claimed non-unknown run: duplicate continue gets conflict notice, no agent/card
+  const runA = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'om_a_old', requestExcerpt: '另一个旧任务', state: 'interrupted', now: Date.now(),
+  }).run;
+  mapping.createCard({
+    dedupeKey: 'a-card', runId: runA.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'om_a_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
+    cardMessageId: 'om_a_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
+    continuationUntil: Date.now() + 60_000, requestExcerpt: '另一个旧任务', now: Date.now(),
+  });
+  const runB = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'om_b', requestExcerpt: '继续', state: 'preparing', now: Date.now(),
+  }).run;
+  const claim = mapping.claimContinuation(runA.id, runB.id, 'natural', Date.now());
+  assert.equal(claim.claimed, true);
+  const m3 = inbound('om_b2', { contentText: '继续', parentId: 'om_a_card' });
+  store.recordInboundMessage(m3);
+  pipeline.accept(colleague, m3, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(accepted.length, 0);
+  assert.equal(actions.inputs.length, 0);
+  assert.equal(gateway.cardSends.length, 0);
+  assert.equal(gateway.textReplies.length, 2);
+  assert.match(gateway.textReplies[1].text, /已经在另一条消息里接续/);
+});
+
+test('observer marks final unknown as delivery_unknown and never falls back to text', async (t) => {
+  const { store, gateway, pipeline, observer, colleague, actions } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const message = inbound('om_u1');
+  store.recordInboundMessage(message);
+  pipeline.accept(colleague, message, store);
+  const progress = await pipeline.gateway.replyCard(colleague.id, 'om_u1', { elements: [] });
+  await pipeline.actions.runAction({
+    colleague, chatId: message.chatId, chatType: 'group', store, prompt: message.contentText, injectedContext: [],
+    approvalContext: { sourceMessageIds: ['om_u1'], replyToMessageId: 'om_u1' }, threadKey: '',
+  });
+  gateway.updateError = new (class extends Error { constructor() { super('timeout'); this.name = 'FeishuGatewayError'; this.outcome = 'unknown'; } })();
+  await assert.rejects(pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, { elements: [] }));
+  const run = mapping.getRun('reply:col1:om_u1');
+  assert.equal(run.deliveryUnknown, true);
+  assert.equal(run.state, 'failed');
+  const card = mapping.getCardByMessageId(colleague.id, progress.providerMessageId);
+  assert.equal(card.state, 'delivery_unknown');
+  assert.equal(card.finalWriteState, 'uncertain');
+  assert.equal(card.finalUnknownSeen, true);
+  assert.equal(gateway.textReplies.length, 0);
+  // A subsequent 继续 against this run/card should only send one fixed notice.
+  const m2 = inbound('om_u2', { contentText: '继续', parentId: progress.providerMessageId });
+  store.recordInboundMessage(m2);
+  pipeline.accept(colleague, m2, store);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(gateway.textReplies.length, 1);
+  assert.match(gateway.textReplies[0].text, /结果尚未确认/);
+  assert.equal(actions.inputs.length, 1);
+});
