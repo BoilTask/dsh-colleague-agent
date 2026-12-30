@@ -58,7 +58,7 @@
 ## 验收
 
 - `npm test` 全部通过（447 项，含新增）。
-- 实测：重载插件后为 示例机器人 开启 `allowAgentSend`，用 `colleague_send_message` 向 `oc_demo00000000000000000000000000` 代发一张卡片，回读发送者为 示例机器人。
+- 实测（2026-12-30）：重载插件后为 示例机器人（`colleague-demo01`）开启 `allowAgentSend`；由子代理调用 `colleague_send_message` 向 `oc_demo00000000000000000000000000` 代发测试卡片，返回 `om_demo00000000000000000000000000`。回读消息：`msg_type=interactive`、发送者为 `小同的机器人`、正文末尾自动带来源标注。示例机器人 的 SQLite 升至 `user_version=13`，`agent_outbox` 留有 1 条 `status=sent`、`origin=agent:<子代理会话 id>` 的记录。
 
 ## 回退
 
