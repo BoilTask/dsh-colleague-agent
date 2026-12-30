@@ -25,8 +25,8 @@ const UPDATE_OUTCOMES = new Set([
   'forbidden',
   'deleted',
 ]);
-const REPLY_BASE_RE = /^reply:([^:]+):([^:]+):([^:]+):v([0-9]+)$/;
-const CARD_KEY_RE = /^(reply:[^:]+:[^:]+:[^:]+:v[0-9]+):card(?::i([0-9]+))?(?::a([0-9]+):cont:([0-9]+))?$/;
+const REPLY_BASE_RE = /^reply:([^:]+):([^:]+):([^:]+):v([0-9a-fA-F]+|vEmpty)$/;
+const CARD_KEY_RE = /^(reply:[^:]+:[^:]+:[^:]+:v(?:[0-9a-fA-F]+|vEmpty)):card(?::i([0-9]+))?(?::a([0-9]+):cont:([0-9]+))?$/;
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
@@ -616,7 +616,7 @@ function parseAnswerBaseKey(key, field = 'key') {
     colleagueId: match[1],
     chatId: match[2],
     messageId: match[3],
-    version: Number(match[4]),
+    version: match[4],
   };
 }
 
@@ -680,7 +680,7 @@ function parseCardKey(key, field = 'cardKey') {
     colleagueId: baseMatch[1],
     chatId: baseMatch[2],
     messageId: baseMatch[3],
-    version: Number(baseMatch[4]),
+    version: baseMatch[4],
     instance,
     attempt,
     contIndex,

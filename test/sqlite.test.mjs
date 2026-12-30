@@ -2160,3 +2160,22 @@ test('listMessagesForSummary hides non-final colleague carriers before LIMIT and
   const threadMessages = store.listMessagesForSummary(chat, { threadKey: 'om_sum_human', limit: 100 });
   assert.deepEqual(threadMessages.map((entry) => entry.messageId), ['om_sum_human']);
 });
+
+test('versioned answer keys accept contentVersion hex and vEmpty versions', async (t) => {
+  const { store } = await withStore(t);
+  const hexBase = 'reply:colleague-1:oc_hex:om_hex:v3f9a1c2b4d5e';
+  const claim = store.claimAnswer(hexBase, 'oc_hex');
+  assert.deepEqual(claim, { claimed: true, attempt: 1 });
+  assert.equal(store.setAnswerExposure(hexBase, 'possible', claim.attempt).updated, true);
+  const card = store.allocateCardInstance(hexBase, { chatId: 'oc_hex' });
+  assert.equal(card.cardKey, `${hexBase}:card`);
+  const intent = store.createCardOutboxIntent({ baseKey: hexBase, chatId: 'oc_hex', replyToMessageId: 'om_hex', text: '最终回答', instance: card.instance });
+  assert.equal(intent.created, true);
+  const sent = store.markAnswerSent(hexBase, claim.attempt, { carrierKind: 'card', carrierKey: card.cardKey, providerMessageId: 'om_final_hex' });
+  assert.equal(sent.updated, true);
+  assert.equal(store.getAnswerState(hexBase).status, 'sent');
+
+  const emptyBase = 'reply:colleague-1:oc_hex:om_empty:vvEmpty';
+  assert.equal(store.claimAnswer(emptyBase, 'oc_hex').claimed, true);
+  store.close();
+});
