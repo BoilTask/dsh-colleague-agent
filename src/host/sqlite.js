@@ -347,6 +347,7 @@ function mapMessage(row) {
     deleted: row.deleted === 1,
     source: row.source,
     purgedAt: row.purged_at ?? null,
+    purged: row.purged_at !== null && row.purged_at !== undefined,
     sourceVersion: row.source_version ?? null,
     sourceReadable: row.source_readable !== 0,
     replyState: row.reply_state ?? 'new',
@@ -793,8 +794,8 @@ function parseFinalCarrierRow(row) {
 
 function isStructuredOutboxKey(key) {
   return typeof key === 'string' && (
-    /^reply:[^:]+:[^:]+:[^:]+:v[0-9]+:/.test(key)
-    || /^attachment:[^:]+:[^:]+:[^:]+:v[0-9]+:a[0-9]+:i[0-9]+:/.test(key)
+    /^reply:[^:]+:[^:]+:[^:]+:v[^:]+:/.test(key)
+    || /^attachment:[^:]+:[^:]+:[^:]+:v[^:]+:a[0-9]+:i[0-9]+:/.test(key)
   );
 }
 
@@ -980,7 +981,7 @@ const OUTBOX_CLASSIFIED_CTE = `
 WITH outbox_norm AS (
   SELECT o.*,
     CASE
-      WHEN o.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      WHEN o.dedupe_key GLOB 'attachment:*:v*:a[0-9]*:i[0-9]*:*'
         THEN 'reply:' || substr(o.dedupe_key, 12)
       ELSE o.dedupe_key
     END AS norm_key
@@ -999,8 +1000,8 @@ outbox_base AS (
       ELSE NULL
     END AS base_key,
     CASE
-      WHEN n.dedupe_key GLOB 'reply:*:v[0-9]*:*'
-        OR n.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      WHEN n.dedupe_key GLOB 'reply:*:v*:*'
+        OR n.dedupe_key GLOB 'attachment:*:v*:a[0-9]*:i[0-9]*:*'
       THEN 1 ELSE 0
     END AS is_structured
   FROM outbox_norm n
@@ -2543,6 +2544,8 @@ export class ColleagueStore {
     replyToMessageId = null,
     text,
     instance = null,
+    purpose = 'card',
+    kind = 'card',
   } = {}) {
     this.#assertOpen();
     const parsed = parseAnswerBaseKey(baseKey);
@@ -2575,13 +2578,15 @@ export class ColleagueStore {
         };
       }
       const result = this.db.prepare(`
-        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+        INSERT INTO outbox(dedupe_key, chat_id, reply_to_message_id, text, status, purpose, kind, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
       `).run(
         allocation.cardKey,
         parsed.chatId,
         optionalString(replyToMessageId) ?? parsed.messageId,
         body,
+        typeof purpose === 'string' && purpose !== '' ? purpose : 'card',
+        typeof kind === 'string' && kind !== '' ? kind : 'card',
         at,
         at,
       );
@@ -3424,7 +3429,8 @@ export class ColleagueStore {
       counts.fts = this.db.prepare('DELETE FROM messages_fts').run().changes;
       counts.memories = this.db.prepare('DELETE FROM memories').run().changes;
       counts.summaries = this.db.prepare('DELETE FROM chat_summaries').run().changes;
-      counts.summaryGenerations = this.db.prepare('DELETE FROM summary_generations').run().changes;
+      // 递增而非删除摘要输入代次：删除同事期间在途的摘要任务返回时仍会因代次不一致被条件提交拒绝，不能“复活”已清空内容。
+      counts.summaryGenerations = this.db.prepare('UPDATE summary_generations SET generation = generation + 1, updated_at = ?').run(at).changes;
       counts.outbox = this.db.prepare('DELETE FROM outbox').run().changes;
       counts.agentOutbox = this.db.prepare('DELETE FROM agent_outbox').run().changes;
       counts.agentSessions = this.db.prepare('DELETE FROM agent_sessions').run().changes;
@@ -3442,6 +3448,8 @@ export class ColleagueStore {
       counts.messageReactions = this.db.prepare('DELETE FROM message_reactions').run().changes;
       counts.chatWatermarks = this.db.prepare('DELETE FROM chat_watermarks').run().changes;
       counts.attachmentUploads = this.db.prepare('DELETE FROM attachment_uploads').run().changes;
+      counts.attachmentReviews = this.db.prepare('DELETE FROM attachment_reviews').run().changes;
+      counts.protectedMessages = this.db.prepare('DELETE FROM protected_messages').run().changes;
       counts.chatAuth = this.db.prepare('DELETE FROM chat_auth').run().changes;
       return counts;
     });

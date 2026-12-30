@@ -76,7 +76,7 @@ const OUTBOX_CLASSIFIED_CTE = `
 WITH outbox_norm AS (
   SELECT o.*,
     CASE
-      WHEN o.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      WHEN o.dedupe_key GLOB 'attachment:*:v*:a[0-9]*:i[0-9]*:*'
         THEN 'reply:' || substr(o.dedupe_key, 12)
       ELSE o.dedupe_key
     END AS norm_key
@@ -95,8 +95,8 @@ outbox_base AS (
       ELSE NULL
     END AS base_key,
     CASE
-      WHEN n.dedupe_key GLOB 'reply:*:v[0-9]*:*'
-        OR n.dedupe_key GLOB 'attachment:*:v[0-9]*:a[0-9]*:i[0-9]*:*'
+      WHEN n.dedupe_key GLOB 'reply:*:v*:*'
+        OR n.dedupe_key GLOB 'attachment:*:v*:a[0-9]*:i[0-9]*:*'
       THEN 1 ELSE 0
     END AS is_structured
   FROM outbox_norm n

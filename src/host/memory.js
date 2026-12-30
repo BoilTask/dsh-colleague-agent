@@ -382,7 +382,9 @@ export class MemoryService {
         continue;
       }
       const statuses = sources.map((id) => results.get(id));
-      if (statuses.some((status) => status === undefined || status === 'unavailable' || status === 'missing'
+      // 仅明确不可用/已变更的来源剔除；超出本轮校验预算（未返回状态 undefined）的候选保留，
+      // 由前置 memoryHasForbiddenSource（tombstone/删除/隐藏出站载体）与来源编辑失效兜底，避免扩大候选后被静默丢弃。
+      if (statuses.some((status) => status === 'unavailable' || status === 'missing'
         || status === 'deleted' || status === 'edited' || status === 'forbidden')) {
         continue;
       }

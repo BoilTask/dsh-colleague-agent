@@ -1477,9 +1477,9 @@ export class FeishuGateway {
       if (flight.colleagueId === colleagueId) flights.push(flight);
     }
     for (const flight of flights) this.#abandonFlight(flight, reason);
-    for (const [key, state] of [...this.#messageStates.entries()]) {
-      if (state.colleagueId === colleagueId) this.#messageStates.delete(key);
-    }
+    // 保留 #messageStates（每消息 seq/appliedSeq）：重连后 SQLite 的已应用序号仍然有效，
+    // 若在断开时清空 seq，重连后从 1 重新开始的合法回源会被存储层误判为旧响应而丢弃。
+    // 状态由调用方在消息生命周期结束时 releaseMessageState 回收，或随进程重启自然清空。
   }
 
   #startSlotTimer(subscriber) {

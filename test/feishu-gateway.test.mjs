@@ -866,6 +866,23 @@ test('getMessage single-flights concurrent fetches and tracks per-message seq st
   assert.equal(fourth.seq, 1);
 });
 
+test('disconnect preserves per-message seq state so reconnect fetch continues monotonically', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 500 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  state.messageGetResponder = () => messageGetResponse(messageItem('om_reconnect_seq', 'text', { text: '第一次' }));
+  const first = await gateway.getMessage('xiaotong', 'om_reconnect_seq');
+  assert.equal(first.status, 'found');
+  assert.equal(first.seq, 1);
+  await gateway.disconnect('xiaotong');
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  state.messageGetResponder = () => messageGetResponse(messageItem('om_reconnect_seq', 'text', { text: '第二次' }));
+  const second = await gateway.getMessage('xiaotong', 'om_reconnect_seq');
+  assert.equal(second.status, 'found');
+  assert.equal(second.seq, 2, '重连后 seq 继续单调递增，避免存储层把合法更新误判为旧响应');
+});
+
 test('getMessage cancels subscribers independently and aborts the shared request only after the last leaves', async (t) => {
   const { sdk, state } = createFakeSdk();
   const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 500 });
