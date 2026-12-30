@@ -881,6 +881,21 @@ export class ReplyPipeline {
     return colleague;
   }
 
+  #selfIdsFor(colleague, colleagueId = colleague?.id) {
+    const ids = new Set();
+    let status = null;
+    try {
+      status = typeof this.gateway?.getStatus === 'function' ? this.gateway.getStatus(colleagueId) : null;
+    } catch {
+      // 读取连接状态失败时仍按配置里的 appId 判断。
+    }
+    for (const value of [status?.botOpenId, status?.appId, colleague?.feishu?.appId]) {
+      const id = typeof value === 'string' ? value.trim() : '';
+      if (id !== '') ids.add(id);
+    }
+    return ids;
+  }
+
   accept(colleague, message, store) {
     if (this.#disposed) return;
     if (!colleague || !colleague.enabled) return;
@@ -1503,6 +1518,7 @@ export class ReplyPipeline {
           botThreadClosed: false,
           signal: controller.signal,
           now: this.now(),
+          selfIds: this.#selfIdsFor(colleague, pending.colleagueId),
         });
         if (controller.signal.aborted) return null;
         early.decision = decision;
@@ -2656,6 +2672,7 @@ export class ReplyPipeline {
             botThreadClosed,
             signal: controller.signal,
             now: this.now(),
+            selfIds: this.#selfIdsFor(colleague, colleagueId),
           });
         }
         const shouldCloseBotThread = isBotBatch && decision.closeBotThread === true;

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS messages (
   raw_content TEXT,
   update_time INTEGER,
   mentions_json TEXT,
+  mentioned_account INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   received_at INTEGER NOT NULL,
   deleted INTEGER NOT NULL DEFAULT 0,
@@ -209,6 +210,24 @@ function optionalString(value) {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+function parseMessageMentions(value) {
+  if (typeof value !== 'string' || value.trim() === '') return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter((mention) => mention && typeof mention === 'object' && typeof mention.id === 'string' && mention.id !== '')
+    .map((mention) => ({
+      id: mention.id,
+      ...(typeof mention.key === 'string' && mention.key !== '' ? { key: mention.key } : {}),
+      ...(typeof mention.name === 'string' && mention.name !== '' ? { name: mention.name } : {}),
+    }));
+}
+
 function mapMessage(row) {
   if (!row) return null;
   return {
@@ -225,6 +244,8 @@ function mapMessage(row) {
     contentText: row.content_text ?? null,
     rawContent: row.raw_content ?? null,
     mentionsJson: row.mentions_json ?? null,
+    mentions: parseMessageMentions(row.mentions_json),
+    mentionedAccount: row.mentioned_account === 1,
     createdAt: row.created_at,
     updateTime: row.update_time ?? null,
     receivedAt: row.received_at,
@@ -456,6 +477,9 @@ function migrate(db, dbPath) {
     if (!messageColumns.includes('update_time')) {
       db.exec('ALTER TABLE messages ADD COLUMN update_time INTEGER');
     }
+    if (!messageColumns.includes('mentioned_account')) {
+      db.exec('ALTER TABLE messages ADD COLUMN mentioned_account INTEGER NOT NULL DEFAULT 0');
+    }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {
@@ -564,8 +588,8 @@ export class ColleagueStore {
         INSERT INTO messages(
           message_id, chat_id, chat_type, thread_id, root_id, parent_id,
           sender_id, sender_type, sender_name, msg_type, content_text, raw_content, update_time,
-          mentions_json, created_at, received_at, deleted, source
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          mentions_json, mentioned_account, created_at, received_at, deleted, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(
         messageId,
         chatId,
@@ -581,6 +605,7 @@ export class ColleagueStore {
         optionalString(message.rawContent),
         updateTime,
         Array.isArray(message.mentions) ? JSON.stringify(message.mentions) : null,
+        message.mentionedAccount === true ? 1 : 0,
         Math.trunc(createdAt),
         receivedAt,
         typeof message.source === 'string' && message.source !== '' ? message.source : 'event',

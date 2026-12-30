@@ -61,6 +61,29 @@ test('recordInboundMessage deduplicates by event and message id and keeps recenc
   assert.throws(() => store.recordInboundMessage(inbound({ messageId: '', eventId: 'evt_bad' })), /messageId/);
 });
 
+test('recordInboundMessage persists parsed mentions and mentionedAccount', async (t) => {
+  const { store } = await withStore(t);
+  store.recordInboundMessage(inbound({
+    messageId: 'om_mention_1',
+    contentText: '@_user_1 这个怎么处理',
+    mentions: [
+      { id: 'ou_bob', key: '@_user_1', name: 'Bob' },
+      { id: 'ou_bot', key: '@_user_2', name: '小同' },
+    ],
+    mentionedAccount: true,
+  }));
+  const stored = store.getMessage('om_mention_1');
+  assert.deepEqual(stored.mentions, [
+    { id: 'ou_bob', key: '@_user_1', name: 'Bob' },
+    { id: 'ou_bot', key: '@_user_2', name: '小同' },
+  ]);
+  assert.equal(stored.mentionedAccount, true);
+  const plain = inbound({ eventId: 'evt_message_2', messageId: 'om_plain_2', mentionedAccount: false });
+  store.recordInboundMessage(plain);
+  assert.deepEqual(store.getMessage('om_plain_2').mentions, []);
+  assert.equal(store.getMessage('om_plain_2').mentionedAccount, false);
+});
+
 test('FTS5 trigram search finds Chinese substrings and short queries fall back safely', async (t) => {
   const { store } = await withStore(t);
   store.recordInboundMessage(inbound());
@@ -724,9 +747,10 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
+    assert.ok(updatedColumns.includes('mentioned_account'));
     store.createMemory({ chatId: 'oc_migrated', content: '迁移后可以写入记忆' });
     store.saveChatSummary({ chatId: 'oc_migrated', summary: '迁移后可以写入摘要' });
     assert.equal(store.listMemories({ chatId: 'oc_migrated' }).length, 1);
@@ -752,7 +776,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -771,7 +795,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -841,7 +865,7 @@ test('a version 11 database migrates in place to store suspicious reasons', asyn
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 14);
     const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
     assert.ok(columns.includes('suspicious_reasons'));
     store.saveSessionProvenance('session-1', {

@@ -31,7 +31,11 @@ export async function fetchMessageFromSource({
   if (fetched?.found === false || fetched?.deleted === true || !item) {
     return { status: 'deleted', message: null };
   }
-  const normalized = normalizeHistoryMessage(item, targetChat);
+  const status = typeof gateway.getStatus === 'function' ? gateway.getStatus(colleagueId) : null;
+  const normalized = normalizeHistoryMessage(item, targetChat, {
+    botOpenId: status?.botOpenId ?? null,
+    appId: status?.appId ?? null,
+  });
   if (!normalized) return { status: 'unavailable', message: null };
   if (normalized.chatId !== targetChat) {
     logger?.warn?.(`[colleague-agent] ${purpose}消息不在当前聊天，已忽略：${colleagueId} / ${id}`);

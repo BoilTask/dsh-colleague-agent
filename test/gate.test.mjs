@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Gate, buildGateUserPrompt, formatMessageForPrompt, hasActionableDirectMention, parseGateDecision } from '../src/host/gate.js';
+import { Gate, buildGateUserPrompt, formatMessageForPrompt, hasActionableDirectMention, isOtherMentionOnlyBatch, parseGateDecision } from '../src/host/gate.js';
 import { DirectLlm, LlmError } from '../src/host/llm-client.js';
 
 const colleague = { id: 'xiaotong', label: '小同', persona: '项目协作同事' };
@@ -119,6 +119,105 @@ test('message formatting and gate prompt include mention markers and separate co
   assert.match(closedPrompt, /此前已判定收尾静默/);
   assert.match(closedPrompt, /新话题/);
   assert.match(closedPrompt, /新的核心需求/);
+});
+
+test('gate prompt resolves mention targets so @ing others is distinguishable from @ing the colleague', () => {
+  const selfIds = new Set(['ou_bot']);
+  const otherMessage = message({
+    contentText: '@_user_1 阿博这个看不懂，可以详细说明一下么',
+    mentions: [{ id: 'ou_other_bot', key: '@_user_1', name: '小蓝的AI助手' }],
+    mentionedAccount: false,
+  });
+  const renderedOther = formatMessageForPrompt(otherMessage, { selfIds });
+  assert.match(renderedOther, /@小蓝的AI助手（其他人）/);
+  assert.equal(renderedOther.includes('@_user_1'), false);
+  assert.equal(renderedOther.includes('[直接@了这位同事]'), false);
+
+  const mixedMessage = message({
+    contentText: '@_user_1 @_user_2 你们讨论一下',
+    mentions: [
+      { id: 'ou_bot', key: '@_user_1', name: '小同' },
+      { id: 'ou_other_bot', key: '@_user_2', name: '另一个机器人' },
+    ],
+    mentionedAccount: false,
+  });
+  const renderedMixed = formatMessageForPrompt(mixedMessage, { selfIds });
+  assert.match(renderedMixed, /@小同（本同事）/);
+  assert.match(renderedMixed, /@另一个机器人（其他人）/);
+  assert.match(renderedMixed, /\[直接@了这位同事\]/);
+
+  const prompt = buildGateUserPrompt({
+    colleague,
+    chatId: 'oc_g1',
+    contextMessages: [message({
+      messageId: 'om_ctx',
+      contentText: '@_user_1 你继续看下',
+      mentions: [{ id: 'ou_bob', key: '@_user_1', name: 'Bob' }],
+      mentionedAccount: false,
+    })],
+    batch: [otherMessage],
+    selfIds,
+  });
+  assert.match(prompt, /om_ctx.*@Bob（其他人）/);
+  assert.match(prompt, /@小蓝的AI助手（其他人）/);
+  assert.match(prompt, /不算找这位同事/);
+  assert.match(prompt, /不要把只 @ 了别人的消息当作继续追问/);
+});
+
+test('Gate deterministically silences batches that only mention other members but keeps name-calling follow-ups', async () => {
+  const calls = [];
+  const llm = {
+    async complete(request) {
+      calls.push(request);
+      return '{"reply":true,"confidence":0.95,"reason":"误认成在找我"}';
+    },
+  };
+  const gate = new Gate({ llm, logger: { warn() {} } });
+  const otherBot = message({
+    messageId: 'om_other_bot',
+    contentText: '@_user_1 你为什么只是重复了ds机器人的内容',
+    mentions: [{ id: 'ou_other_bot', key: '@_user_1', name: '小蓝的AI助手' }],
+    mentionedAccount: false,
+  });
+  const guarded = await gate.judge({ colleague, chatId: 'oc_g1', batch: [otherBot], selfIds: new Set(['ou_bot']) });
+  assert.equal(guarded.reply, false);
+  assert.equal(guarded.replyToMessageId, null);
+  assert.equal(guarded.closeBotThread, false);
+  assert.match(guarded.reason, /只 @ 了其他成员/);
+  assert.equal(calls.length, 0);
+
+  const otherHuman = message({
+    messageId: 'om_other_human',
+    contentText: '@_user_1 这个可能也得放在方案里一起想想怎么做',
+    mentions: [{ id: 'ou_wang', key: '@_user_1', name: '小蓝' }],
+    mentionedAccount: false,
+  });
+  assert.equal(isOtherMentionOnlyBatch([otherHuman], colleague), true);
+  assert.equal(isOtherMentionOnlyBatch([otherHuman], colleague, new Set(['ou_wang'])), false);
+
+  const named = message({
+    messageId: 'om_named',
+    contentText: '@_user_1 小同这个也看下',
+    mentions: [{ id: 'ou_wang', key: '@_user_1', name: '小蓝' }],
+    mentionedAccount: false,
+  });
+  assert.equal(isOtherMentionOnlyBatch([named], colleague), false);
+  const judged = await gate.judge({ colleague, chatId: 'oc_g1', batch: [named] });
+  assert.equal(judged.reply, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /@小蓝/);
+
+  const noMention = await gate.judge({ colleague, chatId: 'oc_g1', batch: [message({ contentText: '那接下来呢' })] });
+  assert.equal(noMention.reply, true);
+  assert.equal(calls.length, 2);
+
+  const mixed = await gate.judge({
+    colleague,
+    chatId: 'oc_g1',
+    batch: [otherHuman, message({ messageId: 'om_follow', contentText: '那接下来呢' })],
+  });
+  assert.equal(mixed.reply, true);
+  assert.equal(calls.length, 3);
 });
 
 test('gate prompt includes quoted parent messages, reply relations and deferred ancestor ids', () => {

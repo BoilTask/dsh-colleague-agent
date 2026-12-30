@@ -4,7 +4,7 @@ function timestampMs(value) {
   return number < 1e11 ? Math.trunc(number * 1000) : Math.trunc(number);
 }
 
-export function normalizeHistoryMessage(item, chatId) {
+export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId = null } = {}) {
   if (!item || typeof item !== 'object') return null;
   const messageId = typeof item.message_id === 'string' && item.message_id.trim() !== '' ? item.message_id.trim() : null;
   if (!messageId) return null;
@@ -29,6 +29,7 @@ export function normalizeHistoryMessage(item, chatId) {
       ...(typeof mention?.name === 'string' ? { name: mention.name } : {}),
     })).filter((mention) => typeof mention.id === 'string' && mention.id !== '')
     : [];
+  const mentionedAccount = mentions.some((mention) => mention.id === botOpenId || mention.id === appId);
   return {
     kind: 'message',
     eventId: `history:${messageId}`,
@@ -47,7 +48,7 @@ export function normalizeHistoryMessage(item, chatId) {
     contentText,
     rawContent,
     mentions,
-    mentionedAccount: false,
+    mentionedAccount,
     createdAt,
     updateTime,
   };

@@ -779,10 +779,14 @@ export class FeishuColleagueService {
         return;
       }
       if (this.disposed) return;
+      const status = this.gateway.getStatus(colleagueId);
       let inserted = 0;
       for (const item of items) {
         if (!item || item.deleted === true) continue;
-        const message = normalizeHistoryMessage(item, chatId);
+        const message = normalizeHistoryMessage(item, chatId, {
+          botOpenId: status.botOpenId ?? null,
+          appId: status.appId ?? colleague.feishu?.appId ?? null,
+        });
         if (!message) continue;
         try {
           const result = store.recordInboundMessage({ ...message, source: 'history' });

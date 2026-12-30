@@ -97,3 +97,33 @@ test('fetchMessageFromSource rejects foreign chats and degrades on missing or fa
   });
   assert.equal(noGateway.status, 'unavailable');
 });
+
+test('fetchMessageFromSource computes mentionedAccount against the colleague bot identity', async () => {
+  const store = fakeStore();
+  const gateway = {
+    getStatus: () => ({ botOpenId: 'ou_bot', appId: 'cli_bot' }),
+    async getMessage() {
+      return {
+        found: true,
+        deleted: false,
+        item: item({
+          mentions: [
+            { key: '@_user_1', id: { open_id: 'ou_other' }, name: '其他人' },
+            { key: '@_user_2', id: { open_id: 'ou_bot' }, name: '小同' },
+          ],
+        }),
+      };
+    },
+  };
+  const result = await fetchMessageFromSource({
+    gateway,
+    store,
+    colleagueId: 'c1',
+    chatId: 'oc_g1',
+    messageId: 'om_parent',
+  });
+  assert.equal(result.status, 'ok');
+  assert.equal(result.message.mentionedAccount, true);
+  assert.deepEqual(result.message.mentions.map((mention) => mention.id), ['ou_other', 'ou_bot']);
+  assert.equal(store.messages.get('om_parent').mentionedAccount, true);
+});
