@@ -1,16 +1,28 @@
 import * as defaultSdk from '@larksuiteoapi/node-sdk';
 import { createReadStream } from 'node:fs';
+import { parseFeishuContent } from './feishu-content.js';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const MAX_TEXT_LENGTH = 4000;
+const DEFAULT_GET_MESSAGE_TIMEOUT_MS = 3000;
+const DEFAULT_GET_MESSAGE_MAX_INFLIGHT = 3;
+
+const DELETED_MESSAGE_CODES = new Set([230011, 230110]);
+const FORBIDDEN_MESSAGE_CODES = new Set([99991672, 230002, 230006, 230013, 230027, 230050, 230073, 10050]);
+const CARD_STRUCTURE_KEYS = ['schema', 'body', 'elements', 'header', 'config', 'title', 'i18n_elements', 'i18n_header', 'card_link'];
+const CARD_TEXT_KEYS = new Set(['text', 'content', 'title', 'subtitle', 'description', 'placeholder', 'label', 'alt', 'fallback']);
+const PLACEHOLDER_TEXT_PATTERN = /^\[(?:卡片消息|富文本消息|[^\]]*消息，内容未展开)\]$/;
 
 export class FeishuGatewayError extends Error {
-  constructor(message, { outcome = 'failed', code = null, cause } = {}) {
+  constructor(message, { outcome = null, code = null, cause, outbound = null } = {}) {
     super(message, cause ? { cause } : undefined);
     this.name = 'FeishuGatewayError';
-    this.outcome = outcome;
+    this.outcome = outcome ?? (outbound?.status === 'unknown' ? 'unknown' : 'failed');
     this.code = code;
+    this.outbound = outbound ? { ...outbound } : null;
+    this.status = this.outbound?.status ?? null;
+    this.reasonKind = this.outbound?.reasonKind ?? null;
   }
 }
 
@@ -51,6 +63,177 @@ function checkTokenBody(body, operation) {
     throw new FeishuGatewayError(`${operation}失败（code ${code}）：${message}`);
   }
   return body;
+}
+
+function normalizeGetMessagePriority(priority) {
+  return priority === 'background' ? 'background' : 'foreground';
+}
+
+function parseRawContent(rawContent) {
+  if (rawContent !== null && typeof rawContent === 'object' && !Array.isArray(rawContent)) {
+    return { ok: true, value: rawContent };
+  }
+  if (typeof rawContent !== 'string' || rawContent.trim() === '') return { ok: false, value: null };
+  try {
+    const parsed = JSON.parse(rawContent);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return { ok: true, value: parsed };
+    return { ok: false, value: null };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function isPlaceholderText(text) {
+  const trimmed = typeof text === 'string' ? text.trim() : '';
+  return trimmed === '' || PLACEHOLDER_TEXT_PATTERN.test(trimmed);
+}
+
+function collectCardText(value, out = [], depth = 0) {
+  if (depth > 12 || value === null || value === undefined || typeof value === 'string') return out;
+  if (Array.isArray(value)) {
+    for (const item of value) collectCardText(item, out, depth + 1);
+    return out;
+  }
+  if (typeof value !== 'object') return out;
+  for (const [key, entry] of Object.entries(value)) {
+    if (CARD_TEXT_KEYS.has(key)) {
+      if (typeof entry === 'string') {
+        if (!isPlaceholderText(entry)) out.push(entry.trim());
+      } else if (entry && typeof entry === 'object') {
+        collectCardText(entry, out, depth + 1);
+      }
+      continue;
+    }
+    if (entry && typeof entry === 'object') collectCardText(entry, out, depth + 1);
+  }
+  return out;
+}
+
+function hasCardStructure(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && CARD_STRUCTURE_KEYS.some((key) => key in value);
+}
+
+function hasPostStructure(parsed) {
+  if (Array.isArray(parsed.content)) return true;
+  return Object.values(parsed).some((value) => (
+    value !== null && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.content)
+  ));
+}
+
+function classifyFoundItem(item) {
+  const msgType = typeof item?.msg_type === 'string' ? item.msg_type : '';
+  if (msgType === '') return { status: 'unavailable', reason: 'malformed-response' };
+  const rawContent = item?.body?.content;
+  const parsedResult = parseRawContent(rawContent);
+  if (!parsedResult.ok) return { status: 'found', subtype: 'parse-error' };
+  const parsed = parsedResult.value;
+  if (msgType === 'text') {
+    if (typeof parsed.text !== 'string') return { status: 'found', subtype: 'parse-error' };
+    return { status: 'found', subtype: isPlaceholderText(parsed.text) ? 'confirmed-empty' : 'readable' };
+  }
+  if (msgType === 'post') {
+    if (!hasPostStructure(parsed)) return { status: 'found', subtype: 'parse-error' };
+    const text = parseFeishuContent('post', rawContent)?.text ?? '';
+    return { status: 'found', subtype: isPlaceholderText(text) ? 'confirmed-empty' : 'readable' };
+  }
+  if (msgType === 'interactive') {
+    let card = null;
+    if (parsed.type === 'card' || parsed.type === 'raw' || parsed.type === 'template') {
+      const data = parsed.data;
+      if (data && typeof data === 'object' && !Array.isArray(data) && hasCardStructure(data)) card = data;
+      else return { status: 'found', subtype: 'unexpandable' };
+    } else if (hasCardStructure(parsed)) {
+      card = parsed;
+    } else {
+      return { status: 'found', subtype: 'unexpandable' };
+    }
+    const sharedText = parseFeishuContent('interactive', rawContent)?.text ?? '';
+    const text = sharedText.trim() !== '' ? sharedText : collectCardText(card).join('\n');
+    return { status: 'found', subtype: isPlaceholderText(text) ? 'confirmed-empty' : 'readable' };
+  }
+  if (['image', 'file', 'media', 'audio', 'sticker'].includes(msgType)) {
+    const text = parseFeishuContent(msgType, rawContent)?.text ?? '';
+    return { status: 'found', subtype: isPlaceholderText(text) ? 'unexpandable' : 'readable' };
+  }
+  const text = parseFeishuContent(msgType, rawContent)?.text ?? '';
+  return { status: 'found', subtype: isPlaceholderText(text) ? 'unexpandable' : 'readable' };
+}
+
+function makeMessageResult(status, base, fields = {}) {
+  return {
+    status,
+    found: status === 'found',
+    deleted: status === 'deleted',
+    item: status === 'found' ? (fields.item ?? null) : null,
+    subtype: status === 'found' ? (fields.subtype ?? null) : null,
+    reason: fields.reason ?? null,
+    code: fields.code ?? null,
+    ...(fields.message ? { message: fields.message } : {}),
+    key: base.key,
+    colleagueId: base.colleagueId,
+    messageId: base.messageId,
+    seq: base.seq,
+  };
+}
+
+function makeUnavailableResult(base, reason, fields = {}) {
+  return makeMessageResult('unavailable', base, { reason, ...fields });
+}
+
+function errorCodeMessageResult(base, code, msg) {
+  if (DELETED_MESSAGE_CODES.has(code)) {
+    return makeMessageResult('deleted', base, { reason: 'platform-deleted', code });
+  }
+  if (FORBIDDEN_MESSAGE_CODES.has(code)) {
+    return makeMessageResult('forbidden', base, { reason: 'forbidden', code, message: msg || null });
+  }
+  return makeMessageResult('unavailable', base, { reason: 'platform-error', code, message: msg || null });
+}
+
+function classifyGetMessageResponse(raw, base) {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) {
+    return makeUnavailableResult(base, 'empty-response');
+  }
+  if (typeof raw.code === 'number' && raw.code !== 0) {
+    return errorCodeMessageResult(base, raw.code, typeof raw.msg === 'string' ? raw.msg : '');
+  }
+  if (raw.code !== undefined && typeof raw.code !== 'number') {
+    return makeUnavailableResult(base, 'malformed-response');
+  }
+  const data = raw.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return makeUnavailableResult(base, 'missing-data');
+  }
+  let items;
+  if (Array.isArray(data.items)) items = data.items;
+  else if (data.message && typeof data.message === 'object' && !Array.isArray(data.message)) items = [data.message];
+  else if (data.items !== undefined) return makeUnavailableResult(base, 'malformed-response');
+  else return makeUnavailableResult(base, 'no-item');
+  const item = items[0] ?? null;
+  if (!item) return makeUnavailableResult(base, 'no-item');
+  if (typeof item !== 'object' || Array.isArray(item)) return makeUnavailableResult(base, 'malformed-response');
+  if (item.deleted === true || item.recalled === true || item.msg_type === 'deleted') {
+    return makeMessageResult('deleted', base, { reason: 'item-deleted' });
+  }
+  const classified = classifyFoundItem(item);
+  if (classified.status === 'unavailable') return makeUnavailableResult(base, classified.reason);
+  return makeMessageResult('found', base, { item, subtype: classified.subtype });
+}
+
+function extractPlatformError(error) {
+  const candidates = [error?.response?.data, error?.data, error?.response];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate === 'object' && typeof candidate.code === 'number' && candidate.code !== 0) {
+      const msg = typeof candidate.msg === 'string' ? candidate.msg : (typeof error?.message === 'string' ? error.message : '');
+      return { code: candidate.code, msg };
+    }
+  }
+  if (error && typeof error === 'object' && typeof error.code === 'number' && error.code !== 0) {
+    const msg = typeof error.msg === 'string' ? error.msg : (typeof error.message === 'string' ? error.message : '');
+    return { code: error.code, msg };
+  }
+  return null;
 }
 
 function normalizeUploadResponse(response) {
@@ -140,6 +323,10 @@ export class FeishuGateway {
   #entries = new Map();
   #statuses = new Map();
   #nextGeneration = 0;
+  #getMessageFlights = new Map();
+  #getMessageQueue = [];
+  #getMessageActive = 0;
+  #messageStates = new Map();
 
   constructor({
     sdk = defaultSdk,
@@ -152,6 +339,8 @@ export class FeishuGateway {
     onCardAction = () => ({ toast: { type: 'info', content: '暂不支持该操作' } }),
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    getMessageTimeoutMs = DEFAULT_GET_MESSAGE_TIMEOUT_MS,
+    getMessageMaxInflight = DEFAULT_GET_MESSAGE_MAX_INFLIGHT,
   } = {}) {
     if (!sdk || typeof sdk.Client !== 'function' || typeof sdk.WSClient !== 'function') {
       throw new TypeError('飞书 SDK 缺少 Client 或 WSClient');
@@ -166,6 +355,27 @@ export class FeishuGateway {
     this.onCardAction = onCardAction;
     this.connectTimeoutMs = connectTimeoutMs;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.getMessageTimeoutMs = Number.isFinite(getMessageTimeoutMs) && getMessageTimeoutMs > 0
+      ? Math.trunc(getMessageTimeoutMs)
+      : DEFAULT_GET_MESSAGE_TIMEOUT_MS;
+    this.getMessageMaxInflight = Number.isInteger(getMessageMaxInflight) && getMessageMaxInflight > 0
+      ? getMessageMaxInflight
+      : DEFAULT_GET_MESSAGE_MAX_INFLIGHT;
+    this.outbound = Object.freeze({
+      replyText: (...args) => this.#outboundReplyText(...args),
+      replyCard: (...args) => this.#outboundReplyCard(...args),
+      updateCard: (...args) => this.#outboundUpdateCard(...args),
+      createCardEntity: (...args) => this.#outboundCreateCardEntity(...args),
+      replyCardEntity: (...args) => this.#outboundReplyCardEntity(...args),
+      updateCardEntity: (...args) => this.#outboundUpdateCardEntity(...args),
+      updateCardElementContent: (...args) => this.#outboundUpdateCardElementContent(...args),
+      updateCardSettings: (...args) => this.#outboundUpdateCardSettings(...args),
+      addReaction: (...args) => this.#outboundAddReaction(...args),
+      removeReaction: (...args) => this.#outboundRemoveReaction(...args),
+      replyMedia: (...args) => this.#outboundReplyMedia(...args),
+      sendText: (...args) => this.#outboundSendText(...args),
+      sendCard: (...args) => this.#outboundSendCard(...args),
+    });
   }
 
   getStatus(colleagueId) {
@@ -405,6 +615,7 @@ export class FeishuGateway {
         this.logger.warn?.(`[colleague-agent] 关闭长连接失败（${colleagueId}）：${sanitizeText(error, entry.appSecret)}`);
       }
     }
+    this.#abortColleagueFlights(colleagueId, 'disconnected');
     const current = this.#statuses.get(colleagueId);
     if (current) {
       this.#setStatus(colleagueId, { state: 'stopped', error: null });
@@ -412,7 +623,8 @@ export class FeishuGateway {
   }
 
   async stopAll() {
-    const ids = [...new Set([...this.#entries.keys(), ...this.#statuses.keys()])];
+    const stateColleagues = [...this.#messageStates.values()].map((state) => state.colleagueId);
+    const ids = [...new Set([...this.#entries.keys(), ...this.#statuses.keys(), ...stateColleagues])];
     await Promise.allSettled(ids.map((id) => this.disconnect(id)));
   }
 
@@ -424,338 +636,44 @@ export class FeishuGateway {
     return entry;
   }
 
-  async replyText(colleagueId, replyToMessageId, text, { replyInThread = false } = {}) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
-      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
-    }
-    if (typeof text !== 'string' || text.trim() === '') {
-      throw new FeishuGatewayError('回复内容为空', { outcome: 'failed' });
-    }
-    if (text.length > MAX_TEXT_LENGTH) {
-      throw new FeishuGatewayError(`回复内容超过 ${MAX_TEXT_LENGTH} 个字符`, { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.im.v1.message.reply({
-        path: { message_id: replyToMessageId },
-        data: {
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回回复的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送消息失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async replyText(colleagueId, replyToMessageId, text, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundReplyText(colleagueId, replyToMessageId, text, options ?? {}));
   }
 
-  async replyCard(colleagueId, replyToMessageId, card, { replyInThread = false } = {}) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
-      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
-    }
-    const content = serializeCard(card);
-    try {
-      const response = await entry.client.im.v1.message.reply({
-        path: { message_id: replyToMessageId },
-        data: {
-          msg_type: 'interactive',
-          content,
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回卡片消息的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送卡片失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async replyCard(colleagueId, replyToMessageId, card, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundReplyCard(colleagueId, replyToMessageId, card, options ?? {}));
   }
 
-  async updateCard(colleagueId, messageId, card) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof messageId !== 'string' || messageId.trim() === '') {
-      throw new FeishuGatewayError('待更新的卡片消息 ID 为空', { outcome: 'failed' });
-    }
-    const content = serializeCard(card);
-    try {
-      const response = await entry.client.im.v1.message.patch({
-        path: { message_id: messageId },
-        data: { content },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`更新卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { messageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`更新卡片失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async updateCard(colleagueId, messageId, card, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundUpdateCard(colleagueId, messageId, card, options ?? {}));
   }
 
-  async createCardEntity(colleagueId, card) {
-    const entry = this.#requireEntry(colleagueId);
-    const cardkit = entry.client?.cardkit?.v1;
-    if (!cardkit?.card?.create) {
-      throw new FeishuGatewayError('飞书 SDK 缺少 CardKit 能力', { outcome: 'failed' });
-    }
-    const data = serializeCard(card);
-    try {
-      const response = await cardkit.card.create({ data: { type: 'card_json', data } });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`创建卡片实体失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const cardId = response.data?.card_id;
-      if (!cardId) throw new FeishuGatewayError('飞书已响应，但未返回卡片实体 ID', { outcome: 'unknown' });
-      return { cardId: String(cardId) };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`创建卡片实体失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async createCardEntity(colleagueId, card, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundCreateCardEntity(colleagueId, card, options ?? {}));
   }
 
-  async replyCardEntity(colleagueId, replyToMessageId, cardId, { replyInThread = false } = {}) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
-      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
-    }
-    if (typeof cardId !== 'string' || cardId.trim() === '') {
-      throw new FeishuGatewayError('回复目标 card_id 为空', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.im.v1.message.reply({
-        path: { message_id: replyToMessageId },
-        data: {
-          msg_type: 'interactive',
-          content: JSON.stringify({ type: 'card', data: { card_id: cardId } }),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回卡片消息的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送卡片失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async replyCardEntity(colleagueId, replyToMessageId, cardId, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundReplyCardEntity(colleagueId, replyToMessageId, cardId, options ?? {}));
   }
 
-  async updateCardEntity(colleagueId, cardId, card, sequence) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof cardId !== 'string' || cardId.trim() === '') {
-      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
-    }
-    if (!Number.isInteger(sequence) || sequence < 1) {
-      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
-    }
-    const data = serializeCard(card);
-    try {
-      const response = await entry.client.cardkit.v1.card.update({
-        path: { card_id: cardId },
-        data: { card: { type: 'card_json', data }, sequence },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`更新卡片实体失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { cardId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`更新卡片实体失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async updateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundUpdateCardEntity(colleagueId, cardId, card, sequence, options ?? {}));
   }
 
-  async updateCardElementContent(colleagueId, cardId, elementId, content, sequence) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof cardId !== 'string' || cardId.trim() === '') {
-      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
-    }
-    if (typeof elementId !== 'string' || elementId.trim() === '') {
-      throw new FeishuGatewayError('待更新的卡片组件 ID 为空', { outcome: 'failed' });
-    }
-    if (!Number.isInteger(sequence) || sequence < 1) {
-      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
-    }
-    if (typeof content !== 'string' || content.length === 0) {
-      throw new FeishuGatewayError('卡片组件文本为空', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.cardkit.v1.cardElement.content({
-        path: { card_id: cardId, element_id: elementId },
-        data: { content, sequence },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`流式更新卡片文本失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { cardId, elementId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`流式更新卡片文本失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundUpdateCardElementContent(colleagueId, cardId, elementId, content, sequence, options ?? {}));
   }
 
-  async updateCardSettings(colleagueId, cardId, settings, sequence) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof cardId !== 'string' || cardId.trim() === '') {
-      throw new FeishuGatewayError('待更新的卡片实体 ID 为空', { outcome: 'failed' });
-    }
-    if (!Number.isInteger(sequence) || sequence < 1) {
-      throw new FeishuGatewayError('卡片实体更新序号无效', { outcome: 'failed' });
-    }
-    let serialized;
-    try {
-      serialized = JSON.stringify(settings);
-    } catch {
-      throw new FeishuGatewayError('卡片配置无法序列化', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.cardkit.v1.card.settings({
-        path: { card_id: cardId },
-        data: { settings: serialized, sequence },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`更新卡片实体配置失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { cardId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`更新卡片实体配置失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async updateCardSettings(colleagueId, cardId, settings, sequence, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundUpdateCardSettings(colleagueId, cardId, settings, sequence, options ?? {}));
   }
 
-  async addReaction(colleagueId, messageId, emojiType = 'OnIt') {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof messageId !== 'string' || messageId.trim() === '') {
-      throw new FeishuGatewayError('消息 ID 为空', { outcome: 'failed' });
-    }
-    if (typeof emojiType !== 'string' || emojiType.trim() === '') {
-      throw new FeishuGatewayError('表情类型为空', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.im.v1.messageReaction.create({
-        path: { message_id: messageId },
-        data: { reaction_type: { emoji_type: emojiType } },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`添加表情回复失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const reactionId = response.data?.reaction_id ?? null;
-      if (!reactionId) {
-        throw new FeishuGatewayError('飞书未返回表情回复 ID', { outcome: 'unknown' });
-      }
-      return { reactionId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`添加表情回复失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async addReaction(colleagueId, messageId, emojiType = 'OnIt', options = {}) {
+    return this.#unwrapOutbound(await this.#outboundAddReaction(colleagueId, messageId, emojiType, options ?? {}));
   }
 
-  async removeReaction(colleagueId, messageId, reactionId) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof messageId !== 'string' || messageId.trim() === '' || typeof reactionId !== 'string' || reactionId.trim() === '') {
-      throw new FeishuGatewayError('删除表情回复的参数不完整', { outcome: 'failed' });
-    }
-    try {
-      const response = await entry.client.im.v1.messageReaction.delete({
-        path: { message_id: messageId, reaction_id: reactionId },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`删除表情回复失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      return { removed: true };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`删除表情回复失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  async removeReaction(colleagueId, messageId, reactionId, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundRemoveReaction(colleagueId, messageId, reactionId, options ?? {}));
   }
 
   async downloadMessageResource(colleagueId, messageId, fileKey, { type = 'file' } = {}) {
@@ -868,122 +786,465 @@ export class FeishuGateway {
     }
   }
 
-  async replyMedia(colleagueId, replyToMessageId, { msgType, content } = {}, { replyInThread = false } = {}) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') {
-      throw new FeishuGatewayError('回复目标 message_id 为空', { outcome: 'failed' });
+  async replyMedia(colleagueId, replyToMessageId, { msgType, content } = {}, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundReplyMedia(colleagueId, replyToMessageId, { msgType, content }, options ?? {}));
+  }
+
+  async sendText(colleagueId, chatId, text, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundSendText(colleagueId, chatId, text, options ?? {}));
+  }
+
+  async sendCard(colleagueId, chatId, card, options = {}) {
+    return this.#unwrapOutbound(await this.#outboundSendCard(colleagueId, chatId, card, options ?? {}));
+  }
+
+  #unwrapOutbound(result) {
+    if (result.status === 'sent') return result.value;
+    throw result.error;
+  }
+
+  #outboundError(operation, status, message, { reasonKind = null, code = null, cause = undefined } = {}) {
+    return new FeishuGatewayError(message, {
+      outcome: status === 'unknown' ? 'unknown' : 'failed',
+      code,
+      cause,
+      outbound: { status, reasonKind, operation, code, message },
+    });
+  }
+
+  #preSendRejected(operation, message) {
+    return this.#outboundError(operation, 'rejected', message, { reasonKind: 'pre-send-local' });
+  }
+
+  #platformRejected(operation, message, code = null) {
+    return this.#outboundError(operation, 'rejected', message, { reasonKind: 'platform', code });
+  }
+
+  #outboundUnknown(operation, message, { cause = undefined, code = null } = {}) {
+    return this.#outboundError(operation, 'unknown', message, { cause, code });
+  }
+
+  #outboundResult(operation, status, { value = null, error = null, reasonKind = null, code = null, message = null } = {}) {
+    const outbound = { status, reasonKind, operation, code, message };
+    return { status, reasonKind, operation, value, error, outbound };
+  }
+
+  #outboundFailure(error) {
+    const outbound = error.outbound ?? {
+      status: 'unknown',
+      reasonKind: null,
+      operation: null,
+      code: error.code ?? null,
+      message: error.message,
+    };
+    return {
+      status: outbound.status,
+      reasonKind: outbound.reasonKind ?? null,
+      operation: outbound.operation ?? null,
+      value: null,
+      error,
+      outbound,
+    };
+  }
+
+  async #outbound(operation, label, colleagueId, options, { validate, invoke, extract }) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    let entry;
+    let prepared;
+    try {
+      entry = this.#entries.get(colleagueId);
+      if (!entry || !entry.client || entry.stopping) throw new Error('机器人尚未连接');
+      if (signal?.aborted) throw new Error('请求已取消');
+      prepared = validate(entry);
+    } catch (error) {
+      const message = error instanceof FeishuGatewayError ? error.message : sanitizeText(error);
+      return this.#outboundFailure(this.#preSendRejected(operation, message));
     }
-    if (!['image', 'file', 'media'].includes(msgType)) {
-      throw new FeishuGatewayError('不支持的媒体消息类型', { outcome: 'failed' });
-    }
-    if (!content || typeof content !== 'object' || Array.isArray(content)) {
-      throw new FeishuGatewayError('媒体消息内容应为对象', { outcome: 'failed' });
+    let response;
+    try {
+      response = await this.#invokePlatform(operation, label, () => invoke(entry, prepared), {
+        timeoutMs,
+        signal,
+        appSecret: entry.appSecret,
+      });
+    } catch (error) {
+      if (error instanceof FeishuGatewayError && error.outbound) return this.#outboundFailure(error);
+      return this.#outboundFailure(this.#classifyPlatformError(operation, label, error, entry.appSecret));
     }
     try {
-      const response = await entry.client.im.v1.message.reply({
-        path: { message_id: replyToMessageId },
-        data: {
-          msg_type: msgType,
-          content: JSON.stringify(content),
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送${msgType === 'image' ? '图片' : (msgType === 'media' ? '视频' : '文件')}失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回消息的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
+      const value = extract(response, prepared);
+      return this.#outboundResult(operation, 'sent', { value, code: 0 });
     } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送媒体消息失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
+      if (error instanceof FeishuGatewayError && error.outbound) return this.#outboundFailure(error);
+      const message = error instanceof FeishuGatewayError
+        ? error.message
+        : `${label}：${sanitizeText(error, entry.appSecret)}`;
+      return this.#outboundFailure(this.#outboundUnknown(operation, message, { cause: error }));
     }
   }
 
-  async sendText(colleagueId, chatId, text) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof chatId !== 'string' || chatId.trim() === '') {
-      throw new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
+  #classifyPlatformError(operation, label, error, appSecret) {
+    const info = extractPlatformError(error);
+    if (info) {
+      const message = typeof info.msg === 'string' && info.msg ? info.msg : '飞书未返回说明';
+      return this.#platformRejected(operation, `${label}（code ${info.code}）：${message}`, info.code);
     }
-    if (typeof text !== 'string' || text.trim() === '') {
-      throw new FeishuGatewayError('消息内容为空', { outcome: 'failed' });
+    return this.#outboundUnknown(operation, `${label}：${sanitizeText(error, appSecret)}`, { cause: error });
+  }
+
+  async #invokePlatform(operation, label, invoke, { timeoutMs = null, signal = null } = {}) {
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : this.requestTimeoutMs;
+    let timer = null;
+    let onAbort = null;
+    const guarded = Promise.resolve()
+      .then(() => invoke())
+      .then((value) => ({ kind: 'value', value }), (error) => ({ kind: 'error', error }));
+    const racers = [guarded];
+    if (Number.isFinite(limit) && limit > 0) {
+      racers.push(new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), limit);
+      }));
     }
-    if (text.length > MAX_TEXT_LENGTH) {
-      throw new FeishuGatewayError(`消息内容超过 ${MAX_TEXT_LENGTH} 个字符`, { outcome: 'failed' });
+    if (signal) {
+      racers.push(new Promise((resolve) => {
+        if (signal.aborted) {
+          resolve({ kind: 'aborted' });
+          return;
+        }
+        onAbort = () => resolve({ kind: 'aborted' });
+        signal.addEventListener('abort', onAbort, { once: true });
+      }));
     }
-    try {
-      const response = await entry.client.im.v1.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: {
-          receive_id: chatId,
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回消息的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送消息失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
+    const outcome = await Promise.race(racers);
+    if (timer !== null) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    if (outcome.kind === 'timeout') throw this.#outboundUnknown(operation, `${label}超时（${limit}ms），结果未知`);
+    if (outcome.kind === 'aborted') throw this.#outboundUnknown(operation, `${label}已取消，结果未知`);
+    if (outcome.kind === 'error') throw outcome.error;
+    return outcome.value;
+  }
+
+  #assertOutboundResponse(operation, label, response) {
+    if (response === null || response === undefined || typeof response !== 'object' || Array.isArray(response)) {
+      throw this.#outboundUnknown(operation, `${label}：飞书返回空响应，结果未知`);
+    }
+    if (typeof response.code !== 'number') {
+      throw this.#outboundUnknown(operation, `${label}：飞书响应缺少 code，结果未知`);
+    }
+    if (response.code !== 0) {
+      const message = typeof response.msg === 'string' && response.msg ? response.msg : '飞书未返回说明';
+      throw this.#platformRejected(operation, `${label}（code ${response.code}）：${message}`, response.code);
+    }
+    if (response.data === null || response.data === undefined || typeof response.data !== 'object' || Array.isArray(response.data)) {
+      throw this.#outboundUnknown(operation, `${label}：飞书响应缺少 data，结果未知`);
     }
   }
 
-  async sendCard(colleagueId, chatId, card) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof chatId !== 'string' || chatId.trim() === '') {
-      throw new FeishuGatewayError('目标群 chat_id 为空', { outcome: 'failed' });
-    }
-    const content = serializeCard(card);
-    try {
-      const response = await entry.client.im.v1.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: {
-          receive_id: chatId,
-          msg_type: 'interactive',
-          content,
-        },
-      });
-      if (!response || (response.code !== undefined && response.code !== 0)) {
-        const code = response?.code ?? 'unknown';
-        throw new FeishuGatewayError(`发送卡片失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-          outcome: 'failed',
-          code: typeof code === 'number' ? code : null,
-        });
-      }
-      const providerMessageId = response.data?.message_id ?? null;
-      if (!providerMessageId) {
-        throw new FeishuGatewayError('飞书已响应，但未返回卡片消息的 message_id', { outcome: 'unknown' });
-      }
-      return { providerMessageId };
-    } catch (error) {
-      if (error instanceof FeishuGatewayError) throw error;
-      throw new FeishuGatewayError(`发送卡片失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
-    }
+  #requireMessageId(operation, response, missingMessage) {
+    const providerMessageId = response.data?.message_id ?? null;
+    if (!providerMessageId) throw this.#outboundUnknown(operation, missingMessage);
+    return { providerMessageId };
+  }
+
+  async #outboundReplyText(colleagueId, replyToMessageId, text, options = {}) {
+    const { replyInThread = false, timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('replyText', '发送消息失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') throw new Error('回复目标 message_id 为空');
+        if (typeof text !== 'string' || text.trim() === '') throw new Error('回复内容为空');
+        if (text.length > MAX_TEXT_LENGTH) throw new Error(`回复内容超过 ${MAX_TEXT_LENGTH} 个字符`);
+        return {
+          payload: {
+            path: { message_id: replyToMessageId },
+            data: {
+              msg_type: 'text',
+              content: JSON.stringify({ text }),
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.reply(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('replyText', '发送消息失败', response);
+        return this.#requireMessageId('replyText', response, '飞书已响应，但未返回回复的 message_id');
+      },
+    });
+  }
+
+  async #outboundReplyCard(colleagueId, replyToMessageId, card, options = {}) {
+    const { replyInThread = false, timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('replyCard', '发送卡片失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') throw new Error('回复目标 message_id 为空');
+        const content = serializeCard(card);
+        return {
+          payload: {
+            path: { message_id: replyToMessageId },
+            data: {
+              msg_type: 'interactive',
+              content,
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.reply(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('replyCard', '发送卡片失败', response);
+        return this.#requireMessageId('replyCard', response, '飞书已响应，但未返回卡片消息的 message_id');
+      },
+    });
+  }
+
+  async #outboundUpdateCard(colleagueId, messageId, card, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('updateCard', '更新卡片失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof messageId !== 'string' || messageId.trim() === '') throw new Error('待更新的卡片消息 ID 为空');
+        const content = serializeCard(card);
+        return { payload: { path: { message_id: messageId }, data: { content } } };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.patch(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('updateCard', '更新卡片失败', response);
+        return { messageId };
+      },
+    });
+  }
+
+  async #outboundCreateCardEntity(colleagueId, card, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('createCardEntity', '创建卡片实体失败', colleagueId, { timeoutMs, signal }, {
+      validate: (entry) => {
+        const cardkit = entry.client?.cardkit?.v1;
+        if (!cardkit?.card?.create) throw new Error('飞书 SDK 缺少 CardKit 能力');
+        const data = serializeCard(card);
+        return { payload: { data: { type: 'card_json', data } } };
+      },
+      invoke: (entry, prepared) => entry.client.cardkit.v1.card.create(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('createCardEntity', '创建卡片实体失败', response);
+        const cardId = response.data?.card_id;
+        if (!cardId) throw this.#outboundUnknown('createCardEntity', '飞书已响应，但未返回卡片实体 ID');
+        return { cardId: String(cardId) };
+      },
+    });
+  }
+
+  async #outboundReplyCardEntity(colleagueId, replyToMessageId, cardId, options = {}) {
+    const { replyInThread = false, timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('replyCardEntity', '发送卡片失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') throw new Error('回复目标 message_id 为空');
+        if (typeof cardId !== 'string' || cardId.trim() === '') throw new Error('回复目标 card_id 为空');
+        return {
+          payload: {
+            path: { message_id: replyToMessageId },
+            data: {
+              msg_type: 'interactive',
+              content: JSON.stringify({ type: 'card', data: { card_id: cardId } }),
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.reply(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('replyCardEntity', '发送卡片失败', response);
+        return this.#requireMessageId('replyCardEntity', response, '飞书已响应，但未返回卡片消息的 message_id');
+      },
+    });
+  }
+
+  async #outboundUpdateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('updateCardEntity', '更新卡片实体失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof cardId !== 'string' || cardId.trim() === '') throw new Error('待更新的卡片实体 ID 为空');
+        if (!Number.isInteger(sequence) || sequence < 1) throw new Error('卡片实体更新序号无效');
+        const data = serializeCard(card);
+        return {
+          payload: {
+            path: { card_id: cardId },
+            data: { card: { type: 'card_json', data }, sequence },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.cardkit.v1.card.update(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('updateCardEntity', '更新卡片实体失败', response);
+        return { cardId };
+      },
+    });
+  }
+
+  async #outboundUpdateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('updateCardElementContent', '流式更新卡片文本失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof cardId !== 'string' || cardId.trim() === '') throw new Error('待更新的卡片实体 ID 为空');
+        if (typeof elementId !== 'string' || elementId.trim() === '') throw new Error('待更新的卡片组件 ID 为空');
+        if (!Number.isInteger(sequence) || sequence < 1) throw new Error('卡片实体更新序号无效');
+        if (typeof content !== 'string' || content.length === 0) throw new Error('卡片组件文本为空');
+        return {
+          payload: {
+            path: { card_id: cardId, element_id: elementId },
+            data: { content, sequence },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.cardkit.v1.cardElement.content(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('updateCardElementContent', '流式更新卡片文本失败', response);
+        return { cardId, elementId };
+      },
+    });
+  }
+
+  async #outboundUpdateCardSettings(colleagueId, cardId, settings, sequence, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('updateCardSettings', '更新卡片实体配置失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof cardId !== 'string' || cardId.trim() === '') throw new Error('待更新的卡片实体 ID 为空');
+        if (!Number.isInteger(sequence) || sequence < 1) throw new Error('卡片实体更新序号无效');
+        let serialized;
+        try {
+          serialized = JSON.stringify(settings);
+        } catch {
+          throw new Error('卡片配置无法序列化');
+        }
+        return {
+          payload: {
+            path: { card_id: cardId },
+            data: { settings: serialized, sequence },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.cardkit.v1.card.settings(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('updateCardSettings', '更新卡片实体配置失败', response);
+        return { cardId };
+      },
+    });
+  }
+
+  async #outboundAddReaction(colleagueId, messageId, emojiType = 'OnIt', options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('addReaction', '添加表情回复失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof messageId !== 'string' || messageId.trim() === '') throw new Error('消息 ID 为空');
+        if (typeof emojiType !== 'string' || emojiType.trim() === '') throw new Error('表情类型为空');
+        return {
+          payload: {
+            path: { message_id: messageId },
+            data: { reaction_type: { emoji_type: emojiType } },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.messageReaction.create(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('addReaction', '添加表情回复失败', response);
+        const reactionId = response.data?.reaction_id ?? null;
+        if (!reactionId) throw this.#outboundUnknown('addReaction', '飞书未返回表情回复 ID');
+        return { reactionId };
+      },
+    });
+  }
+
+  async #outboundRemoveReaction(colleagueId, messageId, reactionId, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('removeReaction', '删除表情回复失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof messageId !== 'string' || messageId.trim() === '' || typeof reactionId !== 'string' || reactionId.trim() === '') {
+          throw new Error('删除表情回复的参数不完整');
+        }
+        return { payload: { path: { message_id: messageId, reaction_id: reactionId } } };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.messageReaction.delete(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('removeReaction', '删除表情回复失败', response);
+        return { removed: true };
+      },
+    });
+  }
+
+  async #outboundReplyMedia(colleagueId, replyToMessageId, { msgType, content } = {}, options = {}) {
+    const { replyInThread = false, timeoutMs = null, signal = null } = options ?? {};
+    const label = `发送${msgType === 'image' ? '图片' : (msgType === 'media' ? '视频' : '文件')}失败`;
+    return await this.#outbound('replyMedia', label, colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof replyToMessageId !== 'string' || replyToMessageId.trim() === '') throw new Error('回复目标 message_id 为空');
+        if (!['image', 'file', 'media'].includes(msgType)) throw new Error('不支持的媒体消息类型');
+        if (!content || typeof content !== 'object' || Array.isArray(content)) throw new Error('媒体消息内容应为对象');
+        return {
+          payload: {
+            path: { message_id: replyToMessageId },
+            data: {
+              msg_type: msgType,
+              content: JSON.stringify(content),
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.reply(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('replyMedia', label, response);
+        return this.#requireMessageId('replyMedia', response, '飞书已响应，但未返回消息的 message_id');
+      },
+    });
+  }
+
+  async #outboundSendText(colleagueId, chatId, text, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('sendText', '发送消息失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof chatId !== 'string' || chatId.trim() === '') throw new Error('目标群 chat_id 为空');
+        if (typeof text !== 'string' || text.trim() === '') throw new Error('消息内容为空');
+        if (text.length > MAX_TEXT_LENGTH) throw new Error(`消息内容超过 ${MAX_TEXT_LENGTH} 个字符`);
+        return {
+          payload: {
+            params: { receive_id_type: 'chat_id' },
+            data: {
+              receive_id: chatId,
+              msg_type: 'text',
+              content: JSON.stringify({ text }),
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.create(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('sendText', '发送消息失败', response);
+        return this.#requireMessageId('sendText', response, '飞书已响应，但未返回消息的 message_id');
+      },
+    });
+  }
+
+  async #outboundSendCard(colleagueId, chatId, card, options = {}) {
+    const { timeoutMs = null, signal = null } = options ?? {};
+    return await this.#outbound('sendCard', '发送卡片失败', colleagueId, { timeoutMs, signal }, {
+      validate: () => {
+        if (typeof chatId !== 'string' || chatId.trim() === '') throw new Error('目标群 chat_id 为空');
+        const content = serializeCard(card);
+        return {
+          payload: {
+            params: { receive_id_type: 'chat_id' },
+            data: {
+              receive_id: chatId,
+              msg_type: 'interactive',
+              content,
+            },
+          },
+        };
+      },
+      invoke: (entry, prepared) => entry.client.im.v1.message.create(prepared.payload),
+      extract: (response) => {
+        this.#assertOutboundResponse('sendCard', '发送卡片失败', response);
+        return this.#requireMessageId('sendCard', response, '飞书已响应，但未返回卡片消息的 message_id');
+      },
+    });
   }
 
   async listChatMessages(colleagueId, chatId, { max = 100 } = {}) {
@@ -1028,34 +1289,385 @@ export class FeishuGateway {
     return collected.slice(0, bounded);
   }
 
-  async getMessage(colleagueId, messageId) {
-    const entry = this.#requireEntry(colleagueId);
-    if (typeof messageId !== 'string' || messageId.trim() === '') {
-      throw new FeishuGatewayError('目标消息 message_id 为空', { outcome: 'failed' });
+  #messageKey(colleagueId, messageId) {
+    return `${colleagueId}:${messageId}`;
+  }
+
+  #messageState(key, colleagueId) {
+    let state = this.#messageStates.get(key);
+    if (!state) {
+      state = { seq: 0, appliedSeq: 0, colleagueId };
+      this.#messageStates.set(key, state);
     }
-    let response;
+    return state;
+  }
+
+  getMessageSeq(colleagueId, messageId) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    if (typeof colleagueId !== 'string' || colleagueId === '' || id === '') return { seq: 0, appliedSeq: 0 };
+    const state = this.#messageStates.get(this.#messageKey(colleagueId, id));
+    return state ? { seq: state.seq, appliedSeq: state.appliedSeq } : { seq: 0, appliedSeq: 0 };
+  }
+
+  applyMessageSeq(colleagueId, messageId, seq) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    if (typeof colleagueId !== 'string' || colleagueId === '' || id === '' || !Number.isInteger(seq) || seq < 1) {
+      return { accepted: false, appliedSeq: 0 };
+    }
+    const key = this.#messageKey(colleagueId, id);
+    const state = this.#messageState(key, colleagueId);
+    if (seq < state.appliedSeq) return { accepted: false, appliedSeq: state.appliedSeq };
+    state.appliedSeq = Math.max(state.appliedSeq, seq);
+    return { accepted: true, appliedSeq: state.appliedSeq };
+  }
+
+  releaseMessageState(colleagueId, messageId) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    if (typeof colleagueId !== 'string' || colleagueId === '' || id === '') return false;
+    const key = this.#messageKey(colleagueId, id);
+    if (this.#getMessageFlights.has(key)) return false;
+    return this.#messageStates.delete(key);
+  }
+
+  getMessageStats() {
+    let subscribers = 0;
+    for (const flight of this.#getMessageFlights.values()) subscribers += flight.subscribers.size;
+    return {
+      maxInflight: this.getMessageMaxInflight,
+      active: this.#getMessageActive,
+      queued: this.#getMessageQueue.length,
+      flights: this.#getMessageFlights.size,
+      subscribers,
+      states: this.#messageStates.size,
+    };
+  }
+
+  abortMessageFetch(colleagueId, messageId = null) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    const flights = [];
+    if (typeof colleagueId === 'string' && colleagueId !== '' && id !== '') {
+      const flight = this.#getMessageFlights.get(this.#messageKey(colleagueId, id));
+      if (flight) flights.push(flight);
+    } else {
+      for (const flight of this.#getMessageFlights.values()) {
+        if (flight.colleagueId === colleagueId) flights.push(flight);
+      }
+    }
+    for (const flight of flights) this.#abandonFlight(flight, 'aborted');
+    return flights.length;
+  }
+
+  #unavailableResult(flight, reason, { message = null, code = null } = {}) {
+    return makeMessageResult('unavailable', {
+      key: flight.key,
+      colleagueId: flight.colleagueId,
+      messageId: flight.messageId,
+      seq: flight.seq,
+    }, { reason, code, message });
+  }
+
+  #settleSubscriber(subscriber, result) {
+    if (subscriber.settled) return;
+    subscriber.settled = true;
+    if (subscriber.timer !== null) {
+      clearTimeout(subscriber.timer);
+      subscriber.timer = null;
+    }
+    if (subscriber.deadlineTimer !== null) {
+      clearTimeout(subscriber.deadlineTimer);
+      subscriber.deadlineTimer = null;
+    }
+    if (subscriber.signal && subscriber.onAbort) {
+      subscriber.signal.removeEventListener('abort', subscriber.onAbort);
+      subscriber.onAbort = null;
+    }
+    subscriber.flight.subscribers.delete(subscriber);
+    subscriber.resolve(result);
+  }
+
+  #afterSubscriberRemoved(flight, reason) {
+    if (flight.settled) return;
+    if (flight.subscribers.size > 0) {
+      let hasForeground = false;
+      for (const subscriber of flight.subscribers) {
+        if (subscriber.priority === 'foreground') {
+          hasForeground = true;
+          break;
+        }
+      }
+      flight.priority = hasForeground ? 'foreground' : 'background';
+      return;
+    }
+    this.#abandonFlight(flight, reason);
+  }
+
+  #abandonFlight(flight, reason) {
+    if (flight.settled) return;
+    flight.settled = true;
+    if (this.#getMessageFlights.get(flight.key) === flight) this.#getMessageFlights.delete(flight.key);
+    if (flight.state === 'queued') {
+      const index = this.#getMessageQueue.indexOf(flight);
+      if (index >= 0) this.#getMessageQueue.splice(index, 1);
+    }
     try {
-      response = await entry.client.im.v1.message.get({ path: { message_id: messageId.trim() } });
+      flight.abortController.abort(new Error(reason));
+    } catch {
+      // abort 回调抛错不应影响订阅者收尾。
+    }
+    const result = this.#unavailableResult(flight, reason);
+    for (const subscriber of [...flight.subscribers]) this.#settleSubscriber(subscriber, result);
+    flight.subscribers.clear();
+  }
+
+  #abortColleagueFlights(colleagueId, reason) {
+    const flights = [];
+    for (const flight of this.#getMessageFlights.values()) {
+      if (flight.colleagueId === colleagueId) flights.push(flight);
+    }
+    for (const flight of flights) this.#abandonFlight(flight, reason);
+    for (const [key, state] of [...this.#messageStates.entries()]) {
+      if (state.colleagueId === colleagueId) this.#messageStates.delete(key);
+    }
+  }
+
+  #startSlotTimer(subscriber) {
+    if (subscriber.settled || subscriber.timer !== null) return;
+    const timeoutMs = Number.isFinite(subscriber.timeoutMs) && subscriber.timeoutMs > 0
+      ? subscriber.timeoutMs
+      : this.getMessageTimeoutMs;
+    subscriber.timer = setTimeout(() => {
+      if (subscriber.settled) return;
+      const flight = subscriber.flight;
+      this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'timeout'));
+      this.#afterSubscriberRemoved(flight, 'timeout');
+    }, timeoutMs);
+  }
+
+  #completeFlightWithoutSlot(flight, reason) {
+    if (flight.settled) return;
+    flight.settled = true;
+    if (this.#getMessageFlights.get(flight.key) === flight) this.#getMessageFlights.delete(flight.key);
+    const result = this.#unavailableResult(flight, reason);
+    for (const subscriber of [...flight.subscribers]) this.#settleSubscriber(subscriber, result);
+    flight.subscribers.clear();
+  }
+
+  #pumpGetMessageQueue() {
+    while (this.#getMessageActive < this.getMessageMaxInflight && this.#getMessageQueue.length > 0) {
+      let index = -1;
+      let bestRank = 2;
+      let bestQueuedAt = Infinity;
+      for (let i = 0; i < this.#getMessageQueue.length; i += 1) {
+        const candidate = this.#getMessageQueue[i];
+        if (candidate.settled || candidate.subscribers.size === 0) {
+          index = i;
+          bestRank = -1;
+          break;
+        }
+        const rank = candidate.priority === 'foreground' ? 0 : 1;
+        if (rank < bestRank || (rank === bestRank && candidate.queuedAt < bestQueuedAt)) {
+          bestRank = rank;
+          bestQueuedAt = candidate.queuedAt;
+          index = i;
+        }
+      }
+      if (index < 0) break;
+      const flight = this.#getMessageQueue.splice(index, 1)[0];
+      if (flight.settled || flight.subscribers.size === 0) continue;
+      const entry = this.#entries.get(flight.colleagueId);
+      const messageApi = entry && !entry.stopping ? entry.client?.im?.v1?.message : null;
+      if (!messageApi || typeof messageApi.get !== 'function') {
+        this.#completeFlightWithoutSlot(flight, !entry || entry.stopping ? 'not-connected' : 'unsupported');
+        continue;
+      }
+      flight.state = 'running';
+      flight.slotHeld = true;
+      flight.generation = entry.generation;
+      flight.client = entry.client;
+      this.#getMessageActive += 1;
+      for (const subscriber of flight.subscribers) this.#startSlotTimer(subscriber);
+      this.#runGetMessageFlight(flight, entry, messageApi).catch((error) => {
+        this.logger.warn?.(`[colleague-agent] 回源消息异常（${flight.colleagueId} / ${flight.messageId}）：${sanitizeText(error, entry?.appSecret ?? '')}`);
+      });
+    }
+  }
+
+  #classifyGetMessageError(flight, error, secret) {
+    const base = {
+      key: flight.key,
+      colleagueId: flight.colleagueId,
+      messageId: flight.messageId,
+      seq: flight.seq,
+    };
+    const info = extractPlatformError(error);
+    if (info) {
+      const result = errorCodeMessageResult(base, info.code, info.msg);
+      if (result.status === 'unavailable') {
+        this.logger.warn?.(`[colleague-agent] 回源消息失败（${flight.colleagueId} / ${flight.messageId}）：${sanitizeText(error, secret)}`);
+      }
+      return result;
+    }
+    const message = sanitizeText(error, secret);
+    this.logger.warn?.(`[colleague-agent] 回源消息失败（${flight.colleagueId} / ${flight.messageId}）：${message}`);
+    return makeUnavailableResult(base, 'network-error', { message });
+  }
+
+  #passesRecheck(subscriber, result) {
+    if (!subscriber.recheck) return true;
+    try {
+      return Boolean(subscriber.recheck(result));
     } catch (error) {
-      throw new FeishuGatewayError(`回源消息失败：${sanitizeText(error, entry.appSecret)}`, {
-        outcome: 'unknown',
-        cause: error,
-      });
+      this.logger.warn?.(`[colleague-agent] 回源结果复查失败（${subscriber.flight.colleagueId} / ${subscriber.flight.messageId}）：${sanitizeText(error)}`);
+      return false;
     }
-    if (!response || (response.code !== undefined && response.code !== 0)) {
-      const code = response?.code ?? 'unknown';
-      throw new FeishuGatewayError(`回源消息失败（code ${code}）：${response?.msg ?? '飞书未返回说明'}`, {
-        outcome: 'failed',
-        code: typeof code === 'number' ? code : null,
-      });
+  }
+
+  async #runGetMessageFlight(flight, entry, messageApi) {
+    let raw = null;
+    let error = null;
+    try {
+      raw = await messageApi.get({ path: { message_id: flight.messageId } }, { signal: flight.abortController.signal });
+    } catch (caught) {
+      error = caught;
     }
-    const items = Array.isArray(response.data?.items)
-      ? response.data.items
-      : (response.data?.message ? [response.data.message] : []);
-    const item = items[0] ?? null;
-    if (!item) return { found: false, deleted: true, item: null };
-    const deleted = item.deleted === true || item.msg_type === 'deleted';
-    return { found: true, deleted, item };
+    this.#getMessageActive = Math.max(0, this.#getMessageActive - 1);
+    flight.slotHeld = false;
+    try {
+      if (!flight.settled) {
+        const currentEntry = this.#entries.get(flight.colleagueId);
+        const current = this.#getMessageFlights.get(flight.key) === flight;
+        const state = this.#messageStates.get(flight.key);
+        let result;
+        if (!current
+          || !currentEntry
+          || currentEntry.stopping
+          || currentEntry.generation !== flight.generation
+          || currentEntry.client !== flight.client) {
+          result = this.#unavailableResult(flight, 'stale');
+        } else if (error !== null) {
+          result = this.#classifyGetMessageError(flight, error, entry?.appSecret ?? '');
+        } else {
+          result = classifyGetMessageResponse(raw, {
+            key: flight.key,
+            colleagueId: flight.colleagueId,
+            messageId: flight.messageId,
+            seq: flight.seq,
+          });
+        }
+        if (result.reason !== 'stale' && state && flight.seq < state.appliedSeq) {
+          result = this.#unavailableResult(flight, 'stale');
+        } else if (result.reason !== 'stale' && state) {
+          state.appliedSeq = Math.max(state.appliedSeq, flight.seq);
+        }
+        flight.settled = true;
+        if (current) this.#getMessageFlights.delete(flight.key);
+        for (const subscriber of [...flight.subscribers]) {
+          if (subscriber.settled) continue;
+          if (subscriber.signal?.aborted) {
+            this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'cancelled'));
+          } else if (subscriber.deadline !== null && subscriber.deadline <= Date.now()) {
+            this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'deadline'));
+          } else if (!this.#passesRecheck(subscriber, result)) {
+            this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'stale'));
+          } else {
+            this.#settleSubscriber(subscriber, result);
+          }
+        }
+        flight.subscribers.clear();
+      }
+    } catch (processingError) {
+      this.logger.warn?.(`[colleague-agent] 处理回源结果失败（${flight.colleagueId} / ${flight.messageId}）：${sanitizeText(processingError, entry?.appSecret ?? '')}`);
+      if (!flight.settled) {
+        flight.settled = true;
+        if (this.#getMessageFlights.get(flight.key) === flight) this.#getMessageFlights.delete(flight.key);
+        const result = this.#unavailableResult(flight, 'internal-error');
+        for (const subscriber of [...flight.subscribers]) this.#settleSubscriber(subscriber, result);
+        flight.subscribers.clear();
+      }
+    } finally {
+      try {
+        this.#pumpGetMessageQueue();
+      } catch (pumpError) {
+        this.logger.warn?.(`[colleague-agent] 调度回源请求失败（${flight.colleagueId} / ${flight.messageId}）：${sanitizeText(pumpError, entry?.appSecret ?? '')}`);
+      }
+    }
+  }
+
+  async getMessage(colleagueId, messageId, {
+    signal = null,
+    timeoutMs = null,
+    priority = 'foreground',
+    deadline = null,
+    recheck = null,
+  } = {}) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    if (id === '') throw new FeishuGatewayError('目标消息 message_id 为空', { outcome: 'failed' });
+    const cid = typeof colleagueId === 'string' ? colleagueId : String(colleagueId ?? '');
+    const key = this.#messageKey(cid, id);
+    const base = { key, colleagueId: cid, messageId: id, seq: 0 };
+    const normalizedPriority = normalizeGetMessagePriority(priority);
+    const resolvedTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : this.getMessageTimeoutMs;
+    const resolvedDeadline = deadline instanceof Date ? deadline.getTime() : (Number.isFinite(deadline) ? Number(deadline) : null);
+    if (signal?.aborted) return makeUnavailableResult(base, 'cancelled');
+    if (resolvedDeadline !== null && resolvedDeadline <= Date.now()) return makeUnavailableResult(base, 'deadline');
+    return await new Promise((resolve) => {
+      let flight = this.#getMessageFlights.get(key);
+      if (!flight || flight.settled) {
+        const state = this.#messageState(key, cid);
+        state.seq += 1;
+        flight = {
+          key,
+          colleagueId: cid,
+          messageId: id,
+          seq: state.seq,
+          priority: normalizedPriority,
+          subscribers: new Set(),
+          abortController: new AbortController(),
+          state: 'queued',
+          settled: false,
+          slotHeld: false,
+          generation: null,
+          client: null,
+          queuedAt: Date.now(),
+        };
+        this.#getMessageFlights.set(key, flight);
+        this.#getMessageQueue.push(flight);
+      } else if (normalizedPriority === 'foreground') {
+        flight.priority = 'foreground';
+      }
+      const subscriber = {
+        flight,
+        priority: normalizedPriority,
+        signal,
+        timeoutMs: resolvedTimeout,
+        deadline: resolvedDeadline,
+        settled: false,
+        timer: null,
+        deadlineTimer: null,
+        onAbort: null,
+        recheck: typeof recheck === 'function' ? recheck : null,
+        resolve,
+      };
+      flight.subscribers.add(subscriber);
+      if (flight.state === 'running') this.#startSlotTimer(subscriber);
+      if (signal) {
+        subscriber.onAbort = () => {
+          if (subscriber.settled) return;
+          this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'cancelled'));
+          this.#afterSubscriberRemoved(flight, 'cancelled');
+        };
+        signal.addEventListener('abort', subscriber.onAbort, { once: true });
+      }
+      if (resolvedDeadline !== null) {
+        const delay = Math.max(0, resolvedDeadline - Date.now());
+        subscriber.deadlineTimer = setTimeout(() => {
+          if (subscriber.settled) return;
+          this.#settleSubscriber(subscriber, this.#unavailableResult(flight, 'deadline'));
+          this.#afterSubscriberRemoved(flight, 'deadline');
+        }, delay);
+      }
+      this.#pumpGetMessageQueue();
+    });
   }
 
   async getChatInfo(colleagueId, chatId, { peerOpenId = '' } = {}) {

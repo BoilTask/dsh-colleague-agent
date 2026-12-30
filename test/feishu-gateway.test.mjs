@@ -11,6 +11,46 @@ import {
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await delay(5);
+  }
+  throw new Error('等待条件超时');
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function messageItem(messageId, msgType, content, extra = {}) {
+  return {
+    message_id: messageId,
+    chat_id: 'oc_group1',
+    msg_type: msgType,
+    create_time: '1700000000000',
+    update_time: '1700000000000',
+    deleted: false,
+    body: { content: typeof content === 'string' ? content : JSON.stringify(content) },
+    ...extra,
+  };
+}
+
+function messageGetResponse(...items) {
+  return { code: 0, msg: 'success', data: { items } };
+}
+
 function createFakeSdk({ failHttp = null } = {}) {
   const state = { httpCalls: [], clients: [], websockets: [] };
   class FakeEventDispatcher {
@@ -59,16 +99,24 @@ function createFakeSdk({ failHttp = null } = {}) {
             },
           },
           message: {
+            get: async (payload, options) => {
+              this.calls.push(['messageGet', payload, options]);
+              if (state.messageGetResponder) return state.messageGetResponder(payload, options);
+              return { code: 0, data: { items: [] } };
+            },
             reply: async (payload) => {
               this.calls.push(['reply', payload]);
+              if (state.replyResponder) return state.replyResponder(payload);
               return { code: 0, data: { message_id: 'om_reply_1' } };
             },
             create: async (payload) => {
               this.calls.push(['create', payload]);
+              if (state.createResponder) return state.createResponder(payload);
               return { code: 0, data: { message_id: 'om_sent_1' } };
             },
             patch: async (payload) => {
               this.calls.push(['patch', payload]);
+              if (state.patchResponder) return state.patchResponder(payload);
               return { code: 0, data: {} };
             },
             delete: async (payload) => {
@@ -85,10 +133,12 @@ function createFakeSdk({ failHttp = null } = {}) {
           messageReaction: {
             create: async (payload) => {
               this.calls.push(['reactionCreate', payload]);
+              if (state.reactionCreateResponder) return state.reactionCreateResponder(payload);
               return { code: 0, data: { reaction_id: 'reaction_1' } };
             },
             delete: async (payload) => {
               this.calls.push(['reactionDelete', payload]);
+              if (state.reactionDeleteResponder) return state.reactionDeleteResponder(payload);
               return { code: 0, data: {} };
             },
           },
@@ -593,4 +643,666 @@ test('card action callbacks are routed to onCardAction and return its toast resp
   assert.equal(actions.length, 1);
   assert.equal(actions[0].colleagueId, 'xiaotong');
   assert.equal(actions[0].payload.event.operator.open_id, 'ou_1');
+});
+
+test('getMessage classifies found subtypes, deleted, unavailable and forbidden', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 200 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const respond = (response) => {
+    state.messageGetResponder = () => response;
+  };
+
+  respond(messageGetResponse(messageItem('om_1', 'text', { text: '你好' })));
+  let result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtype, 'readable');
+  assert.equal(result.found, true);
+  assert.equal(result.deleted, false);
+  assert.equal(result.item.message_id, 'om_1');
+  assert.equal(result.seq, 1);
+  assert.equal(result.key, 'xiaotong:om_1');
+  assert.equal(result.colleagueId, 'xiaotong');
+  assert.equal(result.messageId, 'om_1');
+
+  respond(messageGetResponse(messageItem('om_1', 'text', { text: '   ' })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtype, 'confirmed-empty');
+  assert.equal(result.seq, 2);
+
+  respond(messageGetResponse(messageItem('om_1', 'interactive', { schema: '2.0', body: { elements: [] } })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.subtype, 'confirmed-empty');
+
+  respond(messageGetResponse(messageItem('om_1', 'post', { title: '', content: [] })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.subtype, 'confirmed-empty');
+
+  respond(messageGetResponse(messageItem('om_1', 'interactive', {
+    schema: '2.0',
+    header: { title: { tag: 'plain_text', content: '标题' } },
+    body: { elements: [{ tag: 'markdown', content: '正文' }] },
+  })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.subtype, 'readable');
+
+  respond(messageGetResponse(messageItem('om_1', 'interactive', { type: 'card', data: { card_id: 'card_1' } })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtype, 'unexpandable');
+
+  respond(messageGetResponse(messageItem('om_1', 'interactive', { foo: 'bar' })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.subtype, 'unexpandable');
+
+  respond(messageGetResponse(messageItem('om_1', 'text', '{broken')));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtype, 'parse-error');
+
+  respond(messageGetResponse(messageItem('om_1', 'text', { foo: 1 })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.subtype, 'parse-error');
+
+  respond(messageGetResponse(messageItem('om_1', 'text', { text: 'x' }, { deleted: true })));
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'deleted');
+  assert.equal(result.deleted, true);
+  assert.equal(result.found, false);
+  assert.equal(result.item, null);
+  assert.equal(result.subtype, null);
+
+  respond({ code: 230011, msg: 'The message is recalled.' });
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'deleted');
+  assert.equal(result.code, 230011);
+
+  respond(messageGetResponse());
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'no-item');
+  assert.equal(result.found, false);
+  assert.equal(result.deleted, false);
+  assert.equal(result.item, null);
+
+  respond(null);
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'empty-response');
+
+  respond({ code: 0, data: {} });
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.reason, 'no-item');
+
+  state.messageGetResponder = () => {
+    throw new Error('socket hang up');
+  };
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'network-error');
+
+  respond({ code: 99991663, msg: 'token invalid' });
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.code, 99991663);
+
+  respond({ code: 99991672, msg: 'permission denied' });
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'forbidden');
+  assert.equal(result.code, 99991672);
+  assert.equal(result.found, false);
+  assert.equal(result.deleted, false);
+
+  respond({ code: 230002, msg: 'bot not in chat' });
+  result = await gateway.getMessage('xiaotong', 'om_1');
+  assert.equal(result.status, 'forbidden');
+});
+
+test('getMessage single-flights concurrent fetches and tracks per-message seq state', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 500 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gate = deferred();
+  let calls = 0;
+  state.messageGetResponder = async () => {
+    calls += 1;
+    await gate.promise;
+    return messageGetResponse(messageItem('om_same', 'text', { text: '共享结果' }));
+  };
+  const first = gateway.getMessage('xiaotong', 'om_same', { priority: 'background' });
+  const second = gateway.getMessage('xiaotong', 'om_same', { priority: 'foreground' });
+  await waitFor(() => calls === 1);
+  assert.equal(calls, 1);
+  assert.equal(gateway.getMessageStats().active, 1);
+  gate.resolve();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(a.status, 'found');
+  assert.equal(b.status, 'found');
+  assert.equal(a.seq, 1);
+  assert.equal(b.seq, 1);
+  assert.equal(a.item.message_id, 'om_same');
+  assert.equal(gateway.getMessageStats().active, 0);
+  assert.deepEqual(gateway.getMessageSeq('xiaotong', 'om_same'), { seq: 1, appliedSeq: 1 });
+  assert.deepEqual(gateway.applyMessageSeq('xiaotong', 'om_same', 1), { accepted: true, appliedSeq: 1 });
+
+  state.messageGetResponder = () => messageGetResponse(messageItem('om_same', 'text', { text: '更新' }));
+  const third = await gateway.getMessage('xiaotong', 'om_same');
+  assert.equal(third.seq, 2);
+  assert.deepEqual(gateway.applyMessageSeq('xiaotong', 'om_same', 1), { accepted: false, appliedSeq: 2 });
+  assert.equal(gateway.releaseMessageState('xiaotong', 'om_same'), true);
+  assert.equal(gateway.getMessageStats().states, 0);
+  const fourth = await gateway.getMessage('xiaotong', 'om_same');
+  assert.equal(fourth.seq, 1);
+});
+
+test('getMessage cancels subscribers independently and aborts the shared request only after the last leaves', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 500 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gate = deferred();
+  const signals = [];
+  let calls = 0;
+  state.messageGetResponder = async (_payload, options) => {
+    calls += 1;
+    signals.push(options?.signal ?? null);
+    return await gate.promise;
+  };
+  const backgroundController = new AbortController();
+  const background = gateway.getMessage('xiaotong', 'om_shared', {
+    signal: backgroundController.signal,
+    priority: 'background',
+  });
+  await waitFor(() => calls === 1);
+  const foreground = gateway.getMessage('xiaotong', 'om_shared', { priority: 'foreground' });
+  assert.equal(calls, 1);
+  assert.equal(signals[0]?.aborted, false);
+  backgroundController.abort();
+  const backgroundResult = await background;
+  assert.equal(backgroundResult.status, 'unavailable');
+  assert.equal(backgroundResult.reason, 'cancelled');
+  assert.equal(signals[0]?.aborted, false);
+  assert.equal(gateway.getMessageStats().active, 1);
+  assert.equal(gateway.getMessageStats().subscribers, 1);
+  gate.resolve(messageGetResponse(messageItem('om_shared', 'text', { text: '前台仍拿到结果' })));
+  const foregroundResult = await foreground;
+  assert.equal(foregroundResult.status, 'found');
+  assert.equal(foregroundResult.item.message_id, 'om_shared');
+
+  const gate2 = deferred();
+  const signals2 = [];
+  state.messageGetResponder = async (_payload, options) => {
+    signals2.push(options?.signal ?? null);
+    return await gate2.promise;
+  };
+  const controller = new AbortController();
+  const pending = gateway.getMessage('xiaotong', 'om_abandon', { signal: controller.signal, timeoutMs: 5000 });
+  await waitFor(() => signals2.length === 1);
+  controller.abort();
+  const cancelled = await pending;
+  assert.equal(cancelled.status, 'unavailable');
+  assert.equal(cancelled.reason, 'cancelled');
+  assert.equal(signals2[0]?.aborted, true);
+  assert.equal(gateway.getMessageStats().active, 1);
+  assert.equal(gateway.getMessageStats().flights, 0);
+  gate2.resolve(messageGetResponse(messageItem('om_abandon', 'text', { text: '迟到结果' })));
+  await waitFor(() => gateway.getMessageStats().active === 0);
+  assert.equal(gateway.getMessageStats().flights, 0);
+});
+
+test('getMessage limits real in-flight fetches to 3 and serves foreground before background', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 2000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gates = new Map();
+  const started = [];
+  state.messageGetResponder = async (payload) => {
+    const id = payload.path.message_id;
+    started.push(id);
+    const gate = deferred();
+    gates.set(id, gate);
+    return await gate.promise;
+  };
+  const requests = ['om_a', 'om_b', 'om_c', 'om_d'].map((id) => (
+    gateway.getMessage('xiaotong', id, { priority: 'background' })
+  ));
+  await waitFor(() => started.length === 3);
+  assert.deepEqual(started, ['om_a', 'om_b', 'om_c']);
+  assert.equal(gateway.getMessageStats().active, 3);
+  assert.equal(gateway.getMessageStats().queued, 1);
+
+  const backgroundController = new AbortController();
+  const queuedBackground = gateway.getMessage('xiaotong', 'om_e', {
+    priority: 'background',
+    signal: backgroundController.signal,
+  });
+  const queuedForeground = gateway.getMessage('xiaotong', 'om_f', { priority: 'foreground' });
+  const elevatedForeground = gateway.getMessage('xiaotong', 'om_e', { priority: 'foreground' });
+  backgroundController.abort();
+  const cancelledBackground = await queuedBackground;
+  assert.equal(cancelledBackground.status, 'unavailable');
+  assert.equal(cancelledBackground.reason, 'cancelled');
+  assert.equal(gateway.getMessageStats().queued, 3);
+
+  gates.get('om_a').resolve(messageGetResponse(messageItem('om_a', 'text', { text: 'a' })));
+  await waitFor(() => started.length === 4);
+  assert.equal(started[3], 'om_e');
+  gates.get('om_b').resolve(messageGetResponse(messageItem('om_b', 'text', { text: 'b' })));
+  await waitFor(() => started.length === 5);
+  assert.equal(started[4], 'om_f');
+  gates.get('om_c').resolve(messageGetResponse(messageItem('om_c', 'text', { text: 'c' })));
+  await waitFor(() => started.length === 6);
+  assert.equal(started[5], 'om_d');
+  for (const id of ['om_e', 'om_f', 'om_d']) {
+    gates.get(id).resolve(messageGetResponse(messageItem(id, 'text', { text: id })));
+  }
+  const results = await Promise.all(requests.concat([queuedForeground, elevatedForeground]));
+  assert.equal(results.every((result) => result.status === 'found'), true);
+  assert.equal(gateway.getMessageStats().active, 0);
+});
+
+test('getMessage starts timeout at slot acquisition, supports deadline, and holds slots until settle', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 30 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gates = new Map();
+  state.messageGetResponder = async (payload) => {
+    const id = payload.path.message_id;
+    const gate = deferred();
+    gates.set(id, gate);
+    return await gate.promise;
+  };
+  const busy = ['om_1', 'om_2', 'om_3'].map((id) => (
+    gateway.getMessage('xiaotong', id, { timeoutMs: 5000 })
+  ));
+  await waitFor(() => gates.size === 3);
+  const queued = gateway.getMessage('xiaotong', 'om_4', { timeoutMs: 30 });
+  let queuedSettled = false;
+  queued.then(() => {
+    queuedSettled = true;
+  });
+  await delay(60);
+  assert.equal(queuedSettled, false);
+  assert.equal(gateway.getMessageStats().queued, 1);
+
+  const deadlineResult = await gateway.getMessage('xiaotong', 'om_5', { deadline: Date.now() + 15 });
+  assert.equal(deadlineResult.status, 'unavailable');
+  assert.equal(deadlineResult.reason, 'deadline');
+
+  gates.get('om_1').resolve(messageGetResponse(messageItem('om_1', 'text', { text: '1' })));
+  await waitFor(() => gates.has('om_4'));
+  const result4 = await queued;
+  assert.equal(result4.status, 'unavailable');
+  assert.equal(result4.reason, 'timeout');
+  assert.equal(gateway.getMessageStats().active, 3);
+  gates.get('om_4').resolve(messageGetResponse(messageItem('om_4', 'text', { text: 'late' })));
+  await waitFor(() => gateway.getMessageStats().active === 2);
+  gates.get('om_2').resolve(messageGetResponse(messageItem('om_2', 'text', { text: '2' })));
+  gates.get('om_3').resolve(messageGetResponse(messageItem('om_3', 'text', { text: '3' })));
+  const busyResults = await Promise.all(busy);
+  assert.equal(busyResults.every((result) => result.status === 'found'), true);
+});
+
+test('getMessage aborts in-flight fetches on disconnect without unhandled rejections', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 5000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gate = deferred();
+  const signals = [];
+  state.messageGetResponder = async (_payload, options) => {
+    signals.push(options?.signal ?? null);
+    return await gate.promise;
+  };
+  const pending = gateway.getMessage('xiaotong', 'om_late');
+  await waitFor(() => signals.length === 1);
+  await gateway.disconnect('xiaotong');
+  const result = await pending;
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.reason, 'disconnected');
+  assert.equal(signals[0]?.aborted, true);
+  assert.equal(gateway.getMessageStats().active, 1);
+  gate.reject(new Error('socket hang up'));
+  await waitFor(() => gateway.getMessageStats().active === 0);
+  await delay(20);
+  assert.deepEqual(unhandled, []);
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  state.messageGetResponder = () => messageGetResponse(messageItem('om_ok', 'text', { text: 'ok' }));
+  const fresh = await gateway.getMessage('xiaotong', 'om_ok');
+  assert.equal(fresh.status, 'found');
+  assert.equal(fresh.seq, 1);
+});
+
+test('getMessage applies timeout to a subscriber joining an already running single-flight', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 5000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gate = deferred();
+  let calls = 0;
+  state.messageGetResponder = async () => {
+    calls += 1;
+    return await gate.promise;
+  };
+  const first = gateway.getMessage('xiaotong', 'om_join', { timeoutMs: 5000 });
+  await waitFor(() => calls === 1);
+  const joined = await gateway.getMessage('xiaotong', 'om_join', { timeoutMs: 20 });
+  assert.equal(joined.status, 'unavailable');
+  assert.equal(joined.reason, 'timeout');
+  assert.equal(joined.seq, 1);
+  gate.resolve(messageGetResponse(messageItem('om_join', 'text', { text: 'ok' })));
+  const firstResult = await first;
+  assert.equal(firstResult.status, 'found');
+  assert.equal(firstResult.seq, 1);
+});
+
+test('abortMessageFetch aborts one message or all messages for a colleague', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 5000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const gates = new Map();
+  state.messageGetResponder = async (payload) => {
+    const id = payload.path.message_id;
+    const gate = deferred();
+    gates.set(id, gate);
+    return await gate.promise;
+  };
+  const one = gateway.getMessage('xiaotong', 'om_one');
+  const two = gateway.getMessage('xiaotong', 'om_two');
+  await waitFor(() => gates.size === 2);
+  assert.equal(gateway.abortMessageFetch('xiaotong', 'om_one'), 1);
+  const oneResult = await one;
+  assert.equal(oneResult.status, 'unavailable');
+  assert.equal(oneResult.reason, 'aborted');
+  assert.equal(gateway.getMessageStats().active, 2);
+  gates.get('om_one').resolve(messageGetResponse(messageItem('om_one', 'text', { text: 'late' })));
+  await waitFor(() => gateway.getMessageStats().active === 1);
+  assert.equal(gateway.abortMessageFetch('xiaotong'), 1);
+  const twoResult = await two;
+  assert.equal(twoResult.status, 'unavailable');
+  assert.equal(twoResult.reason, 'aborted');
+  gates.get('om_two').reject(new Error('aborted by gateway'));
+  await waitFor(() => gateway.getMessageStats().active === 0);
+});
+
+test('getMessage runs per-subscriber recheck before returning a result', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, getMessageTimeoutMs: 500 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  state.messageGetResponder = () => messageGetResponse(messageItem('om_recheck', 'text', { text: '内容' }));
+  let allowed = false;
+  const rejected = await gateway.getMessage('xiaotong', 'om_recheck', { recheck: () => allowed });
+  assert.equal(rejected.status, 'unavailable');
+  assert.equal(rejected.reason, 'stale');
+  allowed = true;
+  const accepted = await gateway.getMessage('xiaotong', 'om_recheck', { recheck: () => allowed });
+  assert.equal(accepted.status, 'found');
+  assert.equal(accepted.seq, 2);
+  const thrown = await gateway.getMessage('xiaotong', 'om_recheck', {
+    recheck: () => {
+      throw new Error('local state broken');
+    },
+  });
+  assert.equal(thrown.status, 'unavailable');
+  assert.equal(thrown.reason, 'stale');
+});
+
+test('outbound tri-state interface reports sent and public methods keep returning success objects', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const card = { schema: '2.0', body: { elements: [] } };
+  const sent = await gateway.outbound.replyText('xiaotong', 'om_1', '你好');
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.reasonKind, null);
+  assert.equal(sent.operation, 'replyText');
+  assert.deepEqual(sent.value, { providerMessageId: 'om_reply_1' });
+  assert.equal(sent.error, null);
+  assert.deepEqual(sent.outbound, {
+    status: 'sent',
+    reasonKind: null,
+    operation: 'replyText',
+    code: 0,
+    message: null,
+  });
+  assert.deepEqual(await gateway.replyText('xiaotong', 'om_1', '你好'), { providerMessageId: 'om_reply_1' });
+  const results = await Promise.all([
+    gateway.outbound.replyCard('xiaotong', 'om_1', card),
+    gateway.outbound.updateCard('xiaotong', 'om_1', card),
+    gateway.outbound.createCardEntity('xiaotong', card),
+    gateway.outbound.replyCardEntity('xiaotong', 'om_1', 'card_1'),
+    gateway.outbound.updateCardEntity('xiaotong', 'card_1', card, 1),
+    gateway.outbound.updateCardElementContent('xiaotong', 'card_1', 'answer', '你好', 2),
+    gateway.outbound.updateCardSettings('xiaotong', 'card_1', { config: {} }, 3),
+    gateway.outbound.addReaction('xiaotong', 'om_1'),
+    gateway.outbound.removeReaction('xiaotong', 'om_1', 'reaction_1'),
+    gateway.outbound.replyMedia('xiaotong', 'om_1', { msgType: 'image', content: { image_key: 'img_1' } }),
+    gateway.outbound.sendText('xiaotong', 'oc_group1', '通知'),
+    gateway.outbound.sendCard('xiaotong', 'oc_group1', card),
+  ]);
+  assert.equal(results.every((item) => item.status === 'sent'), true);
+});
+
+test('outbound classifies explicit platform rejections and public methods throw FeishuGatewayError', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const card = { schema: '2.0', body: { elements: [] } };
+
+  state.patchResponder = () => ({ code: 230011, msg: 'message recalled' });
+  const patchResult = await gateway.outbound.updateCard('xiaotong', 'om_1', card);
+  assert.equal(patchResult.status, 'rejected');
+  assert.equal(patchResult.reasonKind, 'platform');
+  assert.equal(patchResult.value, null);
+  assert.equal(patchResult.outbound.status, 'rejected');
+  assert.equal(patchResult.outbound.reasonKind, 'platform');
+  assert.equal(patchResult.outbound.operation, 'updateCard');
+  assert.equal(patchResult.outbound.code, 230011);
+  assert.ok(patchResult.error instanceof FeishuGatewayError);
+  await assert.rejects(
+    () => gateway.updateCard('xiaotong', 'om_1', card),
+    (error) => error instanceof FeishuGatewayError
+      && error.outcome === 'failed'
+      && error.outbound.status === 'rejected'
+      && error.outbound.reasonKind === 'platform'
+      && error.outbound.operation === 'updateCard'
+      && error.code === 230011,
+  );
+
+  state.cardkitResponder = (action) => ({ code: 300317, msg: `rejected ${action}` });
+  for (const call of [
+    () => gateway.outbound.createCardEntity('xiaotong', card),
+    () => gateway.outbound.updateCardEntity('xiaotong', 'card_1', card, 1),
+    () => gateway.outbound.updateCardElementContent('xiaotong', 'card_1', 'answer', 'x', 1),
+    () => gateway.outbound.updateCardSettings('xiaotong', 'card_1', {}, 1),
+  ]) {
+    const result = await call();
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.reasonKind, 'platform');
+    assert.equal(result.error.code, 300317);
+  }
+
+  state.replyResponder = () => ({ code: 230011, msg: 'message recalled' });
+  const reply = await gateway.outbound.replyText('xiaotong', 'om_1', 'x');
+  assert.equal(reply.status, 'rejected');
+  assert.equal(reply.reasonKind, 'platform');
+  assert.equal((await gateway.outbound.replyCard('xiaotong', 'om_1', card)).status, 'rejected');
+  assert.equal((await gateway.outbound.replyCardEntity('xiaotong', 'om_1', 'card_1')).status, 'rejected');
+  assert.equal((await gateway.outbound.replyMedia('xiaotong', 'om_1', { msgType: 'image', content: { image_key: 'img_1' } })).status, 'rejected');
+  state.createResponder = () => ({ code: 230011, msg: 'message recalled' });
+  assert.equal((await gateway.outbound.sendText('xiaotong', 'oc_group1', 'x')).status, 'rejected');
+  assert.equal((await gateway.outbound.sendCard('xiaotong', 'oc_group1', card)).status, 'rejected');
+  state.reactionCreateResponder = () => ({ code: 230027, msg: 'no permission' });
+  const reaction = await gateway.outbound.addReaction('xiaotong', 'om_1');
+  assert.equal(reaction.status, 'rejected');
+  assert.equal(reaction.reasonKind, 'platform');
+  assert.equal(reaction.error.code, 230027);
+  state.reactionDeleteResponder = () => ({ code: 230027, msg: 'no permission' });
+  assert.equal((await gateway.outbound.removeReaction('xiaotong', 'om_1', 'reaction_1')).status, 'rejected');
+
+  state.replyResponder = () => {
+    const error = new Error('request failed');
+    error.response = { data: { code: 230027, msg: 'no permission' } };
+    throw error;
+  };
+  const thrown = await gateway.outbound.replyText('xiaotong', 'om_1', 'x');
+  assert.equal(thrown.status, 'rejected');
+  assert.equal(thrown.reasonKind, 'platform');
+  assert.equal(thrown.error.code, 230027);
+});
+
+test('outbound classifies local validation failures as rejected(pre-send-local) without calling the platform', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+  const before = client.calls.length;
+  const card = { schema: '2.0', body: { elements: [] } };
+  const cases = [
+    () => gateway.outbound.replyText('xiaotong', 'om_1', '   '),
+    () => gateway.outbound.replyCard('xiaotong', 'om_1', null),
+    () => gateway.outbound.updateCard('xiaotong', '', card),
+    () => gateway.outbound.updateCardEntity('xiaotong', 'card_1', card, 0),
+    () => gateway.outbound.updateCardElementContent('xiaotong', 'card_1', 'answer', '', 1),
+    () => gateway.outbound.updateCardSettings('xiaotong', 'card_1', {}, 0),
+    () => gateway.outbound.addReaction('xiaotong', 'om_1', ''),
+    () => gateway.outbound.removeReaction('xiaotong', 'om_1', ''),
+    () => gateway.outbound.replyMedia('xiaotong', 'om_1', { msgType: 'sticker', content: {} }),
+    () => gateway.outbound.sendText('xiaotong', '', 'x'),
+    () => gateway.outbound.sendCard('xiaotong', 'oc_group1', null),
+    () => gateway.outbound.replyText('missing', 'om_1', 'x'),
+  ];
+  for (const call of cases) {
+    const result = await call();
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.reasonKind, 'pre-send-local');
+    assert.equal(result.outbound.status, 'rejected');
+    assert.equal(result.outbound.reasonKind, 'pre-send-local');
+    assert.ok(result.error instanceof FeishuGatewayError);
+    assert.equal(result.error.outcome, 'failed');
+    assert.equal(result.error.outbound.status, 'rejected');
+    assert.equal(result.error.outbound.reasonKind, 'pre-send-local');
+  }
+  assert.equal(client.calls.length, before);
+
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = await gateway.outbound.replyText('xiaotong', 'om_1', 'x', { signal: controller.signal });
+  assert.equal(aborted.status, 'rejected');
+  assert.equal(aborted.reasonKind, 'pre-send-local');
+  assert.equal(client.calls.length, before);
+  await assert.rejects(
+    () => gateway.replyText('xiaotong', 'om_1', '   '),
+    (error) => error instanceof FeishuGatewayError
+      && error.outbound.status === 'rejected'
+      && error.outbound.reasonKind === 'pre-send-local'
+      && error.outbound.operation === 'replyText'
+      && error.outcome === 'failed',
+  );
+});
+
+test('outbound classifies empty, incomplete, timeout and network outcomes as unknown', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000, requestTimeoutMs: 5000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const card = { schema: '2.0', body: { elements: [] } };
+  const expectUnknown = async (resultPromise, operation) => {
+    const result = await resultPromise;
+    assert.equal(result.status, 'unknown', `${operation} 应为 unknown`);
+    assert.equal(result.reasonKind, null);
+    assert.equal(result.outbound.status, 'unknown');
+    assert.equal(result.outbound.reasonKind, null);
+    assert.equal(result.outbound.operation, operation);
+    assert.equal(result.value, null);
+    assert.ok(result.error instanceof FeishuGatewayError);
+    assert.equal(result.error.outcome, 'unknown');
+    assert.equal(result.error.outbound.status, 'unknown');
+    return result;
+  };
+
+  state.patchResponder = () => null;
+  await expectUnknown(gateway.outbound.updateCard('xiaotong', 'om_1', card), 'updateCard');
+  state.cardkitResponder = () => null;
+  await expectUnknown(gateway.outbound.updateCardEntity('xiaotong', 'card_1', card, 1), 'updateCardEntity');
+  await expectUnknown(gateway.outbound.updateCardElementContent('xiaotong', 'card_1', 'answer', 'x', 1), 'updateCardElementContent');
+  await expectUnknown(gateway.outbound.updateCardSettings('xiaotong', 'card_1', {}, 1), 'updateCardSettings');
+  await expectUnknown(gateway.outbound.createCardEntity('xiaotong', card), 'createCardEntity');
+  state.replyResponder = () => null;
+  await expectUnknown(gateway.outbound.replyText('xiaotong', 'om_1', 'x'), 'replyText');
+  await expectUnknown(gateway.outbound.replyCard('xiaotong', 'om_1', card), 'replyCard');
+  state.createResponder = () => null;
+  await expectUnknown(gateway.outbound.sendText('xiaotong', 'oc_group1', 'x'), 'sendText');
+  await expectUnknown(gateway.outbound.sendCard('xiaotong', 'oc_group1', card), 'sendCard');
+  state.reactionCreateResponder = () => null;
+  await expectUnknown(gateway.outbound.addReaction('xiaotong', 'om_1'), 'addReaction');
+  state.reactionDeleteResponder = () => null;
+  await expectUnknown(gateway.outbound.removeReaction('xiaotong', 'om_1', 'reaction_1'), 'removeReaction');
+
+  state.patchResponder = () => ({ code: 0 });
+  await expectUnknown(gateway.outbound.updateCard('xiaotong', 'om_1', card), 'updateCard');
+  state.patchResponder = () => ({ data: {} });
+  await expectUnknown(gateway.outbound.updateCard('xiaotong', 'om_1', card), 'updateCard');
+  state.replyResponder = () => ({ code: 0, data: {} });
+  const missingId = await expectUnknown(gateway.outbound.replyText('xiaotong', 'om_1', 'x'), 'replyText');
+  assert.match(missingId.error.message, /未返回回复的 message_id/);
+  state.cardkitResponder = () => ({ code: 0, data: {} });
+  await expectUnknown(gateway.outbound.createCardEntity('xiaotong', card), 'createCardEntity');
+  state.reactionCreateResponder = () => ({ code: 0, data: {} });
+  await expectUnknown(gateway.outbound.addReaction('xiaotong', 'om_1'), 'addReaction');
+
+  state.patchResponder = () => {
+    throw new Error('socket hang up');
+  };
+  await expectUnknown(gateway.outbound.updateCard('xiaotong', 'om_1', card), 'updateCard');
+  state.patchResponder = () => {
+    const error = new Error('timeout of 15000ms exceeded');
+    error.code = 'ECONNABORTED';
+    throw error;
+  };
+  await expectUnknown(gateway.outbound.updateCard('xiaotong', 'om_1', card), 'updateCard');
+
+  const never = new Promise(() => {});
+  state.patchResponder = () => never;
+  const timedOut = await expectUnknown(
+    gateway.outbound.updateCard('xiaotong', 'om_1', card, { timeoutMs: 20 }),
+    'updateCard',
+  );
+  assert.match(timedOut.error.message, /超时（20ms）/);
+
+  const controller = new AbortController();
+  const pending = gateway.outbound.updateCard('xiaotong', 'om_1', card, { signal: controller.signal });
+  await delay(10);
+  controller.abort();
+  await expectUnknown(pending, 'updateCard');
+
+  state.patchResponder = () => null;
+  await assert.rejects(
+    () => gateway.updateCard('xiaotong', 'om_1', card),
+    (error) => error instanceof FeishuGatewayError
+      && error.outcome === 'unknown'
+      && error.outbound.status === 'unknown'
+      && error.outbound.reasonKind === null,
+  );
+  await delay(20);
+  assert.deepEqual(unhandled, []);
 });
