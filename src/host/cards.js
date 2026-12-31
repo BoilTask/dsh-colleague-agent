@@ -1257,7 +1257,7 @@ function stepPill(step) {
       text: {
         tag: 'plain_text',
         content: neutralizeMentions(step.action),
-        text_size: 'x-small',
+        text_size: 'notation',
         text_color: 'grey',
         text_align: 'left',
       },
