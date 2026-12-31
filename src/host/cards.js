@@ -522,11 +522,11 @@ function performanceMetricTiles(summary) {
     tiles.push({ label: '输入 tokens', value: formatExactCount(summary.promptTokens) });
     tiles.push({ label: '输出 tokens', value: formatExactCount(summary.outputTokens) });
   }
-  if (summary.usageAvailable && summary.cacheHitPercent !== '') {
-    tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
-  }
   if (summary.ttftMs !== null) {
     tiles.push({ label: '首字延迟', value: formatLatency(summary.ttftMs) });
+  }
+  if (summary.usageAvailable && summary.cacheHitPercent !== '') {
+    tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
   }
   return tiles;
 }

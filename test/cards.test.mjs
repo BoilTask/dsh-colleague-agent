@@ -1372,8 +1372,8 @@ test('performance panel renders aligned metric tiles and a provenance footer fir
   assert.deepEqual(performanceTiles(perf), [
     { label: '输入 tokens', value: '4,950' },
     { label: '输出 tokens', value: '400' },
-    { label: '缓存命中', value: '38.4%' },
     { label: '首字延迟', value: '150ms' },
+    { label: '缓存命中', value: '38.4%' },
   ]);
   const row = perf.elements[0];
   assert.equal(row.flex_mode, 'flow');
@@ -1502,8 +1502,8 @@ test('performance panel keeps a partial cache hit below 100 percent', () => {
   assert.deepEqual(performanceTiles(perf), [
     { label: '输入 tokens', value: '10,000' },
     { label: '输出 tokens', value: '1' },
-    { label: '缓存命中', value: '99.9%' },
     { label: '首字延迟', value: '100ms' },
+    { label: '缓存命中', value: '99.9%' },
   ]);
   assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1s · 缓存读取 9,999</font>");
 });

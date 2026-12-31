@@ -11,7 +11,7 @@
 
 | 主题 | 结论 |
 | --- | --- |
-| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏为「性能用量」+ 灰色摘要（`12.3k tokens · 42 tok/s`），嵌套子面板标题不加粗；外层「执行过程」标题保持加粗，卡片底部完成时间和其它面板不变。正文为一行等宽紧凑指标块（单个 `column_set`，`flex_mode: flow`，灰底 `column`、8px 内边距、每块两行：标签 notation 灰色、数值 heading 默认色；单位并入标签）+ 单行灰色 notation 页脚：按可用数据依次生成「输入 tokens」「输出 tokens」「缓存命中」「首字延迟」（首字延迟放最后）至多四块；页脚依次展示模型、模型耗时、缓存读取/写入、含推理 token 与「不含子任务用量」（按数据存在性追加）。原正文中与标题摘要重复的第一行已删除。 |
+| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏为「性能用量」+ 灰色摘要（`12.3k tokens · 42 tok/s`），嵌套子面板标题不加粗；外层「执行过程」标题保持加粗，卡片底部完成时间和其它面板不变。正文为一行等宽紧凑指标块（单个 `column_set`，`flex_mode: flow`，灰底 `column`、8px 内边距、每块两行：标签 notation 灰色、数值 heading 默认色；单位并入标签）+ 单行灰色 notation 页脚：按可用数据依次生成「输入 tokens」「输出 tokens」「首字延迟」「缓存命中」（缓存命中放最后）至多四块；页脚依次展示模型、模型耗时、缓存读取/写入、含推理 token 与「不含子任务用量」（按数据存在性追加）。原正文中与标题摘要重复的第一行已删除。 |
 | 数据来源 | 只统计当前主会话根 Agent 的模型请求：在 `runAction` 中监听 DSH 的 `agent/request-finish` waterfall 事件（保持 `next()` 链路），读取 `usage`、`config.provider/model`、`startTime`、`endTime`；在 `agent/assistant-stream` 的 chunk 帧记录每个 `attemptId` 的首个 token 时间（与 DSH `isTokenDelta` 同口径：非空文本/推理增量，或带名称/非空参数的 tool-call 增量）。 |
 | Token 用量口径 | 汇总每次已完成请求的精确 provider 用量：总用量 = 输入侧（未缓存输入 + 缓存读取 + 缓存写入）+ 输出；缓存命中率 = 缓存读取 / 输入侧总量；推理 token 作为输出的子集展示。不折算金额。DSH 的 `TokenUsage.inputTokens` 只含未缓存输入；缺缓存桶但提供 `totalTokens` 时仍可展示输入/输出，只是不展示缓存明细。 |
 | TPS / TTFT / 模型耗时 | TPS（界面标签「输出速度」）= 输出 token / 首字后的解码时长（`endTime - firstTokenAt`），不含 TTFT 与工具时间，与 DSH `sessionStats` 口径一致；TTFT（「首字延迟」）= 每次有首字的请求 `firstTokenAt - startTime` 的平均值，明细里带请求次数；模型耗时为每次请求 `endTime - startTime` 之和。 |
