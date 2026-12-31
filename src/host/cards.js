@@ -1264,9 +1264,31 @@ function stepPill(step) {
   };
 }
 
+function stepSeparatorElements() {
+  // 分隔符用图标（非文本、非图片元素）：标准图标 ellipse_outlined 画成小圆点，不参与拖选/复制；
+  // 标准图标自带 16px 盒子，用负 margin 收紧占位，避免撑大序号与胶囊之间的间距。
+  return [{
+    tag: 'div',
+    width: 'auto',
+    icon: { tag: 'standard_icon', token: 'ellipse_outlined', color: 'grey' },
+    text: { tag: 'plain_text', content: ' ', text_size: 'notation', text_color: 'grey', text_align: 'left' },
+    margin: '-4px -5px -4px -5px',
+  }];
+}
+
 function stepRowElements(step, number) {
   const style = toolStyle(step.name);
-  const content = [stepPill(step)];
+  const content = [{
+    tag: 'column_set',
+    horizontal_spacing: '4px',
+    horizontal_align: 'left',
+    flex_mode: 'none',
+    vertical_align: 'center',
+    columns: [
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements() },
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
+    ],
+  }];
   const parts = [];
   const target = stepTargetMarkup(step, style);
   if (target !== '') parts.push(target);
@@ -1279,7 +1301,7 @@ function stepRowElements(step, number) {
       text_size: 'notation',
     });
   }
-  // 固定两行式：序号在左列，右列第一行是胶囊、第二行是目标/状态描述；不再放分隔符，避免任何元素被拖选或复制。
+  // 固定两行式：序号在左列，右列第一行是图标圆点 + 胶囊、第二行是目标/状态描述。
   // flow 在内容过长时仍会出现显示不全，两行式不依赖列宽分配，桌面与手机都稳定。
   return {
     tag: 'column_set',
