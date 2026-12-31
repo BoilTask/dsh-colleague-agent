@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (for example v0.1.1)'
+        required: true
 
 permissions:
   contents: write
@@ -24,11 +29,15 @@ jobs:
       - name: Verify tag matches package version
         shell: pwsh
         run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "$env:GITHUB_REF_NAME" }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $expected = "v$version"
-          if ("$env:GITHUB_REF_NAME" -ne $expected) {
-            throw "Tag $env:GITHUB_REF_NAME does not match package.json version $version (expected $expected)"
+          if ($tag -ne $expected) {
+            throw "Tag $tag does not match package.json version $version (expected $expected)"
           }
+          git rev-parse --verify "refs/tags/$tag" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Tag $tag does not exist" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - run: npm ci
       - run: npm run check:privacy
       - run: npm test
@@ -40,9 +49,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "GitHub Release $env:RELEASE_TAG already exists; skipping creation."
+            exit 0
+          }
           $tgz = (Get-ChildItem -Filter 'dsh-colleague-agent-*.tgz' | Select-Object -First 1).FullName
           if (-not $tgz) { throw 'Tarball not found' }
-          gh release create $env:GITHUB_REF_NAME $tgz --title $env:GITHUB_REF_NAME --generate-notes --verify-tag
-      - name: Stage npm publish (Trusted Publishing / OIDC)
+          gh release create $env:RELEASE_TAG $tgz --title $env:RELEASE_TAG --generate-notes --verify-tag
+      - name: Publish to npm (Trusted Publishing / OIDC)
         if: ${{ vars.NPM_PUBLISH == 'true' }}
-        run: npm stage publish
+        run: npm publish
