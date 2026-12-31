@@ -91,6 +91,22 @@ function errorOutcome(error) {
   return 'unknown';
 }
 
+const CARDKIT_SEQUENCE_CONFLICT = 300317;
+const CARDKIT_WRITE_MAX_ATTEMPTS = 3;
+
+function isCardkitSequenceConflict(errorOrResult) {
+  if (!errorOrResult) return false;
+  const value = errorOrResult;
+  const code = Number(value.code ?? value.outbound?.code ?? value.error?.code ?? value.error?.outbound?.code);
+  if (code === CARDKIT_SEQUENCE_CONFLICT) return true;
+  const message = String(value.message ?? value.outbound?.message ?? value.error?.message ?? '');
+  return /sequence number compare failed/i.test(message);
+}
+
+function isRejectedOutboundResult(result) {
+  return Boolean(result && typeof result === 'object' && typeof result.status === 'string' && result.status !== 'sent');
+}
+
 function messageTextOf(message) {
   if (!message || typeof message !== 'object') return '';
   const text = message.contentText ?? message.text ?? '';
@@ -694,6 +710,53 @@ export function installCardMappingObserver({
     return { store, mapping };
   };
 
+  const allocateCardkitSequence = (mapping, row, fallbackSequence) => {
+    const allocated = typeof mapping.allocateCardkitSequence === 'function'
+      ? mapping.allocateCardkitSequence(row.id, now())
+      : null;
+    if (Number.isInteger(allocated) && allocated > 0) return allocated;
+    const fallback = Math.trunc(Number(fallbackSequence) || 0);
+    if (fallback > 0) mapping.updateCard(row.id, { cardkitSequence: fallback }, now());
+    return fallback;
+  };
+
+  const writeCardkitWithFreshSequence = async ({ mapping, row, fallbackSequence, retryable, invoke }) => {
+    let attempt = 0;
+    for (;;) {
+      const current = mapping.getCard(row.id) ?? row;
+      const sequence = allocateCardkitSequence(mapping, current, fallbackSequence);
+      try {
+        const result = await invoke(sequence);
+        if (isRejectedOutboundResult(result)) {
+          if (retryable && isCardkitSequenceConflict(result) && attempt + 1 < CARDKIT_WRITE_MAX_ATTEMPTS) {
+            attempt += 1;
+            continue;
+          }
+          return {
+            ok: false,
+            sequence,
+            result,
+            error: result.error ?? new Error(result.outbound?.message ?? '更新卡片失败'),
+          };
+        }
+        return { ok: true, sequence, result };
+      } catch (error) {
+        if (retryable && isCardkitSequenceConflict(error) && attempt + 1 < CARDKIT_WRITE_MAX_ATTEMPTS) {
+          attempt += 1;
+          continue;
+        }
+        return { ok: false, sequence, error };
+      }
+    }
+  };
+
+  const isSupersededSequenceFailure = (outcome, card, retryable) => (
+    !retryable
+    && !outcome.ok
+    && isCardkitSequenceConflict(outcome.error ?? outcome.result)
+    && Number(card?.cardkitSequence ?? 0) > Number(outcome.sequence ?? 0)
+  );
+
   const handleFinalUpdateFailure = (mapping, row, error, status = null) => {
     const outcome = status === 'rejected' ? 'failed' : (status === 'unknown' ? 'unknown' : errorOutcome(error));
     const message = error instanceof Error ? error.message : String(error);
@@ -935,17 +998,22 @@ export function installCardMappingObserver({
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
       if (!row) return await originalGateway.updateCardEntity(colleagueId, cardId, card, sequence);
       const isFinal = pendingFinalRuns.has(row.runId);
-      if (Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
-      try {
-        const result = await originalGateway.updateCardEntity(colleagueId, cardId, card, sequence);
-        if (isFinal) handleFinalUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
-        else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
-        return result;
-      } catch (error) {
-        if (isFinal) handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, error);
-        else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, null, error);
-        throw error;
+      const retryable = isFinal || cardOutcomeKind(card) !== null;
+      const outcome = await writeCardkitWithFreshSequence({
+        mapping, row, fallbackSequence: sequence, retryable,
+        invoke: (nextSequence) => originalGateway.updateCardEntity(colleagueId, cardId, card, nextSequence),
+      });
+      const fresh = mapping.getCard(row.id) ?? row;
+      if (outcome.ok) {
+        if (isFinal) handleFinalUpdateSuccess(mapping, fresh, card);
+        else handleProgressUpdateSuccess(mapping, fresh, card);
+        return outcome.result;
       }
+      if (!isSupersededSequenceFailure(outcome, fresh, retryable)) {
+        if (isFinal) handleFinalUpdateFailure(mapping, fresh, outcome.error);
+        else handleProgressUpdateFailure(mapping, fresh, card, null, outcome.error);
+      }
+      throw outcome.error;
     },
     async replyText(colleagueId, replyToMessageId, text, options = {}) {
       const { store, mapping } = mappingContext(colleagueId);
@@ -980,6 +1048,20 @@ export function installCardMappingObserver({
       }
     },
   };
+
+  if (typeof originalGateway.updateCardSettings === 'function') {
+    gatewayOverrides.updateCardSettings = async (colleagueId, cardId, settings, sequence, options = {}) => {
+      const { mapping } = mappingContext(colleagueId);
+      const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      if (!row) return await originalGateway.updateCardSettings(colleagueId, cardId, settings, sequence, options);
+      const outcome = await writeCardkitWithFreshSequence({
+        mapping, row, fallbackSequence: sequence, retryable: true,
+        invoke: (nextSequence) => originalGateway.updateCardSettings(colleagueId, cardId, settings, nextSequence, options),
+      });
+      if (outcome.ok) return outcome.result;
+      throw outcome.error;
+    };
+  }
 
   const originalOutbound = originalGateway?.outbound ?? null;
   const errorTextOfResult = (result) => (result?.error instanceof Error ? result.error.message : String(result?.error ?? result?.reasonKind ?? '发送失败'));
@@ -1069,39 +1151,56 @@ export function installCardMappingObserver({
     async updateCardEntity(colleagueId, cardId, card, sequence, options = {}) {
       const { mapping } = mappingContext(colleagueId);
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
-      if (row && Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
-      const result = await originalOutbound.updateCardEntity(colleagueId, cardId, card, sequence, options);
-      if (!row || !result) return result;
+      if (!row) return await originalOutbound.updateCardEntity(colleagueId, cardId, card, sequence, options);
       const isFinal = pendingFinalRuns.has(row.runId);
-      if (result.status === 'sent') {
-        if (isFinal) handleFinalUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
-        else handleProgressUpdateSuccess(mapping, mapping.getCard(row.id) ?? row, card);
-      } else if (isFinal) {
-        handleFinalUpdateFailure(mapping, mapping.getCard(row.id) ?? row, result.error ?? new Error(errorTextOfResult(result)), result.status);
-      } else handleProgressUpdateFailure(mapping, mapping.getCard(row.id) ?? row, card, result.status, result.error);
-      return result;
+      const retryable = isFinal || cardOutcomeKind(card) !== null;
+      const outcome = await writeCardkitWithFreshSequence({
+        mapping, row, fallbackSequence: sequence, retryable,
+        invoke: (nextSequence) => originalOutbound.updateCardEntity(colleagueId, cardId, card, nextSequence, options),
+      });
+      const fresh = mapping.getCard(row.id) ?? row;
+      if (outcome.ok) {
+        if (isFinal) handleFinalUpdateSuccess(mapping, fresh, card);
+        else handleProgressUpdateSuccess(mapping, fresh, card);
+        return outcome.result;
+      }
+      if (!outcome.result) throw outcome.error;
+      if (!isSupersededSequenceFailure(outcome, fresh, retryable)) {
+        if (isFinal) handleFinalUpdateFailure(mapping, fresh, outcome.error, outcome.result.status);
+        else handleProgressUpdateFailure(mapping, fresh, card, outcome.result.status, outcome.error);
+      }
+      return outcome.result;
     },
     async updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options = {}) {
       const { mapping } = mappingContext(colleagueId);
       const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
-      if (row && Number.isFinite(Number(sequence))) mapping.updateCard(row.id, { cardkitSequence: sequence }, now());
+      if (!row) return await originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options);
       if (row && String(content ?? '').trim() !== '') {
         mapping.updateCard(row.id, { answerExposure: row.answerExposure === 'confirmed' ? 'confirmed' : 'possible' }, now());
       }
-      const result = await originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options);
-      if (row && result?.status === 'sent') {
-        mapping.updateCard(row.id, { answerExposure: 'confirmed', ...(row.lastError ? { lastError: null } : {}) }, now());
-      } else if (row && result?.status === 'unknown') {
+      const outcome = await writeCardkitWithFreshSequence({
+        mapping, row, fallbackSequence: sequence, retryable: false,
+        invoke: (nextSequence) => originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, nextSequence, options),
+      });
+      const fresh = mapping.getCard(row.id) ?? row;
+      if (outcome.ok) {
+        mapping.updateCard(row.id, { answerExposure: 'confirmed', ...(fresh.lastError ? { lastError: null } : {}) }, now());
+        return outcome.result;
+      }
+      if (!outcome.result) throw outcome.error;
+      const result = outcome.result;
+      if (result.status === 'unknown') {
+        const message = errorTextOfResult(result);
         mapping.updateCard(row.id, {
           answerExposure: 'possible', writeUncertain: true, writeState: 'uncertain', state: 'delivery_unknown',
-          lastError: errorTextOfResult(result),
+          lastError: message,
         }, now());
-        mapping.updateRun(row.runId, { deliveryUnknown: true, state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
+        mapping.updateRun(row.runId, { deliveryUnknown: true, state: 'failed', lastError: message, finishedAt: now() }, now());
         clearSettleTimer(row.runId);
         pendingFinalRuns.delete(row.runId);
-      } else if (row && result?.status === 'rejected') {
+      } else if (result.status === 'rejected' && !isSupersededSequenceFailure(outcome, fresh, false)) {
         const message = errorTextOfResult(result);
-        if (message !== '' && message !== row.lastError) mapping.updateCard(row.id, { lastError: message }, now());
+        if (message !== '' && message !== fresh.lastError) mapping.updateCard(row.id, { lastError: message }, now());
       }
       return result;
     },
@@ -1126,6 +1225,20 @@ export function installCardMappingObserver({
       return result;
     },
   } : null;
+  if (outboundOverrides && typeof originalOutbound.updateCardSettings === 'function') {
+    outboundOverrides.updateCardSettings = async (colleagueId, cardId, settings, sequence, options = {}) => {
+      const { mapping } = mappingContext(colleagueId);
+      const row = mapping ? mapping.getCardByCardkitId(colleagueId, cardId) : null;
+      if (!row) return await originalOutbound.updateCardSettings(colleagueId, cardId, settings, sequence, options);
+      const outcome = await writeCardkitWithFreshSequence({
+        mapping, row, fallbackSequence: sequence, retryable: true,
+        invoke: (nextSequence) => originalOutbound.updateCardSettings(colleagueId, cardId, settings, nextSequence, options),
+      });
+      if (outcome.ok) return outcome.result;
+      if (outcome.result) return outcome.result;
+      throw outcome.error;
+    };
+  }
   const wrappedOutbound = originalOutbound && outboundOverrides
     // gateway.outbound 由 FeishuGateway 冻结为非可配置属性，Proxy get 返回覆盖函数会触发不变量 TypeError；
     // 原来的出站函数都绑定在网关实例上，复制到新对象即可安全覆盖。
@@ -1146,10 +1259,11 @@ export function installCardMappingObserver({
     if (typeof originalGateway.updateCardSettings !== 'function') return 0;
     let closed = 0;
     for (const card of mapping.listOpenCardkitCards(colleagueId)) {
-      const nextSequence = (Number(card.cardkitSequence) || 0) + 1;
       try {
+        const nextSequence = mapping.allocateCardkitSequence(card.id, now());
+        if (!Number.isInteger(nextSequence)) continue;
         await originalGateway.updateCardSettings(colleagueId, card.cardkitCardId, { config: { streaming_mode: false } }, nextSequence);
-        mapping.updateCard(card.id, { streamingClosed: true, cardkitSequence: nextSequence }, now());
+        mapping.updateCard(card.id, { streamingClosed: true }, now());
         closed += 1;
       } catch (error) {
         logger.warn?.(`[colleague-agent] 关闭遗留 CardKit 流式失败（${colleagueId} / ${card.cardkitCardId}）：${error instanceof Error ? error.message : String(error)}`);

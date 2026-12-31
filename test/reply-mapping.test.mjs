@@ -292,6 +292,20 @@ test('cardkit cards persist monotonic sequence and streaming close state', () =>
   assert.equal(mapping.listOpenCardkitCards('col1').length, 0);
 });
 
+test('cardkit sequence allocation increments atomically across mapping instances', () => {
+  const { db, mapping } = setup();
+  const run = start(mapping);
+  const card = createProgress(mapping, run, { mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_atomic' });
+  const other = new ReplyMapping({ db, now: () => NOW, logger: { warn() {} } });
+  assert.equal(mapping.allocateCardkitSequence(card.id, NOW), 1);
+  assert.equal(other.allocateCardkitSequence(card.id, NOW), 2);
+  mapping.updateCard(card.id, { cardkitSequence: 1 }, NOW);
+  assert.equal(mapping.getCard(card.id).cardkitSequence, 2, '旧序号不能回退已分配的值');
+  assert.equal(mapping.allocateCardkitSequence(card.id, NOW), 3);
+  const patchCard = createProgress(mapping, start(mapping, { triggerMessageId: 'om_patch' }), { mode: 'patch' });
+  assert.equal(mapping.allocateCardkitSequence(patchCard.id, NOW), null);
+});
+
 test('run claims are exclusive until lease expiry and startup recovery clears them', () => {
   const { mapping } = setup();
   const run = start(mapping, { state: 'preparing' });

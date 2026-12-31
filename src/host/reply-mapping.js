@@ -620,6 +620,16 @@ export class ReplyMapping {
     return this.#card(id);
   }
 
+  allocateCardkitSequence(id, now = this.now()) {
+    const row = this.db.prepare(`
+      UPDATE reply_cards
+      SET cardkit_sequence = cardkit_sequence + 1, updated_at = ?
+      WHERE id = ? AND mode = 'cardkit' AND cardkit_card_id IS NOT NULL
+      RETURNING cardkit_sequence
+    `).get(Math.trunc(now), id);
+    return row ? Number(row.cardkit_sequence) : null;
+  }
+
   listCardsForRun(runId) {
     return this.db.prepare('SELECT * FROM reply_cards WHERE run_id = ? ORDER BY part_index ASC, created_at ASC')
       .all(runId).map(mapCard);

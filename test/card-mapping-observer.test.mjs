@@ -378,8 +378,9 @@ test('recoverAll closes leftover CardKit streams with the next persisted sequenc
   gateway.failSettings = false;
   await observer.recoverAll([colleague]);
   assert.equal(mapping.getCard(card.id).streamingClosed, true);
-  assert.equal(mapping.getCard(card.id).cardkitSequence, 6);
+  assert.equal(mapping.getCard(card.id).cardkitSequence, 7, '失败的尝试也消耗序号，避免复用到飞书已接受的序号');
   assert.equal(settingsCalls.length, 2);
+  assert.equal(settingsCalls[1].sequence, 7);
   await observer.recoverAll([colleague]);
   assert.equal(settingsCalls.length, 2, '已关闭的不再重复关闭');
 });
@@ -599,4 +600,66 @@ test('observer wraps a frozen gateway.outbound without breaking outbound calls',
   const card = mapping.listCardsForRun(run.id).find((item) => item.cardkitCardId === 'cardkit_frozen_1');
   assert.ok(card);
   assert.equal(card.cardkitSequence, 2);
+});
+
+test('recovery and a late interrupted-card update use distinct CardKit sequences', async (t) => {
+  const { store, gateway, pipeline, observer, colleague } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const now = Date.now();
+  const run = mapping.startRun({
+    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_race',
+    requestExcerpt: '任务', now,
+  });
+  const card = mapping.createCard({
+    dedupeKey: 'outbound:race:1', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
+    triggerMessageId: 'om_race', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_race',
+    messageState: 'sending', state: 'active', now,
+  }).card;
+  mapping.markCardSent(card.id, { messageId: 'om_card_race', now });
+  mapping.updateCard(card.id, { cardkitSequence: 5 }, now);
+  const settingsSequences = [];
+  gateway.updateCardSettings = async (colleagueId, cardId, settings, sequence) => {
+    settingsSequences.push(sequence);
+    return { cardId };
+  };
+  await observer.recoverAll([colleague]);
+  assert.deepEqual(settingsSequences, [6]);
+  assert.equal(mapping.getCard(card.id).streamingClosed, true);
+  await pipeline.gateway.updateCardEntity(colleague.id, 'cardkit_race', buildInterruptedCard({ label: '小同' }), 6);
+  assert.equal(gateway.cardUpdates.at(-1).sequence, 7, '旧运行收尾必须取恢复之后的下一个序号');
+  const fresh = mapping.getCard(card.id);
+  assert.equal(fresh.state, 'interrupted');
+  assert.equal(fresh.lastError, null);
+  assert.equal(fresh.cardkitSequence, 7);
+});
+
+test('outbound terminal CardKit update retries with a fresh sequence after 300317', async (t) => {
+  const { store, gateway, pipeline, observer, colleague } = await setup(t, { frozenOutbound: true });
+  const mapping = observer.mappingFor(store);
+  await pipeline.gateway.outbound.replyCardEntity(colleague.id, 'om_out_retry', 'cardkit_out_retry');
+  const card = mapping.getCardByCardkitId(colleague.id, 'cardkit_out_retry');
+  let calls = 0;
+  gateway.updateCardEntity = async (colleagueId, cardId, cardArg, sequence) => {
+    calls += 1;
+    gateway.cardUpdates.push({ colleagueId, cardId, card: cardArg, sequence, mode: 'cardkit' });
+    if (calls === 1) {
+      return {
+        status: 'rejected',
+        reasonKind: 'platform',
+        operation: 'updateCardEntity',
+        value: null,
+        error: new FeishuGatewayError('更新卡片实体失败（code 300317）：sequence number compare failed', {
+          outcome: 'failed', code: 300317,
+        }),
+        outbound: { status: 'rejected', reasonKind: 'platform', code: 300317 },
+      };
+    }
+    return { status: 'sent', reasonKind: null, operation: 'updateCardEntity', value: { cardId }, error: null };
+  };
+  await pipeline.gateway.outbound.updateCardEntity(colleague.id, 'cardkit_out_retry', buildInterruptedCard({ label: '小同' }), 1);
+  assert.equal(calls, 2);
+  assert.deepEqual(gateway.cardUpdates.map((item) => item.sequence), [1, 2]);
+  const fresh = mapping.getCard(card.id);
+  assert.equal(fresh.state, 'interrupted');
+  assert.equal(fresh.lastError, null);
 });

@@ -571,10 +571,11 @@ export class FeishuColleagueService {
     try {
       const mapping = new ReplyMapping({ db: store.db, now: this.now, logger: this.logger });
       for (const card of mapping.listOpenCardkitCards(entry.colleagueId)) {
-        const nextSequence = (Number(card.cardkitSequence) || 0) + 1;
         try {
+          const nextSequence = mapping.allocateCardkitSequence(card.id, this.now());
+          if (!Number.isInteger(nextSequence)) continue;
           await cleanup.closeStreaming(card.cardkitCardId, nextSequence);
-          mapping.updateCard(card.id, { streamingClosed: true, cardkitSequence: nextSequence }, this.now());
+          mapping.updateCard(card.id, { streamingClosed: true }, this.now());
         } catch (error) {
           this.logger.warn?.(`[colleague-agent] 清理客户端关闭遗留流式失败（${entry.colleagueId} / ${card.cardkitCardId}）：${safeLogMessage(error)}`);
         }

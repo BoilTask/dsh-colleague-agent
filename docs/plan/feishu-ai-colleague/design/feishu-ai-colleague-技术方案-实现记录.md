@@ -102,3 +102,10 @@
 - 界面（`client.js`）：删除「群工作区覆盖」表单块、`groupOverrides` 状态、payload 里的 `workspaceOverrides`，以及中英 `groupOverrides/groupOverridesHint/inheritWorkspace` 文案与 `switchableWorkspacesHint` 中「群覆盖引用的工作区也会自动允许」。
 - 提示词（`src/host/agent-runtime.js`）：切换规则里「插件默认、同事默认和群覆盖只能在 DSH 设置页由管理员修改」改为「插件默认和同事默认」。
 - 自动化测试：`config` / `config-tools` / `service` / `workspace-resolver` / `workspace-runtime` 覆盖用例改为「旧字段被忽略 / 传入被拒」的兼容断言；全量 `npm test` 通过。
+
+### CardKit 序号原子分配修复说明（2026-12-31）
+
+- 问题：插件重载或卸载时，旧实例的中断收尾与新实例的启动恢复都从 `reply_cards.cardkit_sequence + 1` 取号，可能拿到同一序号。飞书以 `300317 sequence number compare failed` 拒绝后写的中断卡片，卡片正文停在最后一次成功渲染的内容。
+- 修复：`ReplyMapping.allocateCardkitSequence` 用单条 `UPDATE ... RETURNING` 原子自增并返回序号。观测层（`src/host/card-mapping-observer.js`）的 `updateCardEntity`、`updateCardElementContent`、`updateCardSettings` 在 gateway 与 outbound 两条路径统一从数据库取号，不再依赖调用方内存计数；启动恢复 `recoverAll` 与删除同事清理也使用同一分配器。失败的尝试同样消耗序号，避免复用到飞书可能已接受的序号。
+- 终态重试：最终答案卡或中断/取消/失败提示卡遇到 300317 时最多尝试 3 次，每次重新分配更大序号；被更新序号取代的普通进度失败视为过期，不覆盖卡片的 `last_error`。
+- 自动化测试：`reply-mapping` 覆盖跨实例原子自增与旧序号不回退；`card-mapping-observer` 覆盖恢复与迟到的中断收尾取得不同序号、300317 后换号重试成功；全量 `npm test` 通过。
