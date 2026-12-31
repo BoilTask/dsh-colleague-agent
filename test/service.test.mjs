@@ -3066,3 +3066,37 @@ test('permission notices report scope additions, runtime permission errors and a
   assert.equal(notice.kind, 'audit-error', '老数据没有基线时先初始化，不误报缺权限');
   assert.equal(store.getMeta('permissions.scopes', null), JSON.stringify([...REGISTRATION_SCOPES]));
 });
+
+test('saveUnrestrictedAccess persists the mode and stops in-flight work only when it changes', async () => {
+  const calls = [];
+  const fake = {
+    saved: false,
+    before: { unrestrictedAccess: false, colleagues: [{ id: 'c1' }, { id: 'c2' }] },
+    configStore: {
+      snapshot() { return fake.before; },
+      async setUnrestrictedAccess(value) { fake.saved = value; return value; },
+    },
+    approvalBroker: { async cancelColleague(id) { calls.push(['approval', id]); } },
+    questionBroker: { async cancelColleague(id) { calls.push(['question', id]); } },
+    pipeline: { async stopColleague(id) { calls.push(['pipeline', id]); } },
+    agentRuntime: { async releaseColleague(id) { calls.push(['agent', id]); } },
+    logger: silentLogger,
+    getState() { return { unrestrictedAccess: fake.saved }; },
+  };
+  const result = await FeishuColleagueService.prototype.saveUnrestrictedAccess.call(fake, { unrestrictedAccess: true });
+  assert.equal(result.unrestrictedAccess, true);
+  assert.deepEqual(calls, [
+    ['approval', 'c1'], ['question', 'c1'], ['pipeline', 'c1'], ['agent', 'c1'],
+    ['approval', 'c2'], ['question', 'c2'], ['pipeline', 'c2'], ['agent', 'c2'],
+  ]);
+
+  calls.length = 0;
+  fake.before = { unrestrictedAccess: true, colleagues: [{ id: 'c1' }] };
+  const unchanged = await FeishuColleagueService.prototype.saveUnrestrictedAccess.call(fake, { unrestrictedAccess: true });
+  assert.equal(unchanged.unrestrictedAccess, true);
+  assert.deepEqual(calls, []);
+  await assert.rejects(
+    () => FeishuColleagueService.prototype.saveUnrestrictedAccess.call(fake, { unrestrictedAccess: 'yes' }),
+    /unrestrictedAccess/,
+  );
+});
