@@ -1238,10 +1238,21 @@ function stepTargetMarkup(step, style) {
   return step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`;
 }
 
+// 胶囊列用固定像素宽度，避免右侧长描述把 auto 列挤到换行；按动作名估算：x-small 字号下中文约 10px、半角约 5.6px，另加图标 16 + 间距 4 + 左右内边距 16 + 描边 2 + 余量 8。
+function pillWidthPx(action) {
+  let units = 0;
+  for (const ch of Array.from(String(action ?? ''))) {
+    const code = ch.codePointAt(0) ?? 0;
+    const wide = code > 0xffff || /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/u.test(ch);
+    units += wide ? 10 : 5.6;
+  }
+  return `${Math.min(600, Math.max(40, Math.ceil(units) + 46))}px`;
+}
+
 function stepPill(step) {
   return {
     tag: 'interactive_container',
-    width: 'auto',
+    width: 'fill',
     background_style: 'default',
     has_border: true,
     corner_radius: '16px',
@@ -1298,7 +1309,7 @@ function stepRowElements(step, number, dotImageKey = '') {
     },
     {
       tag: 'column',
-      width: 'auto',
+      width: pillWidthPx(step.action),
       vertical_align: 'center',
       elements: [stepPill(step)],
     },

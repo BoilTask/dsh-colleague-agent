@@ -1355,10 +1355,10 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(row.columns[1].width, 'auto');
   assert.equal(row.columns[1].elements[0].tag, 'markdown');
   assert.equal(row.columns[1].elements[0].content, "<font color='#b8bec8'>·</font>");
-  assert.equal(row.columns[2].width, 'auto');
+  assert.equal(row.columns[2].width, '86px');
   const pill = row.columns[2].elements[0];
   assert.equal(pill.tag, 'interactive_container');
-  assert.equal(pill.width, 'auto');
+  assert.equal(pill.width, 'fill');
   assert.equal(pill.has_border, true);
   assert.equal(pill.border_color, undefined);
   assert.equal(pill.corner_radius, '16px');
@@ -1374,6 +1374,30 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(row.columns[3].width, 'weighted');
   assert.equal(row.columns[3].elements[0].content, '`查看提交` · **进行中**');
   assert.equal(row.columns[3].elements[0].text_size, 'notation');
+});
+
+test('tool pill column keeps a fixed pixel width so long descriptions cannot squeeze it', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({
+    type: 'tool-call',
+    callId: 'c1',
+    name: 'grep',
+    arguments: JSON.stringify({ pattern: 'getIsClient|getIsStandalone|getIsServer|getIsServerOrStandalone|network_as_server' }),
+  });
+  state.apply({
+    type: 'tool-call',
+    callId: 'c2',
+    name: 'read',
+    arguments: JSON.stringify({ file_path: 'Projects/main/Engine/Repositories/Engine/Source/NetManager.h' }),
+  });
+  const card = buildProgressCard({ label: '小同', state });
+  const [grepRow, readRow] = stepRows(panelById(card, 'steps_panel'));
+  assert.equal(grepRow.columns[2].width, '106px');
+  assert.equal(grepRow.columns[2].elements[0].width, 'fill');
+  assert.equal(grepRow.columns[3].width, 'weighted');
+  assert.equal(readRow.columns[2].width, '66px');
+  assert.equal(readRow.columns[3].width, 'weighted');
+  assert.match(grepRow.columns[3].elements[0].content, /network_as_server/);
 });
 
 test('step separator uses the uploaded dot image when the state carries its image key', () => {
