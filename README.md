@@ -1,42 +1,52 @@
 # dsh-colleague-agent
 
-让 AI 同事以飞书 / Lark 机器人身份参与群聊与私聊的 DSH 插件。每位飞书自建应用对应一位独立同事，可同时配置多个应用；插件负责收发消息、判断是否该发言、把请求交给 DSH Agent 执行，并把过程与结果以卡片或文本发回飞书。
+**让 AI 同事以飞书 / Lark 机器人身份参与群聊与私聊的 DSH 插件。**
 
-当前版本：`0.1.0`。许可证：MIT（见 [LICENSE](https://github.com/BoilTask/dsh-colleague-agent/blob/main/LICENSE)）。
+每位飞书自建应用对应一位独立同事，可以同时配置多个应用。插件负责接入消息、判断是否该发言、把请求交给 DSH Agent 执行，并把过程与结果以卡片或文本发回飞书。
 
-## 功能概览
+`版本 0.1.0` · `MIT License` · `Node.js >=22.19` · `DSH Desktop >=0.4.0-rc.2`
 
-- **多应用接入**：扫码添加飞书 / Lark 自建应用（新建或选择已有应用），统一补齐权限；也可手动填写 App ID / App Secret。每位同事有独立的凭据引用、工作区、群名单、审批白名单、人设与本地 SQLite。
-- **群聊与私聊**：群聊先判断是否在找它（Gate），支持合并窗口、同聊天最小间隔、排队与话题独立会话；私聊直接回复。可识别其他机器人的可读消息并有限协作。
+> **平台支持**：当前版本**仅适配飞书 / Lark**。其他消息平台尚未适配，后续计划扩展更多接入方式。
+
+## 功能特性
+
+- **多同事接入**：扫码添加飞书 / Lark 自建应用（新建或选择已有应用），统一补齐权限；也可手动填写 App ID / App Secret。每位同事有独立的凭据引用、工作区、群名单、审批白名单、人设与本地 SQLite。
+- **群聊与私聊**：群聊先由 Gate 判断是否在找它，支持合并窗口、同聊天最小间隔、排队与话题独立会话；私聊直接回复；可识别其他机器人的可读消息并有限协作。
 - **飞书内交互**：处理中表情、排队 / 进度 / 最终卡片、CardKit 流式卡片与 PATCH 回退、审批与提问卡片、附件收发与敏感外发审核。
-- **工具与工作区**：默认受控工具集与审批白名单；可在设置页显式开启全权限模式；支持绑定 DSH 工作区、群覆盖工作区，以及 Agent 通过 `colleague_switch_workspace` 按需切换。
+- **工具与工作区**：默认受控工具集与白名单审批，可在设置页显式开启全权限模式；支持绑定 DSH 工作区、群覆盖工作区，以及 Agent 通过 `colleague_switch_workspace` 按需切换。
 - **记忆与检索**：会话滚动摘要、同事级 / 仅本聊天 / 公开共享记忆、历史检索、团队公共资料、原文保留期清理与回源校验。
-- **其他 Agent 代发**：默认关闭；开启后其他 DSH Agent 可通过 `colleague_send_message` 以指定同事的机器人身份向允许的群发送文本或卡片。
+- **AI 配置与代发**：设置页“AI 配置”可在新会话中由 Agent 引导配置；其他 DSH Agent 默认不能代发，开启 `allowAgentSend` 后可通过 `colleague_send_message` 以同事机器人身份发送文本或卡片。
 
 ## 安装
 
-要求：
+### 环境要求
 
-- DSH Desktop `>=0.4.0-rc.2`
-- Node.js `>=22.19`（本地数据存储使用内置 `node:sqlite`）
+| 依赖 | 要求 |
+| --- | --- |
+| DSH Desktop | `>=0.4.0-rc.2` |
+| Node.js | `>=22.19`（本地数据存储使用内置 `node:sqlite`） |
 
-安装方式任选其一：
+### 安装插件
 
-1. 在 DSH 的插件页 / 插件市场搜索并安装 `dsh-colleague-agent`（若你的 DSH 已配置对应的插件市场源）；安装后启用插件，确认“AI 同事”出现在 DSH 设置中。
-2. 在 DSH 插件页添加本地插件目录（本仓库根目录）。
-3. 由 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 使用 npm 包名 `dsh-colleague-agent` 或本地目录。
+1. 打开 DSH 的 **Plugins** 页面 → **Add plugin**；
+2. 在包名输入框填写 `dsh-colleague-agent`，安装并启用；
+3. 确认 **DSH 设置 → AI 同事** 出现。
 
-插件声明了依赖 `@larksuiteoapi/node-sdk` 与 `qrcode`，由插件管理器安装。若你的环境需要批准安装脚本，请先确认再继续。
+也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-colleague-agent`；开发者也可以在 Add plugin 里直接填本地仓库目录。
+
+插件声明了依赖 `@larksuiteoapi/node-sdk` 与 `qrcode`，由插件管理器安装。npm 12 默认会拦截第三方依赖的安装脚本（如 `protobufjs` 的 postinstall），属于正常提示；如安装界面询问是否允许脚本，可按提示确认后重试。
 
 ## 首次配置
 
 1. 打开 **DSH 设置 → AI 同事**。
 2. 点击“扫码添加应用”，用飞书扫码后选择已有应用或新建应用并确认；插件会预填所需权限、事件订阅与卡片回调。也可以手动创建专用自建应用，填写 App ID 与 App Secret 后点击“添加同事”。
-3. 无论哪种方式，都需要在飞书开放平台完成机器人发布 / 管理员审批，并用“测试连接”确认凭据与长连接状态。长连接订阅方式、回调地址、加密 Key 等敏感配置仍在飞书后台维护。
+3. 在飞书开放平台完成机器人发布 / 管理员审批，并用“测试连接”确认凭据与长连接状态。长连接订阅方式、回调地址、加密 Key 等敏感配置仍在飞书后台维护。
 4. 把机器人拉进群：默认需要拉它进群的同学在群里发消息后自动启用；也可在设置页“待启用群”里手动允许。私聊不需要群白名单，但应用需具备私聊收消息权限（可用“补齐权限”扫码补上）。
-5. 在同事编辑表单中填写“管理员 / 审批人 open_id”白名单。可从“最近入站消息”里复制发送者的 `open_id`。留空表示所有需要审批的操作都会被拒绝。
+5. 在同事编辑表单中填写“管理员 / 审批人 open_id”白名单。可从“最近入站消息”里复制发送者的 `open_id`；留空表示所有需要审批的操作都会被拒绝。
 
-所需飞书权限（最少权限清单，统一维护在 `src/host/permissions.js`）：
+### 飞书权限
+
+最少权限清单统一维护在 `src/host/permissions.js`，扫码创建 / 补齐时只申请以下权限：
 
 | 用途 | scope |
 | --- | --- |
@@ -51,7 +61,7 @@
 | CardKit 流式卡片 | `cardkit:card:write` |
 | 图片 / 文件资源 | `im:resource` |
 
-只申请当前功能实际使用的权限；新增权限后，已有应用需要在同事卡片点击“补齐权限”扫码增量补齐，并在飞书完成发布或审批。
+新增权限后，已有应用需要在同事卡片点击“补齐权限”扫码增量补齐，并在飞书完成发布或审批。
 
 ## 权限与安全
 
@@ -80,25 +90,28 @@
 
 首版不在飞书私聊中发送审批或提问卡片。私聊触发需要审批或提问的操作时，插件不拦截，交回 DSH 原生审批 / 提问界面处理。
 
-### 数据处理与隐私
+## 数据处理与隐私
 
 启用插件即表示你了解以下数据流：
 
 - **读取**：群聊与私聊消息、群内最近最多 100 条可见历史、被 @ 或当前轮需要的附件、群名与成员信息、私聊对方姓名。读取范围以应用获得的飞书权限为限。
 - **外发**：消息内容、上下文、附件与工具结果会交给你在 DSH 中配置的模型服务商分析；回复与附件通过飞书 API 发送。插件本身不向其他服务发送数据。
-- **本地保存**：每位同事的数据保存在 `<DSH_HOME>/integrations/colleague-agent/colleagues/<id>/state.sqlite`，包含消息元数据、原文缓存、摘要、结构化记忆、出站记录、审批与卡片状态等；App Secret 只保存在 DSH 凭据库。
+- **本地保存**：每位同事的数据保存在 `DSH_HOME/integrations/colleague-agent/colleagues/<id>/state.sqlite`（默认 `DSH_HOME` 为 `~/.dsh`），包含消息元数据、原文缓存、摘要、结构化记忆、出站记录、审批与卡片状态等；App Secret 只保存在 DSH 凭据库。
 - **原文保留**：聊天原文默认保留 30 天（`context.originalRetentionDays`，1–365 可配置）；到期清理正文与全文索引，保留来源元数据，读取旧来源前会回源飞书校验。撤回 / 删除的消息会失效相关缓存与记忆。
 - **记忆范围**：摘要按聊天 / 话题保存；结构化记忆默认为同事级（同一同事的群聊与私聊可回忆，但不会主动提起或透露来源）；用户明确要求仅本聊天时锁定为 `local`；公开共享 `shared` 内容需管理员在后台确认。DSH 会话本身仍按聊天 / 话题隔离。
-- **停用 / 移除 / 卸载**：停用后机器人离线，不再接收或回复消息，未完成的回复不会自动恢复；移除同事只删除插件配置与凭据引用，不删除本地数据库与工作区；卸载插件不会自动删除 `<DSH_HOME>/integrations/colleague-agent/` 下的数据，如需清理请手动删除。
+- **停用 / 移除 / 卸载**：停用后机器人离线，不再接收或回复消息，未完成的回复不会自动恢复；移除同事只删除插件配置与凭据引用，不删除本地数据库与工作区；卸载插件不会自动删除 `DSH_HOME/integrations/colleague-agent/` 下的数据，如需清理请手动删除。
 
-## 已知限制
+更多安全说明见 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md)。
 
-- 真实飞书租户中的消息收发、卡片渲染、扫码授权、审批按钮、CUA 授权与真实模型回复需要在专用测试群按验收清单验证；本仓库的自动化测试（`npm test`）覆盖配置、SQLite、网关、回复管道、卡片、审批、记忆、工作区与客户端冒烟，但不能替代真机验收。验收项与当前状态见 [验收清单](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md)。
-- 异常恢复设计 v27 目前落地第 0 批（卡片映射、接续与防重复等）；完整出站补发、表情 / 交互卡恢复、断线补拉等 v17+ 能力仍在后续版本。
-- 后台暂不提供配置导出 / 导入 YAML 与“清空全部数据库”入口；按群清空记忆与删除同事已提供。
-- 插件随 DSH 运行：DSH 关闭或机器休眠时机器人离线，不提供独立常驻服务。
-- 跨群同事级记忆是设计行为，不是完全隔离；涉及隐私内容请使用 `local` 可见性或团队公共资料策略。
-- 全权限模式会放开插件级审批，仅应在可信环境显式开启。
+## 已知限制与路线
+
+- **平台适配**：当前仅支持飞书 / Lark；后续计划扩展更多接入方式（其他 IM 平台），但目前没有时间表。
+- **真机验收**：真实飞书租户中的消息收发、卡片渲染、扫码授权、审批按钮、CUA 授权与真实模型回复需要在专用测试群按验收清单验证；自动化测试（`npm test`）覆盖配置、SQLite、网关、回复管道、卡片、审批、记忆、工作区与客户端冒烟，但不能替代真机验收。验收项与当前状态见 [验收清单](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md)。
+- **异常恢复**：设计 v27 目前落地第 0 批（卡片映射、接续与防重复等）；完整出站补发、表情 / 交互卡恢复、断线补拉等 v17+ 能力仍在后续版本。
+- **后台管理**：暂不提供配置导出 / 导入 YAML 与“清空全部数据库”入口；按群清空记忆与删除同事已提供。
+- **运行方式**：插件随 DSH 运行，DSH 关闭或机器休眠时机器人离线，不提供独立常驻服务。
+- **记忆边界**：跨群同事级记忆是设计行为，不是完全隔离；涉及隐私内容请使用 `local` 可见性或团队公共资料策略。
+- **全权限模式**：会放开插件级审批，仅应在可信环境显式开启。
 
 ## 开发与测试
 
@@ -111,7 +124,9 @@ npm pack --dry-run
 
 当前验证环境：DSH Desktop `0.4.0-rc.2`、Node.js `v26.14.0`；`engines` 要求 Node.js `>=22.19`、DSH `^0.4.0-rc.2`。
 
-测试脚本通过 `test/test-env.mjs` 关闭 SQLite 同步落盘以加快测试；生产环境使用默认同步策略。发布前请在干净环境执行 `npm ci`、`npm test` 与 `npm pack --dry-run`，并在实际 DSH profile 中安装发布包做冒烟验证。
+测试脚本通过 `test/test-env.mjs` 关闭 SQLite 同步落盘以加快测试；生产环境使用默认同步策略。发布前请在干净环境执行 `npm ci`、`npm test`、`npm run check:privacy` 与 `npm pack --dry-run`，并在实际 DSH profile 中安装发布包做冒烟验证。
+
+贡献指南见 [CONTRIBUTING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md)；安全漏洞请通过 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md) 中的私下渠道报告。
 
 ## 文档
 
@@ -119,8 +134,6 @@ npm pack --dry-run
 - [技术方案](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-技术方案.md)
 - [验收清单](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md)
 - [文档索引](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/README.md)
-- [安全说明](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md)
-- [贡献指南](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md)
 - [变更记录](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CHANGELOG.md)
 
 ## 许可证
