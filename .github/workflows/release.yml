@@ -58,6 +58,14 @@ jobs:
           $tgz = (Get-ChildItem -Filter 'dsh-colleague-agent-*.tgz' | Select-Object -First 1).FullName
           if (-not $tgz) { throw 'Tarball not found' }
           gh release create $env:RELEASE_TAG $tgz --title $env:RELEASE_TAG --generate-notes --verify-tag
+      - name: Check npm OIDC environment
+        if: ${{ vars.NPM_PUBLISH == 'true' }}
+        shell: pwsh
+        run: |
+          "OIDC_URL_PRESENT=$([bool]$env:ACTIONS_ID_TOKEN_REQUEST_URL)"
+          "OIDC_TOKEN_PRESENT=$([bool]$env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)"
       - name: Publish to npm (Trusted Publishing / OIDC)
         if: ${{ vars.NPM_PUBLISH == 'true' }}
+        env:
+          NPM_CONFIG_LOGLEVEL: verbose
         run: npm publish
