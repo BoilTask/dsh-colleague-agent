@@ -1486,6 +1486,8 @@ export function openColleagueStore({ dbPath, now = Date.now }) {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA foreign_keys = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
+    // 测试入口（test/test-env.mjs）显式关闭同步落盘以缩短用例耗时；生产不设置该变量，保持 SQLite 默认的 FULL。
+    if (process.env.DSH_TEST_SQLITE_SYNCHRONOUS === 'OFF') db.exec('PRAGMA synchronous = OFF;');
     migrate(db, dbPath);
   } catch (error) {
     try {

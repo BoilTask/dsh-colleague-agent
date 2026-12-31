@@ -39,6 +39,26 @@ async function withStore(t, { now = () => 1_700_000_000_500 } = {}) {
   return { store, dir, dbPath };
 }
 
+test('SQLite 同步落盘仅由测试入口关闭，未设置环境变量时保持默认 FULL', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-sqlite-sync-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'state.sqlite');
+  const previous = process.env.DSH_TEST_SQLITE_SYNCHRONOUS;
+  try {
+    process.env.DSH_TEST_SQLITE_SYNCHRONOUS = 'OFF';
+    const testStore = openColleagueStore({ dbPath });
+    assert.equal(testStore.db.prepare('PRAGMA synchronous').get().synchronous, 0);
+    testStore.close();
+    delete process.env.DSH_TEST_SQLITE_SYNCHRONOUS;
+    const defaultStore = openColleagueStore({ dbPath });
+    assert.equal(defaultStore.db.prepare('PRAGMA synchronous').get().synchronous, 2);
+    defaultStore.close();
+  } finally {
+    if (previous === undefined) delete process.env.DSH_TEST_SQLITE_SYNCHRONOUS;
+    else process.env.DSH_TEST_SQLITE_SYNCHRONOUS = previous;
+  }
+});
+
 test('recordInboundMessage deduplicates by event and message id and keeps recency ordering', async (t) => {
   const { store } = await withStore(t);
   assert.deepEqual(store.recordInboundMessage(inbound()), { inserted: true });

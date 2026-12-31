@@ -42,7 +42,7 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --import ./test/test-env.mjs --test \"test/*.test.mjs\""
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.78.0",
