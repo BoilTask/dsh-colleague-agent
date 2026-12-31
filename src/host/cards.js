@@ -1254,7 +1254,6 @@ function stepPill(step) {
       tag: 'markdown',
       content: neutralizeMentions(`<font color='#737a87ff'>${step.action}</font>`),
       icon: { tag: 'standard_icon', token: toolIconToken(step.name), color: 'grey' },
-      margin: '-2px 0px 0px 0px',
       text_size: 'x-small',
     }],
   };

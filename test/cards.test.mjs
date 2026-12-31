@@ -1377,7 +1377,6 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(pill.elements[0].tag, 'markdown');
   assert.equal(pill.elements[0].content, "<font color='#737a87ff'>运行命令</font>");
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
-  assert.equal(pill.elements[0].margin, '-2px 0px 0px 0px');
   assert.equal(pill.elements[0].text_size, 'x-small');
   assert.equal(content[1].tag, 'markdown');
   assert.equal(content[1].content, '`查看提交` · **进行中**');
