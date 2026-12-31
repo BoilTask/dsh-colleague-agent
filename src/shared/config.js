@@ -329,6 +329,9 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   if (version !== CONFIG_VERSION) {
     throw new ConfigValidationError('version', `只支持配置版本 ${CONFIG_VERSION}`);
   }
+  if (raw.unrestrictedAccess !== undefined && typeof raw.unrestrictedAccess !== 'boolean') {
+    throw new ConfigValidationError('unrestrictedAccess', '应为布尔值');
+  }
   const colleaguesInput = raw.colleagues === undefined ? [] : raw.colleagues;
   if (!Array.isArray(colleaguesInput)) throw new ConfigValidationError('colleagues', '应为数组');
   if (colleaguesInput.length > MAX_COLLEAGUES) {
@@ -356,5 +359,6 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   const config = { version: CONFIG_VERSION, colleagues };
   if (defaults.methodology !== '') config.defaults = defaults;
   if (sharedKnowledge.length > 0) config.sharedKnowledge = sharedKnowledge;
+  if (raw.unrestrictedAccess === true) config.unrestrictedAccess = true;
   return config;
 }

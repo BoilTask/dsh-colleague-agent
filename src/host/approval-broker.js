@@ -164,7 +164,7 @@ export class ApprovalBroker {
     argsSummary = '',
     reason = '',
     triggerers = [],
-    adminsOnly = false,
+    adminsOnly = true,
     signal = null,
   }) {
     if (this.#disposed) return 'unavailable';

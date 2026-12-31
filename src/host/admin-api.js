@@ -68,6 +68,7 @@ export function buildAdminRoutes(service, log = console, {
     ['/shared-knowledge/save', 'POST', (body) => service.saveSharedKnowledge(body)],
     ['/shared-knowledge/remove', 'POST', (body) => service.removeSharedKnowledge(body)],
     ['/defaults/save', 'POST', (body) => service.saveDefaults(body)],
+    ['/access-mode/save', 'POST', (body) => service.saveUnrestrictedAccess(body)],
     ['/registration/start', 'POST', (body) => service.startRegistration(body)],
     ['/registration/status', 'GET', () => service.getRegistration()],
     ['/registration/cancel', 'POST', () => service.cancelRegistration()],

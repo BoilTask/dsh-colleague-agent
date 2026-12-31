@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt, buildDelegatedContextText } from '../src/host/agent-runtime.js';
 import { COLLEAGUE_DENIED_TOOL_NAMES } from '../src/host/config-tools.js';
+import { PRESET_TOOL_NAMES } from '../src/host/tool-policy.js';
 
 function sectionText(records, name) {
   const section = [...records.sections].reverse().find((entry) => entry.name === name);
@@ -28,6 +29,7 @@ function createHarness({
   userQuestions = null,
   attachments = null,
   unrestrictedAccess,
+  getUnrestrictedAccess = null,
   subagents = null,
   agentTeams = null,
   getDefaults = null,
@@ -216,6 +218,7 @@ function createHarness({
     sessionTitle,
     getDefaults,
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
+    ...(getUnrestrictedAccess === null ? {} : { getUnrestrictedAccess }),
     logger,
   });
   const makeChild = (id) => {
@@ -358,7 +361,7 @@ test('runAction uses a direct-chat system prompt and separate session for privat
 
 test('runAction creates one restricted agent per chat, injects persona and extracts assistant text', async (t) => {
   const { colleague } = await withWorkspace(t);
-  const harness = createHarness();
+  const harness = createHarness({ unrestrictedAccess: true });
   const { runtime, agents, handles, records, approval } = harness;
   const store = createStore();
 
@@ -460,7 +463,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
     { type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '旧回复' }] } } },
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
   ];
-  const { runtime, agents, handles, records } = createHarness({ seedEvents });
+  const { runtime, agents, handles, records } = createHarness({ seedEvents, unrestrictedAccess: true });
   const store = createStore('session-old');
   const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '继续' });
   assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-old' });
@@ -806,6 +809,7 @@ test('already aborted signal, missing default model, missing prompt or presets f
 
   const noTools = createHarness({
     setupCtx: { systemPrompt: { getSectionOrder() { return 0; }, section() {} }, tools: {} },
+    unrestrictedAccess: true,
   });
   const noToolsResult = await noTools.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' });
   assert.equal(noToolsResult.text, '好的，我来看看。');
@@ -1116,12 +1120,13 @@ test('tool policy and approval requests are wired per agent and fail closed with
   await runtime.dispose();
 });
 
-test('default unrestricted mode exposes every tool and only guards the DSH config directory', async (t) => {
+test('explicit unrestricted mode exposes every tool and only guards the DSH config directory', async (t) => {
   const { colleague } = await withWorkspace(t);
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
   const configPath = path.join(dshHome, 'integrations', 'colleague-agent', 'config.json');
   let observed = {};
   const { runtime, handles, records } = createHarness({
+    unrestrictedAccess: true,
     onFollowup: async ({ agent }) => {
       const nextAllow = async () => ({ kind: 'allow' });
       observed = {
@@ -1155,7 +1160,35 @@ test('default unrestricted mode exposes every tool and only guards the DSH confi
   assert.equal(observed.dshWrite.kind, 'deny');
   assert.equal(observed.scriptWrite.kind, 'deny');
   assert.equal(observed.dshCommand.kind, 'deny');
-  assert.match(buildActionSystemPrompt(colleague, 'group'), /开发期已放开工具与权限/);
+  assert.match(buildActionSystemPrompt(colleague, 'group', { unrestrictedAccess: true }), /当前为全权限模式/);
+  await runtime.dispose();
+});
+
+test('controlled mode is the default and a runtime getter can switch access modes', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const observed = {};
+  let unrestricted = false;
+  const { runtime, handles, records } = createHarness({
+    getUnrestrictedAccess: () => unrestricted,
+    onFollowup: async ({ agent }) => {
+      const nextAllow = async () => ({ kind: 'allow' });
+      observed.controlledRestrict = [...records.restricts];
+      observed.controlledPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow);
+      unrestricted = true;
+      observed.unrestrictedPwsh = await agent.invokeEvent('tools/pre-execute', { name: 'pwsh', arguments: { command: 'echo hi' } }, nextAllow);
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
+  assert.deepEqual(observed.controlledRestrict, [
+    { allow: [...PRESET_TOOL_NAMES] },
+    { deny: [...COLLEAGUE_DENIED_TOOL_NAMES] },
+  ]);
+  assert.equal(observed.controlledPwsh.kind, 'ask');
+  assert.deepEqual(observed.unrestrictedPwsh, { kind: 'allow' });
+  assert.match(buildActionSystemPrompt(colleague, 'group'), /当前为受控模式/);
+  assert.match(buildActionSystemPrompt(colleague, 'group', { unrestrictedAccess: true }), /当前为全权限模式/);
   await runtime.dispose();
 });
 
@@ -1229,6 +1262,7 @@ test('administrator-triggered batches bypass approval while hard denies and non-
   assert.equal(observed.userApproval, 'allowed-once');
   assert.equal(broker.requests.length, 1);
   assert.deepEqual(broker.requests[0].triggerers, [{ id: 'ou_user', name: 'Bob' }]);
+  assert.equal(broker.requests[0].adminsOnly, true);
   assert.equal(handles[0].agent.followups.at(-1).role, 'user');
   await runtime.dispose();
 });
@@ -1315,6 +1349,62 @@ test('agent user-questions requests go to the Feishu question broker only during
   }, async () => 'fallback');
   assert.equal(fallback, 'fallback');
   assert.equal(calls.length, 2);
+  await runtime.dispose();
+});
+
+test('private-chat approvals and questions are handed back to DSH native answerers', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const broker = {
+    requests: [],
+    async request(request) { broker.requests.push(request); return 'allowed-once'; },
+  };
+  const questionBroker = {
+    requests: [],
+    async request(request) { questionBroker.requests.push(request); return { answers: [] }; },
+  };
+  const observed = {};
+  const fallbackCalls = { approvals: 0, questions: 0 };
+  const { runtime } = createHarness({
+    unrestrictedAccess: false,
+    onFollowup: async ({ agent }) => {
+      observed.approval = await agent.invokeEvent('approval/request', { agent, toolName: 'pwsh' }, async () => {
+        fallbackCalls.approvals += 1;
+        return 'dsh-native-approval';
+      });
+      observed.question = await agent.invokeEvent('user-questions/request', {
+        agent,
+        questions: [{ id: 'q1', question: '继续吗？' }],
+      }, async () => {
+        fallbackCalls.questions += 1;
+        return 'dsh-native-question';
+      });
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  runtime.setQuestionBroker(questionBroker);
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_dm_1',
+    chatType: 'p2p',
+    store: createStore(),
+    prompt: '私聊请求',
+    approvalContext: {
+      approvalBroker: broker,
+      colleague,
+      chatId: 'oc_dm_1',
+      chatType: 'p2p',
+      replyToMessageId: 'om_1',
+      replyInThread: false,
+      requesterName: 'Alice',
+      triggerers: [{ id: 'ou_alice', name: 'Alice' }],
+    },
+  });
+  assert.equal(observed.approval, 'dsh-native-approval');
+  assert.equal(observed.question, 'dsh-native-question');
+  assert.deepEqual(fallbackCalls, { approvals: 1, questions: 1 });
+  assert.equal(broker.requests.length, 0);
+  assert.equal(questionBroker.requests.length, 0);
   await runtime.dispose();
 });
 
@@ -1639,7 +1729,7 @@ test('runAction enables Team mode for colleague root sessions once and degrades 
       enabled = true;
     },
   };
-  const { runtime, handles } = createHarness({ agentTeams });
+  const { runtime, handles } = createHarness({ agentTeams, unrestrictedAccess: true });
   await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '团队任务' });
   await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '继续' });
   assert.deepEqual(calls, [['session-1', true, false]]);
@@ -1658,7 +1748,7 @@ test('runAction enables Team mode for colleague root sessions once and degrades 
   assert.deepEqual(controlledCalls, []);
   await controlled.runtime.dispose();
 
-  const unavailable = createHarness({ agentTeams: { isEnabled() { return false; } } });
+  const unavailable = createHarness({ agentTeams: { isEnabled() { return false; } }, unrestrictedAccess: true });
   await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '没有 Team' });
   await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '再次' });
   assert.equal(unavailable.logger.warnings.filter((line) => line.includes('Team 任务服务不可用')).length, 1);

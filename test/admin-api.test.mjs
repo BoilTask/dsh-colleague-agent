@@ -57,6 +57,7 @@ function createService() {
     async saveSharedKnowledge(body) { calls.push(['saveSharedKnowledge', body]); return { entry: { id: body.id ?? 'kb_1' }, sharedKnowledge: [] }; },
     async removeSharedKnowledge(body) { calls.push(['removeSharedKnowledge', body]); return { removed: true, sharedKnowledge: [] }; },
     async saveDefaults(body) { calls.push(['saveDefaults', body]); return this.state; },
+    async saveUnrestrictedAccess(body) { calls.push(['saveUnrestrictedAccess', body]); return this.state; },
     async startRegistration(body) {
       calls.push(['startRegistration', body]);
       return { attemptId: 'qr-1', state: 'starting', brand: body?.brand ?? 'feishu', qrSvg: null };
@@ -103,12 +104,27 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/shared-knowledge/save`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/shared-knowledge/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/defaults/save`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/access-mode/save`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/client-revision`, 'GET', 'buffered'],
     ],
   );
+});
+
+test('POST access-mode/save forwards the unrestricted access flag to the service', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/access-mode/save`).fetch(
+    new Request('http://local/api/colleague-agent/access-mode/save', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ unrestrictedAccess: true }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(service.calls, [['saveUnrestrictedAccess', { unrestrictedAccess: true }]]);
 });
 
 test('POST defaults/save forwards the default methodology to the service', async () => {

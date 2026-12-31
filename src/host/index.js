@@ -1064,6 +1064,31 @@ export class FeishuColleagueService {
     return this.getState();
   }
 
+  async saveUnrestrictedAccess(input) {
+    if (!isRecord(input) || typeof input.unrestrictedAccess !== 'boolean') {
+      throw new ConfigValidationError('unrestrictedAccess', '应为布尔值');
+    }
+    const before = this.configStore.snapshot();
+    let saved;
+    try {
+      saved = await this.configStore.setUnrestrictedAccess(input.unrestrictedAccess);
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    const changed = (before.unrestrictedAccess === true) !== saved;
+    if (changed) {
+      for (const colleague of before.colleagues) {
+        await this.approvalBroker?.cancelColleague?.(colleague.id);
+        await this.questionBroker?.cancelColleague?.(colleague.id);
+        await this.pipeline?.stopColleague?.(colleague.id);
+        await this.agentRuntime?.releaseColleague?.(colleague.id);
+      }
+    }
+    this.logger.info?.(`[colleague-agent] 保存工具权限模式（${saved ? '全权限' : '受控'}${changed ? '，已切换' : '，未变化'}）`);
+    return this.getState();
+  }
+
   #tryStore(colleagueId) {
     try {
       return this.#store(colleagueId);
@@ -1754,6 +1779,7 @@ export class FeishuColleagueService {
     return {
       version: 1,
       loadError: this.configStore.loadError,
+      unrestrictedAccess: config.unrestrictedAccess === true,
       activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
       defaults: { methodology: config.defaults?.methodology ?? '' },
@@ -2910,6 +2936,7 @@ export function apply(ctx) {
     getColleagues: () => service.configStore.snapshot().colleagues,
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
     getDefaults: () => service.configStore.snapshot().defaults ?? {},
+    getUnrestrictedAccess: () => service.configStore.snapshot().unrestrictedAccess === true,
     llm,
     onSessionChange: () => { sessionRevision += 1; },
     logger,

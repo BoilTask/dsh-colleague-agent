@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
       autoEnableBadge: '新群自动启用',
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
-      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（仅本次触发消息的发送者可操作）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', name: '机器人' },
+      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
@@ -136,6 +136,16 @@ window.__ModuleLoader__.load({
         resetDone: '已清空插件默认工作方法；修改会释放同事会话，新会话或下一轮生效。',
         failed: '操作失败：{error}',
       },
+      security: {
+        title: '工具权限',
+        hint: '默认受控模式：同事只使用受限工具集，运行命令、CUA 与工作区外访问需要管理员在飞书审批，审批人仅限审批白名单。',
+        toggle: '开启全权限模式（仅建议在可信环境使用）',
+        warning: '开启后同事可调用全部标准、MCP、插件与 Agent 作用域工具（包括终端、后台任务、子代理 / Team、CUA 等），常规操作不再逐次触发插件级审批；仅保留 DSH 配置 / 凭据目录硬保护与敏感信息外发审核。',
+        save: '保存权限模式',
+        saved: '已保存工具权限模式；切换会停止在途回复并释放同事会话，新会话或下一轮生效。',
+        disabled: '当前为受控模式。',
+        failed: '操作失败：{error}',
+      },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
         newTitle: '添加同事',
@@ -184,7 +194,7 @@ window.__ModuleLoader__.load({
         retentionDays: '原文保留天数',
         retentionDaysHint: '本地聊天原文保留天数（1–365，默认 30）；到期清理正文与索引，保留来源元数据，读取旧来源前会回源校验。',
       approvers: '管理员 / 审批人 open_id（可选）',
-      approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；管理员触发回复时免审批，并可与本次触发消息的发送者一起审批或在飞书回答提问。其他人操作会收到无权限提示。可从“最近入站消息”里复制发送者的 open_id。',
+      approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；仅白名单管理员可以批准或拒绝需要审批的操作；管理员触发且本批全部为已验证真人时免审批。提问可由管理员或本批触发者回答。白名单留空时需要审批的操作一律拒绝。可从“最近入站消息”里复制发送者的 open_id。',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
       },
       errors: {
@@ -281,7 +291,7 @@ window.__ModuleLoader__.load({
       autoEnableBadge: 'New groups auto-enabled',
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
-      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (only the senders of this batch can act)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', name: 'Bot' },
+      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
@@ -386,6 +396,16 @@ window.__ModuleLoader__.load({
         resetDone: 'Cleared the plugin default working method. Colleague sessions are released so it takes effect on a new session or next turn.',
         failed: 'Operation failed: {error}',
       },
+      security: {
+        title: 'Tool access',
+        hint: 'The default controlled mode exposes only the restricted tool set; shell commands, CUA, and access outside the workspace require administrator approval from the approval whitelist.',
+        toggle: 'Enable unrestricted mode (only for trusted environments)',
+        warning: 'When enabled, colleagues can use all standard, MCP, plugin, and agent-scoped tools (terminal, background jobs, subagents/Team, CUA, etc.) without per-call plugin approval. Only the DSH config/credential directory guard and sensitive outbound review remain.',
+        save: 'Save access mode',
+        saved: 'Saved the tool access mode. Switching stops in-flight replies and releases colleague sessions so it takes effect on a new session or next turn.',
+        disabled: 'Currently in controlled mode.',
+        failed: 'Operation failed: {error}',
+      },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
       form: {
         newTitle: 'Add colleague',
@@ -434,7 +454,7 @@ window.__ModuleLoader__.load({
         retentionDays: 'Original message retention (days)',
         retentionDaysHint: 'Days to keep original chat messages locally (1–365, default 30). Expired bodies and search index entries are removed while source metadata stays; old sources are re-checked against Feishu when read.',
       approvers: 'Administrator / approver open_ids (optional)',
-      approversHint: 'One open_id starting with ou_ per line or comma-separated. Administrators bypass approval when they trigger a reply, and together with the senders of the triggering messages they can approve or answer questions in Feishu. Anyone else gets a no-permission notice. Copy sender open_ids from “Recent inbound messages”.',
+      approversHint: 'One open_id starting with ou_ per line or comma-separated. Only whitelist administrators can approve or reject operations that require approval; administrators bypass approval when every triggerer in the batch is a verified human. Questions can be answered by administrators or the batch triggerers. An empty whitelist rejects every approval request. Copy sender open_ids from “Recent inbound messages”.',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
       },
       errors: {
@@ -1219,6 +1239,51 @@ window.__ModuleLoader__.load({
               : null)));
     }
 
+    function SecurityPanel({ t, value, reload }) {
+      const [enabled, setEnabled] = useState(value === true);
+      const [busy, setBusy] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+
+      useEffect(() => {
+        setEnabled(value === true);
+      }, [value]);
+
+      const save = async (event) => {
+        event.preventDefault();
+        setBusy('save');
+        setError('');
+        setNotice('');
+        try {
+          await apiRequest('/access-mode/save', { method: 'POST', body: { unrestrictedAccess: enabled } });
+          setNotice(t('security.saved'));
+          await reload();
+        } catch (err) {
+          setError(interpolate(t('security.failed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      return h('section', { className: 'fcol-card' },
+        h('h3', { className: 'fcol-card-title' }, t('security.title')),
+        h('p', { className: 'fcol-hint' }, t('security.hint')),
+        error ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, error) : null,
+        notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        h('form', { className: 'fcol-field', onSubmit: save },
+          h('label', { className: 'fcol-field-label', htmlFor: 'fcol-security-unrestricted' },
+            h('input', {
+              id: 'fcol-security-unrestricted',
+              type: 'checkbox',
+              checked: enabled,
+              onChange: (e) => setEnabled(e.target.checked),
+            }),
+            ` ${t('security.toggle')}`),
+          h('p', { className: 'fcol-hint' }, enabled ? t('security.warning') : t('security.disabled')),
+          h('div', { className: 'fcol-actions' },
+            h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t(busy === 'save' ? 'btn.saving' : 'security.save')))));
+    }
+
     function SharedKnowledgePanel({ t, entries, reload }) {
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
@@ -1706,6 +1771,7 @@ window.__ModuleLoader__.load({
         renderActivity(),
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        h(SecurityPanel, { t, value: state?.unrestrictedAccess === true, reload }),
         h(DefaultsPanel, { t, value: state?.defaults?.methodology ?? '', reload }),
         h(SharedKnowledgePanel, { t, entries: state?.sharedKnowledge ?? [], reload }),
         state?.loadError ? h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' },

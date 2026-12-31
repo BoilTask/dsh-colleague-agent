@@ -318,6 +318,29 @@ test('normalizeConfig accepts plugin defaults and ConfigStore preserves them acr
   assert.equal('defaults' in JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')), false);
 });
 
+test('normalizeConfig accepts explicit unrestrictedAccess and ConfigStore preserves and toggles it', async (t) => {
+  assert.equal('unrestrictedAccess' in normalizeConfig({ version: 1, colleagues: [] }), false);
+  const normalized = normalizeConfig({ version: 1, colleagues: [], unrestrictedAccess: true });
+  assert.equal(normalized.unrestrictedAccess, true);
+  assert.equal('unrestrictedAccess' in normalizeConfig({ version: 1, colleagues: [], unrestrictedAccess: false }), false);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], unrestrictedAccess: 'yes' }), /unrestrictedAccess/);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-access-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir: dir, defaultWorkspace: (id) => path.join(dir, id) });
+  await store.load();
+  assert.equal(store.snapshot().unrestrictedAccess, undefined);
+  assert.equal(await store.setUnrestrictedAccess(true), true);
+  assert.equal(store.snapshot().unrestrictedAccess, true);
+  await store.upsertDefaults({ methodology: '保持权限模式' });
+  await store.upsertColleague(baseColleague({ workspace: path.join(dir, 'xiaotong') }));
+  assert.equal(store.snapshot().unrestrictedAccess, true);
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')).unrestrictedAccess, true);
+  assert.equal(await store.setUnrestrictedAccess(false), false);
+  assert.equal('unrestrictedAccess' in store.snapshot(), false);
+  await assert.rejects(() => store.setUnrestrictedAccess('yes'), /unrestrictedAccess/);
+});
+
 test('ConfigStore compareAndWriteColleague applies only when the colleague fingerprint matches', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-config-cas-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
