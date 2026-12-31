@@ -19,5 +19,6 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - run: npm run check:privacy
       - run: npm test
       - run: npm pack --dry-run

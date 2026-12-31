@@ -65,7 +65,8 @@
   },
   "scripts": {
     "test": "node --import ./test/test-env.mjs --test \"test/*.test.mjs\"",
-    "prepublishOnly": "npm test"
+    "check:privacy": "node scripts/check-privacy.mjs",
+    "prepublishOnly": "npm run check:privacy && npm test"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.78.0",

@@ -8,6 +8,7 @@ DSH Desktop `>=0.4.0-rc.2`.
 ```sh
 npm ci
 npm test
+npm run check:privacy
 ```
 
 Run `npm pack --dry-run` before proposing a release-related change and check

@@ -105,6 +105,7 @@
 ```sh
 npm ci
 npm test
+npm run check:privacy
 npm pack --dry-run
 ```
 
