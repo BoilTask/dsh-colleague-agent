@@ -124,6 +124,9 @@ const CARD_SPLIT_TIMEOUT_MS = 60000;
 const SPINNER_IMAGE_PATH = fileURLToPath(new URL('../../assets/loading-spinner.gif', import.meta.url));
 const SPINNER_IMAGE_RETRY_MS = 5 * 60 * 1000;
 const SPINNER_CACHE_VERSION = 2;
+const DOT_IMAGE_PATH = fileURLToPath(new URL('../../assets/separator-dot.png', import.meta.url));
+const DOT_IMAGE_RETRY_MS = 5 * 60 * 1000;
+const DOT_CACHE_VERSION = 1;
 const RECALL_MAX_TERMS = 18;
 const RECALL_STOP_TERMS = new Set([
   '什么', '怎么', '这个', '那个', '现在', '可以', '一下', '请问', '帮我', '我们', '你们', '他们',
@@ -1173,6 +1176,12 @@ export class ReplyPipeline {
   #spinnerCacheFile = null;
   #spinnerCacheLoaded = false;
   #spinnerAssetFingerprintCache = null;
+  #dotImages = new Map();
+  #dotImageInflight = new Map();
+  #dotImageFailures = new Map();
+  #dotCacheFile = null;
+  #dotCacheLoaded = false;
+  #dotAssetFingerprintCache = null;
   #deliveryStates = new Map();
   #reactions;
   #lifecycle = 'running';
@@ -1205,6 +1214,8 @@ export class ReplyPipeline {
     answerRenewIntervalMs = ANSWER_RENEW_INTERVAL_MS,
     spinnerImagePath = SPINNER_IMAGE_PATH,
     spinnerCacheFile = null,
+    dotImagePath = DOT_IMAGE_PATH,
+    dotCacheFile = null,
   }) {
     if (typeof getColleague !== 'function' || typeof storeFor !== 'function') {
       throw new TypeError('ReplyPipeline 需要配置读取回调');
@@ -1233,6 +1244,10 @@ export class ReplyPipeline {
     this.clearIntervalFn = clearIntervalFn;
     this.spinnerImagePath = spinnerImagePath;
     this.#spinnerCacheFile = typeof spinnerCacheFile === 'string' && spinnerCacheFile !== '' ? spinnerCacheFile : null;
+    this.dotImagePath = dotImagePath;
+    this.#dotCacheFile = typeof dotCacheFile === 'string' && dotCacheFile !== ''
+      ? dotCacheFile
+      : (this.#spinnerCacheFile === null ? null : path.join(path.dirname(this.#spinnerCacheFile), 'separator-dots.json'));
     this.shutdownGraceMs = Number.isFinite(shutdownGraceMs) && shutdownGraceMs >= 0
       ? Math.trunc(shutdownGraceMs)
       : DEFAULT_SHUTDOWN_GRACE_MS;
@@ -4002,6 +4017,98 @@ export class ReplyPipeline {
     return task;
   }
 
+  #loadDotCache() {
+    if (this.#dotCacheLoaded) return;
+    this.#dotCacheLoaded = true;
+    if (this.#dotCacheFile === null) return;
+    const assetFingerprint = this.#dotAssetFingerprint();
+    try {
+      const parsed = JSON.parse(readFileSync(this.#dotCacheFile, 'utf8'));
+      if (parsed?.version !== DOT_CACHE_VERSION) return;
+      const entries = parsed?.colleagues;
+      if (!entries || typeof entries !== 'object') return;
+      for (const [colleagueId, entry] of Object.entries(entries)) {
+        const imageKey = typeof entry?.imageKey === 'string' ? entry.imageKey.trim() : '';
+        if (imageKey === '') continue;
+        const cachedFingerprint = typeof entry.assetFingerprint === 'string' ? entry.assetFingerprint : '';
+        if (assetFingerprint !== '' && cachedFingerprint !== assetFingerprint) continue;
+        this.#dotImages.set(colleagueId, {
+          imageKey,
+          appId: typeof entry.appId === 'string' ? entry.appId : '',
+          assetFingerprint: cachedFingerprint,
+        });
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        this.logger.warn?.(`[colleague-agent] 读取分隔圆点图缓存失败，将重新上传：${safeMessage(error)}`);
+      }
+    }
+  }
+
+  #dotAssetFingerprint() {
+    if (this.#dotAssetFingerprintCache !== null) return this.#dotAssetFingerprintCache;
+    let fingerprint = '';
+    if (typeof this.dotImagePath === 'string' && this.dotImagePath !== '') {
+      try {
+        fingerprint = createHash('sha256').update(readFileSync(this.dotImagePath)).digest('hex');
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取分隔圆点图失败，无法校验缓存指纹：${safeMessage(error)}`);
+      }
+    }
+    this.#dotAssetFingerprintCache = fingerprint;
+    return fingerprint;
+  }
+
+  #saveDotCache() {
+    if (this.#dotCacheFile === null) return;
+    try {
+      mkdirSync(path.dirname(this.#dotCacheFile), { recursive: true });
+      writeFileSync(
+        this.#dotCacheFile,
+        JSON.stringify({ version: DOT_CACHE_VERSION, colleagues: Object.fromEntries(this.#dotImages) }, null, 2),
+        'utf8',
+      );
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 写入分隔圆点图缓存失败（已忽略）：${safeMessage(error)}`);
+    }
+  }
+
+  async #dotImageKey(colleague) {
+    const colleagueId = typeof colleague?.id === 'string' ? colleague.id : '';
+    if (colleagueId === '') return '';
+    this.#loadDotCache();
+    const appId = typeof colleague?.feishu?.appId === 'string' ? colleague.feishu.appId : '';
+    const cached = this.#dotImages.get(colleagueId);
+    if (cached && cached.appId === appId) return cached.imageKey;
+    if (cached) this.#dotImages.delete(colleagueId);
+    if (this.now() < (this.#dotImageFailures.get(colleagueId) ?? 0)) return '';
+    const inflight = this.#dotImageInflight.get(colleagueId);
+    if (inflight) return inflight;
+    if (typeof this.gateway.uploadImage !== 'function' || typeof this.dotImagePath !== 'string' || this.dotImagePath === '') {
+      return '';
+    }
+    const task = Promise.resolve()
+      .then(() => this.gateway.uploadImage(colleagueId, this.dotImagePath))
+      .then((result) => {
+        const imageKey = typeof result?.imageKey === 'string' ? result.imageKey.trim() : '';
+        if (imageKey === '') throw new Error('上传分隔圆点图未返回 image_key');
+        this.#dotImages.set(colleagueId, { imageKey, appId, assetFingerprint: this.#dotAssetFingerprint() });
+        this.#dotImageFailures.delete(colleagueId);
+        this.#saveDotCache();
+        return imageKey;
+      })
+      .catch((error) => {
+        this.#dotImageFailures.set(colleagueId, this.now() + DOT_IMAGE_RETRY_MS);
+        this.logger.warn?.(`[colleague-agent] 上传分隔圆点图失败，步骤分隔符退回文字圆点：${colleagueId} / ${safeMessage(error)}`);
+        return '';
+      })
+      .finally(() => {
+        this.#dotImageInflight.delete(colleagueId);
+      });
+    this.#dotImageInflight.set(colleagueId, task);
+    return task;
+  }
+
   #outcomeText(kind) {
     return outcomeTextFor(kind);
   }
@@ -4269,7 +4376,8 @@ export class ReplyPipeline {
     const answerBaseKey = options.answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, version);
     const queued = typeof options.queuedHint === 'string';
     const spinnerImageKey = queued ? '' : await this.#spinnerImageKey(colleague);
-    const beginOptions = { ...options, spinnerImageKey, version, answerBaseKey };
+    const dotImageKey = queued ? '' : await this.#dotImageKey(colleague);
+    const beginOptions = { ...options, spinnerImageKey, dotImageKey, version, answerBaseKey };
     if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
       const result = await this.#beginCardKitReply(colleague, message, store, beginOptions);
       if (result !== null) return result;
@@ -4280,6 +4388,7 @@ export class ReplyPipeline {
   async #beginCardKitReply(colleague, message, store, {
     replyInThread = messageThreadKey(message) !== '',
     spinnerImageKey = '',
+    dotImageKey = '',
     queuedHint = null,
     queuedElapsedMs = 0,
     stopTitleWatcher = true,
@@ -4338,6 +4447,7 @@ export class ReplyPipeline {
       targetMessageId: message.messageId,
       replyInThread,
       spinnerImageKey,
+      dotImageKey,
     };
     if (!intent.created) {
       return intent.entry?.providerMessageId
@@ -4397,6 +4507,7 @@ export class ReplyPipeline {
   async #beginPatchProgressReply(colleague, message, store, {
     replyInThread = messageThreadKey(message) !== '',
     spinnerImageKey = '',
+    dotImageKey = '',
     queuedHint = null,
     queuedElapsedMs = 0,
     stopTitleWatcher = true,
@@ -4437,6 +4548,7 @@ export class ReplyPipeline {
       targetMessageId: message.messageId,
       replyInThread,
       spinnerImageKey,
+      dotImageKey,
     };
     if (!intent.created) {
       return intent.entry?.providerMessageId ? baseProgress : { mode: 'none' };
@@ -4564,6 +4676,7 @@ export class ReplyPipeline {
   #createProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
     if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress, answer, run, store });
     const state = new ProgressState({ label: colleague.label, now: this.now });
+    state.dotImageKey = typeof progress.dotImageKey === 'string' ? progress.dotImageKey : '';
     let closed = false;
     let failed = false;
     let dirty = false;
@@ -4642,6 +4755,7 @@ export class ReplyPipeline {
 
   #createCardKitProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
     const state = new ProgressState({ label: colleague.label, now: this.now });
+    state.dotImageKey = typeof progress.dotImageKey === 'string' ? progress.dotImageKey : '';
     const cardkit = progress.cardkit;
     let streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
     let closed = false;

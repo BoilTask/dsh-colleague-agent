@@ -75,10 +75,11 @@ function stepRows(panel) {
 }
 
 function stepRowText(row) {
-  const number = row.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*\|$/, '');
-  const pill = row.columns[1].elements[0];
-  const target = row.columns[2]?.elements[0]?.content ?? '';
-  const action = pill.elements[0].content.replace(/<font[^>]*>|<\/font>/g, '');
+  const number = row.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*[·|]$/, '');
+  const pillColumn = row.columns.find((column) => column.elements?.[0]?.tag === 'interactive_container');
+  const lastColumn = row.columns.at(-1);
+  const target = lastColumn !== pillColumn && lastColumn.elements?.[0]?.tag === 'markdown' ? lastColumn.elements[0].content : '';
+  const action = pillColumn.elements[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '');
   return [number, action, target].filter((part) => part !== '').join(' ');
 }
 
@@ -1346,12 +1347,16 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   const row = rows[0];
   assert.equal(row.tag, 'column_set');
   assert.equal(row.flex_mode, 'none');
-  assert.equal(row.columns.length, 3);
+  assert.equal(row.horizontal_spacing, '4px');
+  assert.equal(row.columns.length, 4);
   assert.equal(row.columns[0].width, 'auto');
-  assert.equal(row.columns[0].elements[0].content, "<font color='#8f959e'>1</font> <font color='#b8bec8'>|</font>");
+  assert.equal(row.columns[0].elements[0].content, "<font color='#8f959e'>1</font>");
   assert.equal(row.columns[0].elements[0].text_size, 'notation');
   assert.equal(row.columns[1].width, 'auto');
-  const pill = row.columns[1].elements[0];
+  assert.equal(row.columns[1].elements[0].tag, 'markdown');
+  assert.equal(row.columns[1].elements[0].content, "<font color='#b8bec8'>·</font>");
+  assert.equal(row.columns[2].width, 'auto');
+  const pill = row.columns[2].elements[0];
   assert.equal(pill.tag, 'interactive_container');
   assert.equal(pill.width, 'auto');
   assert.equal(pill.has_border, true);
@@ -1366,9 +1371,34 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
   assert.equal(pill.elements[0].margin, '-2px 0px 0px 0px');
   assert.equal(pill.elements[0].text_size, 'x-small');
-  assert.equal(row.columns[2].width, 'weighted');
-  assert.equal(row.columns[2].elements[0].content, '`查看提交` · **进行中**');
-  assert.equal(row.columns[2].elements[0].text_size, 'notation');
+  assert.equal(row.columns[3].width, 'weighted');
+  assert.equal(row.columns[3].elements[0].content, '`查看提交` · **进行中**');
+  assert.equal(row.columns[3].elements[0].text_size, 'notation');
+});
+
+test('step separator uses the uploaded dot image when the state carries its image key', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.dotImageKey = 'img_dot_key';
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ description: '查看提交', command: 'git log' }) });
+  state.apply({ type: 'tool-result', callId: 'c1', isError: false });
+  const card = buildProgressCard({ label: '小同', state });
+  const row = stepRows(panelById(card, 'steps_panel'))[0];
+  assert.equal(row.columns.length, 4);
+  assert.deepEqual(row.columns[1].elements[0], {
+    tag: 'img',
+    img_key: 'img_dot_key',
+    alt: { tag: 'plain_text', content: '' },
+    size: '5px 5px',
+    scale_type: 'crop_center',
+    transparent: true,
+    preview: false,
+  });
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  const finalRow = stepRows(panelById(final, 'steps_panel'))[0];
+  assert.equal(finalRow.columns[1].elements[0].img_key, 'img_dot_key');
+  const failure = buildFailureCard({ label: '小同', state });
+  assert.equal(stepRows(panelById(failure, 'steps_panel'))[0].columns[1].elements[0].img_key, 'img_dot_key');
 });
 
 test('performance panel renders aligned metric tiles and a provenance footer first in the process panel', () => {

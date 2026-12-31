@@ -675,6 +675,7 @@ export class ProgressState {
     this.statusDisplay = null;
     this.subtasks = [];
     this.subtaskTotal = 0;
+    this.dotImageKey = '';
     this.modelRequests = [];
     this.modelRequestsIncomplete = false;
     this.turnEndReason = '';
@@ -1259,7 +1260,23 @@ function stepPill(step) {
   };
 }
 
-function stepRowElements(step, number) {
+function stepSeparatorElements(dotImageKey) {
+  if (typeof dotImageKey === 'string' && dotImageKey !== '') {
+    return [{
+      tag: 'img',
+      img_key: dotImageKey,
+      alt: { tag: 'plain_text', content: '' },
+      size: '5px 5px',
+      scale_type: 'crop_center',
+      transparent: true,
+      preview: false,
+    }];
+  }
+  // 上传素材不可用时退回文字圆点，至少保留分隔关系。
+  return [{ tag: 'markdown', content: "<font color='#b8bec8'>·</font>", text_size: 'notation' }];
+}
+
+function stepRowElements(step, number, dotImageKey = '') {
   const style = toolStyle(step.name);
   const columns = [
     {
@@ -1268,10 +1285,16 @@ function stepRowElements(step, number) {
       vertical_align: 'center',
       elements: [{
         tag: 'markdown',
-        // 序号用普通灰色数字加浅灰竖线连接胶囊：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-        content: `<font color='#8f959e'>${number}</font> <font color='#b8bec8'>|</font>`,
+        // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+        content: `<font color='#8f959e'>${number}</font>`,
         text_size: 'notation',
       }],
+    },
+    {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: stepSeparatorElements(dotImageKey),
     },
     {
       tag: 'column',
@@ -1299,7 +1322,7 @@ function stepRowElements(step, number) {
   }
   return {
     tag: 'column_set',
-    horizontal_spacing: '6px',
+    horizontal_spacing: '4px',
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'center',
@@ -1307,14 +1330,14 @@ function stepRowElements(step, number) {
   };
 }
 
-function stepElements(steps) {
+function stepElements(steps, dotImageKey = '') {
   const elements = [];
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
   if (omitted > 0) {
     elements.push({ tag: 'markdown', content: neutralizeMentions(`<font color='grey'>另有 ${omitted} 步已省略</font>`), text_size: 'notation' });
   }
-  for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1));
+  for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1, dotImageKey));
   return elements;
 }
 
@@ -1397,7 +1420,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
       elementId: CARDKIT_ELEMENT_IDS.steps,
       title: summaryLine === '' ? '工具步骤' : `工具步骤 · <font color='grey'>${summaryLine}</font>`,
       expanded: false,
-      elements: stepElements(state.steps),
+      elements: stepElements(state.steps, typeof state?.dotImageKey === 'string' ? state.dotImageKey : ''),
       nested: true,
     }));
   }
