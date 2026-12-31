@@ -2,9 +2,30 @@
   "name": "dsh-colleague-agent",
   "version": "0.1.0",
   "private": true,
-  "description": "让 AI 同事以飞书机器人身份参与群聊的 DSH 插件。",
+  "description": "让 AI 同事以飞书/Lark 机器人身份参与群聊与私聊的 DSH 插件。",
   "type": "module",
   "icon": "./icon.svg",
+  "license": "MIT",
+  "author": "BoilTask",
+  "homepage": "https://github.com/BoilTask/dsh-colleague-agent#readme",
+  "bugs": {
+    "url": "https://github.com/BoilTask/dsh-colleague-agent/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BoilTask/dsh-colleague-agent.git"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "feishu",
+    "lark",
+    "bot",
+    "agent"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -20,7 +41,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "README.md",
-    "icon.svg"
+    "icon.svg",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "dsh": {
     "bundle": {
@@ -38,11 +61,12 @@
     }
   },
   "engines": {
-    "dsh": "^0.4.0-rc.1",
+    "dsh": "^0.4.0-rc.2",
     "node": ">=22.19"
   },
   "scripts": {
-    "test": "node --import ./test/test-env.mjs --test \"test/*.test.mjs\""
+    "test": "node --import ./test/test-env.mjs --test \"test/*.test.mjs\"",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.78.0",
