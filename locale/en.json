@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AI colleagues",
-    "description": "Lets AI colleagues join Feishu group chats and private chats as bots. Configure multiple custom Feishu apps in DSH Settings → AI colleagues; each colleague has its own workspace, credentials, tool permissions, and in-Feishu approvals and questions."
+    "description": "Lets AI colleagues join Feishu/Lark group and private chats as bots. Add custom apps by QR code in DSH Settings → AI colleagues; each colleague has its own workspace, credentials, memory, and approval whitelist. The default controlled mode requires whitelist administrators to approve sensitive operations in Feishu cards and hands private-chat approvals back to DSH; unrestricted mode can be enabled explicitly in settings. The plugin reads chat messages, recent history, and attachments and sends them to the model provider configured in DSH; local SQLite keeps original messages for 30 days by default. When disabled the bot goes offline and unfinished replies are not resumed; uninstalling does not delete local data."
   }
 }
