@@ -7,6 +7,7 @@ export const QUEUED_TEXT = '已排队';
 export const FAILURE_TEXT = '抱歉，这次没能生成回复，请稍后再试。';
 export const CANCELLED_TEXT = '已取消这次回复。';
 export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。';
+export const AGENT_INTERRUPTED_TEXT = '这次回复被中断；发送「继续」可接着做，或稍后重新发送。';
 export const INTERRUPTED_BY_USER_TEXT = '已按你的要求中断这次回复，接下来按新消息继续。';
 export const MERGED_TEXT = '已并入这条回复';
 export const INCORPORATED_TEXT = '已在纳入之前的对话里';
@@ -287,6 +288,10 @@ export function buildInterruptedCard({ label, colleagueLabel = '', state = null 
   return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: INTERRUPTED_TEXT });
 }
 
+export function buildAgentInterruptedCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: AGENT_INTERRUPTED_TEXT });
+}
+
 export function buildInterruptedByUserCard({ label, colleagueLabel = '', state = null }) {
   return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: INTERRUPTED_BY_USER_TEXT });
 }
@@ -517,11 +522,11 @@ function performanceMetricTiles(summary) {
     tiles.push({ label: '输入 tokens', value: formatExactCount(summary.promptTokens) });
     tiles.push({ label: '输出 tokens', value: formatExactCount(summary.outputTokens) });
   }
-  if (summary.ttftMs !== null) {
-    tiles.push({ label: '首字延迟', value: formatLatency(summary.ttftMs) });
-  }
   if (summary.usageAvailable && summary.cacheHitPercent !== '') {
     tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
+  }
+  if (summary.ttftMs !== null) {
+    tiles.push({ label: '首字延迟', value: formatLatency(summary.ttftMs) });
   }
   return tiles;
 }
