@@ -1,6 +1,6 @@
 {
   "name": "dsh-colleague-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "让 AI 同事以飞书/Lark 机器人身份参与群聊与私聊的 DSH 插件。",
   "type": "module",
   "icon": "./icon.svg",
