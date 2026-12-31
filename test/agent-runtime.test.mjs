@@ -1871,3 +1871,150 @@ test('runAction registers colleague_route_midrun_messages and returns multiple f
   assert.deepEqual(result.segments, ['第一段答案', '第二段答案']);
   assert.equal(result.text, '第二段答案');
 });
+
+test('runAction emits per-request usage, TTFT timing and model metadata while preserving request-finish', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const progress = [];
+  let downstream = null;
+  const { runtime, handles } = createHarness({
+    onFollowup: async ({ agent }) => {
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'a1', revision: 1, turn: 1, step: 1 } });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1200, chunk: { type: 'reasoning-delta', index: 0, text: '先想一下' } },
+      });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 1300, chunk: { type: 'text-delta', index: 0, text: '先查' } },
+      });
+      downstream = await agent.invokeEvent('agent/request-finish', {
+        agent,
+        attemptId: 'a1',
+        turn: 1,
+        step: 1,
+        config: { provider: 'deepseek', model: 'deepseek-chat' },
+        reason: { kind: 'stop' },
+        usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 400, cacheWriteTokens: 50, reasoningTokens: 20, totalTokens: 1550 },
+        startTime: 1000,
+        endTime: 1600,
+      }, async () => 'downstream-result');
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'end', attemptId: 'a1', revision: 1, index: 2, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 1 } },
+      });
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'a2', revision: 1, turn: 1, step: 2 } });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: {
+          type: 'chunk', attemptId: 'a2', revision: 1, index: 0, time: 2100,
+          chunk: { type: 'tool-call-delta', index: 0, id: 'c1', name: 'read', argumentsDelta: '{}' },
+        },
+      });
+      await agent.invokeEvent('agent/request-finish', {
+        agent,
+        attemptId: 'a2',
+        turn: 1,
+        step: 2,
+        config: { provider: 'deepseek', model: 'deepseek-reasoner' },
+        reason: { kind: 'stop' },
+        usage: { inputTokens: 2000, outputTokens: 300, cacheReadTokens: 1500, cacheWriteTokens: 0, totalTokens: 3800 },
+        startTime: 2000,
+        endTime: 2600,
+      });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'end', attemptId: 'a2', revision: 1, index: 1, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 } },
+      });
+      agent.emitEvent('session/event', agent.session, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      agent.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '查一下',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.text, '完成。');
+  assert.equal(downstream, 'downstream-result');
+  const metrics = progress.filter((event) => event.type === 'model-request');
+  assert.deepEqual(metrics, [
+    {
+      type: 'model-request',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 400, cacheWriteTokens: 50, reasoningTokens: 20, totalTokens: 1550 },
+      startTime: 1000,
+      endTime: 1600,
+      firstTokenAt: 1200,
+      reason: 'stop',
+    },
+    {
+      type: 'model-request',
+      provider: 'deepseek',
+      model: 'deepseek-reasoner',
+      usage: { inputTokens: 2000, outputTokens: 300, cacheReadTokens: 1500, cacheWriteTokens: 0, totalTokens: 3800 },
+      startTime: 2000,
+      endTime: 2600,
+      firstTokenAt: 2100,
+      reason: 'stop',
+    },
+  ]);
+  assert.deepEqual(progress.find((event) => event.type === 'turn-end'), {
+    type: 'turn-end',
+    reason: 'completed',
+    incompleteRequests: 0,
+  });
+  assert.equal(handles[0].agent.listenerCount('agent/request-finish'), 0);
+});
+
+test('runAction counts streams that end without request-finish and tolerates malformed usage', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const progress = [];
+  const { runtime } = createHarness({
+    onFollowup: async ({ agent }) => {
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'c1', revision: 1, turn: 1, step: 1 } });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'chunk', attemptId: 'c1', revision: 1, index: 0, time: 1100, chunk: { type: 'text-delta', index: 0, text: '半截' } },
+      });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'end', attemptId: 'c1', revision: 1, index: 1, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 1 } },
+      });
+      const downstream = await agent.invokeEvent('agent/request-finish', {
+        agent,
+        attemptId: 'c2',
+        turn: 1,
+        step: 1,
+        config: { provider: 'deepseek', model: 'deepseek-chat' },
+        reason: { kind: 'error' },
+        usage: { inputTokens: -1, outputTokens: 'bad' },
+        startTime: 'bad',
+        endTime: null,
+      }, async () => 'still-downstream');
+      assert.equal(downstream, 'still-downstream');
+      agent.emitEvent('session/event', agent.session, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } });
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '半截' }] } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '查一下',
+    onProgress: (event) => progress.push(event),
+  });
+  const metrics = progress.filter((event) => event.type === 'model-request');
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].usage, null);
+  assert.equal(metrics[0].startTime, null);
+  assert.equal(metrics[0].endTime, null);
+  assert.equal(metrics[0].firstTokenAt, null);
+  assert.equal(metrics[0].reason, 'error');
+  const turnEnd = progress.find((event) => event.type === 'turn-end');
+  assert.equal(turnEnd.incompleteRequests, 1);
+});

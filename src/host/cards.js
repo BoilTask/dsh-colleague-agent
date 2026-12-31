@@ -16,6 +16,7 @@ export const CARDKIT_ELEMENT_IDS = Object.freeze({
   statusDetail: 'status_detail',
   statusMeta: 'status_meta',
   process: 'process_panel',
+  performance: 'performance_panel',
   subtasks: 'subtasks_panel',
   steps: 'steps_panel',
   notes: 'notes_panel',
@@ -317,6 +318,228 @@ function formatElapsed(ms) {
   return seconds === 0 ? `${minutes} 分` : `${minutes} 分 ${seconds} 秒`;
 }
 
+function isTokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function formatCompactTokenCount(value) {
+  if (!Number.isFinite(value) || value < 0) return '';
+  const scaled = (candidate) => (candidate >= 100 ? String(Math.round(candidate)) : String(Math.round(candidate * 10) / 10));
+  if (value < 1000) return String(Math.round(value));
+  if (value < 1_000_000) return `${scaled(value / 1000)}k`;
+  return `${scaled(value / 1_000_000)}M`;
+}
+
+function formatExactCount(value) {
+  const digits = String(Math.max(0, Math.trunc(value)));
+  let result = '';
+  for (let end = digits.length; end > 0; end -= 3) {
+    const chunk = digits.slice(Math.max(0, end - 3), end);
+    result = result === '' ? chunk : `${chunk},${result}`;
+  }
+  return result;
+}
+
+function formatLatency(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${Math.round(seconds * 10) / 10}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds - minutes * 60);
+  return rest === 0 ? `${minutes}m` : `${minutes}m ${rest}s`;
+}
+
+function formatRate(tps) {
+  if (!Number.isFinite(tps) || tps <= 0) return '';
+  return tps >= 10 ? String(Math.round(tps)) : String(Math.round(tps * 10) / 10);
+}
+
+function formatCacheHitPercent(cacheReadTokens, promptTokens) {
+  if (!Number.isFinite(cacheReadTokens) || !Number.isFinite(promptTokens) || promptTokens <= 0 || cacheReadTokens < 0) return '';
+  if (cacheReadTokens >= promptTokens) return '100%';
+  const rounded = Math.round((cacheReadTokens / promptTokens) * 1000) / 10;
+  if (rounded >= 100) return '99.9%';
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
+}
+
+function normalizeAttemptUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const {
+    inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, totalTokens,
+  } = raw;
+  if (!isTokenCount(inputTokens) || !isTokenCount(outputTokens)) return null;
+  if (cacheReadTokens !== undefined && !isTokenCount(cacheReadTokens)) return null;
+  if (cacheWriteTokens !== undefined && !isTokenCount(cacheWriteTokens)) return null;
+  if (reasoningTokens !== undefined && (!isTokenCount(reasoningTokens) || reasoningTokens > outputTokens)) return null;
+  const hasCacheBuckets = cacheReadTokens !== undefined && cacheWriteTokens !== undefined;
+  const knownPrompt = inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
+  let total;
+  if (totalTokens !== undefined) {
+    if (!isTokenCount(totalTokens)) return null;
+    const prompt = totalTokens - outputTokens;
+    if (!isTokenCount(prompt) || prompt < knownPrompt) return null;
+    if (hasCacheBuckets && prompt !== knownPrompt) return null;
+    total = totalTokens;
+  } else if (hasCacheBuckets) {
+    total = knownPrompt + outputTokens;
+  } else {
+    return null;
+  }
+  return {
+    promptTokens: total - outputTokens,
+    totalTokens: total,
+    outputTokens,
+    cacheReadTokens: cacheReadTokens ?? null,
+    cacheWriteTokens: cacheWriteTokens ?? null,
+    reasoningTokens: reasoningTokens ?? null,
+  };
+}
+
+function summarizeModelRequests(requests) {
+  const list = Array.isArray(requests) ? requests : [];
+  if (list.length === 0) return null;
+  let usageComplete = true;
+  let promptTokens = 0;
+  let totalTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let reasoningTokens = 0;
+  let cacheReadComplete = true;
+  let cacheWriteComplete = true;
+  let reasoningComplete = true;
+  let llmMs = 0;
+  let llmMsComplete = true;
+  let ttftMs = 0;
+  let ttftSamples = 0;
+  let decodeMs = 0;
+  let decodeTokens = 0;
+  const routes = [];
+  let routesComplete = true;
+  for (const request of list) {
+    const usage = normalizeAttemptUsage(request?.usage);
+    if (!usage) {
+      usageComplete = false;
+    } else {
+      promptTokens += usage.promptTokens;
+      totalTokens += usage.totalTokens;
+      outputTokens += usage.outputTokens;
+      if (usage.cacheReadTokens === null) cacheReadComplete = false;
+      else cacheReadTokens += usage.cacheReadTokens;
+      if (usage.cacheWriteTokens === null) cacheWriteComplete = false;
+      else cacheWriteTokens += usage.cacheWriteTokens;
+      if (usage.reasoningTokens === null) reasoningComplete = false;
+      else reasoningTokens += usage.reasoningTokens;
+    }
+    const provider = typeof request?.provider === 'string' ? request.provider : '';
+    const model = typeof request?.model === 'string' ? request.model : '';
+    if (provider !== '' && model !== '') {
+      const route = `${provider}/${model}`;
+      if (!routes.includes(route)) routes.push(route);
+    } else {
+      routesComplete = false;
+    }
+    const start = Number.isFinite(request?.startTime) ? request.startTime : null;
+    const end = Number.isFinite(request?.endTime) ? request.endTime : null;
+    if (start !== null && end !== null && end >= start) llmMs += end - start;
+    else llmMsComplete = false;
+    const first = Number.isFinite(request?.firstTokenAt) ? request.firstTokenAt : null;
+    if (start !== null && first !== null && first >= start) {
+      ttftMs += first - start;
+      ttftSamples += 1;
+      if (end !== null && end >= first && usage) {
+        decodeMs += end - first;
+        decodeTokens += usage.outputTokens;
+      }
+    }
+  }
+  const usageAvailable = usageComplete;
+  return {
+    attempts: list.length,
+    usageAvailable,
+    totalTokens: usageAvailable ? totalTokens : null,
+    promptTokens: usageAvailable ? promptTokens : null,
+    outputTokens: usageAvailable ? outputTokens : null,
+    cacheReadTokens: usageAvailable && cacheReadComplete ? cacheReadTokens : null,
+    cacheWriteTokens: usageAvailable && cacheWriteComplete ? cacheWriteTokens : null,
+    reasoningTokens: usageAvailable && reasoningComplete ? reasoningTokens : null,
+    cacheHitPercent: usageAvailable && cacheReadComplete && promptTokens > 0
+      ? formatCacheHitPercent(cacheReadTokens, promptTokens)
+      : '',
+    ttftMs: ttftSamples > 0 ? ttftMs / ttftSamples : null,
+    tps: usageAvailable && decodeMs > 0 && decodeTokens > 0 ? decodeTokens / (decodeMs / 1000) : null,
+    llmMs: llmMsComplete ? llmMs : null,
+    routes: routesComplete ? routes : [],
+  };
+}
+
+function performanceSummaryText(summary) {
+  const parts = [];
+  if (summary.usageAvailable) parts.push(`${formatCompactTokenCount(summary.totalTokens)} tokens`);
+  if (summary.tps !== null) parts.push(`${formatRate(summary.tps)} tok/s`);
+  if (parts.length === 0 && summary.ttftMs !== null) parts.push(`首字 ${formatLatency(summary.ttftMs)}`);
+  return parts.join(' · ');
+}
+
+function performanceDetailLines(summary, { hasSubtasks = false } = {}) {
+  const lines = [];
+  const headline = [];
+  if (summary.usageAvailable) {
+    headline.push(`<font color='grey'>Token 用量</font> **${formatCompactTokenCount(summary.totalTokens)} tokens**`);
+  }
+  if (summary.tps !== null) {
+    headline.push(`<font color='grey'>输出速度</font> **${formatRate(summary.tps)} tok/s**`);
+  }
+  if (summary.ttftMs !== null) {
+    headline.push(`<font color='grey'>首字延迟</font> **${formatLatency(summary.ttftMs)}**`);
+  }
+  if (headline.length > 0) lines.push(headline.join(' · '));
+  if (summary.usageAvailable) {
+    const cacheParts = [];
+    if (summary.cacheReadTokens !== null) {
+      cacheParts.push(`缓存读取 ${formatExactCount(summary.cacheReadTokens)}`);
+      if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) {
+        cacheParts.push(`缓存写入 ${formatExactCount(summary.cacheWriteTokens)}`);
+      }
+      if (summary.cacheHitPercent !== '') cacheParts.push(`命中 ${summary.cacheHitPercent}`);
+    }
+    const cacheText = cacheParts.length > 0 ? `（${cacheParts.join(' · ')}）` : '';
+    const reasoning = summary.reasoningTokens !== null && summary.reasoningTokens > 0
+      ? `（含推理 ${formatExactCount(summary.reasoningTokens)}）`
+      : '';
+    lines.push(`<font color='grey'>输入 ${formatExactCount(summary.promptTokens)}${cacheText} · 输出 ${formatExactCount(summary.outputTokens)}${reasoning}</font>`);
+  }
+  const provenance = [];
+  if (summary.routes.length > 0) provenance.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
+  provenance.push(`${summary.attempts} 次模型请求`);
+  if (summary.llmMs !== null && summary.llmMs > 0) provenance.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
+  if (hasSubtasks) provenance.push('不含子任务用量');
+  lines.push(`<font color='grey'>${provenance.join(' · ')}</font>`);
+  return lines;
+}
+
+function buildPerformancePanel(state, { final = false } = {}) {
+  const summary = summarizeModelRequests(state?.modelRequests);
+  if (!summary) return null;
+  if (!summary.usageAvailable && summary.ttftMs === null && summary.tps === null) return null;
+  if (final) {
+    if (state.modelRequestsIncomplete === true) return null;
+    const reason = typeof state.turnEndReason === 'string' ? state.turnEndReason : '';
+    if (reason !== '' && reason !== 'completed' && reason !== 'max-tokens') return null;
+    if (!summary.usageAvailable) return null;
+  }
+  const summaryText = performanceSummaryText(summary);
+  const hasSubtasks = Number.isSafeInteger(state.subtaskTotal) && state.subtaskTotal > 0;
+  return buildCollapsiblePanel({
+    elementId: CARDKIT_ELEMENT_IDS.performance,
+    title: summaryText === '' ? '**性能与用量**' : `**性能与用量** · <font color='grey'>${summaryText}</font>`,
+    expanded: false,
+    elements: [markdownElement(performanceDetailLines(summary, { hasSubtasks }).join('\n'))],
+    nested: true,
+  });
+}
+
 export class ProgressState {
   constructor({ label, now = Date.now }) {
     this.label = label;
@@ -335,6 +558,9 @@ export class ProgressState {
     this.statusDisplay = null;
     this.subtasks = [];
     this.subtaskTotal = 0;
+    this.modelRequests = [];
+    this.modelRequestsIncomplete = false;
+    this.turnEndReason = '';
     this.now = typeof now === 'function' ? now : Date.now;
     this.startedAt = this.now();
     this.finishedAt = null;
@@ -565,9 +791,25 @@ export class ProgressState {
       }
       case 'turn-end':
         this.finishedAt = this.now();
+        this.turnEndReason = typeof event.reason === 'string' ? event.reason : '';
+        if (Number.isSafeInteger(event.incompleteRequests) && event.incompleteRequests > 0) {
+          this.modelRequestsIncomplete = true;
+        }
         this.reasoningBuffer = '';
         if (this.waiting === 0 && this.status !== 'tool') this.status = 'finalizing';
         break;
+      case 'model-request': {
+        this.modelRequests.push({
+          provider: typeof event.provider === 'string' ? event.provider.trim() : '',
+          model: typeof event.model === 'string' ? event.model.trim() : '',
+          usage: event.usage && typeof event.usage === 'object' ? { ...event.usage } : null,
+          startTime: Number.isFinite(event.startTime) ? event.startTime : null,
+          endTime: Number.isFinite(event.endTime) ? event.endTime : null,
+          firstTokenAt: Number.isFinite(event.firstTokenAt) ? event.firstTokenAt : null,
+          reason: typeof event.reason === 'string' ? event.reason : '',
+        });
+        break;
+      }
       case 'subtask-start': {
         if (typeof event.id !== 'string' || event.id === '') break;
         let subtask = this.#subtaskOf(event.id);
@@ -931,12 +1173,13 @@ function subtaskLines(state) {
   return lines;
 }
 
-function buildProcessPanel(state, { final = false } = {}) {
+function buildProcessPanel(state, { final = false, showPerformance = true } = {}) {
+  const performance = showPerformance ? buildPerformancePanel(state, { final }) : null;
   const progressNotes = Array.isArray(state.progressNotes) ? state.progressNotes : [];
   const subtasks = Array.isArray(state.subtasks) ? state.subtasks : [];
   const subtaskTotal = Number.isSafeInteger(state.subtaskTotal) ? state.subtaskTotal : subtasks.length;
   const hasNotes = Array.isArray(state.notes) && state.notes.length > 0;
-  if (state.steps.length === 0 && subtaskTotal === 0 && progressNotes.length === 0 && !hasNotes) return null;
+  if (state.steps.length === 0 && subtaskTotal === 0 && progressNotes.length === 0 && !hasNotes && !performance) return null;
   const summary = [];
   const stepsSummary = stepSummaryText(state.steps);
   if (stepsSummary !== '') summary.push(stepsSummary);
@@ -959,6 +1202,7 @@ function buildProcessPanel(state, { final = false } = {}) {
     headerContent = `**执行过程** · <font color='grey'>${visible.slice(prefix.length)}</font>`;
   }
   const elements = [];
+  if (performance) elements.push(performance);
   if (subtasks.length > 0 || subtaskTotal > 0) {
     const subtaskSummary = subtaskSummaryText(state);
     elements.push(buildCollapsiblePanel({
@@ -1110,7 +1354,7 @@ function buildDenialNotice(state) {
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
   const elements = [];
-  const panel = state ? buildProcessPanel(state, { final: true }) : null;
+  const panel = state ? buildProcessPanel(state, { final: true, showPerformance: false }) : null;
   if (panel) elements.push(panel);
   const denial = buildDenialNotice(state);
   if (denial) elements.push(denial);

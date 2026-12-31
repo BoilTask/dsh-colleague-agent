@@ -1284,3 +1284,165 @@ test('step numbers keep one consistent neutral text_tag style beyond 99 steps', 
   assert.equal(JSON.stringify(longCard).includes('<number_tag>'), false);
   assert.match(panelById(longCard, 'steps_panel').elements[0].content, /<text_tag color='neutral'>1000<\/text_tag> ⚡ \*\*运行命令\*\* `step 1000`$/m);
 });
+
+test('performance panel renders token usage, speed and TTFT first in the process panel', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'read', arguments: '{}' });
+  state.apply({ type: 'tool-result', callId: 'c1', isError: false });
+  state.apply({ type: 'subtask-start', id: 'sub_1', name: 'reviewer' });
+  state.apply({ type: 'subtask-end', id: 'sub_1', status: 'done' });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 100,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 50,
+      reasoningTokens: 20,
+      totalTokens: 1550,
+    },
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1200,
+    reason: 'stop',
+  });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: {
+      inputTokens: 2000,
+      outputTokens: 300,
+      cacheReadTokens: 1500,
+      cacheWriteTokens: 0,
+      reasoningTokens: 80,
+      totalTokens: 3800,
+    },
+    startTime: 2000,
+    endTime: 2600,
+    firstTokenAt: 2100,
+    reason: 'stop',
+  });
+  clock = 5000;
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
+  const final = buildFinalCard({ label: '小同', state, text: '最终结论' });
+  const process = processPanel(final);
+  assert.ok(process);
+  assert.equal(process.elements[0].element_id, 'performance_panel');
+  const perf = panelById(final, 'performance_panel');
+  assert.equal(perf.tag, 'collapsible_panel');
+  assert.equal(perf.expanded, false);
+  assert.equal(perf.margin, '0px 0px 0px 12px');
+  assert.equal(perf.header.title.content, "**性能与用量** · <font color='grey'>5.4k tokens · 444 tok/s</font>");
+  const body = perf.elements[0].content;
+  assert.match(body, /<font color='grey'>Token 用量<\/font> \*\*5\.4k tokens\*\*/);
+  assert.match(body, /<font color='grey'>输出速度<\/font> \*\*444 tok\/s\*\*/);
+  assert.match(body, /<font color='grey'>首字延迟<\/font> \*\*150ms\*\*/);
+  assert.match(body, /输入 4,950（缓存读取 1,900 · 缓存写入 50 · 命中 38\.4%） · 输出 400（含推理 100）/);
+  assert.match(body, /模型 deepseek\/deepseek-chat · 2 次模型请求 · 模型耗时 1\.2s/);
+  assert.match(body, /不含子任务用量/);
+  const ids = process.elements.map((element) => element.element_id);
+  assert.equal(ids[0], 'performance_panel');
+  assert.ok(ids.includes('steps_panel'));
+});
+
+test('performance panel withholds token totals when usage accounting is incomplete', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 400, cacheWriteTokens: 0, totalTokens: 1500 },
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1200,
+    reason: 'stop',
+  });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: null,
+    startTime: 2000,
+    endTime: 2400,
+    firstTokenAt: 2100,
+    reason: 'error',
+  });
+  const progress = buildProgressCard({ label: '小同', state });
+  const progressPerf = panelById(progress, 'performance_panel');
+  assert.ok(progressPerf);
+  assert.equal(progressPerf.header.title.content.includes('tokens'), false);
+  assert.match(progressPerf.elements[0].content, /<font color='grey'>首字延迟<\/font> \*\*150ms\*\*/);
+  assert.equal(progressPerf.elements[0].content.includes('输出速度'), false);
+  clock = 3000;
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  assert.equal(panelById(final, 'performance_panel'), null);
+  assert.equal(processPanel(final), null);
+});
+
+test('performance panel respects final outcome rules and optional usage buckets', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    usage: { inputTokens: 500, outputTokens: 50, totalTokens: 550 },
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1100,
+    reason: 'stop',
+  });
+  const progress = buildProgressCard({ label: '小同', state });
+  const perf = panelById(progress, 'performance_panel');
+  assert.equal(perf.header.title.content, "**性能与用量** · <font color='grey'>550 tokens · 100 tok/s</font>");
+  assert.match(perf.elements[0].content, /输入 500 · 输出 50/);
+  assert.equal(perf.elements[0].content.includes('缓存'), false);
+  clock = 2000;
+  state.apply({ type: 'turn-end', reason: 'completed' });
+  const final = buildFinalCard({ label: '小同', state, text: '你好' });
+  assert.ok(processPanel(final));
+  assert.ok(panelById(final, 'performance_panel'));
+  assert.equal(panelById(buildFailureCard({ label: '小同', state }), 'performance_panel'), null);
+  assert.equal(panelById(buildCancelledCard({ label: '小同', state }), 'performance_panel'), null);
+});
+
+test('performance panel hides final data when a model attempt never finished', () => {
+  const state = new ProgressState({ label: '小同', now: () => 1000 });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: { inputTokens: 500, outputTokens: 50, cacheReadTokens: 200, cacheWriteTokens: 0, totalTokens: 750 },
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1100,
+    reason: 'stop',
+  });
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 1 });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  assert.equal(panelById(final, 'performance_panel'), null);
+  assert.equal(processPanel(final), null);
+});
+
+test('performance panel keeps a partial cache hit below 100 percent', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 9999, cacheWriteTokens: 0, totalTokens: 10001 },
+    startTime: 1000,
+    endTime: 2000,
+    firstTokenAt: 1100,
+    reason: 'stop',
+  });
+  const card = buildProgressCard({ label: '小同', state });
+  const perf = panelById(card, 'performance_panel');
+  assert.match(perf.elements[0].content, /命中 99\.9%/);
+});

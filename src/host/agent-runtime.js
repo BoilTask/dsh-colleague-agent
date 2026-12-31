@@ -235,6 +235,27 @@ function assistantMessageInfo(message) {
   };
 }
 
+function isTokenDeltaChunk(chunk) {
+  if (!chunk || typeof chunk !== 'object') return false;
+  if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+    return typeof chunk.text === 'string' && chunk.text !== '';
+  }
+  if (chunk.type === 'tool-call-delta') {
+    return (typeof chunk.argumentsDelta === 'string' && chunk.argumentsDelta !== '') || chunk.name !== undefined;
+  }
+  return false;
+}
+
+function plainTokenUsage(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const result = {};
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens']) {
+    const value = usage[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) result[key] = value;
+  }
+  return typeof result.inputTokens === 'number' && typeof result.outputTokens === 'number' ? result : null;
+}
+
 function turnFailure(reason) {
   if (!reason || reason.kind === 'completed') return null;
   if (reason.kind === 'aborted') return new Error('Agent 回合被中止');
@@ -2398,6 +2419,10 @@ export class DshAgentRuntime {
             // 进度回调失败不能影响正常回合。
           }
         };
+        const attemptFirstTokenAt = new Map();
+        const startedAttempts = new Set();
+        const finishedAttempts = new Set();
+        const unfinishedAttempts = new Set();
         const bind = (name, handler) => {
           try {
             if (typeof agent.ctx?.on !== 'function') return;
@@ -2411,9 +2436,14 @@ export class DshAgentRuntime {
           if (!payload || (payload.agent && payload.agent.id !== agent.id)) return;
           const frame = payload.frame;
           if (!frame || typeof frame !== 'object') return;
+          const attemptId = typeof frame.attemptId === 'string' ? frame.attemptId : '';
           if (frame.type === 'start') {
+            if (attemptId !== '') startedAttempts.add(attemptId);
             emit({ type: 'assistant-start', turn: frame.turn, step: frame.step });
           } else if (frame.type === 'chunk') {
+            if (attemptId !== '' && isTokenDeltaChunk(frame.chunk) && Number.isFinite(frame.time) && !attemptFirstTokenAt.has(attemptId)) {
+              attemptFirstTokenAt.set(attemptId, frame.time);
+            }
             const chunk = frame.chunk;
             if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
               emit({ type: 'text-delta', delta: redactSensitiveText(chunk.text, knownSecrets).text, turn: frame.turn, step: frame.step });
@@ -2423,8 +2453,43 @@ export class DshAgentRuntime {
               emit({ type: 'tool-call-streaming', turn: frame.turn, step: frame.step });
             }
           } else if (frame.type === 'end') {
+            if (attemptId !== '') {
+              startedAttempts.delete(attemptId);
+              if (finishedAttempts.delete(attemptId)) {
+                attemptFirstTokenAt.delete(attemptId);
+              } else {
+                unfinishedAttempts.add(attemptId);
+              }
+            }
             emit({ type: 'assistant-end', outcome: frame.outcome?.kind ?? null, turn: frame.turn, step: frame.step });
           }
+        });
+        bind('agent/request-finish', (payload, next) => {
+          try {
+            if (payload && (!payload.agent || payload.agent.id === agent.id)) {
+              const attemptId = typeof payload.attemptId === 'string' ? payload.attemptId : '';
+              const firstTokenAt = attemptId !== '' && attemptFirstTokenAt.has(attemptId)
+                ? attemptFirstTokenAt.get(attemptId)
+                : null;
+              if (attemptId !== '') {
+                finishedAttempts.add(attemptId);
+                attemptFirstTokenAt.delete(attemptId);
+              }
+              emit({
+                type: 'model-request',
+                provider: typeof payload.config?.provider === 'string' ? payload.config.provider : '',
+                model: typeof payload.config?.model === 'string' ? payload.config.model : '',
+                usage: plainTokenUsage(payload.usage),
+                startTime: Number.isFinite(payload.startTime) ? payload.startTime : null,
+                endTime: Number.isFinite(payload.endTime) ? payload.endTime : null,
+                firstTokenAt: Number.isFinite(firstTokenAt) ? firstTokenAt : null,
+                reason: typeof payload.reason?.kind === 'string' ? payload.reason.kind : 'unknown',
+              });
+            }
+          } catch {
+            // 指标采集失败不能影响模型请求与重试链路。
+          }
+          return next();
         });
         bind('session/event', (session, event) => {
           if (!event || typeof event !== 'object') return;
@@ -2459,7 +2524,11 @@ export class DshAgentRuntime {
           } else if (event.type === 'subagent/catalog') {
             this.#applySubagentCatalog(runContext, event.data);
           } else if (event.type === 'turn/end') {
-            emit({ type: 'turn-end', reason: event.data?.reason?.kind ?? 'unknown' });
+            emit({
+              type: 'turn-end',
+              reason: event.data?.reason?.kind ?? 'unknown',
+              incompleteRequests: unfinishedAttempts.size + startedAttempts.size,
+            });
           }
         });
         bind('agent/paused', (payload) => {
