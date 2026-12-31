@@ -880,7 +880,9 @@ function stepLines(steps) {
     const style = toolStyle(step.name);
     const isSkillName = step.name === 'skill' && step.target !== '';
     const parts = [
-      `<number_tag>${omitted + offset + 1}</number_tag>`,
+      // 飞书 Markdown 的 number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）；
+      // 统一改用 neutral text_tag，1 步和 1000 步样式一致。
+      textTag(String(omitted + offset + 1), 'neutral'),
       style.icon,
       `**${step.action}**`,
     ];
