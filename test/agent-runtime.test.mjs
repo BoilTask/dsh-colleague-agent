@@ -33,6 +33,7 @@ function createHarness({
   subagents = null,
   agentTeams = null,
   getDefaults = null,
+  getActivity = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
@@ -217,6 +218,7 @@ function createHarness({
     agentPresets: noPresets ? null : presets,
     sessionTitle,
     getDefaults,
+    ...(getActivity === null ? {} : { getActivity }),
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     ...(getUnrestrictedAccess === null ? {} : { getUnrestrictedAccess }),
     logger,
@@ -765,6 +767,173 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
   assert.equal(saved.length, 1);
   assert.equal(saved[0].name, '图片');
   assert.deepEqual(saved[0].data, png);
+});
+
+test('runAction registers colleague_activity and returns a sanitized activity snapshot', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  let snapshot = {
+    idle: true,
+    activeReplies: [],
+    queuedBatches: 0,
+    pendingMessages: 0,
+    planningBatches: 0,
+    updatedAt: 1798701379520,
+    disposed: false,
+  };
+  let idleResult = null;
+  let busyResult = null;
+  const { runtime } = createHarness({
+    setupCtx,
+    getActivity: () => snapshot,
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get('colleague_activity');
+      assert.ok(tool);
+      idleResult = await tool.execute({});
+      snapshot = {
+        idle: false,
+        activeReplies: [{
+          id: 'key:om_demo1:1',
+          colleagueId: 'colleague-1',
+          colleagueLabel: '小同',
+          chatId: 'oc_demo00000000000000000000000000',
+          chatName: '内部群',
+          chatType: 'group',
+          triggerMessageId: 'om_demo00000000000000000000000001',
+          startedAt: 1000,
+          elapsedMs: 65012.4,
+        }],
+        queuedBatches: 2,
+        pendingMessages: 3,
+        planningBatches: 1,
+        updatedAt: 1798701380000,
+        disposed: false,
+      };
+      busyResult = await tool.execute({});
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '好了。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '查看运行状态',
+  });
+  assert.equal(result.text, '好了。');
+  assert.deepEqual(idleResult, {
+    idle: true,
+    disposed: false,
+    reloadSafe: true,
+    activeReplies: [],
+    queuedBatches: 0,
+    pendingMessages: 0,
+    planningBatches: 0,
+    updatedAt: 1798701379520,
+  });
+  assert.deepEqual(busyResult, {
+    idle: false,
+    disposed: false,
+    reloadSafe: false,
+    activeReplies: [{
+      colleagueLabel: '小同',
+      colleagueId: 'colleague-1',
+      chatId: 'oc_demo00000000000000000000000000',
+      chatType: 'group',
+      triggerMessageId: 'om_demo00000000000000000000000001',
+      elapsedMs: 65012,
+    }],
+    queuedBatches: 2,
+    pendingMessages: 3,
+    planningBatches: 1,
+    updatedAt: 1798701380000,
+  });
+  assert.equal('chatName' in busyResult.activeReplies[0], false);
+  const rendered = registeredTools.get('colleague_activity').output.render({}, busyResult);
+  assert.match(rendered[0].text, /不能确认空闲/);
+  assert.match(rendered[0].text, /小同/);
+  assert.match(rendered[0].text, /已用 65 秒/);
+  const idleRendered = registeredTools.get('colleague_activity').output.render({}, idleResult);
+  assert.match(idleRendered[0].text, /可以直接重载/);
+});
+
+test('colleague_activity treats a missing or failing activity source as not safe to reload', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  let result = null;
+  const { runtime } = createHarness({
+    setupCtx,
+    getActivity: () => { throw new Error('snapshot unavailable'); },
+    onFollowup: async ({ agent }) => {
+      result = await registeredTools.get('colleague_activity').execute({});
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '好了。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '查看运行状态' });
+  assert.deepEqual(result, {
+    idle: false,
+    disposed: false,
+    reloadSafe: false,
+    activeReplies: [],
+    queuedBatches: 0,
+    pendingMessages: 0,
+    planningBatches: 0,
+    updatedAt: 0,
+  });
+});
+
+test('colleague_activity is not registered when the runtime has no activity source', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  const { runtime } = createHarness({
+    setupCtx,
+    onFollowup: async ({ agent }) => {
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '好了。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '你好' });
+  assert.equal(registeredTools.has('colleague_activity'), false);
 });
 
 test('runAction removes unclaimed injected context when followup fails', async (t) => {

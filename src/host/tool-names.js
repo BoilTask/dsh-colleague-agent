@@ -1,1 +1,2 @@
 export const MESSAGE_MEDIA_TOOL_NAME = 'colleague_read_attachments';
+export const ACTIVITY_TOOL_NAME = 'colleague_activity';

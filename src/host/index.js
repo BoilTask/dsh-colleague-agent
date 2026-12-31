@@ -2936,6 +2936,7 @@ export function apply(ctx) {
     getColleagues: () => service.configStore.snapshot().colleagues,
     getSharedKnowledge: () => service.configStore.snapshot().sharedKnowledge ?? [],
     getDefaults: () => service.configStore.snapshot().defaults ?? {},
+    getActivity: () => service.getActivity(),
     getUnrestrictedAccess: () => service.configStore.snapshot().unrestrictedAccess === true,
     llm,
     onSessionChange: () => { sessionRevision += 1; },

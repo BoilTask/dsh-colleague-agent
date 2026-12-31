@@ -67,6 +67,7 @@ test('newer tools get static titles and no longer render raw JSON or empty brace
     target: 'cards.js',
   });
   assert.deepEqual(describe('exit_worktree', {}), { action: '退出工作树', known: true, target: '' });
+  assert.deepEqual(describe('colleague_activity', {}), { action: '查看运行状态', known: true, target: '' });
   assert.deepEqual(describe('unknown_tool', { x: 1 }), { action: '工具调用', known: false, target: 'unknown_tool' });
   assert.deepEqual(describe('unknown_tool', {}), { action: '工具调用', known: false, target: 'unknown_tool' });
 });

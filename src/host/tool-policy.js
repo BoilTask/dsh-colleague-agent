@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
-import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
+import { ACTIVITY_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
@@ -134,6 +134,7 @@ export function summarizeToolCall(toolName, args) {
   }
   if (toolName === 'colleague_memory_search') return `检索记忆：${truncate(input.query ?? '', 120)}`;
   if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
+  if (toolName === ACTIVITY_TOOL_NAME) return '查看同事插件运行状态';
   if (toolName === MIDRUN_ROUTE_TOOL_NAME) {
     const decisions = Array.isArray(input.decisions) ? input.decisions : [];
     const summary = decisions
@@ -223,6 +224,7 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   if (name === ATTACHMENT_TOOL_NAME) return { kind: 'allow' };
   if (name === SENSITIVE_SHARE_TOOL_NAME) return { kind: 'allow' };
   if (name === MESSAGE_MEDIA_TOOL_NAME) return { kind: 'allow' };
+  if (name === ACTIVITY_TOOL_NAME) return { kind: 'allow' };
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };

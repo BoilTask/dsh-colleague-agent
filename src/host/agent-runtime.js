@@ -29,6 +29,7 @@ import { buildAttachmentReviewCard } from './cards.js';
 import { workspaceChatKey } from './workspace-resolver.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 import { describeToolHint } from './tool-title.js';
+import { ACTIVITY_TOOL_NAME } from './tool-names.js';
 
 const PERSONA_SECTION = 'colleague:persona';
 const CHAT_CONTEXT_SECTION = 'colleague:chat';
@@ -51,7 +52,7 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'read', 'read_image', 'glob', 'grep', 'web_search', 'ask_user_question', 'skill',
   'colleague_switch_workspace', 'colleague_send_attachment', 'colleague_request_sensitive_share',
   'colleague_memory_search', 'colleague_history_search', MESSAGE_MEDIA_TOOL_NAME,
-  MIDRUN_ROUTE_TOOL_NAME,
+  MIDRUN_ROUTE_TOOL_NAME, ACTIVITY_TOOL_NAME,
   'wait_agent', 'list_agents', 'list_subagent_models',
   'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
 ]);
@@ -333,6 +334,7 @@ export class DshAgentRuntime {
     getColleagues = null,
     getSharedKnowledge = null,
     getDefaults = null,
+    getActivity = null,
     memory = null,
     llm = null,
     outboundReviewer = null,
@@ -355,6 +357,7 @@ export class DshAgentRuntime {
     this.getColleagues = getColleagues;
     this.getSharedKnowledge = getSharedKnowledge;
     this.getDefaults = getDefaults;
+    this.getActivity = typeof getActivity === 'function' ? getActivity : null;
     this.memory = memory;
     this.llm = llm;
     this.outboundReviewer = outboundReviewer ?? new AttachmentReviewer({ llm, logger });
@@ -966,6 +969,7 @@ export class DshAgentRuntime {
     this.#registerMemoryToolSuite(agent);
     this.#registerMessageMediaToolSuite(agent);
     this.#registerMidRunTool(agent);
+    this.#registerActivityTool(agent);
     this.#bindQuestionAnswerer(agent);
   }
 
@@ -1063,6 +1067,113 @@ export class DshAgentRuntime {
       ignored,
       message: `${parts.length > 0 ? parts.join('；') : '没有需要记录的处理判断'}。未标记的消息默认按排队另行处理。`,
     };
+  }
+
+  #registerActivityTool(agent) {
+    if (typeof this.getActivity !== 'function') return;
+    const tools = agent.ctx?.tools;
+    if (!tools || typeof tools.register !== 'function') {
+      this.logger.warn?.(`[colleague-agent] Agent 缺少工具注册能力，无法提供 ${ACTIVITY_TOOL_NAME}`);
+      return;
+    }
+    const tool = {
+      name: ACTIVITY_TOOL_NAME,
+      description: '读取「AI 同事」插件当前的运行活动快照（与 ~/.dsh/integrations/colleague-agent/activity.json 同源）：是否空闲（idle）、是否已停止（disposed）、能否安全重载（reloadSafe）、正在生成的回复（activeReplies，含同事、会话、触发消息与已用时长）、排队批次数（queuedBatches）、待合并消息数（pendingMessages）、规划批次数（planningBatches）。只读，不修改任何状态。重载、重启或更新本插件前先调用本工具：只有 reloadSafe=true 才能直接重载；否则把摘要告诉用户，让用户明确选择「等待完成后再重启」或「继续重启」。',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            idle: { type: 'boolean' },
+            disposed: { type: 'boolean' },
+            reloadSafe: { type: 'boolean' },
+            activeReplies: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  colleagueLabel: { type: 'string' },
+                  colleagueId: { type: 'string' },
+                  chatId: { type: 'string' },
+                  chatType: { type: 'string' },
+                  triggerMessageId: { type: 'string' },
+                  elapsedMs: { type: 'number' },
+                },
+                required: ['colleagueLabel', 'colleagueId', 'chatId', 'chatType', 'triggerMessageId', 'elapsedMs'],
+                additionalProperties: false,
+              },
+            },
+            queuedBatches: { type: 'number' },
+            pendingMessages: { type: 'number' },
+            planningBatches: { type: 'number' },
+            updatedAt: { type: 'number' },
+          },
+          required: ['idle', 'disposed', 'reloadSafe', 'activeReplies', 'queuedBatches', 'pendingMessages', 'planningBatches', 'updatedAt'],
+          additionalProperties: false,
+        },
+        render(_args, value) {
+          if (!value || typeof value !== 'object') return [{ type: 'text', text: '运行状态：未取到活动快照，按不能确认空闲处理。' }];
+          const lines = [];
+          lines.push(value.reloadSafe === true
+            ? '运行状态：空闲，可以直接重载或重启插件。'
+            : '运行状态：不能确认空闲，不能直接重载；请把下面的摘要告诉用户，让用户明确选择「等待完成后再重启」或「继续重启」。');
+          lines.push(`idle=${value.idle === true} disposed=${value.disposed === true} queuedBatches=${value.queuedBatches} pendingMessages=${value.pendingMessages} planningBatches=${value.planningBatches}`);
+          for (const entry of Array.isArray(value.activeReplies) ? value.activeReplies : []) {
+            const label = entry?.colleagueLabel || entry?.colleagueId || '未知同事';
+            const seconds = Math.max(0, Math.round((Number(entry?.elapsedMs) || 0) / 1000));
+            lines.push(`- 进行中：${label} / 会话 ${entry?.chatId ?? '?'} / 触发消息 ${entry?.triggerMessageId ?? '?'} / 已用 ${seconds} 秒`);
+          }
+          return [{ type: 'text', text: lines.join('\n') }];
+        },
+      },
+      execute: async () => this.#readActivitySnapshot(),
+    };
+    try {
+      tools.register(tool);
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 注册 ${ACTIVITY_TOOL_NAME} 工具失败：${safeMessage(error)}`);
+    }
+  }
+
+  #readActivitySnapshot() {
+    let raw = null;
+    try {
+      raw = this.getActivity();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取运行活动快照失败：${safeMessage(error)}`);
+    }
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const activeReplies = (Array.isArray(source.activeReplies) ? source.activeReplies : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .map((entry) => ({
+        colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
+        colleagueId: typeof entry.colleagueId === 'string' ? entry.colleagueId : '',
+        chatId: typeof entry.chatId === 'string' ? entry.chatId : '',
+        chatType: typeof entry.chatType === 'string' ? entry.chatType : '',
+        triggerMessageId: typeof entry.triggerMessageId === 'string' ? entry.triggerMessageId : '',
+        elapsedMs: Number.isFinite(entry.elapsedMs) ? Math.max(0, Math.round(entry.elapsedMs)) : 0,
+      }));
+    const count = (value) => (Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0);
+    const queuedBatches = count(source.queuedBatches);
+    const pendingMessages = count(source.pendingMessages);
+    const planningBatches = count(source.planningBatches);
+    const disposed = source.disposed === true;
+    const idle = source.idle === true;
+    const updatedAt = Number.isFinite(source.updatedAt) ? Math.trunc(source.updatedAt) : 0;
+    const reloadSafe = raw !== null
+      && typeof raw === 'object'
+      && idle
+      && !disposed
+      && activeReplies.length === 0
+      && queuedBatches === 0
+      && pendingMessages === 0
+      && planningBatches === 0
+      && updatedAt > 0;
+    return { idle, disposed, reloadSafe, activeReplies, queuedBatches, pendingMessages, planningBatches, updatedAt };
   }
 
   #bindQuestionAnswerer(agent) {

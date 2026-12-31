@@ -85,3 +85,10 @@
 - 确定性护栏（`src/host/gate.js` 的 `isOtherMentionOnlyBatch`）：整批消息全部为真人消息、每条都只 @ 了其他人（未命中本同事且未命中 `mentionedAccount`）、正文不含同事显示名时，`Gate.judge` 在调用模型前直接返回 `reply=false`（理由记录“本批消息只 @ 了其他成员，未 @ 或点名这位同事，保持沉默”）；同时 @ 本同事与别人的批次仍走直接 @ 快速通道，无 @ 的批次仍交由模型按上下文判断，只 @ 别人但正文点名本同事的批次交模型判断。`ReplyPipeline` 在两处 Gate 调用传入 `selfIds`。
 - 数据保留（`src/host/sqlite.js`、`src/host/feishu-history.js`、`src/host/message-source.js`）：`messages` 表新增 `mentioned_account INTEGER NOT NULL DEFAULT 0` 列（schema v14，旧库原地迁移），`recordInboundMessage` 写入 `mentionedAccount`，`mapMessage` 把 `mentions_json` 解析回 `mentions` 数组并返回 `mentionedAccount`，使 Gate 上下文、父消息、话题上下文与 Action 的群成员 @ 映射都能看到真实的 @ 对象；`normalizeHistoryMessage` 接受 `botOpenId`/`appId` 计算 `mentionedAccount`，群历史补读与按消息 ID 回源均传入网关状态，不再固定为 `false`。
 - 自动化测试：`test/gate.test.mjs` 覆盖 @ 他人与 @ 本同事的渲染与身份标注、上下文渲染、只 @ 他人的确定性沉默、只 @ 他人但点名本同事/无 @ 追问/混合批次仍交模型、模型调用次数；`test/sqlite.test.mjs` 覆盖 `mentions`/`mentionedAccount` 持久化与 v14 迁移；`test/message-source.test.mjs` 覆盖回源消息按网关机器人身份计算 `mentionedAccount`。全量 `npm test` 通过。
+
+### 运行状态读取工具实现说明（2026-12-31）
+
+- 只读工具 `colleague_activity`（`src/host/agent-runtime.js` 的 `#registerActivityTool`，工具名常量在 `src/host/tool-names.js`）：无参数；Agent 作用域注册，`evaluateToolPolicy` 直接放行，并列入 `READ_ONLY_TOOL_NAMES`（不计为文件变更步骤）。`DshAgentRuntime` 新增 `getActivity` 回调，由 `apply()` 传入 `() => service.getActivity()`。
+- 输出：`idle`、`disposed`、`reloadSafe`、`activeReplies`（仅 `colleagueLabel`/`colleagueId`/`chatId`/`chatType`/`triggerMessageId`/`elapsedMs`，不包含聊天名称）、`queuedBatches`、`pendingMessages`、`planningBatches`、`updatedAt`。快照缺失、读取抛错或字段异常时按「不能确认空闲」返回（`reloadSafe=false`）；`render` 文本给出空闲/不能确认空闲结论与进行中回复摘要。`tool-title.js` 标题为「查看运行状态」。
+- 规则同步：`AGENTS.md` 与 `docs/agent/reload-safety.md` 说明同事 Agent 读不到 `activity.json` 时调用该工具，不得绕过目录保护；两种方式都拿不到按不能确认空闲处理。
+- 自动化测试：`test/agent-runtime.test.mjs` 覆盖工具注册、空闲与忙碌快照、输出脱敏（去除聊天名称/id 字段）、渲染文本、读取抛错与未配置回调时不注册；`test/tool-policy.test.mjs` 覆盖直接放行与摘要文案；`test/tool-title.test.mjs` 覆盖标题与空摘要。

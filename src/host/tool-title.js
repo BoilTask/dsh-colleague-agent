@@ -93,6 +93,7 @@ const PLUGIN_TOOL_TITLES = Object.freeze({
   colleague_config: '配置同事',
   colleague_register_app: '接入飞书应用',
   colleague_send_message: '代发消息',
+  colleague_activity: '查看运行状态',
   // CUA 顶层调用在 DSH 里按“操作电脑”活动行展示，摘要取程序描述。
   cua: '操作电脑',
   cua_run_code: '操作电脑',
