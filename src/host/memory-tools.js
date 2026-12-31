@@ -54,9 +54,10 @@ function senderLabel(message) {
   return isBotSenderType(message?.senderType) ? `[机器人] ${raw}` : raw;
 }
 
-function formatHistoryLine(message, suffix = '') {
+function formatHistoryLine(message, suffix = '', { full = false } = {}) {
   const hint = describeMessageAttachments(message);
-  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), 500)}${hint === '' ? '' : ` ${hint}`}${suffix}`;
+  const limit = full ? 6000 : 500;
+  return `- [${message.messageId}] ${formatTime(message.createdAt)} ${senderLabel(message)}：${truncate(messageContent(message), limit)}${hint === '' ? '' : ` ${hint}`}${suffix}`;
 }
 
 function membershipMessage(store, chatId, ids) {
@@ -438,12 +439,13 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
 
   const searchHistoryTool = {
     name: 'colleague_history_search',
-    description: '检索当前飞书聊天（含本群话题）的历史消息。可按关键词、时间范围或消息 ID 查询；只返回当前聊天，不跨群。按消息 ID 查询时，本地没有的消息会尝试从飞书回源并补入本地历史（需要应用有读取该消息的权限）；原文已清理的消息会标注，需要时可凭消息 ID 回源核对。',
+    description: '检索或读取当前飞书聊天（含本群话题）的消息历史：用 query 按关键词检索、before/after 按时间范围查、message_ids 按消息 ID 精确读取；只返回当前聊天，不跨群。默认每条正文摘要最多 500 字；需要完整原文时传 full: true（配合 message_ids 使用，每条最多 6000 字）。按消息 ID 查询时，本地没有的消息会尝试从飞书回源并补入本地历史（需要应用有读取该消息的权限）；原文已清理的消息会标注，需要时可凭消息 ID 回源核对。查看图片/文件等附件内容请另用 colleague_read_attachments。',
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', description: '关键词（可选）。不填时按时间或消息 ID 查询。' },
         message_ids: { type: 'array', items: { type: 'string' }, description: '要按 ID 查看的消息列表（可选）。' },
+        full: { type: 'boolean', description: '可选。true 时返回匹配消息的完整可读正文（每条最多 6000 字）；默认 false，正文摘要最多 500 字。' },
         before: { type: 'integer', description: '只返回早于此毫秒时间戳的消息（可选）。' },
         after: { type: 'integer', description: '只返回晚于此毫秒时间戳的消息（可选）。' },
         limit: { type: 'integer', description: '最多返回多少条，默认 10，最大 30。' },
@@ -457,6 +459,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const store = context.store;
       const chatId = context.chatId;
       const limit = Math.min(Math.max(Math.trunc(Number(input.limit) || 10), 1), 30);
+      const full = input.full === true;
       const ids = Array.isArray(input.message_ids)
         ? input.message_ids.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
         : [];
@@ -543,6 +546,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
           ...messages.map((message) => formatHistoryLine(
             message,
             statuses && ['unavailable', 'missing', 'forbidden'].includes(statuses.get(message.messageId)) ? '（来源暂无法校验）' : '',
+            { full },
           )),
           ...(note ? [note] : []),
         ].join('\n'),

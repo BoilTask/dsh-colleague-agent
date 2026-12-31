@@ -4,6 +4,7 @@ import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
 import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
+import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
 export const PRESET_TOOL_NAMES = Object.freeze([
@@ -133,6 +134,13 @@ export function summarizeToolCall(toolName, args) {
   }
   if (toolName === 'colleague_memory_search') return `检索记忆：${truncate(input.query ?? '', 120)}`;
   if (toolName === 'colleague_history_search') return `检索历史消息：${truncate(input.query ?? input.message_ids ?? '', 120)}`;
+  if (toolName === MIDRUN_ROUTE_TOOL_NAME) {
+    const decisions = Array.isArray(input.decisions) ? input.decisions : [];
+    const summary = decisions
+      .map((item) => `${typeof item?.message_id === 'string' ? item.message_id : '?'}=${typeof item?.action === 'string' ? item.action : '?'}`)
+      .join('、');
+    return `归类新消息：${truncate(summary || safeJson(input), 160)}`;
+  }
   if (toolName === MESSAGE_MEDIA_TOOL_NAME) {
     const messageId = typeof input.message_id === 'string' ? input.message_id.trim() : '';
     const indices = Array.isArray(input.indices) && input.indices.length > 0 ? `；序号 ${input.indices.join(',')}` : '';

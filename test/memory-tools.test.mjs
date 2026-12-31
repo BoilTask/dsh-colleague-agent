@@ -204,6 +204,19 @@ test('colleague_history_search only reads the current chat and supports keywords
   assert.equal(otherChat.message.includes('om_old'), false);
 });
 
+test('colleague_history_search returns full message text only when full is requested', async (t) => {
+  const { store, tools } = await setup(t);
+  const longText = `开头${'甲'.repeat(900)}结尾`;
+  store.recordInboundMessage(inbound({ messageId: 'om_long', eventId: 'e1', chatId: 'oc_a', contentText: longText, createdAt: 1_000 }));
+  const search = tools.get('colleague_history_search');
+  const summary = await search.execute({ message_ids: ['om_long'] });
+  assert.equal(summary.message.includes('结尾'), false);
+  assert.match(summary.message, /…/);
+  const full = await search.execute({ message_ids: ['om_long'], full: true });
+  assert.equal(full.message.includes(longText), true);
+  assert.match(search.description, /full: true/);
+});
+
 test('colleague_history_search appends attachment hints for image and file messages', async (t) => {
   const { store, tools } = await setup(t);
   store.recordInboundMessage(inbound({

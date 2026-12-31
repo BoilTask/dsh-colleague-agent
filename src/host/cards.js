@@ -9,6 +9,7 @@ export const CANCELLED_TEXT = '已取消这次回复。';
 export const INTERRUPTED_TEXT = '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。';
 export const INTERRUPTED_BY_USER_TEXT = '已按你的要求中断这次回复，接下来按新消息继续。';
 export const MERGED_TEXT = '已并入这条回复';
+export const INCORPORATED_TEXT = '已在纳入之前的对话里';
 export const SILENT_TEXT = '本轮未回复';
 export const CARDKIT_ELEMENT_IDS = Object.freeze({
   status: 'status',
@@ -91,6 +92,7 @@ const TOOL_STYLES = Object.freeze({
   colleague_memory_save: { icon: '🧠', label: '记忆', color: 'green' },
   colleague_memory_forget: { icon: '🧠', label: '记忆', color: 'green' },
   colleague_history_search: { icon: '🗂️', label: '历史', color: 'green' },
+  colleague_route_midrun_messages: { icon: '🧭', label: '新消息', color: 'green' },
   colleague_switch_workspace: { icon: '📁', label: '工作区', color: 'green' },
 });
 const DEFAULT_TOOL_STYLE = Object.freeze({ icon: '🔧', label: '工具', color: 'neutral' });
@@ -270,6 +272,10 @@ export function buildCancelledCard({ label, colleagueLabel = '', state = null })
 
 export function buildMergedCard({ label, colleagueLabel = '', state = null }) {
   return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: MERGED_TEXT });
+}
+
+export function buildIncorporatedCard({ label, colleagueLabel = '', state = null }) {
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: INCORPORATED_TEXT });
 }
 
 export function buildSilentCard({ label, colleagueLabel = '', state = null }) {

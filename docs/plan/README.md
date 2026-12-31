@@ -12,4 +12,4 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-Agent代发设计.md](feishu-ai-colleague/design/feishu-ai-colleague-Agent代发设计.md) | 已实现 | 修改 `colleague_send_message`、`allowAgentSend` 或 `agent_outbox` 前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md](feishu-ai-colleague/design/feishu-ai-colleague-异常恢复设计.md) | 草案（第 0 批卡片映射与接续已实现，其余待确认） | 实现异常退出、重载、断网恢复，修改任务状态、出站投递、卡片或表情清理前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-机器人消息与排队分组设计.md](feishu-ai-colleague/design/feishu-ai-colleague-机器人消息与排队分组设计.md) | 已实现（修订 32，2026-12-31） | 实现、评审或排查机器人消息入口、卡片消息解析、Gate 机器人判断、排队合并判断与按组出卡前读 |
-| [feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md](feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md) | 已确认（分批实现中，2026-12-31） | 实现、评审或排查回复进行中新消息注入、综合判断回写、优先处理与多段答案拆卡前读 |
+| [feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md](feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md) | 已实现（2026-12-31，真机验收待执行） | 实现、评审或排查回复进行中新消息注入、综合判断回写、优先处理与多段答案拆卡前读 |

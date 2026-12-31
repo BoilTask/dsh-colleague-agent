@@ -1,6 +1,6 @@
 # 飞书 AI 同事：回复进行中新消息注入、综合判断与排队回写
 
-状态：已确认并开始实施（2026-12-31，用户确认：范围对齐排队范围、读取工具合并为一个、落文档并从阶段 1 实现）
+状态：已实现（2026-12-31，用户确认：范围对齐排队范围、读取工具合并为一个、落文档并从阶段 1 实现；全量自动化测试通过，真机验收待执行）
 什么时候读我：实现、评审或排查回复进行中新到消息的注入、模型综合判断（纳入/延后/优先）、排队回写、排队卡片提示、优先处理与多段答案拆卡时读。
 
 ## 背景与目标
@@ -79,6 +79,12 @@
 - **阶段 2**：`colleague_route_midrun_messages` 工具 + 排队回写 + 排队卡“已在纳入之前的对话里” + `deferred` 保持排队 + `priority` 插队头。
 - **阶段 3**：多段答案拆卡 + 授权/失效/撤回兼容 + 全量回归测试与真机说明。
 
-## 实现说明（待实施后补充）
+## 实现说明（2026-12-31 落地）
 
-- （实施完成后补充实际落地范围与残余边界）
+- **运行中注入**（`agent-runtime.js`）：`runAction` 新增 `onInjector`/`onRouteMidRunMessages`，取得 agent 后回调运行中注入句柄（`steer` 写入 `next-step` 队列、仅 `agent.status === 'running'` 时接受，回合结束即失效）；上下文消息为 `role:'user'`、来源 `plugin:colleague-agent`/`form:notice`。运行结果增加 `segments`（多条无工具调用的最终 assistant 文本时返回，`text` 仍为最后一段）。
+- **注入与回写**（`reply-pipeline.js`、`midrun-input.js`）：`accept` 对同话题进行中回复的真人新消息先做零成本规则停止检查（仅私聊/群聊直接 @ 生效；明确停止命中即硬中断），其余在 action 阶段注入当前回复并记账（不预先筛相关性）；未注入成功的消息保持正常排队。模型通过 `colleague_route_midrun_messages` 回传 `incorporated`/`deferred`/`priority`：`incorporated` 从 pending/队列移除、清理表情并把已建排队卡收尾为“已在纳入之前的对话里”；`deferred` 不改队列；`priority` 插队头并在卡片提示“已优先处理”；未知 ID、已撤回/清理的消息忽略；未表态默认留在队列。`priority` 项不进计划前缀且队头为 priority 时不调 `Gate.plan`。
+- **提示词与读取**（`midrun-input.js`、`memory-tools.js`、`agent-runtime.js`）：注入提示说明这些是“开始本轮回复之后后续又收到的消息”，列出消息 ID/发送人/时间/摘录（≤500 字全文、否则约 400 字摘录并标注总字数与截断），同一 run 累计超过 2000 字后改为约 80 字紧凑索引；提示按需用 `colleague_history_search`（`message_ids` + `full: true`，每条最多 6000 字）与 `colleague_read_attachments` 查看。系统提示同步说明综合判断与工具用法。
+- **中断判定收紧**：删除 `InterruptDetector` 的轻量模型调用及提示词/解析/降级逻辑，只保留 `resolveExplicitInterrupt` 的明确停止规则；命中规则且能定位当前回复才硬中断。群聊未 @ 的消息不触发规则硬中断。
+- **多段答案**（`reply-pipeline.js`）：按段分别走 `card-split.js` 的 `planCardParts`（模型语义拆分 + 规则按体积兜底），全局统一编号“续 i/N”，主卡 + 续卡沿用既有发送与出站键规则；文本回退按段 `splitReplyText` 顺序发送；单段回复行为不变。
+- **测试**：`test/interrupt-intent.test.mjs`（纯规则）、`test/midrun-input.test.mjs`（摘录/紧凑/按需读取提示）、`test/agent-runtime.test.mjs`（运行中注入句柄、工具回传、多段 segments）、`test/reply-pipeline.test.mjs`（注入/纳入/延后/优先/多段拆卡/停止规则优先插队）、`test/memory-tools.test.mjs`（`full: true`）覆盖；全量 `npm test` 通过。
+- **残余边界**：运行中被撤回的注入消息会从 pending/队列移除、其后续决策被忽略（已进入模型上下文的内容无法撤回）；编辑注入消息不重新注入，下一轮按最新版本入队；运行期间未注入成功（非 action 阶段、agent 非 running、无注入通道）一律保持原排队。真机验收（真实飞书群与 DSH 运行环境）待执行。

@@ -85,6 +85,7 @@ function createHarness({
       id,
       followups: [],
       injects: [],
+      steers: [],
       called: [],
       cancels: [],
       inbox: {
@@ -141,11 +142,19 @@ function createHarness({
         agent.injects.push(input);
         agent.called.push({ kind: 'inject', input });
       },
+      status: 'idle',
+      steer(input) {
+        agent.steers.push(input);
+        agent.called.push({ kind: 'steer', input });
+      },
       followup(input) {
         agent.followups.push(input);
         agent.called.push({ kind: 'followup', input });
         if (onFollowup) {
-          followupTask = Promise.resolve(onFollowup({ agent, input }));
+          agent.status = 'running';
+          followupTask = Promise.resolve(onFollowup({ agent, input })).finally(() => {
+            agent.status = 'idle';
+          });
           return followupTask;
         }
         agent.append('turn/start', { turn: 1 });
@@ -1761,4 +1770,104 @@ test('resetting chat sessions drains descendants before releasing the root handl
     ['dispose', 'session-1'],
   ]);
   await runtime.dispose();
+});
+
+test('runAction exposes a mid-run injector that steers a notice into the running turn and stops after completion', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  let release = null;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const { runtime, handles } = createHarness({
+    onFollowup: async ({ agent }) => {
+      markStarted();
+      await new Promise((resolve) => { release = resolve; });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已按最新消息处理。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const injectors = [];
+  const pending = runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '先写方案',
+    onInjector: (injector) => injectors.push(injector),
+  });
+  await started;
+  const injector = injectors.at(-1);
+  assert.ok(injector);
+  const injected = injector.inject({ text: '【回复进行中新收到的消息】补充', summary: '回复进行中新收到的消息' });
+  assert.equal(injected.ok, true);
+  assert.equal(typeof injected.messageId, 'string');
+  const agent = handles[0].agent;
+  assert.equal(agent.steers.length, 1);
+  assert.equal(agent.steers[0].role, 'user');
+  assert.equal(agent.steers[0].source.kind, 'plugin:colleague-agent');
+  assert.equal(agent.steers[0].source.form, 'notice');
+  assert.equal(agent.steers[0].source.summary, '回复进行中新收到的消息');
+  assert.equal(agent.steers[0].content[0].text, '【回复进行中新收到的消息】补充');
+  assert.equal(agent.injects.length, 0);
+  release();
+  const done = await pending;
+  assert.match(done.text, /已按最新消息处理/);
+  assert.equal(injectors.at(-1), null);
+  const late = injector.inject({ text: '太晚了', summary: '晚到' });
+  assert.equal(late.ok, false);
+  assert.equal(agent.steers.length, 1);
+});
+
+test('runAction registers colleague_route_midrun_messages and returns multiple final text segments', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  const decisions = [];
+  let toolResult = null;
+  const { runtime } = createHarness({
+    setupCtx,
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get('colleague_route_midrun_messages');
+      assert.ok(tool);
+      toolResult = await tool.execute({ decisions: [{ message_id: 'om_mid_1', action: 'incorporated' }] });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '第一段答案' }] },
+      });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', content: [{ type: 'text', text: '第二段答案' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '先回答',
+    onRouteMidRunMessages: async (list) => {
+      decisions.push(...list);
+      return { applied: list.map((item) => `${item.message_id}=${item.action}`), ignored: [] };
+    },
+  });
+  assert.deepEqual(decisions, [{ message_id: 'om_mid_1', action: 'incorporated' }]);
+  assert.deepEqual(toolResult.applied, ['om_mid_1=incorporated']);
+  assert.match(toolResult.message, /未标记的消息默认按排队另行处理/);
+  assert.deepEqual(result.segments, ['第一段答案', '第二段答案']);
+  assert.equal(result.text, '第二段答案');
 });

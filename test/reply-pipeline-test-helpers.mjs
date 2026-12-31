@@ -329,7 +329,6 @@ export function setup(t, overrides = {}) {
     gateway,
     storeFor: () => store,
     gate,
-    ...(overrides.interruptDetector ? { interruptDetector: overrides.interruptDetector } : {}),
     ...(overrides.llm ? { llm: overrides.llm } : {}),
     ...(overrides.memory ? { memory: overrides.memory } : {}),
     actions,

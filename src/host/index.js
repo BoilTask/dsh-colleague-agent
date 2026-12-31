@@ -32,7 +32,6 @@ import { ApprovalBroker } from './approval-broker.js';
 import { QuestionBroker } from './question-broker.js';
 import { DshAgentRuntime } from './agent-runtime.js';
 import { Gate } from './gate.js';
-import { InterruptDetector } from './interrupt-intent.js';
 import { installCardMappingObserver } from './card-mapping-observer.js';
 import { ReplyMapping } from './reply-mapping.js';
 import { ReactionLedger } from './reaction-ledger.js';
@@ -2928,7 +2927,6 @@ export function apply(ctx) {
   service.setQuestionBroker(questionBroker);
   agentRuntime.setQuestionBroker(questionBroker);
   const gate = new Gate({ llm, logger });
-  const interruptDetector = new InterruptDetector({ llm, logger });
   const memory = new MemoryService({ llm, logger });
   memory.setGateway(service.gateway);
   memory.setConversationInvalidatedHandler(({ colleagueId, chatId, store }) => (
@@ -2951,7 +2949,6 @@ export function apply(ctx) {
     gateway: service.gateway,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     gate,
-    interruptDetector,
     llm,
     memory,
     actions: agentRuntime,
