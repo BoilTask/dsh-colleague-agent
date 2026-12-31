@@ -5553,6 +5553,10 @@ export class ReplyPipeline {
     if (matches) {
       if (typeof queuedHint === 'string') {
         progress.queuedContext = progress.queuedContext ?? { colleague, store };
+      } else if (!progress.dotImageKey) {
+        // 排队期间没有上传圆点图；转入真正处理时补取 image key，避免步骤分隔符退回可被选中的文字圆点。
+        const dotImageKey = await this.#dotImageKey(colleague);
+        if (dotImageKey !== '') progress.dotImageKey = dotImageKey;
       }
       return progress;
     }
@@ -7411,7 +7415,7 @@ export class ReplyPipeline {
           // 读取同事列表失败时仍按工作区规则判断。
         }
       }
-      if (progress.mode !== 'card') {
+      if (progress.mode !== 'card' || !progress.dotImageKey) {
         progress = await this.#ensureProgressForTarget({
           progress,
           item,

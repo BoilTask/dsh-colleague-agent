@@ -1363,7 +1363,7 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(content[0].tag, 'column_set');
   assert.equal(content[0].columns.length, 2);
   assert.equal(content[0].columns[0].width, 'auto');
-  assert.equal(content[0].columns[0].elements[0].content, "<font color='#b8bec8'>·</font>");
+  assert.equal(content[0].columns[0].elements[0].content, ' ');
   assert.equal(content[0].columns[1].width, 'auto');
   const pill = content[0].columns[1].elements[0];
   assert.equal(pill.tag, 'interactive_container');

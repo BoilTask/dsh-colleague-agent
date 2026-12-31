@@ -1277,8 +1277,8 @@ function stepSeparatorElements(dotImageKey) {
       preview: false,
     }];
   }
-  // 上传素材不可用时退回文字圆点，至少保留分隔关系。
-  return [{ tag: 'markdown', content: "<font color='#b8bec8'>·</font>", text_size: 'notation' }];
+  // 上传素材不可用时不放分隔符（留一个空白占位），保证任何情况下都不会出现可被选中的文字圆点。
+  return [{ tag: 'markdown', content: ' ', text_size: 'notation' }];
 }
 
 function stepRowElements(step, number, dotImageKey = '') {
