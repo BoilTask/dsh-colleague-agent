@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import { registerApp as defaultRegisterApp } from '@larksuiteoapi/node-sdk';
 import { APP_ID_PATTERN, ConfigValidationError } from '../shared/config.js';
+import { createTranslator, currentLocale, registerTranslations } from './i18n.js';
 import { REGISTRATION_SCOPES } from './permissions.js';
 
 export { REGISTRATION_SCOPES } from './permissions.js';
@@ -41,23 +42,72 @@ export const REGISTRATION_EVENTS = Object.freeze([
 
 export const REGISTRATION_CALLBACKS = Object.freeze(['card.action.trigger']);
 
-const CREATE_ERROR_MESSAGES = Object.freeze({
-  expired: '二维码已过期，请重新获取。',
-  access_denied: '飞书创建授权被拒绝或取消。',
-  qr_render_failed: '二维码生成失败，请重试。',
-  network_failed: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
-  save_failed: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
-  app_exists: '该应用已在同事列表中，请在对应同事卡片上点击“补齐权限”，无需重复添加。',
-  registration_failed: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+const REGISTRATION_ERROR_MESSAGES = Object.freeze({
+  create: Object.freeze({
+    expired: {
+      zh: '二维码已过期，请重新获取。',
+      en: 'The QR code has expired. Please get a new one.',
+    },
+    access_denied: {
+      zh: '飞书创建授权被拒绝或取消。',
+      en: 'The authorization to create the app in Feishu was denied or cancelled.',
+    },
+    qr_render_failed: {
+      zh: '二维码生成失败，请重试。',
+      en: 'Failed to generate the QR code. Please try again.',
+    },
+    network_failed: {
+      zh: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
+      en: 'Unable to connect to the Feishu QR code app creation service. Check your network or proxy and try again.',
+    },
+    save_failed: {
+      zh: '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
+      en: 'The bot was created, but saving the local configuration failed. Verify the app in the Feishu Open Platform and try again.',
+    },
+    app_exists: {
+      zh: '该应用已在同事列表中，请在对应同事卡片上点击“补齐权限”，无需重复添加。',
+      en: 'This app is already in your colleague list. Click “Add permissions” on its colleague card; you do not need to add it again.',
+    },
+    registration_failed: {
+      zh: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+      en: 'Failed to create the bot. Please try again later or create it manually in the Feishu Open Platform.',
+    },
+  }),
+  update: Object.freeze({
+    expired: {
+      zh: '二维码已过期，请重新获取。',
+      en: 'The QR code has expired. Please get a new one.',
+    },
+    access_denied: {
+      zh: '飞书权限补齐授权被拒绝或取消。',
+      en: 'The authorization to add permissions in Feishu was denied or cancelled.',
+    },
+    qr_render_failed: {
+      zh: '二维码生成失败，请重试。',
+      en: 'Failed to generate the QR code. Please try again.',
+    },
+    network_failed: {
+      zh: '无法连接飞书扫码服务，请检查网络或代理后重试。',
+      en: 'Unable to connect to the Feishu QR code service. Check your network or proxy and try again.',
+    },
+    save_failed: {
+      zh: '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
+      en: 'The scan was confirmed, but saving the local configuration failed. Verify the app in the Feishu Open Platform and try again later.',
+    },
+    registration_failed: {
+      zh: '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
+      en: 'Failed to add permissions. Please try again later or adjust them manually in the Feishu Open Platform.',
+    },
+  }),
 });
-const UPDATE_ERROR_MESSAGES = Object.freeze({
-  expired: '二维码已过期，请重新获取。',
-  access_denied: '飞书权限补齐授权被拒绝或取消。',
-  qr_render_failed: '二维码生成失败，请重试。',
-  network_failed: '无法连接飞书扫码服务，请检查网络或代理后重试。',
-  save_failed: '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
-  registration_failed: '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
-});
+
+registerTranslations('registration', Object.fromEntries(
+  Object.entries(REGISTRATION_ERROR_MESSAGES).flatMap(([mode, messages]) => (
+    Object.entries(messages).map(([code, message]) => [`${mode}.${code}`, message])
+  )),
+));
+
+const t = createTranslator('registration');
 
 function emptySnapshot() {
   return {
@@ -75,13 +125,19 @@ function emptySnapshot() {
   };
 }
 
-function errorInfo(code, mode = 'create') {
+export function registrationErrorInfo(code, mode = 'create', locale = currentLocale()) {
+  const normalizedMode = mode === 'update' ? 'update' : 'create';
   const normalized = code === 'expired_token'
     ? 'expired'
     : (NETWORK_ERROR_CODES.has(code) ? 'network_failed' : code);
-  const messages = mode === 'update' ? UPDATE_ERROR_MESSAGES : CREATE_ERROR_MESSAGES;
-  const message = messages[normalized] ?? messages.registration_failed;
-  return { code: normalized in messages ? normalized : 'registration_failed', message };
+  const messages = REGISTRATION_ERROR_MESSAGES[normalizedMode];
+  const errorCode = typeof normalized === 'string' && Object.hasOwn(messages, normalized)
+    ? normalized
+    : 'registration_failed';
+  return {
+    code: errorCode,
+    message: t(`${normalizedMode}.${errorCode}`, {}, locale),
+  };
 }
 
 function safeErrorDetail(error) {
@@ -186,6 +242,7 @@ export class RegistrationManager {
       attemptId,
       brand,
       mode,
+      locale: currentLocale(),
       colleagueId: updateTarget?.colleagueId ?? null,
       label: updateTarget?.label ?? '',
       appId: updateTarget?.appId ?? null,
@@ -250,12 +307,12 @@ export class RegistrationManager {
             })
             .catch(() => {
               if (!this.#isCurrent(run) || run.settled) return;
-              this.#finish(run, 'error', { error: errorInfo('qr_render_failed', run.mode) });
+              this.#finish(run, 'error', { error: registrationErrorInfo('qr_render_failed', run.mode, run.locale) });
               run.controller.abort();
             });
         } catch {
           if (!this.#isCurrent(run) || run.settled) return;
-          this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
+          this.#finish(run, 'error', { error: registrationErrorInfo('registration_failed', run.mode, run.locale) });
           run.controller.abort();
         }
       },
@@ -351,7 +408,7 @@ export class RegistrationManager {
     this.#clearExpiryTimer(run);
     run.expiryTimer = this.setTimeoutFn(() => {
       if (!this.#isCurrent(run) || run.settled) return;
-      this.#finish(run, 'expired', { error: errorInfo('expired', run.mode) });
+      this.#finish(run, 'expired', { error: registrationErrorInfo('expired', run.mode, run.locale) });
       run.controller.abort();
     }, Math.max(0, Math.round(seconds * 1000)));
     run.expiryTimer?.unref?.();
@@ -361,7 +418,7 @@ export class RegistrationManager {
     const run = this.#active;
     if (!run || run.settled || run.expiresAt === null) return;
     if (this.now() >= run.expiresAt) {
-      this.#finish(run, 'expired', { error: errorInfo('expired', run.mode) });
+      this.#finish(run, 'expired', { error: registrationErrorInfo('expired', run.mode, run.locale) });
       run.controller.abort();
     }
   }
@@ -387,12 +444,12 @@ export class RegistrationManager {
     const appSecret = typeof result?.client_secret === 'string' ? result.client_secret.trim() : '';
     if (!APP_ID_PATTERN.test(appId) || appSecret === '') {
       this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码创建'}返回的应用凭据不完整`);
-      this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
+      this.#finish(run, 'error', { error: registrationErrorInfo('registration_failed', run.mode, run.locale) });
       return;
     }
     if (run.mode === 'update' && appId !== run.appId) {
       this.logger.warn?.('[colleague-agent] 扫码补齐权限返回的 App ID 与目标同事不一致');
-      this.#finish(run, 'error', { error: errorInfo('registration_failed', run.mode) });
+      this.#finish(run, 'error', { error: registrationErrorInfo('registration_failed', run.mode, run.locale) });
       return;
     }
     this.#clearExpiryTimer(run);
@@ -420,14 +477,14 @@ export class RegistrationManager {
       if (!this.#isCurrent(run) || run.settled) return;
       const code = run.mode === 'create' && error?.code === 'app_exists' ? 'app_exists' : 'save_failed';
       this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码添加应用'}后处理失败（${code}）：${safeErrorDetail(error)}`);
-      this.#finish(run, 'error', { error: errorInfo(code, run.mode) });
+      this.#finish(run, 'error', { error: registrationErrorInfo(code, run.mode, run.locale) });
       return;
     }
     if (!this.#isCurrent(run) || run.settled) return;
     const colleagueId = typeof completed?.colleagueId === 'string' ? completed.colleagueId : null;
     const label = typeof completed?.label === 'string' ? completed.label : null;
     if (!colleagueId || (run.mode === 'update' && colleagueId !== run.colleagueId)) {
-      this.#finish(run, 'error', { error: errorInfo('save_failed', run.mode) });
+      this.#finish(run, 'error', { error: registrationErrorInfo('save_failed', run.mode, run.locale) });
       return;
     }
     this.#finish(run, 'succeeded', {
@@ -448,7 +505,7 @@ export class RegistrationManager {
       return;
     }
     if (run.controller.signal.aborted) return;
-    const info = errorInfo(code, run.mode);
+    const info = registrationErrorInfo(code, run.mode, run.locale);
     this.logger.warn?.(`[colleague-agent] ${run.mode === 'update' ? '扫码补齐权限' : '扫码创建'}失败（${info.code}${code ? ` / ${code}` : ''}）：${safeErrorDetail(error)}`);
     const state = info.code === 'expired' ? 'expired' : 'error';
     this.#finish(run, state, { error: info });

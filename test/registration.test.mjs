@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { withLocale } from '../src/host/i18n.js';
 import {
   REGISTRATION_CALLBACKS,
   REGISTRATION_EVENTS,
   REGISTRATION_SCOPES,
   RegistrationManager,
+  registrationErrorInfo,
   renderQrSvg,
 } from '../src/host/registration.js';
 
@@ -421,4 +423,134 @@ test('qrPng returns a PNG only while the matching QR is scannable', async (t) =>
   assert.equal(Buffer.isBuffer(await manager.qrPng('qr-1')), true);
   manager.cancel();
   assert.equal(await manager.qrPng('qr-1'), null);
+});
+
+test('registrationErrorInfo provides Chinese and English messages for every create and update failure', () => {
+  const cases = [
+    {
+      mode: 'create',
+      codes: ['expired', 'access_denied', 'qr_render_failed', 'network_failed', 'save_failed', 'app_exists', 'registration_failed'],
+      zh: [
+        '二维码已过期，请重新获取。',
+        '飞书创建授权被拒绝或取消。',
+        '二维码生成失败，请重试。',
+        '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
+        '机器人已创建，但保存本地配置失败；请在飞书开放平台核对应用后重试。',
+        '该应用已在同事列表中，请在对应同事卡片上点击“补齐权限”，无需重复添加。',
+        '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+      ],
+      en: [
+        'The QR code has expired. Please get a new one.',
+        'The authorization to create the app in Feishu was denied or cancelled.',
+        'Failed to generate the QR code. Please try again.',
+        'Unable to connect to the Feishu QR code app creation service. Check your network or proxy and try again.',
+        'The bot was created, but saving the local configuration failed. Verify the app in the Feishu Open Platform and try again.',
+        'This app is already in your colleague list. Click “Add permissions” on its colleague card; you do not need to add it again.',
+        'Failed to create the bot. Please try again later or create it manually in the Feishu Open Platform.',
+      ],
+    },
+    {
+      mode: 'update',
+      codes: ['expired', 'access_denied', 'qr_render_failed', 'network_failed', 'save_failed', 'registration_failed'],
+      zh: [
+        '二维码已过期，请重新获取。',
+        '飞书权限补齐授权被拒绝或取消。',
+        '二维码生成失败，请重试。',
+        '无法连接飞书扫码服务，请检查网络或代理后重试。',
+        '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
+        '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
+      ],
+      en: [
+        'The QR code has expired. Please get a new one.',
+        'The authorization to add permissions in Feishu was denied or cancelled.',
+        'Failed to generate the QR code. Please try again.',
+        'Unable to connect to the Feishu QR code service. Check your network or proxy and try again.',
+        'The scan was confirmed, but saving the local configuration failed. Verify the app in the Feishu Open Platform and try again later.',
+        'Failed to add permissions. Please try again later or adjust them manually in the Feishu Open Platform.',
+      ],
+    },
+  ];
+  for (const { mode, codes, zh, en } of cases) {
+    codes.forEach((code, index) => {
+      assert.deepEqual(registrationErrorInfo(code, mode), { code, message: zh[index] });
+      assert.deepEqual(registrationErrorInfo(code, mode, 'zh-CN'), { code, message: zh[index] });
+      assert.deepEqual(registrationErrorInfo(code, mode, 'en-US'), { code, message: en[index] });
+      assert.equal(/[\u3400-\u9fff]/.test(en[index]), false);
+      withLocale('en-US', () => {
+        assert.deepEqual(registrationErrorInfo(code, mode), { code, message: en[index] });
+      });
+    });
+  }
+});
+
+test('registrationErrorInfo normalizes codes and chooses explicit locale over ambient locale', () => {
+  assert.deepEqual(registrationErrorInfo('expired_token'), {
+    code: 'expired',
+    message: '二维码已过期，请重新获取。',
+  });
+  assert.deepEqual(registrationErrorInfo('expired_token', 'create', 'en'), {
+    code: 'expired',
+    message: 'The QR code has expired. Please get a new one.',
+  });
+  assert.deepEqual(registrationErrorInfo('ERR_TLS_CERT_ALTNAME_INVALID', 'update', 'en-US'), {
+    code: 'network_failed',
+    message: 'Unable to connect to the Feishu QR code service. Check your network or proxy and try again.',
+  });
+  assert.deepEqual(registrationErrorInfo('ECONNRESET', 'create', 'zh-CN'), {
+    code: 'network_failed',
+    message: '无法连接飞书扫码创建服务，请检查网络或代理后重试。',
+  });
+  assert.deepEqual(registrationErrorInfo('app_exists', 'update', 'en-US'), {
+    code: 'registration_failed',
+    message: 'Failed to add permissions. Please try again later or adjust them manually in the Feishu Open Platform.',
+  });
+  assert.deepEqual(registrationErrorInfo('unknown_failure', 'create', 'en-US'), {
+    code: 'registration_failed',
+    message: 'Failed to create the bot. Please try again later or create it manually in the Feishu Open Platform.',
+  });
+  assert.deepEqual(registrationErrorInfo('toString', 'create', 'zh-CN'), {
+    code: 'registration_failed',
+    message: '创建机器人失败，请稍后重试或在飞书开放平台手动创建。',
+  });
+  withLocale('en-US', () => {
+    assert.deepEqual(registrationErrorInfo('access_denied', 'update', 'zh-CN'), {
+      code: 'access_denied',
+      message: '飞书权限补齐授权被拒绝或取消。',
+    });
+    assert.deepEqual(registrationErrorInfo('access_denied', 'update'), {
+      code: 'access_denied',
+      message: 'The authorization to add permissions in Feishu was denied or cancelled.',
+    });
+  });
+});
+
+test('registration keeps the request locale for deferred errors and leaves the app preset unchanged', async (t) => {
+  const timers = [];
+  const env = baseOptions({
+    now: () => 10_000,
+    setTimeoutFn: (fn, ms) => {
+      const timer = { fn, ms };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeoutFn: () => {},
+  });
+  const manager = new RegistrationManager(env.options);
+  t.after(() => manager.dispose());
+  withLocale('en-US', () => manager.start({ brand: 'feishu' }));
+  const captured = env.options.captured;
+  assert.equal(captured.appPreset.name, '{user} 的 AI 同事');
+  assert.equal(captured.appPreset.desc, '由 DeepSeek Harness 创建，用来在群聊里协助团队的 AI 同事。');
+
+  captured.onQRCodeReady({ url: 'https://accounts.feishu.cn/qr/example', expireIn: 45 });
+  await waitFor(() => manager.status().state === 'qr_ready');
+  assert.equal(timers.length, 1);
+  timers[0].fn();
+  const expired = manager.status();
+  assert.equal(expired.state, 'expired');
+  assert.deepEqual(expired.error, {
+    code: 'expired',
+    message: 'The QR code has expired. Please get a new one.',
+  });
+  assert.equal(JSON.stringify(expired).includes('二维码'), false);
 });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ApprovalBroker, APPROVAL_TIMEOUT_MS } from '../src/host/approval-broker.js';
+import { currentLocale, withLocale } from '../src/host/i18n.js';
 
 const colleague = {
   id: 'colleague-1',
@@ -12,6 +13,8 @@ function createGateway() {
   const gateway = {
     cardReplies: [],
     cardUpdates: [],
+    cardReplyLocales: [],
+    cardUpdateLocales: [],
     textReplies: [],
     failReply: null,
     failUpdate: null,
@@ -22,11 +25,13 @@ function createGateway() {
     async replyCard(colleagueId, replyTo, card, options) {
       if (gateway.failReply) throw gateway.failReply;
       gateway.cardReplies.push({ colleagueId, replyTo, card, options });
+      gateway.cardReplyLocales.push(currentLocale());
       return { providerMessageId: `om_appr_${gateway.cardReplies.length}` };
     },
     async updateCard(colleagueId, messageId, card) {
       if (gateway.failUpdate) throw gateway.failUpdate;
       gateway.cardUpdates.push({ colleagueId, messageId, card });
+      gateway.cardUpdateLocales.push(currentLocale());
       return { messageId };
     },
   };
@@ -92,10 +97,17 @@ function requestArgs(overrides = {}) {
 
 function approvalInfo(card) {
   const text = card.body.elements.map((element) => element.content ?? '').join('\n');
-  const code = /\*\*审批码\*\*：\*\*([0-9A-F]+)\*\*/.exec(text)?.[1] ?? null;
+  const code = /\*\*审批码\*\*：\*\*([0-9A-F]+)\*\*/.exec(text)?.[1]
+    ?? /\*\*Approval code\*\*: \*\*([0-9A-F]+)\*\*/.exec(text)?.[1]
+    ?? /\*\*([0-9A-F]{6,8})\*\*/.exec(text)?.[1]
+    ?? null;
   const button = card.body.elements.find((element) => element.tag === 'button');
   const approvalId = button?.behaviors?.[0]?.value?.approvalId ?? null;
   return { code, approvalId };
+}
+
+function cardText(card) {
+  return card.body.elements.map((element) => element.content ?? '').join('\n');
 }
 
 function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'oc_g1', envelope = true }) {
@@ -534,4 +546,260 @@ test('attachment review overrides persist until settled and stale review cards a
   assert.match(text, /附件未发送/);
   assert.match(text, /chart\.png/);
   await restarted.broker.dispose();
+});
+
+test('English approval card toasts inherit entry locale after the request context ends', async (t) => {
+  const store = createApprovalStore();
+  const { broker, gateway, timers } = createBroker({ storeFor: () => store });
+  t.after(() => broker.dispose());
+  const englishRequest = async () => {
+    let decision;
+    await withLocale('en-US', async () => {
+      decision = broker.request(requestArgs());
+      await waitFor(() => gateway.cardReplies.length > 0 && store.rows.size > 0);
+    });
+    const info = approvalInfo(gateway.cardReplies.at(-1).card);
+    return { decision, ...info, entry: store.rows.get(info.approvalId) };
+  };
+
+  const first = await englishRequest();
+  assert.equal(first.entry.locale, 'en-US');
+  assert.equal(gateway.cardReplyLocales.at(-1), 'en-US');
+  const firstReply = gateway.cardReplies.at(-1).card;
+  assert.match(cardText(firstReply), /\*\*Approval code\*\*: \*\*[0-9A-F]+\*\*/);
+  assert.deepEqual(
+    firstReply.body.elements.filter((element) => element.tag === 'button').map((button) => button.text.content),
+    ['Approve once', 'Reject'],
+  );
+
+  const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', approvalId: first.approvalId, decision: 'allow' }));
+  assert.equal(denied.toast.type, 'error');
+  assert.equal(denied.toast.content, 'Unauthorized: only admin can act on this request');
+  assert.equal(broker.pendingCount(), 1);
+
+  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'allow', chatId: 'oc_other' }));
+  assert.equal(wrongChat.toast.type, 'info');
+  assert.equal(wrongChat.toast.content, 'This approval has expired or already been handled');
+  assert.equal(broker.pendingCount(), 1);
+
+  const rejected = await broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'deny' }));
+  assert.equal(rejected.toast.type, 'info');
+  assert.equal(rejected.toast.content, 'Rejected this action');
+  assert.equal(rejected.card?.type, 'raw');
+  assert.match(cardText(rejected.card.data), /\*\*Status\*\*: Rejected/);
+  assert.equal(await first.decision, 'rejected');
+  assert.equal(broker.pendingCount(), 0);
+
+  const late = await withLocale('en-US', () => broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'deny' })));
+  assert.equal(late.toast.type, 'info');
+  assert.equal(late.toast.content, 'This approval has expired or already been handled');
+
+  const unrecognized = await withLocale('en-US', () => broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'maybe' })));
+  assert.equal(unrecognized.toast.type, 'warning');
+  assert.equal(unrecognized.toast.content, 'Unrecognized approval action');
+
+  const second = await englishRequest();
+  const approved = await broker.decideFromCard('colleague-1', cardEvent({ approvalId: second.approvalId, decision: 'allow' }));
+  assert.equal(approved.toast.type, 'success');
+  assert.equal(approved.toast.content, 'Approved (this request only)');
+  assert.equal(approved.card?.type, 'raw');
+  assert.match(cardText(approved.card.data), /\*\*Status\*\*: Approved \(this request only\)/);
+  assert.equal(await second.decision, 'allowed-once');
+
+  const third = await englishRequest();
+  const updatesBefore = gateway.cardUpdateLocales.length;
+  await timers.timers.at(-1).fn();
+  assert.equal(await third.decision, 'rejected');
+  assert.equal(gateway.cardUpdateLocales.length, updatesBefore + 1);
+  assert.equal(gateway.cardUpdateLocales.at(-1), 'en-US');
+  assert.match(cardText(gateway.cardUpdates.at(-1).card), /\*\*Status\*\*: Expired; not executed/);
+
+  await broker.dispose();
+  const stopped = await withLocale('en-US', () => broker.decideFromCard('colleague-1', {}));
+  assert.equal(stopped.toast.type, 'info');
+  assert.equal(stopped.toast.content, 'Approval service is unavailable');
+});
+
+test('English attachment review toasts inherit entry locale', async (t) => {
+  const store = createApprovalStore();
+  const { broker } = createBroker({ storeFor: () => store });
+  t.after(() => broker.dispose());
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+    schema: '2.0',
+    event: {
+      operator: { open_id: operator },
+      action: { value: { action: 'approve_attachment_review', reviewId } },
+      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+    },
+  });
+
+  const first = withLocale('en-US', () => {
+    const override = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+    assert.ok(override?.id);
+    override.attachMessage('om_review_1');
+    assert.equal(store.reviews.get(override.id).locale, 'en-US');
+    return override;
+  });
+
+  const denied = await broker.decideFromCard('colleague-1', reviewEvent({ operator: 'ou_other', reviewId: first.id }));
+  assert.equal(denied.toast.type, 'error');
+  assert.equal(denied.toast.content, 'Unauthorized: admins only');
+  assert.equal(broker.pendingCount(), 0);
+
+  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: first.id, chatId: 'oc_other' }));
+  assert.equal(wrongChat.toast.type, 'info');
+  assert.equal(wrongChat.toast.content, 'This attachment review has ended or expired');
+
+  const malformed = await withLocale('en-US', () => broker.decideFromCard('colleague-1', {
+    event: { action: { value: { action: 'approve_attachment_review', reviewId: first.id } }, context: { open_chat_id: 'oc_g1' } },
+  }));
+  assert.equal(malformed.toast.type, 'warning');
+  assert.equal(malformed.toast.content, 'Unrecognized approval action');
+
+  const allowed = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: first.id }));
+  assert.equal(allowed.toast.type, 'success');
+  assert.equal(allowed.toast.content, 'Confirmed. The attachment will be sent after this reply.');
+  assert.equal(await first.decision, 'allowed');
+
+  const late = await withLocale('en-US', () => broker.decideFromCard('colleague-1', reviewEvent({ reviewId: first.id })));
+  assert.equal(late.toast.type, 'info');
+  assert.equal(late.toast.content, 'This attachment review has ended or expired');
+});
+
+test('English text commands work for English approvals and localize unauthorized notices', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const requestIn = async (locale, overrides = {}) => {
+    let decision;
+    const repliesBefore = gateway.cardReplies.length;
+    await withLocale(locale, async () => {
+      decision = broker.request(requestArgs(overrides));
+      await waitFor(() => gateway.cardReplies.length > repliesBefore);
+    });
+    return { decision, code: approvalInfo(gateway.cardReplies.at(-1).card).code };
+  };
+
+  const first = await requestIn('en-US', {
+    adminsOnly: false,
+    triggerers: [{ id: 'ou_alice', name: 'Alice' }, { id: 'ou_approver', name: 'Alice Admin' }],
+  });
+  assert.equal(await broker.handleTextCommand(colleague, {
+    messageId: 'om_cmd_en_other',
+    contentText: `approve ${first.code.toLowerCase()}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_other',
+  }), true);
+  assert.equal(gateway.textReplies.length, 1);
+  assert.equal(gateway.textReplies[0].replyTo, 'om_cmd_en_other');
+  assert.equal(gateway.textReplies[0].text, 'Unauthorized: only Alice Admin (admin/triggerer), Alice (triggerer) can act on this request.');
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(await broker.handleTextCommand(colleague, {
+    contentText: `approve ${first.code}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_approver',
+  }), true);
+  assert.equal(await first.decision, 'allowed-once');
+
+  const second = await requestIn('en-US');
+  assert.equal(await broker.handleTextCommand(colleague, {
+    contentText: `reject ${second.code}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_approver',
+  }), true);
+  assert.equal(await second.decision, 'rejected');
+
+  const chinese = await requestIn('zh-CN');
+  assert.equal(await broker.handleTextCommand(colleague, {
+    contentText: `approve ${chinese.code}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_approver',
+  }), false);
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(await broker.handleTextCommand(colleague, {
+    contentText: `批准 ${chinese.code}`,
+    chatId: 'oc_g1',
+    senderId: 'ou_approver',
+  }), true);
+  assert.equal(await chinese.decision, 'allowed-once');
+});
+
+test('recoverStale restores saved locales and falls back to zh-CN for legacy records', async (t) => {
+  const store = createApprovalStore();
+  const gateway = createGateway();
+  const now = 1_700_000_200_000;
+  const { broker } = createBroker({ gateway, storeFor: () => store, now: () => now });
+  t.after(() => broker.dispose());
+  const authorizedIds = new Set(['ou_approver']);
+  const authorizedPeople = [{ id: 'ou_approver', role: 'admin' }];
+  const approvalRow = ({ id, locale, messageId, expiresAt }) => ({
+    id,
+    code: 'AAAAAA',
+    colleagueId: 'colleague-1',
+    colleagueLabel: '小同',
+    chatId: 'oc_g1',
+    replyToMessageId: 'om_1',
+    replyInThread: false,
+    requesterName: 'Alice',
+    toolName: 'pwsh',
+    argsSummary: 'Command: npm test',
+    reason: 'Run tests',
+    authorizedIds,
+    authorizedPeople,
+    createdAt: now - 20_000,
+    expiresAt,
+    messageId,
+    ...(locale === undefined ? {} : { locale }),
+  });
+  store.savePendingApproval(approvalRow({
+    id: 'approval-en',
+    locale: 'en-US',
+    messageId: 'om_appr_en',
+    expiresAt: now - 80_000,
+  }));
+  store.savePendingApproval(approvalRow({
+    id: 'approval-legacy',
+    messageId: 'om_appr_legacy',
+    expiresAt: now + 80_000,
+  }));
+  const reviewRow = ({ id, locale, messageId, fileName }) => ({
+    id,
+    colleagueId: 'colleague-1',
+    colleagueLabel: '小同',
+    chatId: 'oc_g1',
+    messageId,
+    fileName,
+    replyInThread: false,
+    authorizedIds,
+    authorizedPeople,
+    settled: false,
+    outcome: null,
+    decidedBy: null,
+    createdAt: now - 10_000,
+    ...(locale === undefined ? {} : { locale }),
+  });
+  store.saveAttachmentReview(reviewRow({
+    id: 'review-en',
+    locale: 'en-US',
+    messageId: 'om_review_en',
+    fileName: 'report.md',
+  }));
+  store.saveAttachmentReview(reviewRow({
+    id: 'review-legacy',
+    messageId: 'om_review_legacy',
+    fileName: 'chart.png',
+  }));
+
+  assert.equal(await broker.recoverStale('colleague-1'), 4);
+  assert.equal(store.rows.size, 0);
+  assert.equal(store.reviews.size, 0);
+  assert.deepEqual(
+    gateway.cardUpdates.map((entry) => entry.messageId),
+    ['om_appr_en', 'om_appr_legacy', 'om_review_en', 'om_review_legacy'],
+  );
+  assert.deepEqual(gateway.cardUpdateLocales, ['en-US', 'zh-CN', 'en-US', 'zh-CN']);
+  assert.match(cardText(gateway.cardUpdates[0].card), /\*\*Status\*\*: Expired; not executed/);
+  assert.match(cardText(gateway.cardUpdates[1].card), /\*\*状态\*\*：已取消/);
+  assert.match(cardText(gateway.cardUpdates[2].card), /\*\*Attachment not sent\*\*: report\.md/);
+  assert.equal(gateway.cardUpdates[2].card.header.subtitle.content, 'Attachment not sent');
+  assert.match(cardText(gateway.cardUpdates[3].card), /\*\*附件未发送\*\*：「chart\.png」/);
 });

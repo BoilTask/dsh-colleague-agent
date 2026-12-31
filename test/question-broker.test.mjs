@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { currentLocale, withLocale } from '../src/host/i18n.js';
 import { QuestionBroker } from '../src/host/question-broker.js';
 
 const colleague = {
@@ -33,7 +34,12 @@ function createBroker(overrides = {}) {
   const gateway = overrides.gateway ?? createGateway();
   const logs = { info: [], warn: [] };
   const logger = { info(text) { logs.info.push(text); }, warn(text) { logs.warn.push(text); } };
-  const broker = new QuestionBroker({ gateway, logger, now: () => 1_700_000_000_000 });
+  const broker = new QuestionBroker({
+    gateway,
+    logger,
+    now: () => 1_700_000_000_000,
+    ...(overrides.storeFor === undefined ? {} : { storeFor: overrides.storeFor }),
+  });
   return { broker, gateway, logs };
 }
 
@@ -82,6 +88,18 @@ function cardEvent({ operator = 'ou_alice', questionId: id, action = 'answer_que
         ...(formValue === undefined ? {} : { form_value: formValue }),
       },
       context: { open_chat_id: chatId },
+    },
+  };
+}
+
+function createQuestionStore() {
+  const saved = new Map();
+  return {
+    saved,
+    store: {
+      savePendingQuestion(entry) { saved.set(entry.id, entry); },
+      deletePendingQuestion(id) { saved.delete(id); },
+      listPendingQuestions() { return [...saved.values()]; },
     },
   };
 }
@@ -452,5 +470,242 @@ test('failed question card update keeps the settled record and recovery retries 
   assert.equal(saved.size, 0);
   assert.equal(gateway.cardUpdates.length, 1);
   assert.match(cardText(gateway.cardUpdates[0].card), /已回答/);
+  await broker.dispose();
+});
+
+test('English CUA approval and first-use notices keep English copy while answering with canonical labels', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const approval = withLocale('en-US', () => broker.request(requestArgs({ questions: [cuaApprovalQuestion()] })));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  let card = gateway.cardReplies[0].card;
+  let text = cardText(card);
+  assert.match(text, /Allow agent to control this application via computer use\? \(设置\)/);
+  assert.match(text, /Once allowed\.\.\./);
+  assert.equal(text.includes('允许智能体自动操作此应用吗'), false);
+  assert.equal(text.includes('允许后，智能体将能够查看并操作此应用。'), false);
+  const approvalButtons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.deepEqual(approvalButtons.map((button) => button.text.content), [
+    'Allow for this session',
+    'Deny',
+    'Always allow',
+    'Always deny',
+  ]);
+  const answered = await broker.decideFromCard('colleague-1', cardEvent({ questionId: questionId(card), optionIndex: 1 }));
+  assert.equal(answered.toast.type, 'success');
+  assert.equal(answered.toast.content, 'Answers submitted.');
+  assert.deepEqual(await approval, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] });
+  assert.equal(answered.card?.type, 'raw');
+  assert.equal(cardText(answered.card.data).includes('拒绝'), false);
+
+  const notice = withLocale('en-US', () => broker.request(requestArgs({
+    questions: [{
+      id: 'cua-first-use',
+      question: 'New feature: computer use',
+      detail: 'DeepSeek Harness can now operate desktop apps for you. You will be asked to approve any app before the agent accesses it.',
+      options: [{ label: 'Got it' }],
+    }],
+  })));
+  await waitFor(() => gateway.cardReplies.length === 2);
+  card = gateway.cardReplies[1].card;
+  text = cardText(card);
+  assert.match(text, /New feature: computer use/);
+  assert.match(text, /DeepSeek Harness can now operate desktop apps for you\./);
+  assert.match(text, /You will be asked to approve any app before the agent accesses it\./);
+  assert.equal(text.includes('新功能：自动电脑操作'), false);
+  assert.equal(text.includes('知道了'), false);
+  const noticeButtons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.deepEqual(noticeButtons.map((button) => button.text.content), ['Got it']);
+  const acknowledged = await broker.decideFromCard('colleague-1', cardEvent({ questionId: questionId(card), optionIndex: 0 }));
+  assert.equal(acknowledged.toast.content, 'Answers submitted.');
+  assert.deepEqual(await notice, { answers: [{ id: 'cua-first-use', selected: ['Got it'] }] });
+
+  const fallbackNotice = withLocale('en-US', () => broker.request(requestArgs({
+    questions: [{
+      id: 'cua-first-use',
+      question: 'New feature: computer use',
+      options: [{ label: 'Got it' }],
+    }],
+  })));
+  await waitFor(() => gateway.cardReplies.length === 3);
+  text = cardText(gateway.cardReplies[2].card);
+  assert.match(text, /New feature: computer use/);
+  assert.match(text, /before accessing any app/);
+  assert.match(text, /mouse and keyboard/);
+  assert.equal(text.includes('知道了'), false);
+
+  const fallbackApproval = {
+    ...cuaApprovalQuestion(),
+    id: 'approval-fallback',
+    intent: {
+      ...cuaApprovalQuestion().intent,
+      display: { question: { zh: '允许？' }, detail: { zh: '中文说明' } },
+    },
+  };
+  const fallback = withLocale('en', () => broker.request(requestArgs({ questions: [fallbackApproval] })));
+  await waitFor(() => gateway.cardReplies.length === 4);
+  card = gateway.cardReplies[3].card;
+  text = cardText(card);
+  assert.match(text, /Allow computer use to launch if needed, read, capture, and control 设置\?/);
+  assert.match(text, /Once allowed, the agent can view and operate this app\./);
+  assert.equal(text.includes('允许？'), false);
+  assert.equal(text.includes('中文说明'), false);
+  const fallbackButtons = card.body.elements.filter((element) => element.tag === 'button');
+  assert.deepEqual(fallbackButtons.map((button) => button.text.content), [
+    'Allow for this session',
+    'Deny',
+    'Always allow',
+    'Always deny',
+  ]);
+  await broker.cancelColleague('colleague-1');
+  await assert.rejects(fallbackNotice, /The question was cancelled\./);
+  await assert.rejects(fallback, /The question was cancelled\./);
+});
+
+test('English questions keep raw option values while cards and toasts use the captured locale', async (t) => {
+  const { saved, store } = createQuestionStore();
+  const { broker, gateway } = createBroker({ storeFor: () => store });
+  t.after(() => broker.dispose());
+  const promise = withLocale('en-US', () => broker.request(requestArgs({
+    questions: [
+      { id: 'q1', question: 'Which colors?', multiSelect: true, options: [{ label: 'Red' }, { label: 'Blue' }] },
+      { id: 'q2', question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ],
+  })));
+  await waitFor(() => saved.size === 1);
+  const entry = [...saved.values()][0];
+  assert.equal(entry.locale, 'en-US');
+  assert.deepEqual(entry.questions[0].options.map((option) => option.label), ['Red', 'Blue']);
+  assert.deepEqual(entry.questions[0].options.map((option) => option.displayLabel), ['Red', 'Blue']);
+  const form = gateway.cardReplies[0].card.body.elements.find((element) => element.tag === 'form');
+  assert.ok(form);
+  const prompts = form.elements
+    .filter((element) => element.tag === 'markdown')
+    .map((element) => element.content)
+    .join('\n');
+  assert.match(prompts, /Which colors\?/);
+  assert.match(prompts, /Continue\?/);
+  const id = entry.id;
+
+  const denied = await broker.decideFromCard('colleague-1', cardEvent({ operator: 'ou_other', questionId: id }));
+  assert.equal(denied.toast.type, 'error');
+  assert.equal(denied.toast.content, 'Permission denied. Authorized responders: administrator, Alice (triggerer)');
+  const stale = await withLocale('en-US', () => broker.decideFromCard(
+    'colleague-1',
+    cardEvent({ questionId: 'missing-question' }),
+  ));
+  assert.equal(stale.toast.type, 'info');
+  assert.equal(stale.toast.content, 'This question has expired or has already been answered.');
+  const unrecognized = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 99 }));
+  assert.equal(unrecognized.toast.type, 'warning');
+  assert.equal(unrecognized.toast.content, 'This answer action is not recognized.');
+  const missing = await broker.decideFromCard('colleague-1', cardEvent({
+    questionId: id, action: 'submit_question_form', formValue: {},
+  }));
+  assert.equal(missing.toast.type, 'warning');
+  assert.equal(missing.toast.content, 'Unanswered questions: 1, 2.');
+  const selection = await broker.decideFromCard('colleague-1', cardEvent({ questionId: id, optionIndex: 1 }));
+  assert.equal(selection.toast.type, 'success');
+  assert.equal(selection.toast.content, 'Selection updated: Blue');
+  const submitted = await broker.decideFromCard('colleague-1', cardEvent({
+    questionId: id, action: 'submit_question_form', formValue: { q_0: ['0', '1'], q_1: '0' },
+  }));
+  assert.equal(submitted.toast.type, 'success');
+  assert.equal(submitted.toast.content, 'Answers submitted.');
+  assert.deepEqual(await promise, {
+    answers: [
+      { id: 'q1', selected: ['Red', 'Blue'] },
+      { id: 'q2', selected: ['Yes'] },
+    ],
+  });
+  assert.equal(saved.size, 0);
+});
+
+test('English text answers accept answer commands and keep the entry locale during deferred updates', async (t) => {
+  const { saved, store } = createQuestionStore();
+  const { broker, gateway } = createBroker({ storeFor: () => store });
+  const updateLocales = [];
+  const originalUpdate = gateway.updateCard;
+  gateway.updateCard = async (...args) => {
+    updateLocales.push(currentLocale());
+    return await originalUpdate(...args);
+  };
+  t.after(() => broker.dispose());
+  const promise = withLocale('en-US', () => broker.request(requestArgs({
+    questions: [
+      { id: 'q1', question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] },
+      { id: 'q2', question: 'Second?', options: [{ label: 'A' }, { label: 'B' }] },
+    ],
+  })));
+  await waitFor(() => saved.size === 1);
+  const entry = [...saved.values()][0];
+  const code = entry.code;
+  const send = (contentText, senderId = 'ou_alice', messageId = 'om_en') => broker.handleTextCommand(colleague, {
+    messageId, contentText, chatId: 'oc_g1', senderId,
+  });
+
+  assert.equal(await send(`answer ${code} Yes`, 'ou_other', 'om_other'), true);
+  assert.equal(gateway.textReplies.at(-1).text, 'Permission denied. Authorized responders: administrator, Alice (triggerer).');
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(await send(`answer ${code}`), true);
+  assert.equal(gateway.textReplies.at(-1).text, `Usage: answer ${code} 1=answer 2=answer`);
+  assert.equal(await send(`answer ${code} 3=maybe`), true);
+  assert.equal(gateway.textReplies.at(-1).text, `Question number out of range: 3. Usage: answer ${code} 1=answer 2=answer`);
+  assert.equal(await send(`Answer ${code} 1=Yes`), true);
+  assert.equal(updateLocales.at(-1), 'en-US');
+  assert.equal(gateway.textReplies.at(-1).text, 'Recorded. Still waiting for answers to: 2.');
+  assert.equal(broker.pendingCount(), 1);
+  assert.equal(await send(`answer ${code} 2=B`), true);
+  assert.equal(updateLocales.at(-1), 'en-US');
+  assert.deepEqual(await promise, {
+    answers: [
+      { id: 'q1', selected: ['Yes'] },
+      { id: 'q2', selected: ['B'] },
+    ],
+  });
+  assert.equal(saved.size, 0);
+
+  const single = withLocale('en-US', () => broker.request(requestArgs({
+    questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+  })));
+  await waitFor(() => gateway.cardReplies.length === 2 && saved.size === 1);
+  const singleEntry = [...saved.values()][0];
+  assert.notEqual(singleEntry.id, entry.id);
+  assert.equal(await send(`answer ${singleEntry.code}`), true);
+  assert.equal(gateway.textReplies.at(-1).text, `Usage: answer ${singleEntry.code} <answer>`);
+  assert.equal(await send(`answer ${singleEntry.code} No`), true);
+  assert.equal(updateLocales.at(-1), 'en-US');
+  assert.deepEqual(await single, { answers: [{ id: 'q1', selected: ['No'] }] });
+});
+
+test('English question cancellation and disposal use English notices outside the request context', async (t) => {
+  const { broker, gateway } = createBroker();
+  t.after(() => broker.dispose());
+  const pending = withLocale('en-US', () => broker.request(requestArgs()));
+  await waitFor(() => gateway.cardReplies.length === 1);
+  await broker.cancelColleague('colleague-1');
+  await assert.rejects(pending, /The question was cancelled\./);
+  await broker.dispose();
+  const stopped = await withLocale('en-US', () => broker.decideFromCard('colleague-1', cardEvent({ questionId: 'missing' })));
+  assert.deepEqual(stopped, { toast: { type: 'info', content: 'Questions are no longer available.' } });
+  await assert.rejects(
+    withLocale('en-US', () => broker.request(requestArgs())),
+    /Questions are no longer available\./,
+  );
+});
+
+test('English send failures keep the localized prefix and redact bearer tokens', async () => {
+  const gateway = createGateway();
+  gateway.replyCard = async () => { throw new Error('Bearer sample-secret-value'); };
+  const broker = new QuestionBroker({ gateway, logger: { info() {}, warn() {} } });
+  await assert.rejects(
+    withLocale('en-US', () => broker.request(requestArgs())),
+    (error) => {
+      assert.equal(error.message, 'Failed to send the question card: Bearer [redacted]');
+      assert.equal(error.message.includes('sample-secret-value'), false);
+      return true;
+    },
+  );
+  assert.equal(broker.pendingCount(), 0);
   await broker.dispose();
 });

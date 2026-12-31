@@ -1,9 +1,68 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { buildApprovalCard, buildAttachmentReviewCard } from './cards.js';
+import {
+  DEFAULT_LOCALE,
+  createTranslator,
+  currentLocale,
+  registerTranslations,
+  withLocale,
+} from './i18n.js';
 import { buildAuthorization, describeAuthorized } from './interaction-auth.js';
+import { localeFromTag } from '../shared/language.js';
 import { messageThreadKey } from './topic.js';
 
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
+
+const t = createTranslator('approval-broker');
+
+registerTranslations('approval-broker', {
+  'service.stopped': { zh: '审批功能已停止', en: 'Approval service is unavailable' },
+  'action.unrecognized': { zh: '无法识别的审批操作', en: 'Unrecognized approval action' },
+  'review.ended': { zh: '这条附件检查已结束或已失效', en: 'This attachment review has ended or expired' },
+  'review.confirmed': {
+    zh: '已确认可以发送，附件将在本轮回复后发出',
+    en: 'Confirmed. The attachment will be sent after this reply.',
+  },
+  'approval.expired': { zh: '这条审批已失效或已处理', en: 'This approval has expired or already been handled' },
+  'approval.approved': { zh: '已批准（仅本次有效）', en: 'Approved (this request only)' },
+  'approval.rejected': { zh: '已拒绝本次操作', en: 'Rejected this action' },
+  'error.adminsOnly': { zh: '无权限：仅管理员可操作', en: 'Unauthorized: admins only' },
+  'error.unauthorized': {
+    zh: '无权限：本次仅 {people} 可操作',
+    en: 'Unauthorized: only {people} can act on this request',
+  },
+  'notice.unauthorized': {
+    zh: '无权限：本次仅 {people} 可操作。',
+    en: 'Unauthorized: only {people} can act on this request.',
+  },
+  'actor.admin': { zh: '管理员', en: 'admin' },
+  'actor.adminTriggerer': { zh: '管理员/触发者', en: 'admin/triggerer' },
+  'actor.triggerer': { zh: '触发者', en: 'triggerer' },
+  'actor.admins': { zh: '管理员', en: 'admins' },
+  'fallback.colleagueLabel': { zh: 'AI 同事', en: 'AI colleague' },
+});
+
+function normalizeLocale(locale) {
+  return localeFromTag(locale, DEFAULT_LOCALE);
+}
+
+function toastResponse(type, key, params = {}) {
+  return { toast: { type, content: t(key, params) } };
+}
+
+function describeAuthorizedActors(people) {
+  if (normalizeLocale(currentLocale()) !== 'en-US') return describeAuthorized(people);
+  if (!Array.isArray(people) || people.length === 0) return t('actor.admins');
+  return people.map((person) => {
+    const name = typeof person?.name === 'string' ? person.name.trim() : '';
+    const id = typeof person?.id === 'string' ? person.id.trim() : '';
+    const roleKey = person?.role === 'admin'
+      ? 'actor.admin'
+      : (person?.role === 'admin+triggerer' ? 'actor.adminTriggerer' : 'actor.triggerer');
+    const role = t(roleKey);
+    return name !== '' && name !== id ? `${name} (${role})` : role;
+  }).filter((item) => item !== '').join(', ');
+}
 
 function safeMessage(error) {
   let message = error instanceof Error ? error.message : String(error ?? '未知错误');
@@ -95,7 +154,7 @@ export class ApprovalBroker {
   }
 
   #buildCard(entry, status, decidedBy) {
-    return buildApprovalCard({
+    return withLocale(entry.locale, () => buildApprovalCard({
       label: entry.colleagueLabel,
       requester: entry.requesterName,
       requesterId: entry.requesterId,
@@ -109,42 +168,46 @@ export class ApprovalBroker {
       approvalId: entry.id,
       authorizedPeople: entry.authorizedPeople,
       adminsOnly: entry.adminsOnly === true,
-    });
+    }));
   }
 
   async #updateCardSafe(entry, status, decidedBy) {
     if (!entry.messageId) return true;
-    try {
-      await this.gateway.updateCard(entry.colleagueId, entry.messageId, this.#buildCard(entry, status, decidedBy));
-      return true;
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
-      return false;
-    }
+    return withLocale(entry.locale, async () => {
+      try {
+        await this.gateway.updateCard(entry.colleagueId, entry.messageId, this.#buildCard(entry, status, decidedBy));
+        return true;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 更新审批卡片失败：${entry.colleagueId} / ${entry.messageId} / ${safeMessage(error)}`);
+        return false;
+      }
+    });
   }
 
   async #settle(entry, outcome, { status = null, decidedBy = null, skipCardUpdate = false } = {}) {
     if (!entry || entry.settled) return false;
-    entry.settled = true;
-    entry.status = status ?? (outcome === 'allowed-once' ? 'approved' : (outcome === 'rejected' ? 'rejected' : 'cancelled'));
-    entry.decidedBy = decidedBy;
-    if (entry.timer !== null) {
-      this.clearTimeoutFn(entry.timer);
-      entry.timer = null;
-    }
-    if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
-    this.#remove(entry, { keepPersisted: true });
-    if (entry.messageId) {
-      this.#persist(entry);
-      const updated = skipCardUpdate ? true : await this.#updateCardSafe(entry, entry.status, decidedBy);
-      if (updated) this.#deletePersisted(entry);
-    }
-    try {
-      entry.resolve(outcome);
-    } catch {
-      // resolve 不应失败。
-    }
-    return true;
+    return withLocale(entry.locale, async () => {
+      entry.settled = true;
+      entry.status = status ?? (outcome === 'allowed-once' ? 'approved' : (outcome === 'rejected' ? 'rejected' : 'cancelled'));
+      entry.decidedBy = decidedBy;
+      if (entry.timer !== null) {
+        this.clearTimeoutFn(entry.timer);
+        entry.timer = null;
+      }
+      if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
+      this.#remove(entry, { keepPersisted: true });
+      if (entry.messageId) {
+        this.#persist(entry);
+        const updated = skipCardUpdate ? true : await this.#updateCardSafe(entry, entry.status, decidedBy);
+        if (updated) this.#deletePersisted(entry);
+      }
+      try {
+        entry.resolve(outcome);
+      } catch {
+        // resolve 不应失败。
+      }
+      return true;
+    });
   }
 
   async #expire(entry) {
@@ -183,6 +246,7 @@ export class ApprovalBroker {
     const entry = {
       id,
       code,
+      locale: currentLocale(),
       colleagueId: colleague.id,
       colleagueLabel: colleague.label,
       chatId,
@@ -242,12 +306,12 @@ export class ApprovalBroker {
     }
     this.#persist(entry);
     entry.timer = this.setTimeoutFn(() => {
-      void this.#expire(entry);
+      void withLocale(entry.locale, () => this.#expire(entry));
     }, this.timeoutMs);
     entry.timer?.unref?.();
     if (signal) {
       entry.onAbort = () => {
-        void this.#settle(entry, 'cancelled', { status: 'cancelled' });
+        void withLocale(entry.locale, () => this.#settle(entry, 'cancelled', { status: 'cancelled' }));
       };
       signal.addEventListener('abort', entry.onAbort, { once: true });
     }
@@ -268,6 +332,7 @@ export class ApprovalBroker {
     if (authorization.ids.size === 0) return null;
     const entry = {
       id: randomUUID(),
+      locale: currentLocale(),
       colleagueId: colleague.id,
       colleagueLabel: typeof colleague.label === 'string' ? colleague.label : '',
       chatId,
@@ -308,69 +373,77 @@ export class ApprovalBroker {
 
   #settleReviewOverride(entry, outcome, decidedBy = null) {
     if (!entry) return null;
-    if (entry.settled) return entry.outcome;
-    entry.settled = true;
-    entry.outcome = outcome;
-    entry.decidedBy = decidedBy;
-    if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
-    this.#reviewOverrides.delete(entry.id);
-    this.#deleteReview(entry);
-    try {
-      entry.resolve(outcome);
-    } catch {
-      // resolve 不应失败。
-    }
-    return outcome;
+    return withLocale(entry.locale, () => {
+      if (entry.settled) return entry.outcome;
+      entry.settled = true;
+      entry.outcome = outcome;
+      entry.decidedBy = decidedBy;
+      if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
+      this.#reviewOverrides.delete(entry.id);
+      this.#deleteReview(entry);
+      try {
+        entry.resolve(outcome);
+      } catch {
+        // resolve 不应失败。
+      }
+      return outcome;
+    });
   }
 
   async decideFromCard(colleagueId, payload) {
-    if (this.#disposed) return { toast: { type: 'info', content: '审批功能已停止' } };
+    if (this.#disposed) return toastResponse('info', 'service.stopped');
     const event = cardEvent(payload);
     const operator = typeof event?.operator?.open_id === 'string' ? event.operator.open_id : null;
     const value = event?.action?.value;
     const chatId = event?.context?.open_chat_id ?? event?.open_chat_id ?? null;
     const action = value !== null && typeof value === 'object' ? value : null;
     if (action?.action === 'approve_attachment_review') {
-      if (!operator) return { toast: { type: 'warning', content: '无法识别的审批操作' } };
+      if (!operator) return toastResponse('warning', 'action.unrecognized');
       const reviewId = typeof action.reviewId === 'string' ? action.reviewId : '';
       const entry = reviewId === '' ? null : this.#reviewOverrides.get(reviewId);
-      if (!entry || entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
-        return { toast: { type: 'info', content: '这条附件检查已结束或已失效' } };
-      }
-      if (!entry.authorizedIds.has(operator)) {
-        this.logger.info?.(`[colleague-agent] 无权限成员尝试确认附件发送，已忽略：${colleagueId} / ${entry.fileName} / ${operator}`);
-        return { toast: { type: 'error', content: '无权限：仅管理员可操作' } };
-      }
-      this.#settleReviewOverride(entry, 'allowed', operator);
-      this.logger.info?.(`[colleague-agent] 管理员在审核期间确认附件可发送：${colleagueId} / ${entry.fileName} / ${operator}`);
-      return { toast: { type: 'success', content: '已确认可以发送，附件将在本轮回复后发出' } };
+      if (!entry) return toastResponse('info', 'review.ended');
+      return withLocale(entry.locale, async () => {
+        if (entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
+          return toastResponse('info', 'review.ended');
+        }
+        if (!entry.authorizedIds.has(operator)) {
+          this.logger.info?.(`[colleague-agent] 无权限成员尝试确认附件发送，已忽略：${colleagueId} / ${entry.fileName} / ${operator}`);
+          return toastResponse('error', 'error.adminsOnly');
+        }
+        this.#settleReviewOverride(entry, 'allowed', operator);
+        this.logger.info?.(`[colleague-agent] 管理员在审核期间确认附件可发送：${colleagueId} / ${entry.fileName} / ${operator}`);
+        return toastResponse('success', 'review.confirmed');
+      });
     }
     if (!operator || !action || typeof action.approvalId !== 'string') {
-      return { toast: { type: 'warning', content: '无法识别的审批操作' } };
+      return toastResponse('warning', 'action.unrecognized');
     }
     const outcome = action.decision === 'allow' ? 'allowed-once' : (action.decision === 'deny' ? 'rejected' : null);
-    if (outcome === null) return { toast: { type: 'warning', content: '无法识别的审批操作' } };
+    if (outcome === null) return toastResponse('warning', 'action.unrecognized');
     const entry = this.#pending.get(action.approvalId);
-    if (!entry || entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
-      return { toast: { type: 'info', content: '这条审批已失效或已处理' } };
-    }
-    if (!entry.authorizedIds.has(operator)) {
-      this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已忽略：${colleagueId} / ${entry.toolName} / ${operator}`);
-      return { toast: { type: 'error', content: `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作` } };
-    }
-    const status = outcome === 'allowed-once' ? 'approved' : 'rejected';
-    await this.#settle(entry, outcome, {
-      status,
-      decidedBy: operator,
-      skipCardUpdate: true,
+    if (!entry) return toastResponse('info', 'approval.expired');
+    return withLocale(entry.locale, async () => {
+      if (entry.colleagueId !== colleagueId || (chatId && entry.chatId !== chatId)) {
+        return toastResponse('info', 'approval.expired');
+      }
+      if (!entry.authorizedIds.has(operator)) {
+        this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已忽略：${colleagueId} / ${entry.toolName} / ${operator}`);
+        return toastResponse('error', 'error.unauthorized', { people: describeAuthorizedActors(entry.authorizedPeople) });
+      }
+      const status = outcome === 'allowed-once' ? 'approved' : 'rejected';
+      await this.#settle(entry, outcome, {
+        status,
+        decidedBy: operator,
+        skipCardUpdate: true,
+      });
+      return {
+        toast: {
+          type: outcome === 'allowed-once' ? 'success' : 'info',
+          content: t(outcome === 'allowed-once' ? 'approval.approved' : 'approval.rejected'),
+        },
+        card: { type: 'raw', data: this.#buildCard(entry, status, operator) },
+      };
     });
-    return {
-      toast: {
-        type: outcome === 'allowed-once' ? 'success' : 'info',
-        content: outcome === 'allowed-once' ? '已批准（仅本次有效）' : '已拒绝本次操作',
-      },
-      card: { type: 'raw', data: this.#buildCard(entry, status, operator) },
-    };
   }
 
   async handleTextCommand(colleague, message) {
@@ -378,28 +451,35 @@ export class ApprovalBroker {
     const raw = typeof message?.contentText === 'string'
       ? message.contentText.replace(/@_user_\d+/g, ' ').trim()
       : '';
-    const match = /^(批准|拒绝)\s*([0-9A-Fa-f]{4,10})$/.exec(raw);
+    const match = /^(批准|拒绝|approve|reject)\s*([0-9A-Fa-f]{4,10})$/i.exec(raw);
     if (!match) return false;
     const entry = this.#byCode.get(match[2].toUpperCase());
     if (!entry || entry.colleagueId !== colleague.id || entry.chatId !== message.chatId) return false;
-    if (!entry.authorizedIds.has(message.senderId)) {
-      this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已回复提示：${colleague.id} / ${entry.toolName} / ${message.senderId}`);
-      const notice = `无权限：本次仅 ${describeAuthorized(entry.authorizedPeople)} 可操作。`;
-      try {
-        await this.gateway.replyText?.(entry.colleagueId, message.messageId, notice, {
-          replyInThread: messageThreadKey(message) !== '',
-        });
-      } catch (error) {
-        this.logger.warn?.(`[colleague-agent] 发送无权限提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
-      }
-      return true;
+    const keyword = match[1].toLowerCase();
+    const isEnglishCommand = keyword === 'approve' || keyword === 'reject';
+    if (isEnglishCommand && normalizeLocale(entry.locale) !== 'en-US' && normalizeLocale(currentLocale()) !== 'en-US') {
+      return false;
     }
-    const outcome = match[1] === '批准' ? 'allowed-once' : 'rejected';
-    await this.#settle(entry, outcome, {
-      status: outcome === 'allowed-once' ? 'approved' : 'rejected',
-      decidedBy: message.senderId,
+    return withLocale(entry.locale, async () => {
+      if (!entry.authorizedIds.has(message.senderId)) {
+        this.logger.info?.(`[colleague-agent] 无权限成员尝试审批，已回复提示：${colleague.id} / ${entry.toolName} / ${message.senderId}`);
+        const notice = t('notice.unauthorized', { people: describeAuthorizedActors(entry.authorizedPeople) });
+        try {
+          await this.gateway.replyText?.(entry.colleagueId, message.messageId, notice, {
+            replyInThread: messageThreadKey(message) !== '',
+          });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 发送无权限提示失败：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
+        }
+        return true;
+      }
+      const outcome = keyword === '批准' || keyword === 'approve' ? 'allowed-once' : 'rejected';
+      await this.#settle(entry, outcome, {
+        status: outcome === 'allowed-once' ? 'approved' : 'rejected',
+        decidedBy: message.senderId,
+      });
+      return true;
     });
-    return true;
   }
 
   pendingCount(colleagueId = null) {
@@ -431,6 +511,7 @@ export class ApprovalBroker {
       if (!payload || typeof payload.id !== 'string' || this.#pending.has(payload.id)) continue;
       const entry = {
         ...payload,
+        locale: normalizeLocale(payload.locale),
         authorizedIds: new Set(Array.isArray(payload.authorizedIds) ? payload.authorizedIds : []),
         authorizedPeople: Array.isArray(payload.authorizedPeople) ? payload.authorizedPeople : [],
       };
@@ -465,11 +546,15 @@ export class ApprovalBroker {
         continue;
       }
       try {
-        await this.gateway.updateCard(colleagueId, payload.messageId, buildAttachmentReviewCard({
-          label: payload.colleagueLabel || 'AI 同事',
-          fileName: payload.fileName || '',
-          status: 'failed',
-        }));
+        await withLocale(payload.locale, () => this.gateway.updateCard(
+          colleagueId,
+          payload.messageId,
+          buildAttachmentReviewCard({
+            label: payload.colleagueLabel || t('fallback.colleagueLabel'),
+            fileName: payload.fileName || '',
+            status: 'failed',
+          }),
+        ));
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 更新遗留附件审核卡片失败：${colleagueId} / ${payload.messageId} / ${safeMessage(error)}`);
         continue;
