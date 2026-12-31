@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | 真实飞书标识 | 真实 `oc_`（群）、`om_`（消息）、`ou_`/`on_`（用户）、`cli_`（应用 ID）、app secret、verification token、encrypt key | 用 `oc_demo...`、`om_demo...`、`ou_demo...`、`colleague-demo01` 等占位符 |
 | 真实人员与群信息 | 同事/成员真实姓名、昵称、头像、群名、公司/组织、邮箱、电话、聊天原文、转述、截图、日志片段 | 用「小同」「小蓝」「Alice」等示例名；只描述脱敏后的现象 |
-| 本机与内部环境 | `C:\Users\<真实用户名>`、本机绝对路径、内部目录名、内部模型/provider 名、内部 registry/域名/主机名/IP、公司缩写 | 用 `C:\work\...`、`example.com`、`deepseek` 等通用示例 |
+| 本机与内部环境 | Windows 用户目录下的真实用户名路径、本机绝对路径、内部目录名、内部模型/provider 名、内部 registry/域名/主机名/IP、公司缩写 | 用 `C:\work\...`、`example.com`、`deepseek` 等通用示例 |
 | 凭据与敏感载荷 | 密钥、token、密码、私钥、连接串、预签名 URL、`.env` 内容 | 一律不得写入；测试只用明显虚假的 fixture |
 | 原始排查证据 | 真实群聊截图、HTML 排查报告、导出的数据库行、日志原件 | 放 `docs/agent/evidence/`（已忽略）或仓库外，只把脱敏结论写进文档 |
 
