@@ -823,7 +823,7 @@ function buildCollapsiblePanel({ elementId, title, expanded = false, elements, n
         color: 'grey',
         size: '16px 16px',
       },
-      icon_position: 'right',
+      icon_position: 'follow_text',
       icon_expanded_angle: -180,
     },
     vertical_spacing: '4px',

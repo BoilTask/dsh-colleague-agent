@@ -193,6 +193,7 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   const thinking = thinkingPanel(withProcess);
   assert.equal(thinking.tag, 'collapsible_panel');
   assert.equal(thinking.expanded, false);
+  assert.equal(thinking.header.icon_position, 'follow_text');
   assert.match(thinking.header.title.content, /思考过程/);
   assert.match(thinking.header.title.content, /1 条/);
   assert.match(thinking.elements[0].content, /先查一下/);
@@ -852,6 +853,7 @@ test('final process panel nests subtasks, tool steps and thinking notes as colla
   const final = buildFinalCard({ label: '排查', colleagueLabel: '小同', state, text: '完成。' });
   const outer = processPanel(final);
   assert.equal(outer.expanded, false);
+  assert.equal(outer.header.icon_position, 'follow_text');
   assert.deepEqual(
     outer.elements.map((element) => element.element_id),
     ['subtasks_panel', 'steps_panel', 'notes_panel'],
@@ -859,6 +861,7 @@ test('final process panel nests subtasks, tool steps and thinking notes as colla
   for (const child of outer.elements) {
     assert.equal(child.tag, 'collapsible_panel');
     assert.equal(child.expanded, false);
+    assert.equal(child.header.icon_position, 'follow_text');
     assert.equal(child.margin, '0px 0px 0px 12px');
   }
   assert.match(outer.elements[0].elements[0].content, /\*\*reviewer\*\* · 审查改动 · <font color='grey'>完成<\/font>/);
