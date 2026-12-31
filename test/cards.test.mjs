@@ -76,11 +76,9 @@ function stepRows(panel) {
 
 function stepRowText(row) {
   const number = row.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*[·|]$/, '');
-  const content = row.columns[1].elements;
-  const nested = content.find((element) => element.tag === 'column_set');
-  const pillColumn = nested.columns.find((column) => column.elements?.[0]?.tag === 'interactive_container');
+  const pillColumn = row.columns.find((column) => column.elements?.[0]?.tag === 'interactive_container');
   const action = pillColumn.elements[0].elements[0].text.content;
-  const target = content.filter((element) => element.tag === 'markdown').map((element) => element.content).join(' ');
+  const target = row.columns.filter((column) => column !== pillColumn && column !== row.columns[0] && column.elements?.[0]?.tag === 'markdown' && !String(column.elements[0].content).includes('b8bec8')).map((column) => column.elements[0].content).join(' ');
   return [number, action, target].filter((part) => part !== '').join(' ');
 }
 
@@ -1347,24 +1345,18 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(rows.length, 1);
   const row = rows[0];
   assert.equal(row.tag, 'column_set');
-  assert.equal(row.flex_mode, 'none');
-  assert.equal(row.horizontal_spacing, '6px');
-  assert.equal(row.columns.length, 2);
+  assert.equal(row.flex_mode, 'flow');
+  assert.equal(row.horizontal_spacing, '4px');
+  assert.equal(row.columns.length, 4);
   assert.equal(row.columns[0].width, 'auto');
-  assert.equal(row.columns[0].vertical_align, 'top');
+  assert.equal(row.columns[0].vertical_align, 'center');
   assert.equal(row.columns[0].elements[0].content, "<font color='#8f959e'>1</font>");
   assert.equal(row.columns[0].elements[0].text_size, 'notation');
-  assert.equal(row.columns[1].width, 'weighted');
-  assert.equal(row.columns[1].vertical_align, 'top');
-  assert.equal(row.columns[1].vertical_spacing, '4px');
-  const content = row.columns[1].elements;
-  assert.equal(content.length, 2);
-  assert.equal(content[0].tag, 'column_set');
-  assert.equal(content[0].columns.length, 2);
-  assert.equal(content[0].columns[0].width, 'auto');
-  assert.equal(content[0].columns[0].elements[0].content, "<font color='#b8bec8'>·</font>");
-  assert.equal(content[0].columns[1].width, 'auto');
-  const pill = content[0].columns[1].elements[0];
+  assert.equal(row.columns[1].width, 'auto');
+  assert.equal(row.columns[1].elements[0].tag, 'markdown');
+  assert.equal(row.columns[1].elements[0].content, "<font color='#b8bec8'>·</font>");
+  assert.equal(row.columns[2].width, 'auto');
+  const pill = row.columns[2].elements[0];
   assert.equal(pill.tag, 'interactive_container');
   assert.equal(pill.width, 'auto');
   assert.equal(pill.has_border, true);
@@ -1381,12 +1373,13 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(pill.elements[0].text.text_size, 'x-small');
   assert.equal(pill.elements[0].text.text_color, 'grey');
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
-  assert.equal(content[1].tag, 'markdown');
-  assert.equal(content[1].content, '`查看提交` · **进行中**');
-  assert.equal(content[1].text_size, 'notation');
+  assert.equal(row.columns[3].width, 'auto');
+  assert.equal(row.columns[3].elements[0].tag, 'markdown');
+  assert.equal(row.columns[3].elements[0].content, '`查看提交` · **进行中**');
+  assert.equal(row.columns[3].elements[0].text_size, 'notation');
 });
 
-test('tool step rows use a two-line layout so long descriptions cannot squeeze the pill or narrow the text', () => {
+test('tool step rows use a flow layout so long descriptions wrap instead of squeezing the pill', () => {
   const state = new ProgressState({ label: '小同' });
   state.apply({
     type: 'tool-call',
@@ -1403,16 +1396,15 @@ test('tool step rows use a two-line layout so long descriptions cannot squeeze t
   const card = buildProgressCard({ label: '小同', state });
   const [grepRow, readRow] = stepRows(panelById(card, 'steps_panel'));
   for (const row of [grepRow, readRow]) {
-    assert.equal(row.columns.length, 2);
+    assert.equal(row.flex_mode, 'flow');
+    assert.equal(row.columns.length, 4);
     assert.equal(row.columns[0].width, 'auto');
-    assert.equal(row.columns[1].width, 'weighted');
-    const content = row.columns[1].elements;
-    assert.equal(content[0].tag, 'column_set');
-    assert.equal(content[0].columns[1].elements[0].width, 'auto');
-    assert.equal(content[1].tag, 'markdown');
+    assert.equal(row.columns[2].width, 'auto');
+    assert.equal(row.columns[3].width, 'auto');
+    assert.equal(row.columns[3].elements[0].tag, 'markdown');
   }
-  assert.match(grepRow.columns[1].elements[1].content, /network_as_server/);
-  assert.match(readRow.columns[1].elements[1].content, /NetManager\.h/);
+  assert.match(grepRow.columns[3].elements[0].content, /network_as_server/);
+  assert.match(readRow.columns[3].elements[0].content, /NetManager\.h/);
 });
 
 test('step separator uses the uploaded dot image when the state carries its image key', () => {
@@ -1422,10 +1414,8 @@ test('step separator uses the uploaded dot image when the state carries its imag
   state.apply({ type: 'tool-result', callId: 'c1', isError: false });
   const card = buildProgressCard({ label: '小同', state });
   const row = stepRows(panelById(card, 'steps_panel'))[0];
-  assert.equal(row.columns.length, 2);
-  const nested = row.columns[1].elements[0];
-  assert.equal(nested.tag, 'column_set');
-  assert.deepEqual(nested.columns[0].elements[0], {
+  assert.equal(row.columns.length, 4);
+  assert.deepEqual(row.columns[1].elements[0], {
     tag: 'img',
     img_key: 'img_dot_key',
     alt: { tag: 'plain_text', content: '' },
@@ -1437,9 +1427,9 @@ test('step separator uses the uploaded dot image when the state carries its imag
   state.apply({ type: 'turn-end', reason: 'completed' });
   const final = buildFinalCard({ label: '小同', state, text: '完成' });
   const finalRow = stepRows(panelById(final, 'steps_panel'))[0];
-  assert.equal(finalRow.columns[1].elements[0].columns[0].elements[0].img_key, 'img_dot_key');
+  assert.equal(finalRow.columns[1].elements[0].img_key, 'img_dot_key');
   const failure = buildFailureCard({ label: '小同', state });
-  assert.equal(stepRows(panelById(failure, 'steps_panel'))[0].columns[1].elements[0].columns[0].elements[0].img_key, 'img_dot_key');
+  assert.equal(stepRows(panelById(failure, 'steps_panel'))[0].columns[1].elements[0].img_key, 'img_dot_key');
 });
 
 test('performance panel renders aligned metric tiles and a provenance footer first in the process panel', () => {

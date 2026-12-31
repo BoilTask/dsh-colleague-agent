@@ -1283,57 +1283,47 @@ function stepSeparatorElements(dotImageKey) {
 
 function stepRowElements(step, number, dotImageKey = '') {
   const style = toolStyle(step.name);
-  const content = [{
-    tag: 'column_set',
-    horizontal_spacing: '4px',
-    horizontal_align: 'left',
-    flex_mode: 'none',
-    vertical_align: 'center',
-    columns: [
-      { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements(dotImageKey) },
-      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
-    ],
-  }];
+  const columns = [
+    {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [{
+        tag: 'markdown',
+        // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+        content: `<font color='#8f959e'>${number}</font>`,
+        text_size: 'notation',
+      }],
+    },
+    { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements(dotImageKey) },
+    { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
+  ];
   const parts = [];
   const target = stepTargetMarkup(step, style);
   if (target !== '') parts.push(target);
   const status = stepStatusSuffix(step.status);
   if (status !== '') parts.push(status);
   if (parts.length > 0) {
-    content.push({
-      tag: 'markdown',
-      content: neutralizeMentions(parts.join(' · ')),
-      text_size: 'notation',
+    columns.push({
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [{
+        tag: 'markdown',
+        content: neutralizeMentions(parts.join(' · ')),
+        text_size: 'notation',
+      }],
     });
   }
-  // 两行式：第一行胶囊（序号在左列），第二行描述。飞书卡片在窄屏会压缩列宽，
-  // 单行四列在手机上会把胶囊或描述挤到很窄；两行式在桌面与手机上都不依赖列宽分配。
+  // 四列都用 auto + flow：桌面放得下时同一行，放不下（长描述或手机窄屏）时由飞书自动换行，
+  // 不再用 weighted 压缩列宽，也不再把每行固定成两行。
   return {
     tag: 'column_set',
-    horizontal_spacing: '6px',
+    horizontal_spacing: '4px',
     horizontal_align: 'left',
-    flex_mode: 'none',
-    vertical_align: 'top',
-    columns: [
-      {
-        tag: 'column',
-        width: 'auto',
-        vertical_align: 'top',
-        elements: [{
-          tag: 'markdown',
-          // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-          content: `<font color='#8f959e'>${number}</font>`,
-          text_size: 'notation',
-        }],
-      },
-      {
-        tag: 'column',
-        width: 'weighted',
-        vertical_align: 'top',
-        vertical_spacing: '4px',
-        elements: content,
-      },
-    ],
+    flex_mode: 'flow',
+    vertical_align: 'center',
+    columns,
   };
 }
 
