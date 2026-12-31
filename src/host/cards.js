@@ -1268,8 +1268,8 @@ function stepRowElements(step, number) {
       vertical_align: 'center',
       elements: [{
         tag: 'markdown',
-        // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-        content: `<font color='#8f959e'>${number}</font>`,
+        // 序号用普通灰色数字加浅灰圆点连接胶囊：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+        content: `<font color='#8f959e'>${number}</font> <font color='#b8bec8'>·</font>`,
         text_size: 'notation',
       }],
     },
