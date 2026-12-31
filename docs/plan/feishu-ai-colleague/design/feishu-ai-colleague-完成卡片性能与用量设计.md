@@ -1,22 +1,22 @@
-# 飞书 AI 同事：完成卡片性能与用量面板
+# 飞书 AI 同事：完成卡片性能用量面板
 
-状态：已实现（2026-12-31，用户确认：在「执行过程」最上方增加默认折叠的「性能与用量」子面板，展示 Token 用量、TPS、TTFT 及明细；自动化测试通过，真机验收待执行）
+状态：已实现（2026-12-31，用户确认：在「执行过程」最上方增加默认折叠的「性能用量」子面板，展示 Token 用量、TPS、TTFT 及明细；同日确认改名为「性能用量」并改版为对齐的指标块；自动化测试通过，真机验收待执行）
 什么时候读我：实现、评审或排查完成卡片的 Token 用量、TPS、TTFT、缓存命中、模型耗时展示时读。
 
 ## 背景与目标
 
-完成卡片已经有可折叠的「执行过程」面板，内含子任务、工具步骤、思考过程，摘要行显示步骤数、子任务数、思考条数和用时。用户希望在同一面板最上方增加一个可折叠的「性能与用量」区域，展示本次回复的 Token 用量、TPS、TTFT，并补充能让这些数字可解释的信息。
+完成卡片已经有可折叠的「执行过程」面板，内含子任务、工具步骤、思考过程，摘要行显示步骤数、子任务数、思考条数和用时。用户希望在同一面板最上方增加一个可折叠的「性能用量」区域，展示本次回复的 Token 用量、TPS、TTFT，并补充能让这些数字可解释的信息。
 
 ## 已确认结论
 
 | 主题 | 结论 |
 | --- | --- |
-| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏显示「**性能与用量**」+ 灰色摘要（`12.3k tokens · 42 tok/s`）；正文标签灰色、数值加粗，明细行灰色小字。外层「执行过程」标题、卡片底部完成时间和其它面板不变。 |
+| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏为「性能用量」+ 灰色摘要（`12.3k tokens · 42 tok/s`），嵌套子面板标题不加粗；外层「执行过程」标题保持加粗，卡片底部完成时间和其它面板不变。正文为等宽指标块（`column_set` + 灰底 `column`，8px 内边距：标签 notation 灰色、数值 heading 默认色、说明 notation 灰色）+ 灰色 notation 页脚：按可用数据生成输入、输出、首字延迟、缓存命中块（1–3 个排一行，4 个分两行每行 2 个）；页脚展示模型、模型请求次数、模型耗时与「不含子任务用量」，无法生成缓存命中块时把缓存读取/写入放页脚。原正文中与标题摘要重复的第一行已删除。 |
 | 数据来源 | 只统计当前主会话根 Agent 的模型请求：在 `runAction` 中监听 DSH 的 `agent/request-finish` waterfall 事件（保持 `next()` 链路），读取 `usage`、`config.provider/model`、`startTime`、`endTime`；在 `agent/assistant-stream` 的 chunk 帧记录每个 `attemptId` 的首个 token 时间（与 DSH `isTokenDelta` 同口径：非空文本/推理增量，或带名称/非空参数的 tool-call 增量）。 |
 | Token 用量口径 | 汇总每次已完成请求的精确 provider 用量：总用量 = 输入侧（未缓存输入 + 缓存读取 + 缓存写入）+ 输出；缓存命中率 = 缓存读取 / 输入侧总量；推理 token 作为输出的子集展示。不折算金额。DSH 的 `TokenUsage.inputTokens` 只含未缓存输入；缺缓存桶但提供 `totalTokens` 时仍可展示输入/输出，只是不展示缓存明细。 |
 | TPS / TTFT / 模型耗时 | TPS（界面标签「输出速度」）= 输出 token / 首字后的解码时长（`endTime - firstTokenAt`），不含 TTFT 与工具时间，与 DSH `sessionStats` 口径一致；TTFT（「首字延迟」）= 每次有首字的请求 `firstTokenAt - startTime` 的平均值，明细里带请求次数；模型耗时为每次请求 `endTime - startTime` 之和。 |
 | 完整性降级 | 沿用 DSH「不拿部分总量充数」的原则：任一已完成请求缺少有效 usage、或存在没有走完 `request-finish` 的流（取消/中断），最终卡不展示该子面板；进度卡在已观察请求都完整时展示当前累计值，出现不完整 usage 后只保留可确定的 TTFT。失败、取消、合并等结果卡（`buildOutcomeCard`）不展示该子面板。 |
-| 附加信息 | 展示模型（`provider/model`，多条用顿号连接）、模型请求次数、模型耗时、缓存读取/写入与命中率、推理 token；主会话存在子任务时追加「不含子任务用量」。 |
+| 附加信息 | 输入/输出指标块展示精确用量，输出块附带推理 token；首字延迟块展示平均值；缓存命中块展示命中率及读取/写入明细；页脚展示模型（`provider/model`，多条用顿号连接）、模型请求次数、模型耗时；主会话存在子任务时追加「不含子任务用量」。 |
 | 范围边界 | 不含子代理会话、Gate、分组计划、中断识别、附件审核等插件直连模型调用；不做 SQLite 持久化与后台统计；不改外层执行过程摘要与卡片底部。 |
 | 过程面板出现条件 | 性能数据本身算过程内容：原本没有过程面板的简单回复也会因此出现一行折叠的「执行过程」，让所有完成卡片都能看到用量。 |
 
@@ -24,7 +24,8 @@
 
 - `src/host/agent-runtime.js`：`isTokenDeltaChunk`、`plainTokenUsage` 辅助函数；`runAction` 在 `onProgress` 订阅块内维护 `attemptFirstTokenAt`、`startedAttempts`、`finishedAttempts`、`unfinishedAttempts`，新增 `agent/request-finish` 监听并发出 `model-request` 进度事件；`turn-end` 进度事件附带 `incompleteRequests`。监听器沿用现有 `disposers` 释放。
 - `src/host/cards.js`：`CARDKIT_ELEMENT_IDS.performance`；`ProgressState` 收集 `modelRequests`、`turnEndReason`、`modelRequestsIncomplete`；`normalizeAttemptUsage` / `summarizeModelRequests` 校验并汇总；`buildPerformancePanel` 生成嵌套面板；`buildProcessPanel` 支持 `showPerformance` 并把它放在最前面，`buildOutcomeCard` 关闭展示；新增 Token/延迟/速率/缓存命中格式化函数。
-- 测试：`test/agent-runtime.test.mjs` 覆盖 `request-finish` 透传与 `next()` 保留、首字时间、重试/多请求、畸形 usage、流未收尾计数和监听释放；`test/cards.test.mjs` 覆盖面板顺序与样式、指标计算、usage 不完整降级、可选缓存桶、子任务提示、简单回复出现过程面板、结果卡隐藏和缓存命中率不四舍五入到 100%。
+- `src/host/cards.js` 指标块：`performanceMetricTiles` 生成指标块数据，`performanceMetricRows` 按数量排成等宽分栏，`performanceFooterLines` 生成页脚；`plainTextDiv` 统一普通文本字号与颜色。
+- 测试：`test/agent-runtime.test.mjs` 覆盖 `request-finish` 透传与 `next()` 保留、首字时间、重试/多请求、畸形 usage、流未收尾计数和监听释放；`test/cards.test.mjs` 覆盖面板顺序与指标块结构、指标计算、usage 不完整降级、可选缓存桶、子任务提示、简单回复出现过程面板、结果卡隐藏和缓存命中率不四舍五入到 100%。
 
 ## 已知边界与待验证
 

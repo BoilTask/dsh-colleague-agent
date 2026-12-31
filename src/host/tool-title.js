@@ -108,7 +108,8 @@ const TEAM_TASK_ACTION_LABELS = Object.freeze({
   delete: '删除',
 });
 
-const SUMMARY_MAX_CHARS = 80;
+// 过程区折叠面板默认收起，摘要放宽到 160 字减少正常描述被过早截断；仍保留上限避免卡片体积失控。
+const SUMMARY_MAX_CHARS = 160;
 const PATH_FIELDS = new Set(['file_path', 'path']);
 
 function pickString(args, keys) {
@@ -189,7 +190,7 @@ function descriptionSummary(args) {
   const description = pickString(args, ['description']);
   if (!description) return null;
   const text = sanitizeSummary(description.value);
-  return text === '' ? null : { target: text, asCode: false };
+  return text === '' ? null : { target: text, asCode: true };
 }
 
 function pathSummary(args) {
