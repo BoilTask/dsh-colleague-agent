@@ -803,8 +803,8 @@ function buildProgressNoteLines(progressNotes) {
   return lines;
 }
 
-function buildCollapsiblePanel({ elementId, title, expanded = false, elements }) {
-  return {
+function buildCollapsiblePanel({ elementId, title, expanded = false, elements, nested = false }) {
+  const panel = {
     tag: 'collapsible_panel',
     element_id: elementId,
     expanded,
@@ -823,6 +823,8 @@ function buildCollapsiblePanel({ elementId, title, expanded = false, elements })
     vertical_spacing: '4px',
     elements,
   };
+  if (nested) panel.margin = '0px 0px 0px 12px';
+  return panel;
 }
 
 function markdownElement(content) {
@@ -871,14 +873,17 @@ function stepLines(steps) {
   for (const [offset, step] of shown.entries()) {
     const style = toolStyle(step.name);
     const isSkillName = step.name === 'skill' && step.target !== '';
-    const target = isSkillName ? '' : formatStepTarget(step);
     const parts = [
       `<number_tag>${omitted + offset + 1}</number_tag>`,
       style.icon,
       `**${step.action}**`,
-      isSkillName ? textTag(step.target, style.color) : textTag(style.label, style.color),
     ];
-    if (target !== '') parts.push(target);
+    if (isSkillName) {
+      parts.push(textTag(step.target, style.color));
+    } else if (step.target !== '') {
+      const extra = step.targetExtra ? ` ${step.targetExtra}` : '';
+      parts.push(step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`);
+    }
     const status = stepStatusSuffix(step.status);
     lines.push(status === '' ? parts.join(' ') : `${parts.join(' ')} · ${status}`);
   }
@@ -953,6 +958,7 @@ function buildProcessPanel(state, { final = false } = {}) {
       title: subtaskSummary === '' ? '**子任务**' : `**子任务** · <font color='grey'>${subtaskSummary}</font>`,
       expanded: false,
       elements: [markdownElement(subtaskLines(state).join('\n'))],
+      nested: true,
     }));
   }
   if (state.steps.length > 0) {
@@ -962,6 +968,7 @@ function buildProcessPanel(state, { final = false } = {}) {
       title: summaryLine === '' ? '**工具步骤**' : `**工具步骤** · <font color='grey'>${summaryLine}</font>`,
       expanded: false,
       elements: [markdownElement(stepLines(state.steps).join('\n'))],
+      nested: true,
     }));
   }
   if (progressNotes.length > 0) {
@@ -970,6 +977,7 @@ function buildProcessPanel(state, { final = false } = {}) {
       title: `**思考过程** · <font color='grey'>${progressNotes.length} 条</font>`,
       expanded: false,
       elements: [markdownElement(buildProgressNoteLines(progressNotes).join('\n'))],
+      nested: true,
     }));
   }
   if (hasNotes) {

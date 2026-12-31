@@ -3221,7 +3221,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.ok(stepsPanel);
   assert.ok(notesPanel);
   assert.match(stepsPanel.elements[0].content, /搜索文件内容.*部署/);
-  assert.match(stepsPanel.elements[0].content, /<number_tag>1<\/number_tag> 🔍 \*\*搜索文件内容\*\* <text_tag color='turquoise'>搜索<\/text_tag> `部署`$/);
+  assert.match(stepsPanel.elements[0].content, /<number_tag>1<\/number_tag> 🔍 \*\*搜索文件内容\*\* `部署`$/);
   assert.match(notesPanel.elements[0].content, /我先查一下/);
   assert.equal(lastMarkdownContent(finalCard), '结论是 A。');
   assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
