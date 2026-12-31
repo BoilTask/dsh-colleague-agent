@@ -1264,38 +1264,42 @@ function stepPill(step) {
   };
 }
 
-function stepSeparatorElements() {
-  // 分隔符用图标（非文本、非图片元素）：标准图标 ellipse_outlined 画成小圆点，不参与拖选/复制；
-  // 标准图标自带 16px 盒子，用负 margin 收紧占位，避免撑大序号与胶囊之间的间距。
-  return [{
-    tag: 'div',
+function stepNumberCapsule(number) {
+  // 序号与工具名同款胶囊：圆角描边、灰字，不带图标。
+  return {
+    tag: 'interactive_container',
     width: 'auto',
-    icon: { tag: 'standard_icon', token: 'ellipse_outlined', color: 'grey' },
-    text: { tag: 'plain_text', content: ' ', text_size: 'notation', text_color: 'grey', text_align: 'left' },
-  }];
+    background_style: 'default',
+    has_border: true,
+    corner_radius: '16px',
+    padding: '2px 8px 2px 8px',
+    direction: 'horizontal',
+    vertical_align: 'center',
+    behaviors: [{ type: 'callback' }],
+    elements: [{
+      tag: 'div',
+      width: 'auto',
+      text: {
+        tag: 'plain_text',
+        content: neutralizeMentions(String(number)),
+        text_size: 'normal',
+        text_color: 'grey',
+        text_align: 'left',
+      },
+    }],
+  };
 }
 
 function stepRowElements(step, number) {
   const style = toolStyle(step.name);
   const elements = [{
     tag: 'column_set',
-    horizontal_spacing: '2px',
+    horizontal_spacing: '0px',
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'center',
     columns: [
-      {
-        tag: 'column',
-        width: 'auto',
-        vertical_align: 'center',
-        elements: [{
-          tag: 'markdown',
-          // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-          content: `<font color='#8f959e'>${number}</font>`,
-          text_size: 'notation',
-        }],
-      },
-      { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements() },
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepNumberCapsule(number)] },
       { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
     ],
   }];
@@ -1311,7 +1315,7 @@ function stepRowElements(step, number) {
       text_size: 'notation',
     });
   }
-  // 固定两行式：第一行把序号、圆点、胶囊放进同一个横向 column_set 一起垂直居中；第二行目标/状态描述。
+  // 固定两行式：第一行是序号胶囊 + 工具名胶囊（同一横向 column_set，无额外间距），第二行目标/状态描述。
   return {
     tag: 'column_set',
     horizontal_spacing: '6px',

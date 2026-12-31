@@ -77,8 +77,8 @@ function stepRows(panel) {
 function stepRowText(row) {
   const content = row.columns[0].elements;
   const nested = content.find((element) => element.tag === 'column_set');
-  const number = nested.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*[·|]$/, '');
-  const pill = nested.columns[2].elements[0];
+  const number = nested.columns[0].elements[0].elements[0].text.content;
+  const pill = nested.columns[1].elements[0];
   const action = pill.elements[0].text.content;
   const target = content.filter((element) => element.tag === 'markdown').map((element) => element.content).join(' ');
   return [number, action, target].filter((part) => part !== '').join(' ');
@@ -1358,15 +1358,20 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   const content = row.columns[0].elements;
   assert.equal(content.length, 2);
   assert.equal(content[0].tag, 'column_set');
-  assert.equal(content[0].columns.length, 3);
-  assert.equal(content[0].columns[0].elements[0].content, "<font color='#8f959e'>1</font>");
-  assert.equal(content[0].columns[0].elements[0].text_size, 'notation');
-  const sep = content[0].columns[1].elements[0];
-  assert.equal(sep.tag, 'div');
-  assert.deepEqual(sep.icon, { tag: 'standard_icon', token: 'ellipse_outlined', color: 'grey' });
-  assert.equal(sep.margin, undefined);
-  assert.equal(content[0].columns[2].width, 'auto');
-  const pill = content[0].columns[2].elements[0];
+  assert.equal(content[0].horizontal_spacing, '0px');
+  assert.equal(content[0].columns.length, 2);
+  const numCapsule = content[0].columns[0].elements[0];
+  assert.equal(numCapsule.tag, 'interactive_container');
+  assert.equal(numCapsule.has_border, true);
+  assert.equal(numCapsule.corner_radius, '16px');
+  assert.equal(numCapsule.padding, '2px 8px 2px 8px');
+  assert.equal(numCapsule.elements[0].tag, 'div');
+  assert.equal(numCapsule.elements[0].icon, undefined);
+  assert.equal(numCapsule.elements[0].text.content, '1');
+  assert.equal(numCapsule.elements[0].text.text_size, 'normal');
+  assert.equal(numCapsule.elements[0].text.text_color, 'grey');
+  assert.equal(content[0].columns[1].width, 'auto');
+  const pill = content[0].columns[1].elements[0];
   assert.equal(pill.tag, 'interactive_container');
   assert.equal(pill.width, 'auto');
   assert.equal(pill.has_border, true);
@@ -1410,8 +1415,9 @@ test('tool step rows use a two-line layout so long descriptions cannot squeeze t
     assert.equal(row.columns[0].width, 'weighted');
     const content = row.columns[0].elements;
     assert.equal(content[0].tag, 'column_set');
-    assert.equal(content[0].columns.length, 3);
-    assert.equal(content[0].columns[2].elements[0].width, 'auto');
+    assert.equal(content[0].columns.length, 2);
+    assert.equal(content[0].columns[0].elements[0].tag, 'interactive_container');
+    assert.equal(content[0].columns[1].elements[0].width, 'auto');
     assert.equal(content[1].tag, 'markdown');
   }
   assert.match(grepRow.columns[0].elements[1].content, /network_as_server/);
