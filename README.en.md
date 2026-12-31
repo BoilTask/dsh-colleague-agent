@@ -24,6 +24,7 @@ A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark group
 - **Tools and workspaces**: controlled tool set with whitelist approval by default; unrestricted mode can be enabled explicitly in Settings. Supports binding DSH workspaces and `colleague_switch_workspace` to switch workspaces on demand.
 - **Memory and retrieval**: rolling chat summaries, colleague-wide / chat-local / shared memory, history search, team shared knowledge, retention cleanup, and source re-verification.
 - **AI setup and proxied sending**: the “AI setup” button opens a session with a guided prompt. Other DSH agents cannot send as a colleague by default; once `allowAgentSend` is enabled they can use `colleague_send_message` to send text or cards as the colleague bot.
+- **Chinese / English localization**: plugin metadata, the settings page, and the README are available in Chinese and English. Each colleague has its own “Feishu message language” setting (Auto / 简体中文 / English). Auto uses the language of the current message first and falls back to the DSH interface language; Feishu cards, approval / question buttons, attachment review, tool step titles, and registration notices follow that language. The model is also instructed to reply in the language of the other party’s current message.
 
 ## Platform support
 
@@ -70,6 +71,7 @@ The plugin depends on `@larksuiteoapi/node-sdk` and `qrcode`, which the plugin m
 3. Publish the bot or complete administrator approval in the Feishu Open Platform, then click “Test connection” to verify credentials and the long connection. Long-connection mode, callback URL, encrypt key, and similar sensitive settings remain in the Feishu console.
 4. Add the bot to a group: by default the person who added the bot must send a message in the group to enable it; you can also allow pending groups manually in Settings. Private chats do not need group allowlisting, but the app needs the private-message receive permission (use “Add permissions” to add it by QR code).
 5. Fill in the “Administrator / approver open_id” whitelist in the colleague form. You can copy sender open_ids from “Recent inbound messages”; an empty whitelist rejects every operation that requires approval.
+6. Optionally choose “Feishu message language” (`Auto`, `简体中文`, or `English`) in the colleague form; the default is Auto.
 
 ### Feishu permissions
 
