@@ -174,11 +174,8 @@ window.__ModuleLoader__.load({
         workspaceLegacyHint: '未绑定 DSH 工作区时使用；留空使用默认的 dsh-colleagues/<id> 目录。',
         workspacePlaceholder: '留空使用默认的 dsh-colleagues/<id> 目录',
         switchableWorkspaces: '额外允许的工作区（可选）',
-        switchableWorkspacesHint: '所有可用 DSH 工作区默认都允许在对话中按需切换（其他同事独占的除外）；这里可显式允许其他同事独占的工作区。群覆盖引用的工作区也会自动允许。子目录切换只改变 cwd 与 AGENTS.md，权限仍按整个工作区环境。',
+        switchableWorkspacesHint: '所有可用 DSH 工作区默认都允许在对话中按需切换（其他同事独占的除外）；这里可显式允许其他同事独占的工作区。子目录切换只改变 cwd 与 AGENTS.md，权限仍按整个工作区环境。',
         noSwitchable: '没有其他可用工作区',
-        groupOverrides: '群工作区覆盖（可选）',
-        groupOverridesHint: '未选择时继承同事默认工作区；选择后该群默认使用此工作区，Agent 仍可按需切换到其他工作区。',
-        inheritWorkspace: '继承同事默认',
         noAllowedGroups: '尚未允许任何群',
         enabled: '保存后启用连接',
     diagnostic: '开启诊断回声（仅用于测试）',
@@ -449,11 +446,8 @@ window.__ModuleLoader__.load({
         workspaceLegacyHint: 'Used when no DSH workspace is bound; leave blank for the default dsh-colleagues/<id> directory.',
         workspacePlaceholder: 'Leave blank for the default dsh-colleagues/<id> directory',
         switchableWorkspaces: 'Extra allowed workspaces (optional)',
-        switchableWorkspacesHint: 'All available DSH workspaces are switchable on demand by default, except workspaces exclusively used by other colleagues; check one here to share an exclusive workspace. Workspaces referenced by group overrides are also allowed. Subdirectory switching changes only cwd and AGENTS.md; permissions still follow the whole workspace environment.',
+        switchableWorkspacesHint: 'All available DSH workspaces are switchable on demand by default, except workspaces exclusively used by other colleagues; check one here to share an exclusive workspace. Subdirectory switching changes only cwd and AGENTS.md; permissions still follow the whole workspace environment.',
         noSwitchable: 'No other available workspaces',
-        groupOverrides: 'Per-group workspace overrides (optional)',
-        groupOverridesHint: 'Unset groups inherit the colleague default. A group override becomes that group’s default workspace; the Agent may still switch to other workspaces on demand.',
-        inheritWorkspace: 'Inherit colleague default',
         noAllowedGroups: 'No groups allowed yet',
         enabled: 'Enable connection after saving',
     diagnostic: 'Enable diagnostic echo (testing only)',
@@ -758,7 +752,6 @@ window.__ModuleLoader__.load({
       const [methodology, setMethodology] = useState(editing?.methodology ?? '');
       const [workspaceId, setWorkspaceId] = useState(editing?.workspaceId ?? '');
       const [switchableIds, setSwitchableIds] = useState(editing?.switchableWorkspaceIds ?? []);
-      const [groupOverrides, setGroupOverrides] = useState(editing?.groups?.workspaceOverrides ?? {});
       const [workspace, setWorkspace] = useState(editing?.workspace ?? '');
       const [enabled, setEnabled] = useState(editing?.enabled ?? true);
       const [diagnosticEcho, setDiagnosticEcho] = useState(editing?.diagnosticEcho ?? false);
@@ -774,7 +767,6 @@ window.__ModuleLoader__.load({
       });
       const [formError, setFormError] = useState('');
       const formRef = useRef(null);
-      const formAllowedGroups = editing?.groups?.allow ?? [];
 
       useEffect(() => {
         const node = formRef.current;
@@ -808,11 +800,6 @@ window.__ModuleLoader__.load({
         if (workspaceId && !cleanWorkspaceId) { setFormError(t('errors.workspaces')); return; }
         const cleanSwitchableIds = [...new Set(switchableIds)].filter((id) => id !== cleanWorkspaceId && availableWorkspaceIds.has(id));
         const allowedGroups = editing?.groups?.allow ?? [];
-        const cleanOverrides = {};
-        for (const chatId of allowedGroups) {
-          const id = groupOverrides[chatId];
-          if (typeof id === 'string' && id !== '' && availableWorkspaceIds.has(id)) cleanOverrides[chatId] = id;
-        }
         const payload = {
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
@@ -824,7 +811,6 @@ window.__ModuleLoader__.load({
           switchableWorkspaceIds: cleanSwitchableIds,
           groups: {
             allow: allowedGroups,
-            workspaceOverrides: cleanOverrides,
             requireAddedByToEnable,
           },
           enabled,
@@ -895,30 +881,6 @@ window.__ModuleLoader__.load({
                 workspaces.filter((item) => item.id !== workspaceId && item.available).length === 0
                   ? h('div', { className: 'fcol-hint' }, t('form.noSwitchable'))
                   : null)),
-            ...(formAllowedGroups.length > 0 ? [
-              h(Field, { key: 'group-overrides', id: 'fcol-group-overrides', label: t('form.groupOverrides'), hint: t('form.groupOverridesHint') },
-                h('div', { id: 'fcol-group-overrides', className: 'fcol-field', style: { gap: '8px' } },
-                  ...formAllowedGroups.map((chatId) => h('div', { key: chatId, className: 'fcol-list-row', style: { flexWrap: 'wrap', gap: '8px' } },
-                    h('span', { className: 'fcol-mono fcol-break' }, chatId),
-                    h('select', {
-                      className: 'fcol-input',
-                      value: groupOverrides[chatId] ?? '',
-                      onChange: (e) => {
-                        const next = e.target.value;
-                        setGroupOverrides((current) => {
-                          const copy = { ...current };
-                          if (next === '') delete copy[chatId];
-                          else copy[chatId] = next;
-                          return copy;
-                        });
-                      },
-                    },
-                      h('option', { value: '' }, t('form.inheritWorkspace')),
-                      ...workspaces.filter((item) => item.available || item.id === groupOverrides[chatId]).map((item) => h('option', {
-                        key: item.id,
-                        value: item.id,
-                        disabled: !item.available,
-                      }, `${item.title} — ${item.mainDirectory}`))))))) ] : null),
           ] : [
             h(Field, { key: 'legacy-workspace', id: 'fcol-workspace', label: t('form.workspaceLegacy'), hint: t('form.workspaceLegacyHint') },
               h('input', { id: 'fcol-workspace', className: 'fcol-input fcol-mono', value: workspace, onChange: (e) => setWorkspace(e.target.value), placeholder: t('form.workspacePlaceholder'), autoComplete: 'off', spellCheck: false })),

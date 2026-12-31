@@ -1565,7 +1565,7 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
   assert.deepEqual(state.dshWorkspaces.map((item) => item.id), ['ws-ss', 'ws-other', 'ws-missing']);
   assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
   assert.deepEqual(state.colleagues[0].switchableWorkspaceIds, ['ws-other']);
-  assert.deepEqual(state.colleagues[0].groups.workspaceOverrides, { oc_group1: 'ws-other' });
+  assert.equal(state.colleagues[0].groups.workspaceOverrides, undefined);
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
@@ -1574,21 +1574,20 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-missing',
-    groups: { allow: ['oc_group1'], workspaceOverrides: {} },
+    groups: { allow: ['oc_group1'] },
   }), /主目录不可用/);
   await assert.rejects(() => service.saveColleague({
     id,
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-nope',
-    groups: { allow: ['oc_group1'], workspaceOverrides: {} },
+    groups: { allow: ['oc_group1'] },
   }), /工作区不存在/);
   state = await service.getState();
   assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
 
   state = await service.setGroupAllowed({ id, chatId: 'oc_group2', allowed: true });
   assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1', 'oc_group2']);
-  assert.deepEqual(state.colleagues[0].groups.workspaceOverrides, { oc_group1: 'ws-other' });
 
   state = await service.saveColleague({
     id,
@@ -1596,7 +1595,7 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-other',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_group1', 'oc_group2'], workspaceOverrides: {} },
+    groups: { allow: ['oc_group1', 'oc_group2'] },
   });
   assert.equal(state.colleagues[0].workspaceId, 'ws-other');
   assert.equal(released.includes(id), true);

@@ -121,14 +121,11 @@ export class WorkspaceResolver {
     const ids = [];
     if (typeof colleague.workspaceId === 'string' && colleague.workspaceId !== '') ids.push(colleague.workspaceId);
     if (Array.isArray(colleague.switchableWorkspaceIds)) ids.push(...colleague.switchableWorkspaceIds);
-    for (const id of Object.values(colleague.groups?.workspaceOverrides ?? {})) ids.push(id);
     return [...new Set(ids.filter((id) => typeof id === 'string' && id !== ''))];
   }
 
-  configuredWorkspaceId(colleague, chatId) {
+  configuredWorkspaceId(colleague) {
     if (!colleague) return '';
-    const override = colleague.groups?.workspaceOverrides?.[chatId];
-    if (typeof override === 'string' && override !== '') return override;
     return typeof colleague.workspaceId === 'string' ? colleague.workspaceId : '';
   }
 
@@ -167,7 +164,7 @@ export class WorkspaceResolver {
         chatKey,
       };
     }
-    const configuredWorkspaceId = this.configuredWorkspaceId(colleague, chatId);
+    const configuredWorkspaceId = this.configuredWorkspaceId(colleague);
     let configured;
     if (configuredWorkspaceId === '') {
       configured = legacyWorkspaceOf(colleague);

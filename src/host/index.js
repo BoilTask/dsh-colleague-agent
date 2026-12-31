@@ -1811,8 +1811,7 @@ export class FeishuColleagueService {
 
   #validateWorkspaceConfig(colleague) {
     const switchableIds = colleague.switchableWorkspaceIds ?? [];
-    const overrideIds = Object.values(colleague.groups?.workspaceOverrides ?? {});
-    if (!colleague.workspaceId && switchableIds.length === 0 && overrideIds.length === 0) return;
+    if (!colleague.workspaceId && switchableIds.length === 0) return;
     if (!this.workspaceResolver?.available) {
       throw new ApiError(400, '当前 DSH 没有可用的工作区列表，无法绑定工作区');
     }
@@ -1826,9 +1825,6 @@ export class FeishuColleagueService {
     if (colleague.workspaceId) check(colleague.workspaceId, '默认工作区');
     for (const workspaceId of switchableIds) {
       check(workspaceId, '可切换工作区');
-    }
-    for (const [chatId, workspaceId] of Object.entries(colleague.groups?.workspaceOverrides ?? {})) {
-      check(workspaceId, `群 ${chatId} 的工作区覆盖`);
     }
   }
 
@@ -2048,7 +2044,6 @@ export class FeishuColleagueService {
       existing.workspace !== normalized.workspace
       || existing.workspaceId !== normalized.workspaceId
       || JSON.stringify(existing.switchableWorkspaceIds ?? []) !== JSON.stringify(normalized.switchableWorkspaceIds ?? [])
-      || JSON.stringify(existing.groups?.workspaceOverrides ?? {}) !== JSON.stringify(normalized.groups?.workspaceOverrides ?? {})
     );
     const identityChanged = Boolean(existing) && (
       existing.persona !== normalized.persona

@@ -44,11 +44,6 @@ const CONFIG_PARAMETERS = {
     groups: {
       type: 'object',
       properties: {
-        workspaceOverrides: {
-          type: 'object',
-          additionalProperties: { type: 'string' },
-          description: 'update 可选：群 chatId → 工作区 id 的覆盖映射；群必须在允许列表里，工作区必须可用。',
-        },
         requireAddedByToEnable: {
           type: 'boolean',
           description: 'update 可选：未启用的新群是否只能由拉机器人入群的人发消息自助启用；默认 true。',
@@ -327,7 +322,6 @@ function sanitizeColleague(colleague) {
     workspace: colleague.workspace ?? '',
     groups: {
       allow: Array.isArray(groups.allow) ? [...groups.allow] : [],
-      workspaceOverrides: isRecord(groups.workspaceOverrides) ? { ...groups.workspaceOverrides } : {},
       requireAddedByToEnable: groups.requireAddedByToEnable !== false,
     },
     approvals: {
@@ -474,12 +468,10 @@ function buildUpdatePayload(args, state) {
     const groups = args.groups;
     if (!isRecord(groups)) throw new Error('groups 应为对象');
     if (has(groups, 'allow')) throw new Error('groups.allow 请改用 set_group_allowed 动作修改');
-    const unknown = Object.keys(groups).filter((name) => !['workspaceOverrides', 'requireAddedByToEnable'].includes(name));
+    const unknown = Object.keys(groups).filter((name) => name !== 'requireAddedByToEnable');
     if (unknown.length > 0) throw new Error(`groups 不支持字段：${unknown.join('、')}`);
     const picked = {};
-    for (const name of ['workspaceOverrides', 'requireAddedByToEnable']) {
-      if (has(groups, name)) picked[name] = groups[name];
-    }
+    if (has(groups, 'requireAddedByToEnable')) picked.requireAddedByToEnable = groups.requireAddedByToEnable;
     if (Object.keys(picked).length > 0) {
       payload.groups = picked;
       changed = true;

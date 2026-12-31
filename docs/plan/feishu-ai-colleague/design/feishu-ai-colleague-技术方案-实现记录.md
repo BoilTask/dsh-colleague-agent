@@ -92,3 +92,13 @@
 - 输出：`idle`、`disposed`、`reloadSafe`、`activeReplies`（仅 `colleagueLabel`/`colleagueId`/`chatId`/`chatType`/`triggerMessageId`/`elapsedMs`，不包含聊天名称）、`queuedBatches`、`pendingMessages`、`planningBatches`、`updatedAt`。快照缺失、读取抛错或字段异常时按「不能确认空闲」返回（`reloadSafe=false`）；`render` 文本给出空闲/不能确认空闲结论与进行中回复摘要。`tool-title.js` 标题为「查看运行状态」。
 - 规则同步：`AGENTS.md` 与 `docs/agent/reload-safety.md` 说明同事 Agent 读不到 `activity.json` 时调用该工具，不得绕过目录保护；两种方式都拿不到按不能确认空闲处理。
 - 自动化测试：`test/agent-runtime.test.mjs` 覆盖工具注册、空闲与忙碌快照、输出脱敏（去除聊天名称/id 字段）、渲染文本、读取抛错与未配置回调时不注册；`test/tool-policy.test.mjs` 覆盖直接放行与摘要文案；`test/tool-title.test.mjs` 覆盖标题与空摘要。
+
+### 群工作区覆盖移除实现说明（2026-12-31）
+
+- 动机：`groups.workspaceOverrides`（群 → 工作区静态映射）与对话级粘性工作区（`chat_workspaces`）+ 按需切换重叠，且需要在设置页按裸 `chatId` 手动维护映射、收益低；移除后由对话级持久化与内容自动切换承担原本的「群默认」作用。
+- 配置（`src/shared/config.js`）：删除 `normalizedWorkspaceOverrides` 与结果中的 `groups.workspaceOverrides`，`normalizeColleague` 不再读取该字段，旧配置里已填的值在归一化时被忽略并丢弃。
+- 配置工具（`src/host/config-tools.js`）：`groups` 不再接受 `workspaceOverrides`；`state` 视图不再输出该字段；`colleague_config` 的 `groups.workspaceOverrides` 参数从 schema 移除，传入会报「groups 不支持字段：workspaceOverrides」。
+- 保存校验与绑定（`src/host/index.js`、`src/host/workspace-resolver.js`）：`#validateWorkspaceConfig` 不再校验覆盖引用；`allowedWorkspaceIds` 与 `configuredWorkspaceId` 只认 `workspaceId`（`configuredWorkspaceId` 去掉 `chatId` 参数）；`compareAndWrite` 的绑定变化判断去掉覆盖比较。
+- 界面（`client.js`）：删除「群工作区覆盖」表单块、`groupOverrides` 状态、payload 里的 `workspaceOverrides`，以及中英 `groupOverrides/groupOverridesHint/inheritWorkspace` 文案与 `switchableWorkspacesHint` 中「群覆盖引用的工作区也会自动允许」。
+- 提示词（`src/host/agent-runtime.js`）：切换规则里「插件默认、同事默认和群覆盖只能在 DSH 设置页由管理员修改」改为「插件默认和同事默认」。
+- 自动化测试：`config` / `config-tools` / `service` / `workspace-resolver` / `workspace-runtime` 覆盖用例改为「旧字段被忽略 / 传入被拒」的兼容断言；全量 `npm test` 通过。

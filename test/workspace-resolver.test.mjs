@@ -71,34 +71,29 @@ test('lists DSH workspaces with their environment directories and availability',
   assert.equal(missingWorkspace.available, false);
 });
 
-test('resolves configured workspace, per-group override, sticky active workspace and config reset', async (t) => {
-  const { resolver, other } = await setup(t);
+test('resolves configured workspace, sticky active workspace and config reset', async (t) => {
+  const { resolver, ss } = await setup(t);
   const colleague = {
     id: 'colleague-1',
     workspace: 'C:/legacy',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: ['ws-other'],
-    groups: {
-      allow: ['oc_g1', 'oc_g2'],
-      workspaceOverrides: { oc_g1: 'ws-other' },
-    },
+    groups: { allow: ['oc_g1', 'oc_g2'] },
   };
-  const override = resolver.resolveChat(colleague, 'oc_g1');
-  assert.equal(override.mode, 'dsh');
-  assert.equal(override.workspaceId, 'ws-other');
-  assert.equal(override.configuredWorkspaceId, 'ws-other');
-  assert.equal(override.mainDirectory, other);
-  assert.deepEqual(override.allowedIds, ['ws-ss', 'ws-other', 'ws-only-other']);
   const groupDefault = resolver.resolveChat(colleague, 'oc_g2');
+  assert.equal(groupDefault.mode, 'dsh');
   assert.equal(groupDefault.workspaceId, 'ws-ss');
+  assert.equal(groupDefault.configuredWorkspaceId, 'ws-ss');
   assert.equal(groupDefault.configBinding, 'ws-ss');
+  assert.equal(groupDefault.mainDirectory, ss);
+  assert.deepEqual(groupDefault.allowedIds, ['ws-ss', 'ws-other', 'ws-only-other']);
   const sticky = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(sticky.workspaceId, 'ws-other');
   const stale = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-other' });
   assert.equal(stale.workspaceId, 'ws-ss');
   const disallowed = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-missing', configBinding: 'ws-ss' });
   assert.equal(disallowed.workspaceId, 'ws-ss');
-  const otherColleague = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const otherColleague = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const scoped = resolver.resolveChat(colleague, 'oc_g2', null, [colleague, otherColleague]);
   assert.equal(scoped.allowedIds.includes('ws-only-other'), false);
   const shared = resolver.resolveChat({ ...colleague, switchableWorkspaceIds: ['ws-other', 'ws-only-other'] }, 'oc_g2', null, [colleague, otherColleague]);
@@ -124,14 +119,6 @@ test('legacy path mode and unavailable registry fail safely', async (t) => {
   const stale = resolver.resolveChat(legacyColleague, 'oc_g1', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(stale.mode, 'legacy');
   assert.equal(stale.workspaceId, '');
-  const overridden = resolver.resolveChat({
-    id: 'colleague-1',
-    workspace: 'C:/legacy',
-    groups: { allow: ['oc_g1'], workspaceOverrides: { oc_g1: 'ws-other' } },
-  }, 'oc_g1');
-  assert.equal(overridden.mode, 'dsh');
-  assert.equal(overridden.workspaceId, 'ws-other');
-  assert.equal(overridden.configBinding, 'ws-other');
   const unavailable = new WorkspaceResolver({ registry: null });
   assert.equal(unavailable.available, false);
   assert.deepEqual(unavailable.listWorkspaces(), []);
@@ -158,13 +145,13 @@ test('computes exclusive roots of other colleagues while sharing common workspac
     id: 'colleague-1',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: ['ws-other'],
-    groups: { allow: [], workspaceOverrides: {} },
+    groups: { allow: [] },
   };
   const all = [
     current,
-    { id: 'colleague-2', workspaceId: 'ws-ss', switchableWorkspaceIds: ['ws-other'], groups: { allow: [], workspaceOverrides: {} } },
-    { id: 'colleague-3', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } },
-    { id: 'colleague-4', workspace: 'C:/legacy-other', groups: { allow: [], workspaceOverrides: {} } },
+    { id: 'colleague-2', workspaceId: 'ws-ss', switchableWorkspaceIds: ['ws-other'], groups: { allow: [] } },
+    { id: 'colleague-3', workspaceId: 'ws-only-other', groups: { allow: [] } },
+    { id: 'colleague-4', workspace: 'C:/legacy-other', groups: { allow: [] } },
   ];
   const roots = resolver.otherExclusiveWorkspaceRoots(current, all);
   assert.ok(roots.includes(onlyOther));

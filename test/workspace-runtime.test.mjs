@@ -240,12 +240,12 @@ const baseColleague = {
   workspace: 'C:/legacy',
   workspaceId: 'ws-ss',
   switchableWorkspaceIds: ['ws-other'],
-  groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: {} },
+  groups: { allow: ['oc_g1', 'oc_g2'] },
 };
 
 test('DSH workspace binding sets cwd, attaches sessions and lists allowed workspaces in the prompt', async (t) => {
-  const colleague = { ...baseColleague, groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: { oc_g2: 'ws-other' } } };
-  const other = { id: 'colleague-2', workspace: 'C:/legacy-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const colleague = { ...baseColleague };
+  const other = { id: 'colleague-2', workspace: 'C:/legacy-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   let capturedPrompt = '';
   let capturedContext = [];
   let capturedWorkspace = '';
@@ -293,19 +293,6 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   assert.equal(policyDenyOther.kind, 'deny');
   assert.equal(policyAllowOwn.kind, 'allow');
   await harness.runtime.dispose();
-
-  // 群覆盖：oc_g2 默认使用 ws-other
-  const second = await createHarness(t, {
-    colleague,
-    behavior: ({ agent }) => finish(agent, '覆盖完成'),
-  });
-  const group2 = await second.runtime.runAction({ colleague, chatId: 'oc_g2', store: second.store, prompt: '覆盖群请求' });
-  assert.equal(group2.workspaceId, 'ws-other');
-  assert.equal(group2.cwd, second.dirs.otherDir);
-  assert.equal(second.creates[0].meta.cwd, second.dirs.otherDir);
-  assert.deepEqual(second.workspaces.get('ws-other').sessionIds, ['session-1']);
-  assert.deepEqual(second.store.chatWorkspaces.get('colleague-1:oc_g2'), { workspaceId: 'ws-other', configBinding: 'ws-other' });
-  await second.runtime.dispose();
 });
 
 test('colleague_switch_workspace changes cwd inside the same workspace immediately and policy follows the new cwd', async (t) => {
@@ -422,7 +409,7 @@ test('colleague_switch_workspace to another allowed workspace starts a new attac
 
 test('colleague_switch_workspace rejects targets outside the allowlist and subdirectories outside the workspace', async (t) => {
   const errors = [];
-  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const harness = await createHarness(t, {
     colleague: baseColleague,
     others: [other],
@@ -464,9 +451,9 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1'], workspaceOverrides: {} },
+    groups: { allow: ['oc_g1'] },
   };
-  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const harness = await createHarness(t, {
     colleague: legacyColleague,
     others: [other],
@@ -670,9 +657,9 @@ test('bound default workspace can switch to an available workspace not listed in
     workspace: 'C:/legacy-placeholder',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1'], workspaceOverrides: {} },
+    groups: { allow: ['oc_g1'] },
   };
-  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const harness = await createHarness(t, {
     colleague,
     others: [other],
@@ -826,9 +813,9 @@ test('first interaction in a plugin default workspace asks for a concrete worksp
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: {} },
+    groups: { allow: ['oc_g1', 'oc_g2'] },
   };
-  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [], workspaceOverrides: {} } };
+  const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const contexts = [];
   const harness = await createHarness(t, {
     colleague: legacyColleague,
@@ -872,7 +859,7 @@ test('first interaction in a plugin default workspace asks for a concrete worksp
 });
 
 test('a concrete default workspace skips the first-interaction question', async (t) => {
-  const colleague = { ...baseColleague, groups: { allow: ['oc_g1', 'oc_g2'], workspaceOverrides: { oc_g2: 'ws-other' } } };
+  const colleague = { ...baseColleague };
   const contexts = [];
   const harness = await createHarness(t, {
     colleague,
@@ -886,11 +873,10 @@ test('a concrete default workspace skips the first-interaction question', async 
   assert.match(bound, /当前工作区：「SS」（id: ws-ss）/);
   assert.match(bound, /配置默认工作区：「SS」（id: ws-ss）/);
   assert.equal(bound.includes('这是本对话的第一次有效交互'), false);
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store: harness.store, prompt: '看看 Other' });
-  const override = contexts.at(-1);
-  assert.match(override, /当前工作区：「Other」（id: ws-other）/);
-  assert.match(override, /配置默认工作区：「Other」（id: ws-other）/);
-  assert.equal(override.includes('这是本对话的第一次有效交互'), false);
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store: harness.store, prompt: '看看 SS' });
+  const groupTwo = contexts.at(-1);
+  assert.match(groupTwo, /当前工作区：「SS」（id: ws-ss）/);
+  assert.equal(groupTwo.includes('这是本对话的第一次有效交互'), false);
   await harness.runtime.dispose();
 
   const legacyColleague = {
@@ -899,18 +885,19 @@ test('a concrete default workspace skips the first-interaction question', async 
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g3'], workspaceOverrides: { oc_g3: 'ws-other' } },
+    groups: { allow: ['oc_g3'] },
   };
-  const overrideContexts = [];
+  const legacyContexts = [];
   const second = await createHarness(t, {
     colleague: legacyColleague,
     behavior: ({ agent }) => {
-      overrideContexts.push(second.sections.get('colleague:workspace')?.text() ?? '');
+      legacyContexts.push(second.sections.get('colleague:workspace')?.text() ?? '');
       finish(agent, `完成-${agent.id}`);
     },
   });
-  await second.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g3', store: second.store, prompt: '看看 Other' });
-  assert.match(overrideContexts.at(-1), /当前工作区：「Other」（id: ws-other）/);
-  assert.equal(overrideContexts.at(-1).includes('这是本对话的第一次有效交互'), false);
+  await second.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g3', store: second.store, prompt: '看看代码' });
+  assert.match(legacyContexts.at(-1), /配置默认工作区：「默认工作区」（插件默认工作区）/);
+  assert.match(legacyContexts.at(-1), /这是本对话的第一次有效交互/);
+  assert.match(legacyContexts.at(-1), /先主动问用户想用哪个具体工作区/);
   await second.runtime.dispose();
 });

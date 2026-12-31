@@ -95,28 +95,6 @@ function normalizedIdList(raw, field, { maxItems, pattern, label }) {
   return values;
 }
 
-function normalizedWorkspaceOverrides(raw, allowedGroups, field) {
-  if (raw === undefined || raw === null) return {};
-  if (!isRecord(raw)) throw new ConfigValidationError(field, '应为对象');
-  const entries = Object.entries(raw);
-  if (entries.length > MAX_GROUPS_PER_COLLEAGUE) {
-    throw new ConfigValidationError(field, `最多 ${MAX_GROUPS_PER_COLLEAGUE} 项`);
-  }
-  const allowed = new Set(allowedGroups);
-  const overrides = {};
-  for (const [chatId, rawWorkspaceId] of entries) {
-    if (!GROUP_ID_PATTERN.test(chatId)) {
-      throw new ConfigValidationError(field, `群 ID 格式不正确：${chatId || '（空）'}`);
-    }
-    if (typeof rawWorkspaceId !== 'string' || !WORKSPACE_ID_PATTERN.test(rawWorkspaceId.trim())) {
-      throw new ConfigValidationError(field, `工作区 ID 格式不正确：${String(rawWorkspaceId ?? '') || '（空）'}`);
-    }
-    if (!allowed.has(chatId)) continue;
-    overrides[chatId] = rawWorkspaceId.trim();
-  }
-  return overrides;
-}
-
 export function makeAppSecretRef(colleagueId) {
   if (typeof colleagueId !== 'string' || !COLLEAGUE_ID_PATTERN.test(colleagueId)) {
     throw new ConfigValidationError('id', '格式不正确');
@@ -284,7 +262,6 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     pattern: WORKSPACE_ID_PATTERN,
     label: '工作区 ID ',
   }).filter((id) => id !== workspaceId);
-  const workspaceOverrides = normalizedWorkspaceOverrides(groups.workspaceOverrides, allow, 'groups.workspaceOverrides');
 
   const historyMode = context.historyMode === undefined ? 'on-demand' : context.historyMode;
   if (historyMode !== 'on-demand') {
@@ -310,7 +287,6 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     switchableWorkspaceIds,
     groups: {
       allow,
-      workspaceOverrides,
       requireAddedByToEnable: booleanValue(groups.requireAddedByToEnable, 'groups.requireAddedByToEnable', true),
     },
     approvals: {

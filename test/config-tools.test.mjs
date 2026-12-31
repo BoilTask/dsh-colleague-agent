@@ -23,7 +23,7 @@ function baseColleague(overrides = {}) {
     workspace: 'C:\\old-workspace',
     workspaceId: 'ws-1',
     switchableWorkspaceIds: ['ws-2'],
-    groups: { allow: ['oc_g1'], workspaceOverrides: { oc_g1: 'ws-2' }, requireAddedByToEnable: true },
+    groups: { allow: ['oc_g1'], requireAddedByToEnable: true },
     approvals: { whitelist: ['ou_admin'] },
     replyGuard: { debounceMs: 5000, minIntervalMs: 30000 },
     context: { initialBackfill: 100, historyMode: 'on-demand', originalRetentionDays: 30 },
@@ -231,7 +231,7 @@ test('update whitelists fields, syncs the workspace path, and returns the saved 
     methodology: '新方法',
     workspaceId: 'ws-2',
     switchableWorkspaceIds: ['ws-1'],
-    groups: { requireAddedByToEnable: false, workspaceOverrides: { oc_g1: 'ws-1' } },
+    groups: { requireAddedByToEnable: false },
     replyGuard: { debounceMs: 1200 },
     context: { originalRetentionDays: 7 },
     approvals: { whitelist: ['ou_next'] },
@@ -252,7 +252,7 @@ test('update whitelists fields, syncs the workspace path, and returns the saved 
     methodology: '新方法',
     workspaceId: 'ws-2',
     switchableWorkspaceIds: ['ws-1'],
-    groups: { requireAddedByToEnable: false, workspaceOverrides: { oc_g1: 'ws-1' } },
+    groups: { requireAddedByToEnable: false },
     replyGuard: { debounceMs: 1200 },
     context: { originalRetentionDays: 7 },
     approvals: { whitelist: ['ou_next'] },
@@ -270,7 +270,7 @@ test('update whitelists fields, syncs the workspace path, and returns the saved 
     workspaceId: 'ws-2',
     workspace: 'C:\\work\\two',
     switchableWorkspaceIds: ['ws-1'],
-    groups: { requireAddedByToEnable: false, workspaceOverrides: { oc_g1: 'ws-1' } },
+    groups: { requireAddedByToEnable: false },
     replyGuard: { debounceMs: 1200 },
     context: { originalRetentionDays: 7 },
     approvals: { whitelist: ['ou_next'] },
@@ -305,12 +305,14 @@ test('update rejects invalid targets, missing fields, and unsafe group edits', a
   const legacySaved = await run({
     id: 'colleague-1',
     switchableWorkspaceIds: ['ws-1'],
-    groups: { workspaceOverrides: { oc_g1: 'ws-1' } },
   });
   assert.equal(legacySaved.ok, true);
   const legacyPayload = service.calls.saveColleague.at(-1);
   assert.deepEqual(legacyPayload.switchableWorkspaceIds, ['ws-1']);
-  assert.deepEqual(legacyPayload.groups.workspaceOverrides, { oc_g1: 'ws-1' });
+  await assert.rejects(
+    () => run({ id: 'colleague-1', groups: { workspaceOverrides: { oc_g1: 'ws-1' } } }),
+    /groups 不支持字段：workspaceOverrides/,
+  );
   service.setState(baseState());
 
   service.saveColleague = async () => {
