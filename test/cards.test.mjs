@@ -79,7 +79,7 @@ function stepRowText(row) {
   const content = row.columns[1].elements;
   const nested = content.find((element) => element.tag === 'column_set');
   const pillColumn = nested.columns.find((column) => column.elements?.[0]?.tag === 'interactive_container');
-  const action = pillColumn.elements[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '');
+  const action = pillColumn.elements[0].elements[0].text.content;
   const target = content.filter((element) => element.tag === 'markdown').map((element) => element.content).join(' ');
   return [number, action, target].filter((part) => part !== '').join(' ');
 }
@@ -1374,10 +1374,13 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(pill.direction, 'horizontal');
   assert.equal(pill.background_style, 'default');
   assert.deepEqual(pill.behaviors, [{ type: 'callback' }]);
-  assert.equal(pill.elements[0].tag, 'markdown');
-  assert.equal(pill.elements[0].content, "<font color='#737a87ff'>运行命令</font>");
+  assert.equal(pill.elements[0].tag, 'div');
+  assert.equal(pill.elements[0].width, 'auto');
+  assert.equal(pill.elements[0].text.tag, 'plain_text');
+  assert.equal(pill.elements[0].text.content, '运行命令');
+  assert.equal(pill.elements[0].text.text_size, 'x-small');
+  assert.equal(pill.elements[0].text.text_color, 'grey');
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
-  assert.equal(pill.elements[0].text_size, 'x-small');
   assert.equal(content[1].tag, 'markdown');
   assert.equal(content[1].content, '`查看提交` · **进行中**');
   assert.equal(content[1].text_size, 'notation');

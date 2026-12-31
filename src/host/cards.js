@@ -1251,10 +1251,16 @@ function stepPill(step) {
     // 与参考卡片一致：callback 不带 value，客户端按纯展示处理，点不动且可选字。
     behaviors: [{ type: 'callback' }],
     elements: [{
-      tag: 'markdown',
-      content: neutralizeMentions(`<font color='#737a87ff'>${step.action}</font>`),
+      tag: 'div',
+      width: 'auto',
       icon: { tag: 'standard_icon', token: toolIconToken(step.name), color: 'grey' },
-      text_size: 'x-small',
+      text: {
+        tag: 'plain_text',
+        content: neutralizeMentions(step.action),
+        text_size: 'x-small',
+        text_color: 'grey',
+        text_align: 'left',
+      },
     }],
   };
 }
