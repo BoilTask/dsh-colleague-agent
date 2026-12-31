@@ -1,12 +1,19 @@
 # dsh-colleague-agent
 
-**让 AI 同事以飞书 / Lark 机器人身份参与群聊与私聊的 DSH 插件。**
+**简体中文** | [English](https://github.com/BoilTask/dsh-colleague-agent/blob/main/README.en.md)
 
-每位飞书自建应用对应一位独立同事，可以同时配置多个应用。插件负责接入消息、判断是否该发言、把请求交给 DSH Agent 执行，并把过程与结果以卡片或文本发回飞书。
+[![npm version](https://img.shields.io/npm/v/dsh-colleague-agent.svg)](https://www.npmjs.com/package/dsh-colleague-agent)
+[![CI](https://github.com/BoilTask/dsh-colleague-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/BoilTask/dsh-colleague-agent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/BoilTask/dsh-colleague-agent.svg)](https://github.com/BoilTask/dsh-colleague-agent/blob/main/LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.19-brightgreen)](https://nodejs.org/)
+[![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.2-blue)](https://github.com/deepseek-ai/deepseek-harness)
+[![Platform](https://img.shields.io/badge/platform-Feishu%20%7C%20Lark-00A3FF)](#平台支持)
 
-`版本 0.1.0` · `MIT License` · `Node.js >=22.19` · `DSH Desktop >=0.4.0-rc.2`
+让 AI 同事以飞书 / Lark 机器人身份参与群聊与私聊的 DSH 插件。每位飞书自建应用对应一位独立同事，可同时配置多个应用；插件负责收发消息、判断是否该发言、把请求交给 DSH Agent 执行，并把过程与结果以卡片或文本发回飞书。
 
 > **平台支持**：当前版本**仅适配飞书 / Lark**。其他消息平台尚未适配，后续计划扩展更多接入方式。
+
+---
 
 ## 功能特性
 
@@ -17,6 +24,13 @@
 - **记忆与检索**：会话滚动摘要、同事级 / 仅本聊天 / 公开共享记忆、历史检索、团队公共资料、原文保留期清理与回源校验。
 - **AI 配置与代发**：设置页“AI 配置”可在新会话中由 Agent 引导配置；其他 DSH Agent 默认不能代发，开启 `allowAgentSend` 后可通过 `colleague_send_message` 以同事机器人身份发送文本或卡片。
 
+## 平台支持
+
+| 接入方式 | 状态 |
+| --- | --- |
+| 飞书 / Lark 自建机器人（长连接） | **已适配**（当前唯一支持） |
+| 其他消息平台 | 规划中，暂无时间表 |
+
 ## 安装
 
 ### 环境要求
@@ -26,13 +40,25 @@
 | DSH Desktop | `>=0.4.0-rc.2` |
 | Node.js | `>=22.19`（本地数据存储使用内置 `node:sqlite`） |
 
-### 安装插件
+### 让 Agent 帮你安装
+
+把下面这段提示词发给任意能调用工具的 DSH Agent，它会自动完成安装与启用：
+
+```text
+请帮我在当前 DSH 中安装并启用 dsh-colleague-agent 插件：
+1. 通过 DSH 的插件管理能力安装 npm 包 `dsh-colleague-agent`（Plugins → Add plugin 输入 `dsh-colleague-agent`，或调用 plugin_manager 的 install_bundle，target 使用 `dsh-colleague-agent`）；
+2. 安装完成后启用插件，并确认 DSH 设置中出现「AI 同事」；
+3. 如果安装过程中需要确认依赖安装脚本，请先告诉我并等我确认；不要修改我的飞书应用配置、凭据或已有同事数据；
+4. 安装完成后告诉我是否需要重启 DSH。
+```
+
+### 手动安装
 
 1. 打开 DSH 的 **Plugins** 页面 → **Add plugin**；
 2. 在包名输入框填写 `dsh-colleague-agent`，安装并启用；
 3. 确认 **DSH 设置 → AI 同事** 出现。
 
-也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-colleague-agent`；开发者也可以在 Add plugin 里直接填本地仓库目录。
+也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-colleague-agent`；开发者可以在 Add plugin 里直接填本地仓库目录。
 
 插件声明了依赖 `@larksuiteoapi/node-sdk` 与 `qrcode`，由插件管理器安装。npm 12 默认会拦截第三方依赖的安装脚本（如 `protobufjs` 的 postinstall），属于正常提示；如安装界面询问是否允许脚本，可按提示确认后重试。
 
@@ -103,15 +129,15 @@
 
 更多安全说明见 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md)。
 
-## 已知限制与路线
+## 已知限制
 
-- **平台适配**：当前仅支持飞书 / Lark；后续计划扩展更多接入方式（其他 IM 平台），但目前没有时间表。
 - **真机验收**：真实飞书租户中的消息收发、卡片渲染、扫码授权、审批按钮、CUA 授权与真实模型回复需要在专用测试群按验收清单验证；自动化测试（`npm test`）覆盖配置、SQLite、网关、回复管道、卡片、审批、记忆、工作区与客户端冒烟，但不能替代真机验收。验收项与当前状态见 [验收清单](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md)。
 - **异常恢复**：设计 v27 目前落地第 0 批（卡片映射、接续与防重复等）；完整出站补发、表情 / 交互卡恢复、断线补拉等 v17+ 能力仍在后续版本。
 - **后台管理**：暂不提供配置导出 / 导入 YAML 与“清空全部数据库”入口；按群清空记忆与删除同事已提供。
 - **运行方式**：插件随 DSH 运行，DSH 关闭或机器休眠时机器人离线，不提供独立常驻服务。
 - **记忆边界**：跨群同事级记忆是设计行为，不是完全隔离；涉及隐私内容请使用 `local` 可见性或团队公共资料策略。
 - **全权限模式**：会放开插件级审批，仅应在可信环境显式开启。
+- **平台适配**：当前仅支持飞书 / Lark；后续计划扩展更多接入方式，但暂无时间表。
 
 ## 开发与测试
 
@@ -126,10 +152,11 @@ npm pack --dry-run
 
 测试脚本通过 `test/test-env.mjs` 关闭 SQLite 同步落盘以加快测试；生产环境使用默认同步策略。发布前请在干净环境执行 `npm ci`、`npm test`、`npm run check:privacy` 与 `npm pack --dry-run`，并在实际 DSH profile 中安装发布包做冒烟验证。
 
-贡献指南见 [CONTRIBUTING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md)；安全漏洞请通过 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md) 中的私下渠道报告。
+贡献与发布流程见 [CONTRIBUTING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md) 与 [RELEASING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/RELEASING.md)；安全漏洞请通过 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md) 中的私下渠道报告。
 
 ## 文档
 
+- [English README](https://github.com/BoilTask/dsh-colleague-agent/blob/main/README.en.md)
 - [需求与边界](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-决策.md)
 - [技术方案](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-技术方案.md)
 - [验收清单](https://github.com/BoilTask/dsh-colleague-agent/blob/main/docs/plan/feishu-ai-colleague/design/feishu-ai-colleague-验收清单.md)
