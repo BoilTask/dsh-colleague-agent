@@ -715,6 +715,7 @@ export function installCardMappingObserver({
 
   const handleProgressUpdateSuccess = (mapping, row, card) => {
     if (row.state === 'final' || row.finalWriteState === 'confirmed' || row.state === 'delivery_unknown') return;
+    if (row.lastError) mapping.updateCard(row.id, { lastError: null }, now());
     const outcome = cardOutcomeKind(card);
     if (cardCarriesAnswer(card)) {
       mapping.updateCard(row.id, { answerExposure: 'possible' }, now());
@@ -742,8 +743,12 @@ export function installCardMappingObserver({
   const handleProgressUpdateFailure = (mapping, row, card, status, error) => {
     if (!row || ['final', 'delivery_unknown'].includes(row.state) || row.finalWriteState === 'confirmed') return;
     const outcome = status === 'rejected' ? 'failed' : (status === 'unknown' ? 'unknown' : errorOutcome(error));
-    if (outcome !== 'unknown') return;
     const message = error instanceof Error ? error.message : String(error ?? 'unknown');
+    if (outcome !== 'unknown') {
+      // 平台拒绝（如飞书 11311 卡片 Markdown 校验失败）不会进入 write_uncertain，但要留下最后错误，避免卡片静默冻结。
+      if (message !== '' && message !== row.lastError) mapping.updateCard(row.id, { lastError: message }, now());
+      return;
+    }
     const carriesAnswer = cardCarriesAnswer(card) || row.answerExposure !== 'none';
     if (carriesAnswer) {
       mapping.updateCard(row.id, {
@@ -1051,7 +1056,7 @@ export function installCardMappingObserver({
       }
       const result = await originalOutbound.updateCardElementContent(colleagueId, cardId, elementId, content, sequence, options);
       if (row && result?.status === 'sent') {
-        mapping.updateCard(row.id, { answerExposure: 'confirmed' }, now());
+        mapping.updateCard(row.id, { answerExposure: 'confirmed', ...(row.lastError ? { lastError: null } : {}) }, now());
       } else if (row && result?.status === 'unknown') {
         mapping.updateCard(row.id, {
           answerExposure: 'possible', writeUncertain: true, writeState: 'uncertain', state: 'delivery_unknown',
@@ -1060,6 +1065,9 @@ export function installCardMappingObserver({
         mapping.updateRun(row.runId, { deliveryUnknown: true, state: 'failed', lastError: errorTextOfResult(result), finishedAt: now() }, now());
         clearSettleTimer(row.runId);
         pendingFinalRuns.delete(row.runId);
+      } else if (row && result?.status === 'rejected') {
+        const message = errorTextOfResult(result);
+        if (message !== '' && message !== row.lastError) mapping.updateCard(row.id, { lastError: message }, now());
       }
       return result;
     },

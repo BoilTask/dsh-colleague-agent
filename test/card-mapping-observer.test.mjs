@@ -10,6 +10,7 @@ import {
   CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT,
 } from '../src/host/cards.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
+import { FeishuGatewayError } from '../src/host/feishu-gateway.js';
 
 const logger = { info() {}, warn() {}, error() {} };
 
@@ -320,6 +321,29 @@ test('observer marks final unknown as delivery_unknown and never falls back to t
   assert.equal(gateway.textReplies.length, 1);
   assert.match(gateway.textReplies[0].text, /结果尚未确认/);
   assert.equal(actions.inputs.length, 1);
+});
+
+test('observer records rejected progress updates in lastError and clears it after a successful retry', async (t) => {
+  const { store, gateway, pipeline, observer, colleague } = await setup(t);
+  const mapping = observer.mappingFor(store);
+  const message = inbound('om_rejected_progress');
+  store.recordInboundMessage(message);
+  pipeline.accept(colleague, message, store);
+  const progress = await pipeline.gateway.replyCard(colleague.id, 'om_rejected_progress', { elements: [] });
+  gateway.updateError = new FeishuGatewayError('更新卡片实体失败（code 11311）：markdown content parse error', { outcome: 'failed' });
+  await assert.rejects(
+    pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, { elements: [] }),
+    /11311/,
+  );
+  let card = mapping.getCardByMessageId(colleague.id, progress.providerMessageId);
+  assert.equal(card.writeUncertain, false);
+  assert.equal(card.writeState, 'idle');
+  assert.equal(card.state, 'active');
+  assert.match(card.lastError, /11311/);
+  gateway.updateError = null;
+  await pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, { elements: [] });
+  card = mapping.getCardByMessageId(colleague.id, progress.providerMessageId);
+  assert.equal(card.lastError, null);
 });
 
 test('recoverAll closes leftover CardKit streams with the next persisted sequence and retries after failure', async (t) => {
