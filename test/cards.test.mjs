@@ -75,7 +75,7 @@ function stepRows(panel) {
 }
 
 function stepRowText(row) {
-  const number = row.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*·$/, '');
+  const number = row.columns[0].elements[0].content.replace(/<font[^>]*>|<\/font>/g, '').replace(/\s*\|$/, '');
   const pill = row.columns[1].elements[0];
   const target = row.columns[2]?.elements[0]?.content ?? '';
   const action = pill.elements[0].content.replace(/<font[^>]*>|<\/font>/g, '');
@@ -1348,7 +1348,7 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(row.flex_mode, 'none');
   assert.equal(row.columns.length, 3);
   assert.equal(row.columns[0].width, 'auto');
-  assert.equal(row.columns[0].elements[0].content, "<font color='#8f959e'>1</font> <font color='#b8bec8'>·</font>");
+  assert.equal(row.columns[0].elements[0].content, "<font color='#8f959e'>1</font> <font color='#b8bec8'>|</font>");
   assert.equal(row.columns[0].elements[0].text_size, 'notation');
   assert.equal(row.columns[1].width, 'auto');
   const pill = row.columns[1].elements[0];
