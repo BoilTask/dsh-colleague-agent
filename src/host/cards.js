@@ -1272,7 +1272,6 @@ function stepSeparatorElements() {
     width: 'auto',
     icon: { tag: 'standard_icon', token: 'ellipse_outlined', color: 'grey' },
     text: { tag: 'plain_text', content: ' ', text_size: 'notation', text_color: 'grey', text_align: 'left' },
-    margin: '-4px -5px -4px -5px',
   }];
 }
 
@@ -1280,7 +1279,7 @@ function stepRowElements(step, number) {
   const style = toolStyle(step.name);
   const content = [{
     tag: 'column_set',
-    horizontal_spacing: '4px',
+    horizontal_spacing: '2px',
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'center',
@@ -1309,6 +1308,8 @@ function stepRowElements(step, number) {
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'top',
+    // 整体右缩进，表明这些步骤属于「工具步骤」面板下的内容。
+    margin: '0px 0px 0px 12px',
     columns: [
       {
         tag: 'column',

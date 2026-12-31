@@ -1350,6 +1350,7 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(row.tag, 'column_set');
   assert.equal(row.flex_mode, 'none');
   assert.equal(row.horizontal_spacing, '6px');
+  assert.equal(row.margin, '0px 0px 0px 12px');
   assert.equal(row.columns.length, 2);
   assert.equal(row.columns[0].width, 'auto');
   assert.equal(row.columns[0].vertical_align, 'top');
@@ -1364,7 +1365,7 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   const sep = content[0].columns[0].elements[0];
   assert.equal(sep.tag, 'div');
   assert.deepEqual(sep.icon, { tag: 'standard_icon', token: 'ellipse_outlined', color: 'grey' });
-  assert.equal(sep.margin, '-4px -5px -4px -5px');
+  assert.equal(sep.margin, undefined);
   assert.equal(content[0].columns[1].width, 'auto');
   const pill = content[0].columns[1].elements[0];
   assert.equal(pill.tag, 'interactive_container');
