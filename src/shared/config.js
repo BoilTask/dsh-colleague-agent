@@ -1,3 +1,7 @@
+import { LANGUAGE_MODES, normalizeLanguageMode } from './language.js';
+
+export { LANGUAGE_MODES };
+
 export const CONFIG_VERSION = 1;
 export const MAX_COLLEAGUES = 50;
 export const MAX_GROUPS_PER_COLLEAGUE = 200;
@@ -269,12 +273,19 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   }
 
   const baseSecretRef = makeAppSecretRef(id);
+  let language;
+  try {
+    language = normalizeLanguageMode(input.language);
+  } catch (error) {
+    throw new ConfigValidationError('language', '只能是 auto、zh-CN 或 en-US');
+  }
   const candidateSecretRef = input.feishu?.appSecretRef;
   const secretRef = appSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
   const result = {
     id,
     label,
     enabled: booleanValue(input.enabled, 'enabled', true),
+    language,
     feishu: {
       brand,
       appId,

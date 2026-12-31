@@ -99,6 +99,7 @@ const CONFIG_PARAMETERS = {
       additionalProperties: false,
     },
     enabled: { type: 'boolean', description: 'update 可选：启用或暂停同事连接。' },
+    language: { type: 'string', enum: ['auto', 'zh-CN', 'en-US'], description: 'update 可选：飞书卡片与提示语言。auto 优先识别当前消息语言，无法判断时跟随 DSH 界面语言；默认 auto。' },
     diagnosticEcho: { type: 'boolean', description: 'update 可选：是否开启诊断回声。' },
     allowAgentSend: { type: 'boolean', description: 'update 可选：是否允许其他 DSH Agent 通过 colleague_send_message 以该同事机器人身份代发消息（默认关闭）。' },
     models: {
@@ -336,6 +337,7 @@ function sanitizeColleague(colleague) {
       originalRetentionDays: context.originalRetentionDays ?? null,
     },
     diagnosticEcho: colleague.diagnosticEcho === true,
+    language: colleague.language ?? 'auto',
     allowAgentSend: colleague.allowAgentSend === true,
     pendingGroups: pendingGroups.map((group) => ({
       chatId: group?.chatId ?? '',
@@ -398,7 +400,7 @@ function buildUpdatePayload(args, state) {
   const payload = { id };
   let changed = false;
 
-  for (const field of ['label', 'persona', 'methodology', 'enabled', 'diagnosticEcho', 'allowAgentSend']) {
+  for (const field of ['label', 'persona', 'methodology', 'enabled', 'language', 'diagnosticEcho', 'allowAgentSend']) {
     if (has(args, field)) {
       payload[field] = args[field];
       changed = true;

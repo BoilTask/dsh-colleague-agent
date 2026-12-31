@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
       meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', primaryModel: '默认主模型', auxiliaryModel: '默认辅助模型', followGlobalDefault: '跟随 DSH 全局默认', followSharedAuxiliary: '跟随 DSH 共享辅助模型', name: '机器人' },
+      language: { label: '飞书消息语言', hint: '自动模式优先识别当前消息语言，无法识别时跟随 DSH 界面语言；也可以固定为中文或 English。', auto: '自动（识别消息 / 跟随 DSH）', zh: '简体中文', en: 'English' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
@@ -304,6 +305,7 @@ window.__ModuleLoader__.load({
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
       meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', primaryModel: 'Default primary model', auxiliaryModel: 'Default auxiliary model', followGlobalDefault: 'Follow the DSH global default', followSharedAuxiliary: 'Follow the DSH shared auxiliary model', name: 'Bot' },
+      language: { label: 'Feishu message language', hint: 'Auto detects the current chat message and otherwise follows the DSH interface language. Chinese and English force a fixed language.', auto: 'Auto (detect message / DSH)', zh: '简体中文', en: 'English' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
@@ -754,6 +756,7 @@ window.__ModuleLoader__.load({
       const [switchableIds, setSwitchableIds] = useState(editing?.switchableWorkspaceIds ?? []);
       const [workspace, setWorkspace] = useState(editing?.workspace ?? '');
       const [enabled, setEnabled] = useState(editing?.enabled ?? true);
+      const [language, setLanguage] = useState(editing?.language ?? 'auto');
       const [diagnosticEcho, setDiagnosticEcho] = useState(editing?.diagnosticEcho ?? false);
       const [allowAgentSend, setAllowAgentSend] = useState(editing?.allowAgentSend ?? false);
       const [requireAddedByToEnable, setRequireAddedByToEnable] = useState(editing?.groups?.requireAddedByToEnable ?? true);
@@ -814,6 +817,7 @@ window.__ModuleLoader__.load({
             requireAddedByToEnable,
           },
           enabled,
+          language,
           diagnosticEcho,
           allowAgentSend,
           replyGuard,
@@ -891,6 +895,11 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-mininterval', className: 'fcol-input', type: 'number', min: 0, max: 3600000, step: 1000, value: minIntervalMs, onChange: (e) => setMinIntervalMs(e.target.value) })),
           h(Field, { id: 'fcol-retention', label: t('form.retentionDays'), hint: t('form.retentionDaysHint') },
             h('input', { id: 'fcol-retention', className: 'fcol-input', type: 'number', min: 1, max: 365, step: 1, value: retentionDays, onChange: (e) => setRetentionDays(e.target.value) })),
+          h(Field, { id: 'fcol-language', label: t('language.label'), hint: t('language.hint') },
+            h('select', { id: 'fcol-language', className: 'fcol-input', value: language, onChange: (e) => setLanguage(e.target.value) },
+              h('option', { value: 'auto' }, t('language.auto')),
+              h('option', { value: 'zh-CN' }, t('language.zh')),
+              h('option', { value: 'en-US' }, t('language.en')))),
           h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
             h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
           h(ModelSelectionField, {
