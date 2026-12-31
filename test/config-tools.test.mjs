@@ -568,6 +568,47 @@ test('update accepts allowAgentSend and state exposes it', async () => {
   assert.equal(service.calls.saveColleague.at(-1).allowAgentSend, true);
 });
 
+test('update passes per-role models to the service, supports clearing, and state exposes them', async () => {
+  const service = createService({
+    state: baseState({
+      colleagues: [baseColleague({
+        models: {
+          primary: { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+          auxiliary: { provider: 'p2', model: 'm2' },
+        },
+      })],
+    }),
+  });
+  const [configTool] = definitionsFor(service);
+  const stateView = parseMessage(await configTool.execute({ action: 'state' }, {}));
+  assert.deepEqual(stateView.colleagues[0].models, {
+    primary: { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+    auxiliary: { provider: 'p2', model: 'm2' },
+  });
+
+  const updated = await configTool.execute({
+    action: 'update',
+    id: 'colleague-1',
+    models: { primary: { provider: 'p3', model: 'm3' }, auxiliary: null },
+  }, {});
+  assert.equal(updated.ok, true);
+  assert.deepEqual(service.calls.saveColleague.at(-1).models, {
+    primary: { provider: 'p3', model: 'm3' },
+    auxiliary: null,
+  });
+
+  const cleared = await configTool.execute({ action: 'update', id: 'colleague-1', models: null }, {});
+  assert.equal(cleared.ok, true);
+  assert.equal(service.calls.saveColleague.at(-1).models, null);
+
+  const run = (models) => configTool.execute({ action: 'update', id: 'colleague-1', models }, {});
+  await assert.rejects(() => run({ unknown: { provider: 'p1', model: 'm1' } }), /models 不支持字段/);
+  await assert.rejects(() => run({ primary: { provider: 'p1' } }), /models\.primary 需要提供 provider 和 model/);
+  await assert.rejects(() => run({ primary: { provider: 'p1', model: 'm1', extra: true } }), /models\.primary 不支持字段/);
+  await assert.rejects(() => run({}), /models 至少需要包含 primary 或 auxiliary/);
+  await assert.rejects(() => run('p1/m1'), /models 应为对象或 null/);
+});
+
 test('sanitizeConfigState tolerates sparse state payloads', () => {
   const view = sanitizeConfigState({ colleagues: [{ id: 'c1', label: '空配置' }] }, null);
   assert.equal(view.colleagues[0].id, 'c1');

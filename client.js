@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
       autoEnableBadge: '新群自动启用',
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
-      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', name: '机器人' },
+      meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', primaryModel: '默认主模型', auxiliaryModel: '默认辅助模型', followGlobalDefault: '跟随 DSH 全局默认', followSharedAuxiliary: '跟随 DSH 共享辅助模型', name: '机器人' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
       recent: { title: '最近入站消息', empty: '还没有收到入站消息。', nonText: '非文本消息', unknownSender: '未知发送者', direct: '私聊' },
@@ -193,6 +193,21 @@ window.__ModuleLoader__.load({
         minIntervalHint: '同一群或同一私聊两次回复之间的最短间隔。',
         retentionDays: '原文保留天数',
         retentionDaysHint: '本地聊天原文保留天数（1–365，默认 30）；到期清理正文与索引，保留来源元数据，读取旧来源前会回源校验。',
+        modelPrimary: '主模型',
+        modelPrimaryHint: '用于正式回复。未指定时跟随 DSH 全局默认主模型。',
+        modelPrimaryEnable: '为这位同事指定默认主模型',
+        modelPrimaryDefault: '模型默认档位',
+        modelAuxiliary: '辅助模型',
+        modelAuxiliaryHint: '用于轻量判断、记忆摘要、卡片拆分、会话接续判定与附件审核。未指定时跟随 DSH 共享辅助模型；共享辅助模型不可用时回退到当前主模型的最低支持档。',
+        modelAuxiliaryEnable: '为这位同事指定默认辅助模型',
+        modelAuxiliaryDefault: '最低支持档（自动）',
+        modelProvider: '提供方',
+        modelName: '模型',
+        modelEffort: '思考等级',
+        modelCatalogUnavailable: '模型目录暂不可用。仍可清除已有模型设置；指定新模型前请确认 DSH 模型服务可用。',
+        modelCatalogEmpty: 'DSH 没有返回可用模型。',
+        modelUnavailable: '（当前配置）',
+        modelDefaultsHint: '保存后，未在对话中单独覆盖的会话下一条回复会跟随新的默认设置；已在对话中覆盖的会话保持不变。',
       approvers: '管理员 / 审批人 open_id（可选）',
       approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；仅白名单管理员可以批准或拒绝需要审批的操作；管理员触发且本批全部为已验证真人时免审批。提问可由管理员或本批触发者回答。白名单留空时需要审批的操作一律拒绝。可从“最近入站消息”里复制发送者的 open_id。',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -291,7 +306,7 @@ window.__ModuleLoader__.load({
       autoEnableBadge: 'New groups auto-enabled',
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
-      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', name: 'Bot' },
+      meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', primaryModel: 'Default primary model', auxiliaryModel: 'Default auxiliary model', followGlobalDefault: 'Follow the DSH global default', followSharedAuxiliary: 'Follow the DSH shared auxiliary model', name: 'Bot' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
       recent: { title: 'Recent inbound messages', empty: 'No inbound messages yet.', nonText: 'Non-text message', unknownSender: 'Unknown sender', direct: 'Private chat' },
@@ -453,6 +468,21 @@ window.__ModuleLoader__.load({
         minIntervalHint: 'Shortest gap between two replies in the same group or private chat.',
         retentionDays: 'Original message retention (days)',
         retentionDaysHint: 'Days to keep original chat messages locally (1–365, default 30). Expired bodies and search index entries are removed while source metadata stays; old sources are re-checked against Feishu when read.',
+        modelPrimary: 'Primary model',
+        modelPrimaryHint: 'Used for full replies. When unset, follows the DSH global default primary model.',
+        modelPrimaryEnable: 'Set a default primary model for this colleague',
+        modelPrimaryDefault: 'Model default effort',
+        modelAuxiliary: 'Auxiliary model',
+        modelAuxiliaryHint: 'Used for lightweight judgement, memory summaries, card splitting, continuation checks, and attachment review. When unset, follows the DSH shared auxiliary model; if that service is unavailable, falls back to the current primary model’s lowest supported effort.',
+        modelAuxiliaryEnable: 'Set a default auxiliary model for this colleague',
+        modelAuxiliaryDefault: 'Lowest supported effort (automatic)',
+        modelProvider: 'Provider',
+        modelName: 'Model',
+        modelEffort: 'Reasoning effort',
+        modelCatalogUnavailable: 'The model catalog is unavailable. You can still clear saved model settings; confirm the DSH model service is available before choosing a new model.',
+        modelCatalogEmpty: 'DSH returned no available models.',
+        modelUnavailable: ' (current setting)',
+        modelDefaultsHint: 'After saving, chats without a per-conversation override follow the new defaults on their next reply; chats with an override stay unchanged.',
       approvers: 'Administrator / approver open_ids (optional)',
       approversHint: 'One open_id starting with ou_ per line or comma-separated. Only whitelist administrators can approve or reject operations that require approval; administrators bypass approval when every triggerer in the batch is a verified human. Questions can be answered by administrators or the batch triggerers. An empty whitelist rejects every approval request. Copy sender open_ids from “Recent inbound messages”.',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
@@ -601,7 +631,125 @@ window.__ModuleLoader__.load({
         hint ? h('div', { className: 'fcol-hint' }, hint) : null);
     }
 
-    function ColleagueForm({ t, editing, busy, onCancel, onSubmit, workspaces }) {
+    function catalogProviders(catalog) {
+      const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
+      return providers.filter((provider) => provider && typeof provider.provider === 'string' && provider.provider !== '');
+    }
+
+    function catalogModels(provider) {
+      if (!provider || !Array.isArray(provider.models)) return [];
+      return provider.models.filter((model) => model && typeof model.id === 'string' && model.id !== '');
+    }
+
+    function firstCatalogSelection(catalog) {
+      for (const provider of catalogProviders(catalog)) {
+        const models = catalogModels(provider);
+        if (models.length > 0) return { provider: provider.provider, model: models[0].id };
+      }
+      return null;
+    }
+
+    function ModelSelectionField({ id, t, selection, catalog, title, hint, enableLabel, autoLabel, onChange }) {
+      const providers = catalogProviders(catalog).filter((provider) => catalogModels(provider).length > 0);
+      const selectedProvider = selection ? providers.find((provider) => provider.provider === selection.provider) : null;
+      const providerOptions = [...providers];
+      if (selection && !selectedProvider) {
+        providerOptions.unshift({ provider: selection.provider, name: selection.provider, models: [], current: true });
+      }
+      const models = selectedProvider ? catalogModels(selectedProvider) : [];
+      const modelOptions = [...models];
+      if (selection && !models.some((model) => model.id === selection.model)) {
+        modelOptions.unshift({ id: selection.model, name: selection.model, efforts: [], current: true });
+      }
+      const selectedModel = selection ? modelOptions.find((model) => model.id === selection.model) : null;
+      const efforts = Array.isArray(selectedModel?.efforts)
+        ? selectedModel.efforts.filter((effort) => effort && typeof effort.id === 'string' && effort.id !== '')
+        : [];
+      const effortOptions = [...efforts];
+      if (selection?.reasoningEffort && !efforts.some((effort) => effort.id === selection.reasoningEffort)) {
+        effortOptions.unshift({ id: selection.reasoningEffort, name: selection.reasoningEffort, current: true });
+      }
+      const canEnable = providers.length > 0;
+      const catalogUnavailable = !canEnable;
+
+      const changeProvider = (event) => {
+        const nextProvider = providers.find((provider) => provider.provider === event.target.value);
+        const nextModels = catalogModels(nextProvider);
+        if (nextModels.length === 0) return;
+        onChange({ provider: event.target.value, model: nextModels[0].id });
+      };
+      const changeModel = (event) => {
+        const nextModel = modelOptions.find((model) => model.id === event.target.value);
+        const keepEffort = selection?.reasoningEffort
+          && Array.isArray(nextModel?.efforts)
+          && nextModel.efforts.some((effort) => effort.id === selection.reasoningEffort);
+        onChange({
+          provider: selection.provider,
+          model: event.target.value,
+          ...(keepEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+        });
+      };
+      const changeEffort = (event) => {
+        onChange({
+          provider: selection.provider,
+          model: selection.model,
+          ...(event.target.value ? { reasoningEffort: event.target.value } : {}),
+        });
+      };
+
+      return h('div', { className: 'fcol-model-role' },
+        h('div', { className: 'fcol-model-head' },
+          h('span', { className: 'fcol-field-label' }, title),
+          h('span', { className: 'fcol-hint' }, hint)),
+        h('label', { className: 'fcol-check' },
+          h('input', {
+            id,
+            type: 'checkbox',
+            checked: Boolean(selection),
+            disabled: !selection && !canEnable,
+            onChange: (event) => onChange(event.target.checked ? firstCatalogSelection(catalog) : null),
+          }),
+          h('span', null, enableLabel)),
+        selection ? h('div', { className: 'fcol-model-grid' },
+          h(Field, { id: `${id}-provider`, label: t('form.modelProvider') },
+            h('select', {
+              id: `${id}-provider`,
+              className: 'fcol-input',
+              value: selection.provider,
+              onChange: changeProvider,
+            }, providerOptions.map((provider) => h('option', { key: provider.provider, value: provider.provider },
+              `${provider.name && provider.name !== provider.provider ? `${provider.name} — ` : ''}${provider.provider}${provider.current ? t('form.modelUnavailable') : ''}`)))),
+          h(Field, { id: `${id}-model`, label: t('form.modelName') },
+            h('select', {
+              id: `${id}-model`,
+              className: 'fcol-input',
+              value: selection.model,
+              onChange: changeModel,
+            }, modelOptions.map((model) => h('option', { key: model.id, value: model.id },
+              `${model.name && model.name !== model.id ? `${model.name} — ` : ''}${model.id}${model.current ? t('form.modelUnavailable') : ''}`)))),
+          h(Field, { id: `${id}-effort`, label: t('form.modelEffort') },
+            h('select', {
+              id: `${id}-effort`,
+              className: 'fcol-input',
+              value: selection.reasoningEffort ?? '',
+              onChange: changeEffort,
+            },
+              h('option', { value: '' }, autoLabel),
+              ...effortOptions.map((effort) => h('option', { key: effort.id, value: effort.id },
+                `${effort.name && effort.name !== effort.id ? `${effort.name} — ` : ''}${effort.id}${effort.current ? t('form.modelUnavailable') : ''}`))))) : null,
+        catalogUnavailable ? h('div', { className: 'fcol-hint' },
+          t(catalog?.error ? 'form.modelCatalogUnavailable' : 'form.modelCatalogEmpty')) : null);
+    }
+
+    function formatModelSelection(selection, fallback) {
+      if (!selection || typeof selection.provider !== 'string' || typeof selection.model !== 'string') return fallback;
+      const effort = typeof selection.reasoningEffort === 'string' && selection.reasoningEffort
+        ? ` · ${selection.reasoningEffort}`
+        : '';
+      return `${selection.provider}/${selection.model}${effort}`;
+    }
+
+    function ColleagueForm({ t, editing, busy, onCancel, onSubmit, workspaces, modelCatalog }) {
       const [label, setLabel] = useState(editing?.label ?? '');
       const [brand, setBrand] = useState(editing?.feishu?.brand ?? 'feishu');
       const [appId, setAppId] = useState(editing?.feishu?.appId ?? '');
@@ -620,6 +768,10 @@ window.__ModuleLoader__.load({
       const [minIntervalMs, setMinIntervalMs] = useState(String(editing?.replyGuard?.minIntervalMs ?? 30000));
       const [retentionDays, setRetentionDays] = useState(String(editing?.context?.originalRetentionDays ?? 30));
       const [approvers, setApprovers] = useState((editing?.approvals?.whitelist ?? []).join('\n'));
+      const [models, setModels] = useState({
+        primary: editing?.models?.primary ?? null,
+        auxiliary: editing?.models?.auxiliary ?? null,
+      });
       const [formError, setFormError] = useState('');
       const formRef = useRef(null);
       const formAllowedGroups = editing?.groups?.allow ?? [];
@@ -681,6 +833,10 @@ window.__ModuleLoader__.load({
           replyGuard,
           context: { originalRetentionDays },
           approvals: { whitelist },
+          models: {
+            primary: models.primary ?? null,
+            auxiliary: models.auxiliary ?? null,
+          },
         };
         if (appSecret.trim() !== '') payload.appSecret = appSecret.trim();
         try {
@@ -775,7 +931,30 @@ window.__ModuleLoader__.load({
             h('input', { id: 'fcol-retention', className: 'fcol-input', type: 'number', min: 1, max: 365, step: 1, value: retentionDays, onChange: (e) => setRetentionDays(e.target.value) })),
           h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
             h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
+          h(ModelSelectionField, {
+            id: 'fcol-model-primary',
+            t,
+            selection: models.primary,
+            catalog: modelCatalog,
+            title: t('form.modelPrimary'),
+            hint: t('form.modelPrimaryHint'),
+            enableLabel: t('form.modelPrimaryEnable'),
+            autoLabel: t('form.modelPrimaryDefault'),
+            onChange: (selection) => setModels((current) => ({ ...current, primary: selection })),
+          }),
+          h(ModelSelectionField, {
+            id: 'fcol-model-auxiliary',
+            t,
+            selection: models.auxiliary,
+            catalog: modelCatalog,
+            title: t('form.modelAuxiliary'),
+            hint: t('form.modelAuxiliaryHint'),
+            enableLabel: t('form.modelAuxiliaryEnable'),
+            autoLabel: t('form.modelAuxiliaryDefault'),
+            onChange: (selection) => setModels((current) => ({ ...current, auxiliary: selection })),
+          }),
         ),
+        h('div', { className: 'fcol-hint' }, t('form.modelDefaultsHint')),
         h('div', { className: 'fcol-checks' },
           h('label', { className: 'fcol-check' },
             h('input', { type: 'checkbox', checked: enabled, onChange: (e) => setEnabled(e.target.checked) }),
@@ -1783,6 +1962,7 @@ window.__ModuleLoader__.load({
           t,
           editing: null,
           workspaces: state?.dshWorkspaces ?? [],
+          modelCatalog: state?.modelCatalog,
           busy: busyKey === 'save',
           onCancel: () => setForm(null),
           onSubmit: saveColleague,
@@ -1803,6 +1983,7 @@ window.__ModuleLoader__.load({
               t,
               editing: colleague,
               workspaces: state?.dshWorkspaces ?? [],
+              modelCatalog: state?.modelCatalog,
               busy: busyKey === 'save',
               onCancel: () => setForm(null),
               onSubmit: saveColleague,
@@ -1829,6 +2010,8 @@ window.__ModuleLoader__.load({
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu.brand}`))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, boundWorkspace ? `${boundWorkspace.title}（${boundWorkspace.mainDirectory}）` : colleague.workspace)),
               boundWorkspace ? h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.switchable')), h('span', null, interpolate(t('meta.switchableCount'), { count: colleague.switchableWorkspaceIds?.length ?? 0 }))) : null,
+              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.primaryModel')), h('span', { className: 'fcol-mono fcol-break' }, formatModelSelection(colleague.models?.primary, t('meta.followGlobalDefault')))),
+              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.auxiliaryModel')), h('span', { className: 'fcol-mono fcol-break' }, formatModelSelection(colleague.models?.auxiliary, t('meta.followSharedAuxiliary')))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.groups')), h('span', { className: 'fcol-mono fcol-break' }, colleague.groups.allow.length ? colleague.groups.allow.join(', ') : t('meta.noGroups')))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.approvers')), h('span', { className: 'fcol-mono fcol-break' }, colleague.approvals?.whitelist?.length ? interpolate(t('meta.approversCount'), { count: colleague.approvals.whitelist.length }) : t('meta.noApprovers'))),
             status.error ? h('div', { className: 'fcol-inline-error', role: 'alert' }, `${t('connectionError')}${status.error}`) : null,
@@ -1907,6 +2090,9 @@ window.__ModuleLoader__.load({
       '@media (min-width: 680px) { .fcol-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }',
       '.fcol-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }',
       '.fcol-field-label { font-size: 13px; font-weight: 550; }',
+      '.fcol-model-role { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; background: var(--dsw-alias-bg-base); }',
+      '.fcol-model-head { display: flex; flex-direction: column; gap: 2px; }',
+      '.fcol-model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 12px; }',
       '.fcol-input { width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 1.5; padding: 8px 10px; }',
       '.fcol-textarea { resize: vertical; min-height: 76px; }',
       '.fcol-checks { display: flex; flex-direction: column; gap: 8px; }',

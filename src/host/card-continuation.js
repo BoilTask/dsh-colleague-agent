@@ -126,7 +126,7 @@ export class CardContinuationJudge {
     this.timeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : JUDGE_TIMEOUT_MS;
   }
 
-  async judge({ candidates, messageText, quotedCard = null, signal = null }) {
+  async judge({ candidates, messageText, quotedCard = null, signal = null, scope = null }) {
     const usable = Array.isArray(candidates) ? candidates.filter((card) => isContinuableCard(card)).slice(0, CANDIDATE_LIMIT) : [];
     if (!this.llm || usable.length === 0) return { action: 'new', cardId: null, reason: 'no_judge_candidate', decidedBy: 'fallback' };
     const aliases = new Map(usable.map((card, index) => [`candidate_${index + 1}`, card.id]));
@@ -149,6 +149,7 @@ export class CardContinuationJudge {
         signal: controller.signal,
         maxTokens: 400,
         lightweight: true,
+        scope,
       });
       const parsed = parseJudgeOutput(raw, aliases);
       if (!parsed) {

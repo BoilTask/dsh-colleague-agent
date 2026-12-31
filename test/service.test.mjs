@@ -1937,8 +1937,8 @@ test('secret rotation versions refs, retires old credentials after a delay and r
   rows = store.db.prepare('SELECT * FROM credential_retirements WHERE colleague_id = ?').all(id);
   assert.equal(rows.length, 0);
 
-  const originalUpsert = service.configStore.upsertColleague.bind(service.configStore);
-  service.configStore.upsertColleague = async () => { throw new Error('disk full'); };
+  const originalUpsert = service.configStore.compareAndWriteColleague.bind(service.configStore);
+  service.configStore.compareAndWriteColleague = async () => { throw new Error('disk full'); };
   await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-3' }), /disk full/);
   assert.equal(secrets.has(`${baseRef}:v3`), false, '配置保存失败时移除未激活的新引用');
   assert.equal((await service.getState()).colleagues[0].feishu.appSecretRef, ref2);
@@ -1952,7 +1952,7 @@ test('secret rotation versions refs, retires old credentials after a delay and r
   assert.equal(rows[0].ref, `${baseRef}:v3`);
   assert.equal(rows[0].reason, 'unactivated_new');
   assert.equal(rows[0].retire_after, clock + 7 * 24 * 60 * 60 * 1000);
-  service.configStore.upsertColleague = originalUpsert;
+  service.configStore.compareAndWriteColleague = originalUpsert;
   clock += 7 * 24 * 60 * 60 * 1000;
   assert.deepEqual(await service.retireExpiredCredentials(), { retired: 1 });
   assert.equal(secrets.has(`${baseRef}:v3`), false);
@@ -3099,4 +3099,178 @@ test('saveUnrestrictedAccess persists the mode and stops in-flight work only whe
     () => FeishuColleagueService.prototype.saveUnrestrictedAccess.call(fake, { unrestrictedAccess: 'yes' }),
     /unrestrictedAccess/,
   );
+});
+
+test('saveColleague validates per-role models against the DSH catalog and state exposes them', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-models-'));
+  const credentials = {
+    async resolve() { return undefined; },
+    async describe() { return { configured: false, source: null, writable: true }; },
+    async set() {},
+    async unset() {},
+  };
+  const llm = {
+    async listProviders() {
+      return [{ id: 'p1', displayName: 'P1' }, { id: 'p2', displayName: 'P2' }];
+    },
+    async resolveModelInfo(provider, model) {
+      if (provider === 'p1' && model === 'm1') {
+        return { id: 'm1', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' } };
+      }
+      if (provider === 'p2' && model === 'm2') return { id: 'm2' };
+      throw new Error('unknown model');
+    },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    gateway: new FakeGateway(),
+    llm,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const base = {
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_models1' },
+    appSecret: 'secret-value',
+  };
+  await assert.rejects(
+    () => service.saveColleague({ ...base, models: { primary: { provider: 'p1', model: 'm1', reasoningEffort: 'off' } } }),
+    /模型配置无效.*主模型不支持思考等级「off」/,
+  );
+  await assert.rejects(
+    () => service.saveColleague({ ...base, models: { primary: { provider: 'p9', model: 'm9' } } }),
+    /模型配置无效.*模型提供方不存在或未启用/,
+  );
+  const created = await service.saveColleague({
+    ...base,
+    models: {
+      primary: { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+      auxiliary: { provider: 'p2', model: 'm2' },
+    },
+  });
+  const colleague = created.colleagues.find((entry) => entry.label === '小同');
+  assert.deepEqual(colleague.models, {
+    primary: { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+    auxiliary: { provider: 'p2', model: 'm2' },
+  });
+  const id = colleague.id;
+  const unchanged = await service.saveColleague({ id, label: '小同改' });
+  assert.deepEqual(unchanged.colleagues.find((entry) => entry.id === id).models, colleague.models);
+  const cleared = await service.saveColleague({ id, models: { primary: null } });
+  assert.deepEqual(cleared.colleagues.find((entry) => entry.id === id).models, {
+    auxiliary: { provider: 'p2', model: 'm2' },
+  });
+});
+
+test('saveColleague rejects a stale model validation write instead of overwriting a concurrent edit', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-models-race-'));
+  const credentials = {
+    async resolve() { return undefined; },
+    async describe() { return { configured: false, source: null, writable: true }; },
+    async set() {},
+    async unset() {},
+  };
+  const llm = {
+    async listProviders() { return [{ id: 'p1' }]; },
+    async resolveModelInfo(provider, model) {
+      if (provider === 'p1' && model === 'm1') return { id: 'm1' };
+      throw new Error('unknown model');
+    },
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    gateway: new FakeGateway(),
+    llm,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_race1' },
+    appSecret: 'secret-value',
+  });
+  const id = created.colleagues.find((entry) => entry.label === '小同').id;
+
+  let releaseValidation;
+  const validationGate = new Promise((resolve) => { releaseValidation = resolve; });
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const originalResolve = llm.resolveModelInfo;
+  llm.resolveModelInfo = async (provider, model) => {
+    if (model === 'm1') {
+      markStarted();
+      await validationGate;
+    }
+    return originalResolve(provider, model);
+  };
+
+  const pending = service.saveColleague({
+    id,
+    models: { primary: { provider: 'p1', model: 'm1' } },
+  }).then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+  await started;
+  const concurrent = await service.saveColleague({ id, label: '并发改名' });
+  assert.equal(concurrent.colleagues.find((entry) => entry.id === id).label, '并发改名');
+  releaseValidation();
+  const stale = await pending;
+  assert.equal(stale.ok, false);
+  assert.match(stale.error.message, /配置已被其他变更修改/);
+  const state = await service.getState();
+  const colleague = state.colleagues.find((entry) => entry.id === id);
+  assert.equal(colleague.label, '并发改名');
+  assert.equal(colleague.models, undefined);
+});
+
+test('saveColleague clears chat model state and workspace when a group is removed from allow', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-models-group-'));
+  const credentials = {
+    async resolve() { return undefined; },
+    async describe() { return { configured: false, source: null, writable: true }; },
+    async set() {},
+    async unset() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    gateway: new FakeGateway(),
+    llm: {
+      async listProviders() { return []; },
+      async resolveModelInfo() { throw new Error('unused'); },
+    },
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  const created = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_group1' },
+    appSecret: 'secret-value',
+    groups: { allow: ['oc_g1', 'oc_g2'] },
+  });
+  const id = created.colleagues.find((entry) => entry.label === '小同').id;
+  const store = service.getColleagueStore(id);
+  store.setChatModelOverride(`${id}:oc_g1`, 'primary', { provider: 'p1', model: 'm1' });
+  store.setChatModelOverride(`${id}:oc_g1:thread:thread-1`, 'auxiliary', { provider: 'p2', model: 'm2' });
+  store.setChatModelOverride(`${id}:oc_g2`, 'primary', { provider: 'p3', model: 'm3' });
+  store.setChatWorkspace(`${id}:oc_g1`, 'ws-1', 'chat');
+
+  const saved = await service.saveColleague({ id, groups: { allow: ['oc_g2'] } });
+  assert.deepEqual(saved.colleagues.find((entry) => entry.id === id).groups.allow, ['oc_g2']);
+  assert.equal(store.getChatModelState(`${id}:oc_g1`, 'primary'), null);
+  assert.equal(store.getChatModelState(`${id}:oc_g1:thread:thread-1`, 'auxiliary'), null);
+  assert.ok(store.getChatModelState(`${id}:oc_g2`, 'primary'));
+  assert.equal(store.getChatWorkspace(`${id}:oc_g1`), null);
 });

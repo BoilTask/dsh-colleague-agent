@@ -189,6 +189,7 @@ export class AttachmentReviewer {
     provenance = null,
     minConfidence = null,
     signal = null,
+    scope = null,
   } = {}) {
     if (!this.llm || typeof this.llm.complete !== 'function') {
       this.logger.warn?.('[colleague-agent] 附件自动审核模型不可用，转管理员审批');
@@ -231,6 +232,7 @@ export class AttachmentReviewer {
           maxTokens: 256,
           lightweight: true,
           signal: controller.signal,
+          scope,
         });
         const action = parseAttachmentReviewAction(raw);
         if (!action) {

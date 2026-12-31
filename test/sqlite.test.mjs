@@ -865,7 +865,7 @@ test('a version 7 database migrates in place and gains memory tables and purged_
   try {
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('purged_at'));
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     const updatedColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(updatedColumns.includes('update_time'));
     assert.ok(updatedColumns.includes('mentioned_account'));
@@ -894,7 +894,7 @@ test('a version 9 database migrates old memory scopes to colleague and shared', 
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     assert.equal(store.getMemory('mem_chat').scope, 'colleague');
     assert.equal(store.getMemory('mem_global').scope, 'shared');
   } finally {
@@ -913,7 +913,7 @@ test('a version 10 database migrates to session provenance storage', async (t) =
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     assert.equal(store.getSessionProvenance('session-1'), null);
     store.saveSessionProvenance('session-1', { suspiciousSource: true, writtenPaths: ['a'.repeat(64)] });
     assert.equal(store.getSessionProvenance('session-1').suspiciousSource, true);
@@ -983,7 +983,7 @@ test('a version 11 database migrates in place to store suspicious reasons', asyn
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     const columns = store.db.prepare('PRAGMA table_info(session_provenance)').all().map((row) => row.name);
     assert.ok(columns.includes('suspicious_reasons'));
     store.saveSessionProvenance('session-1', {
@@ -1171,7 +1171,7 @@ test('v14 databases migrate to v15, repair stored recalls and refuse revival', a
 
   const store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     const columns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     assert.ok(columns.includes('source_version'));
     assert.ok(columns.includes('source_readable'));
@@ -1260,7 +1260,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   raw.close();
 
   let store = openColleagueStore({ dbPath });
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
   assert.equal(store.getMessage('om_recalled').deleted, true);
   assert.equal(store.getMessage('om_purged').purgedAt, 2000);
   const generationAfterUpgrade = store.getChatSummaryState('oc_g1').generation;
@@ -1281,7 +1281,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
 
   store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     const recalled = store.getMessage('om_recalled');
     assert.equal(recalled.deleted, true);
     assert.equal(recalled.contentText, null);
@@ -1309,7 +1309,7 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   readOnlyDowngrade.close();
   store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 32);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 33);
     assert.equal(store.getMessage('om_recalled').deleted, true);
     assert.equal(store.getMessage('om_purged').contentText, null);
     assert.equal(store.getChatSummaryState('oc_g1').generation, generationAfterUpgrade + 3);
@@ -1321,9 +1321,9 @@ test('downgrade keeps v15 protection and re-upgrade restores irreversible delete
   t.after(() => rm(futureDir, { recursive: true, force: true }));
   const futurePath = path.join(futureDir, 'state.sqlite');
   const futureRaw = new DatabaseSync(futurePath);
-  futureRaw.exec('PRAGMA user_version = 33');
+  futureRaw.exec('PRAGMA user_version = 34');
   futureRaw.close();
-  assert.throws(() => openColleagueStore({ dbPath: futurePath }), /高于支持的版本 32/);
+  assert.throws(() => openColleagueStore({ dbPath: futurePath }), /高于支持的版本 33/);
 });
 
 test('recall tombstones and recordMessageRecall transactions are durable and idempotent', async (t) => {
@@ -2539,4 +2539,77 @@ test('startup outbox reconciliation expires rows past their expiry instead of ma
   } finally {
     store.close();
   }
+});
+
+test('chat model state persists overrides and following defaults per role and chat scope', async (t) => {
+  let now = 1000;
+  const { store, dbPath } = await withStore(t, { now: () => now });
+  const key = 'colleague-1:oc_g1';
+  const threadKey = `${key}:thread-1`;
+  store.setChatModelOverride(key, 'primary', { provider: 'p1', model: 'm1', reasoningEffort: 'high' });
+  store.setChatModelOverride(key, 'auxiliary', { provider: 'p2', model: 'm2' });
+  store.setChatModelOverride(threadKey, 'primary', { provider: 'p3', model: 'm3' });
+  store.setChatModelOverride('colleague-1:oc_g2', 'primary', { provider: 'p4', model: 'm4' });
+  store.setChatModelOverride('colleague-2:oc_g1', 'primary', { provider: 'p5', model: 'm5' });
+
+  assert.deepEqual(store.getChatModelState(key, 'primary'), {
+    chatKey: key,
+    role: 'primary',
+    followingDefault: false,
+    provider: 'p1',
+    model: 'm1',
+    reasoningEffort: 'high',
+    updatedAt: 1000,
+  });
+  assert.deepEqual(store.getChatModelState(key, 'auxiliary'), {
+    chatKey: key,
+    role: 'auxiliary',
+    followingDefault: false,
+    provider: 'p2',
+    model: 'm2',
+    reasoningEffort: null,
+    updatedAt: 1000,
+  });
+  assert.deepEqual(store.listChatModelStates(key).map((row) => row.role), ['auxiliary', 'primary']);
+  assert.equal(store.getChatModelState('colleague-1:oc_unknown', 'primary'), null);
+  assert.throws(() => store.getChatModelState(key, 'other'), /role/);
+  assert.throws(() => store.setChatModelOverride(key, 'primary', { provider: '', model: 'm1' }), /provider/);
+  assert.throws(() => store.setChatModelOverride(key, 'primary', { provider: 'p1', model: 'm1', reasoningEffort: '' }), /reasoningEffort/);
+
+  store.close();
+  const reopened = openColleagueStore({ dbPath, now: () => 2000 });
+  assert.deepEqual(reopened.getChatModelState(key, 'primary'), {
+    chatKey: key,
+    role: 'primary',
+    followingDefault: false,
+    provider: 'p1',
+    model: 'm1',
+    reasoningEffort: 'high',
+    updatedAt: 1000,
+  });
+
+  now = 2000;
+  reopened.setChatModelFollowingDefault(key, 'primary');
+  assert.deepEqual(reopened.getChatModelState(key, 'primary'), {
+    chatKey: key,
+    role: 'primary',
+    followingDefault: true,
+    provider: null,
+    model: null,
+    reasoningEffort: null,
+    updatedAt: 2000,
+  });
+  assert.equal(reopened.deleteChatModelState(key, 'primary'), true);
+  assert.equal(reopened.deleteChatModelState(key, 'primary'), false);
+  assert.equal(reopened.getChatModelState(key, 'primary'), null);
+
+  assert.equal(reopened.deleteChatModelStatesForChat('colleague-1', 'oc_g1'), 2);
+  assert.equal(reopened.getChatModelState(key, 'auxiliary'), null);
+  assert.equal(reopened.getChatModelState(threadKey, 'primary'), null);
+  assert.ok(reopened.getChatModelState('colleague-1:oc_g2', 'primary'));
+  assert.ok(reopened.getChatModelState('colleague-2:oc_g1', 'primary'));
+  assert.equal(reopened.clearColleagueChatModelStates('colleague-1'), 1);
+  assert.equal(reopened.getChatModelState('colleague-1:oc_g2', 'primary'), null);
+  assert.ok(reopened.getChatModelState('colleague-2:oc_g1', 'primary'));
+  reopened.close();
 });

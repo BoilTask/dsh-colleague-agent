@@ -460,6 +460,7 @@ export class MemoryService {
         signal: controller.signal,
         maxTokens: 1200,
         lightweight: true,
+        scope: { colleague, colleagueId: colleague?.id ?? '', chatId: chat, threadKey: key },
       });
       const summary = cleanSummary(raw);
       if (summary === '') {

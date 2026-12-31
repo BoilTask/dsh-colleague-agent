@@ -490,7 +490,12 @@ export function installCardMappingObserver({
     } else if (rule.action === 'judge') {
       const judgeCards = (rule.cards ?? []).filter((card) => isContinuableCard(card, now())).slice(0, 5);
       if (judgeCards.length > 0) {
-        const verdict = await judge.judge({ candidates: judgeCards, messageText: text, quotedCard: quotedUsable ?? null });
+        const verdict = await judge.judge({
+          candidates: judgeCards,
+          messageText: text,
+          quotedCard: quotedUsable ?? null,
+          scope: { colleague, colleagueId: colleague.id, chatId, threadKey },
+        });
         if (verdict.action === 'continue' && verdict.cardId) targetCard = mapping.getCard(verdict.cardId);
         else if (verdict.decidedBy === 'fallback' && probe) return { injectedContext, blocked: INDETERMINATE_NOTICE_TEXT };
       }

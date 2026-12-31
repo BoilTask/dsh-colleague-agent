@@ -1215,5 +1215,5 @@ test('DirectLlm streams text through the configured default model and rejects fa
   });
   assert.equal(await fallback.complete({ system: 's', prompt: 'p', lightweight: true }), '{"reply":false}');
   assert.equal('reasoningEffort' in fallbackRequests[0], false);
-  assert.match(warnings[0], /读取模型推理档位失败/);
+  assert.match(warnings[0], /读取模型信息失败/);
 });

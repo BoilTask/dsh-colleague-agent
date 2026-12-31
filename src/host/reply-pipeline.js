@@ -2719,6 +2719,7 @@ export class ReplyPipeline {
           contextMessages,
           replyContext,
           chatName,
+          threadKey,
           isTopic: threadKey !== '',
           botThreadClosed: sourceBotThreadClosed,
           candidateThreadStates,
@@ -3831,6 +3832,7 @@ export class ReplyPipeline {
             contextMessages: this.#withoutReplyParents(contextMessages, replyContext),
             replyContext,
             chatName: typeof last?.chatName === 'string' ? last.chatName.trim() : '',
+            threadKey: pending.threadKey || '',
             isTopic: false,
             botThreadClosed: snapshot.botThreadClosed,
             signal: controller.signal,
@@ -6097,6 +6099,12 @@ export class ReplyPipeline {
           logger: this.logger,
           timeoutMs: CARD_SPLIT_TIMEOUT_MS,
           now: this.now,
+          scope: {
+            colleague,
+            colleagueId: colleague.id,
+            chatId: message.chatId,
+            threadKey: run.threadKey || '',
+          },
         });
         if (Array.isArray(plan.parts) && plan.parts.length > 0) {
           plannedParts.push(...plan.parts);
@@ -7056,6 +7064,7 @@ export class ReplyPipeline {
             contextMessages: isTopic ? threadMessages : contextMessages,
             replyContext,
             chatName: chatInfo.name,
+            threadKey: effectiveThreadKey,
             isTopic,
             botThreadClosed: sourceClosed || targetClosed,
             signal: controller.signal,

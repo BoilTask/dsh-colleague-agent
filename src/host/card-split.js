@@ -216,7 +216,7 @@ function buildSplitPrompt(original, { buildCard, budgetBytes }) {
   ].join('\n');
 }
 
-async function splitWithModel({ original, buildCard, llm, signal, budgetBytes, timeoutMs }) {
+async function splitWithModel({ original, buildCard, llm, signal, budgetBytes, timeoutMs, scope = null }) {
   const timeoutSignal = AbortSignal.timeout(Math.max(1, Math.trunc(timeoutMs)));
   const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const raw = await llm.complete({
@@ -225,6 +225,7 @@ async function splitWithModel({ original, buildCard, llm, signal, budgetBytes, t
     signal: requestSignal,
     maxTokens: Math.min(8192, Math.max(1024, Math.ceil(original.length * 1.5) + 256)),
     lightweight: true,
+    scope,
   });
   const parts = parseModelCards(raw);
   if (!parts) throw new Error('模型输出不是合法的卡片 JSON');
@@ -242,6 +243,7 @@ export async function planCardParts({
   budgetBytes = CARD_PAYLOAD_BUDGET_BYTES,
   timeoutMs = CARD_SPLIT_TIMEOUT_MS,
   now = Date.now,
+  scope = null,
 }) {
   if (typeof buildCard !== 'function') throw new TypeError('planCardParts 需要 buildCard');
   throwIfAborted(signal);
@@ -253,7 +255,7 @@ export async function planCardParts({
   const startedAt = now();
   if (llm && typeof llm.complete === 'function') {
     try {
-      const parts = await splitWithModel({ original, buildCard, llm, signal, budgetBytes, timeoutMs });
+      const parts = await splitWithModel({ original, buildCard, llm, signal, budgetBytes, timeoutMs, scope });
       throwIfAborted(signal);
       logger?.info?.(`[colleague-agent] 长回答由模型拆成 ${parts.length} 张卡片（${now() - startedAt}ms）`);
       return { parts, source: 'model' };

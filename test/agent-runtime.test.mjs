@@ -34,6 +34,11 @@ function createHarness({
   agentTeams = null,
   getDefaults = null,
   getActivity = null,
+  getColleagues = null,
+  llm = null,
+  modelCatalog = null,
+  withModel = false,
+  resumeModelSelection = null,
 } = {}) {
   const records = { sections: [], restricts: [] };
   const rootListeners = new Map();
@@ -86,6 +91,14 @@ function createHarness({
     };
     const agent = {
       id,
+      ...(withModel ? {
+        model: {
+          selected: [],
+          currentSelection: selection,
+          current() { return this.currentSelection; },
+          select(next) { this.currentSelection = { ...next }; this.selected.push({ ...next }); },
+        },
+      } : {}),
       followups: [],
       injects: [],
       steers: [],
@@ -187,6 +200,7 @@ function createHarness({
     async create(request) {
       agents.creates.push(request);
       const handle = makeHandle(`session-${handles.length + 1}`);
+      if (withModel && handle.agent.model) handle.agent.model.currentSelection = { ...request.agentOptions };
       handles.push(handle);
       await request.setup?.(ctx);
       return handle;
@@ -195,6 +209,9 @@ function createHarness({
       agents.resumes.push(request);
       if (resumeBehavior === 'fail') throw new Error('session missing');
       const handle = makeHandle(request.resumeSessionId, handles.length === 0 ? seedEvents : []);
+      if (withModel && handle.agent.model && resumeModelSelection) {
+        handle.agent.model.currentSelection = { ...resumeModelSelection };
+      }
       handles.push(handle);
       await request.setup?.(ctx);
       return handle;
@@ -218,6 +235,9 @@ function createHarness({
     agentPresets: noPresets ? null : presets,
     sessionTitle,
     getDefaults,
+    getColleagues,
+    llm,
+    modelCatalog,
     ...(getActivity === null ? {} : { getActivity }),
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     ...(getUnrestrictedAccess === null ? {} : { getUnrestrictedAccess }),
@@ -236,14 +256,43 @@ function createHarness({
 
 function createStore(initialSessionId = null) {
   const sessions = new Map();
+  const modelStates = new Map();
   if (initialSessionId) sessions.set('colleague-1:oc_g1', initialSessionId);
   return {
     sessions,
+    modelStates,
     setCalls: [],
     deleteCalls: [],
     getAgentSession(key) { return sessions.get(key) ?? null; },
     setAgentSession(key, id) { this.setCalls.push([key, id]); sessions.set(key, id); },
     deleteAgentSession(key) { this.deleteCalls.push(key); return sessions.delete(key); },
+    getChatModelState(key, role) { return modelStates.get(`${key}:${role}`) ?? null; },
+    listChatModelStates(key) {
+      return [...modelStates.entries()]
+        .filter(([entry]) => entry.startsWith(`${key}:`))
+        .map(([, value]) => value);
+    },
+    setChatModelOverride(key, role, selection) {
+      modelStates.set(`${key}:${role}`, {
+        chatKey: key,
+        role,
+        followingDefault: false,
+        provider: selection.provider,
+        model: selection.model,
+        reasoningEffort: selection.reasoningEffort ?? null,
+      });
+    },
+    setChatModelFollowingDefault(key, role) {
+      modelStates.set(`${key}:${role}`, {
+        chatKey: key,
+        role,
+        followingDefault: true,
+        provider: null,
+        model: null,
+        reasoningEffort: null,
+      });
+    },
+    deleteChatModelState(key, role) { return modelStates.delete(`${key}:${role}`); },
   };
 }
 
@@ -376,7 +425,9 @@ test('runAction creates one restricted agent per chat, injects persona and extra
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
   assert.equal((await stat(colleague.workspace)).isDirectory(), true);
-  assert.equal(records.sections.length, 5);
+  assert.equal(records.sections.length, 6);
+  assert.equal(records.sections[5].name, 'colleague:model');
+  assert.equal(records.sections[5].order, 185);
   assert.deepEqual(records.sections[0], { name: 'deployment:persona-prefix', order: 0, text: '' });
   assert.equal(records.sections[1].name, 'colleague:persona');
   assert.equal(records.sections[1].order, 150);
@@ -473,7 +524,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(agents.resumes.length, 1);
   assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
   assert.equal(typeof agents.resumes[0].setup, 'function');
-  assert.equal(records.sections.length, 5);
+  assert.equal(records.sections.length, 6);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
   assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
@@ -2347,4 +2398,259 @@ test('runAction counts streams that end without request-finish and tolerates mal
   assert.equal(metrics[0].reason, 'error');
   const turnEnd = progress.find((event) => event.type === 'turn-end');
   assert.equal(turnEnd.incompleteRequests, 1);
+});
+
+function createModelTestLlm(infos = {}) {
+  const calls = [];
+  return {
+    calls,
+    async listProviders() {
+      const ids = new Set(['p1', 'p2', ...Object.keys(infos).map((key) => key.split('/')[0])]);
+      return [...ids].map((id) => ({ id, displayName: id.toUpperCase() }));
+    },
+    async resolveModelInfo(provider, model) {
+      calls.push([provider, model]);
+      const info = infos[`${provider}/${model}`];
+      if (!info) throw new Error(`unknown model ${provider}/${model}`);
+      return info;
+    },
+  };
+}
+
+function createModelTestContext() {
+  const registeredTools = new Map();
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) { registeredTools.set(tool.name, tool); },
+    },
+  };
+  return { registeredTools, setupCtx };
+}
+
+function modelInfo(provider, model, effortIds = ['off', 'low', 'high'], defaultEffort = 'high') {
+  return {
+    provider,
+    id: model,
+    name: model,
+    reasoning: {
+      efforts: effortIds.map((id) => ({ id, name: id.toUpperCase() })),
+      defaultEffort,
+    },
+  };
+}
+
+test('runAction follows colleague primary default per chat and keeps legacy session selection when unset', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  colleague.models = { primary: { provider: 'p2', model: 'm2', reasoningEffort: 'low' } };
+  const { setupCtx } = createModelTestContext();
+  const harness = createHarness({
+    withModel: true,
+    setupCtx,
+    getColleagues: () => [colleague],
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore();
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第一轮' });
+  assert.deepEqual(harness.agents.creates[0].agentOptions, {
+    provider: 'p2', model: 'm2', reasoningEffort: 'low',
+  });
+  assert.equal(harness.handles[0].agent.model.currentSelection.provider, 'p2');
+  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+
+  colleague.models = { primary: { provider: 'p3', model: 'm3', reasoningEffort: 'high' } };
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二轮' });
+  assert.equal(harness.agents.creates.length, 1);
+  assert.deepEqual(harness.handles[0].agent.model.selected.at(-1), {
+    provider: 'p3', model: 'm3', reasoningEffort: 'high',
+  });
+
+  store.setChatModelOverride('colleague-1:oc_g1', 'primary', {
+    provider: 'p4', model: 'm4', reasoningEffort: 'off',
+  });
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第三轮' });
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'p4', model: 'm4', reasoningEffort: 'off',
+  });
+
+  store.setChatModelOverride('colleague-1:oc_g2', 'primary', {
+    provider: 'p4', model: 'm4', reasoningEffort: 'off',
+  });
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store, prompt: '新会话' });
+  assert.deepEqual(harness.agents.creates[1].agentOptions, {
+    provider: 'p4', model: 'm4', reasoningEffort: 'off',
+  });
+});
+
+test('runAction keeps the recorded session model when no default is configured', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { setupCtx } = createModelTestContext();
+  const harness = createHarness({
+    withModel: true,
+    setupCtx,
+    selection: { provider: 'g1', model: 'gm1', reasoningEffort: 'high' },
+    resumeModelSelection: { provider: 'legacy', model: 'legacy-model' },
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore('session-old');
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '继续' });
+  assert.equal(harness.agents.resumes.length, 1);
+  assert.deepEqual(harness.handles[0].agent.model.selected, []);
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'legacy', model: 'legacy-model',
+  });
+  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary'), null);
+});
+
+test('colleague_switch_model sets and resets primary model for the current chat', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  colleague.models = { primary: { provider: 'p2', model: 'm2', reasoningEffort: 'high' } };
+  const { registeredTools, setupCtx } = createModelTestContext();
+  const llm = createModelTestLlm({
+    'p9/m9': modelInfo('p9', 'm9', ['off', 'high'], 'off'),
+  });
+  let phase = 'set';
+  let toolResult = null;
+  const harness = createHarness({
+    withModel: true,
+    setupCtx,
+    llm,
+    getColleagues: () => [colleague],
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get('colleague_switch_model');
+      assert.ok(tool);
+      if (phase === 'set') {
+        toolResult = await tool.execute({ role: 'primary', action: 'set', provider: 'p9', model: 'm9' });
+      } else if (phase === 'reset') {
+        toolResult = await tool.execute({ role: 'primary', action: 'reset' });
+      }
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已处理。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore();
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '切主模型' });
+  assert.equal(toolResult.switched, true);
+  assert.equal(toolResult.provider, 'p9');
+  assert.equal(toolResult.reasoningEffort, 'high');
+  assert.deepEqual(store.getChatModelState('colleague-1:oc_g1', 'primary'), {
+    chatKey: 'colleague-1:oc_g1',
+    role: 'primary',
+    followingDefault: false,
+    provider: 'p9',
+    model: 'm9',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'p9', model: 'm9', reasoningEffort: 'high',
+  });
+
+  phase = 'reset';
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复主模型' });
+  assert.equal(toolResult.action, 'reset');
+  assert.equal(toolResult.source, 'colleague');
+  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'p2', model: 'm2', reasoningEffort: 'high',
+  });
+});
+
+test('colleague_switch_model resets primary to the recorded session model when no default exists', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { registeredTools, setupCtx } = createModelTestContext();
+  let toolResult = null;
+  const harness = createHarness({
+    withModel: true,
+    setupCtx,
+    selection: null,
+    resumeModelSelection: { provider: 'legacy', model: 'legacy-model' },
+    onFollowup: async ({ agent }) => {
+      toolResult = await registeredTools.get('colleague_switch_model').execute({ role: 'primary', action: 'reset' });
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已处理。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore('session-old');
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复主模型' });
+  assert.equal(toolResult.source, 'session');
+  assert.equal(toolResult.provider, 'legacy');
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'legacy', model: 'legacy-model',
+  });
+  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+});
+
+test('colleague_switch_model sets and resets auxiliary model without touching the primary model', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  colleague.models = { auxiliary: { provider: 'p2', model: 'm2', reasoningEffort: 'high' } };
+  const { registeredTools, setupCtx } = createModelTestContext();
+  const llm = createModelTestLlm({
+    'p8/m8': modelInfo('p8', 'm8', ['off', 'high'], 'high'),
+  });
+  let phase = 'set';
+  let toolResult = null;
+  const harness = createHarness({
+    withModel: true,
+    setupCtx,
+    llm,
+    getColleagues: () => [colleague],
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get('colleague_switch_model');
+      assert.ok(tool);
+      if (phase === 'set') {
+        toolResult = await tool.execute({ role: 'auxiliary', action: 'set', provider: 'p8', model: 'm8' });
+      } else if (phase === 'reset') {
+        toolResult = await tool.execute({ role: 'auxiliary', action: 'reset' });
+      }
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已处理。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore();
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '切辅助模型' });
+  assert.equal(toolResult.provider, 'p8');
+  assert.equal(toolResult.reasoningEffort, 'off');
+  assert.deepEqual(store.getChatModelState('colleague-1:oc_g1', 'auxiliary'), {
+    chatKey: 'colleague-1:oc_g1',
+    role: 'auxiliary',
+    followingDefault: false,
+    provider: 'p8',
+    model: 'm8',
+    reasoningEffort: 'off',
+  });
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
+  });
+
+  phase = 'reset';
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复辅助模型' });
+  assert.equal(toolResult.action, 'reset');
+  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'auxiliary'), null);
+  assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
+    provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
+  });
 });

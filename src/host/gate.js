@@ -923,6 +923,7 @@ export class Gate {
     signal,
     now = Date.now(),
     chatName = '',
+    threadKey = '',
     isTopic = false,
     botThreadClosed = false,
     selfIds = null,
@@ -970,6 +971,7 @@ export class Gate {
         signal,
         maxTokens: GATE_MAX_TOKENS,
         lightweight: true,
+        scope: { colleague, colleagueId: colleague?.id ?? '', chatId, threadKey },
       });
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -1014,6 +1016,7 @@ export class Gate {
     contextMessages = [],
     replyContext = null,
     chatName = '',
+    threadKey = '',
     isTopic = false,
     botThreadClosed = false,
     candidateThreadStates = null,
@@ -1053,6 +1056,7 @@ export class Gate {
         signal,
         maxTokens: GATE_PLAN_MAX_TOKENS,
         lightweight: true,
+        scope: { colleague, colleagueId: colleague?.id ?? '', chatId, threadKey },
       });
     } catch (error) {
       if (signal?.aborted) throw error;

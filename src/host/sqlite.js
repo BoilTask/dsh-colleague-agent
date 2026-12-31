@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 32;
+const SCHEMA_VERSION = 33;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -168,6 +168,17 @@ CREATE TABLE IF NOT EXISTS chat_workspaces (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chat_model_state (
+  chat_key TEXT NOT NULL,
+  role TEXT NOT NULL,
+  following_default INTEGER NOT NULL DEFAULT 0,
+  provider TEXT,
+  model TEXT,
+  reasoning_effort TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_key, role)
+);
+
 CREATE TABLE IF NOT EXISTS gate_decisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   chat_id TEXT NOT NULL,
@@ -299,6 +310,25 @@ function requireNonEmptyString(value, field) {
     throw new TypeError(`${field} 不能为空`);
   }
   return value;
+}
+
+function requireModelRole(role) {
+  if (role !== 'primary' && role !== 'auxiliary') throw new TypeError('role 必须为 primary 或 auxiliary');
+  return role;
+}
+
+function mapChatModelState(row) {
+  if (!row) return null;
+  const followingDefault = row.following_default === 1;
+  return {
+    chatKey: row.chat_key,
+    role: row.role,
+    followingDefault,
+    provider: followingDefault ? null : (typeof row.provider === 'string' ? row.provider : null),
+    model: followingDefault ? null : (typeof row.model === 'string' ? row.model : null),
+    reasoningEffort: followingDefault || typeof row.reasoning_effort !== 'string' ? null : row.reasoning_effort,
+    updatedAt: row.updated_at,
+  };
 }
 
 function optionalString(value) {
@@ -2925,6 +2955,88 @@ export class ColleagueStore {
     return this.db.prepare('DELETE FROM chat_workspaces WHERE chat_key LIKE ?').run(`${prefix}:%`).changes;
   }
 
+  getChatModelState(chatKey, role) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const modelRole = requireModelRole(role);
+    const row = this.db.prepare(`
+      SELECT chat_key, role, following_default, provider, model, reasoning_effort, updated_at
+      FROM chat_model_state WHERE chat_key = ? AND role = ?
+    `).get(key, modelRole);
+    return mapChatModelState(row);
+  }
+
+  listChatModelStates(chatKey) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    return this.db.prepare(`
+      SELECT chat_key, role, following_default, provider, model, reasoning_effort, updated_at
+      FROM chat_model_state WHERE chat_key = ? ORDER BY role ASC
+    `).all(key).map(mapChatModelState);
+  }
+
+  setChatModelOverride(chatKey, role, selection) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const modelRole = requireModelRole(role);
+    const provider = requireNonEmptyString(selection?.provider, 'selection.provider');
+    const model = requireNonEmptyString(selection?.model, 'selection.model');
+    const effort = selection?.reasoningEffort === undefined || selection?.reasoningEffort === null
+      ? null
+      : requireNonEmptyString(selection.reasoningEffort, 'selection.reasoningEffort');
+    this.db.prepare(`
+      INSERT INTO chat_model_state(chat_key, role, following_default, provider, model, reasoning_effort, updated_at)
+      VALUES (?, ?, 0, ?, ?, ?, ?)
+      ON CONFLICT(chat_key, role) DO UPDATE SET
+        following_default = 0,
+        provider = excluded.provider,
+        model = excluded.model,
+        reasoning_effort = excluded.reasoning_effort,
+        updated_at = excluded.updated_at
+    `).run(key, modelRole, provider, model, effort, this.now());
+  }
+
+  setChatModelFollowingDefault(chatKey, role) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const modelRole = requireModelRole(role);
+    this.db.prepare(`
+      INSERT INTO chat_model_state(chat_key, role, following_default, provider, model, reasoning_effort, updated_at)
+      VALUES (?, ?, 1, NULL, NULL, NULL, ?)
+      ON CONFLICT(chat_key, role) DO UPDATE SET
+        following_default = 1,
+        provider = NULL,
+        model = NULL,
+        reasoning_effort = NULL,
+        updated_at = excluded.updated_at
+    `).run(key, modelRole, this.now());
+  }
+
+  deleteChatModelState(chatKey, role) {
+    this.#assertOpen();
+    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const modelRole = requireModelRole(role);
+    return this.db.prepare('DELETE FROM chat_model_state WHERE chat_key = ? AND role = ?').run(key, modelRole).changes > 0;
+  }
+
+  deleteChatModelStatesForChat(colleagueId, chatId) {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const chat = requireNonEmptyString(chatId, 'chatId');
+    const base = `${colleague}:${chat}`;
+    const pattern = `${escapeLike(base)}:%`;
+    return this.db.prepare(`
+      DELETE FROM chat_model_state WHERE chat_key = ? OR chat_key LIKE ? ESCAPE '\\'
+    `).run(base, pattern).changes;
+  }
+
+  clearColleagueChatModelStates(colleagueId) {
+    this.#assertOpen();
+    const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
+    const pattern = `${escapeLike(colleague)}:%`;
+    return this.db.prepare("DELETE FROM chat_model_state WHERE chat_key LIKE ? ESCAPE '\\'").run(pattern).changes;
+  }
+
   recordReplySent(colleagueId, chatId, sentAt = this.now()) {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
@@ -3463,6 +3575,7 @@ export class ColleagueStore {
       counts.agentSessions = this.db.prepare('DELETE FROM agent_sessions').run().changes;
       counts.sessionProvenance = this.db.prepare('DELETE FROM session_provenance').run().changes;
       counts.chatWorkspaces = this.db.prepare('DELETE FROM chat_workspaces').run().changes;
+      counts.chatModelState = this.db.prepare('DELETE FROM chat_model_state').run().changes;
       counts.gateDecisions = this.db.prepare('DELETE FROM gate_decisions').run().changes;
       counts.replySends = this.db.prepare('DELETE FROM reply_sends').run().changes;
       counts.replyGuardEvents = this.db.prepare('DELETE FROM reply_guard_events').run().changes;

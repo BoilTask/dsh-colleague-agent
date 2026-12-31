@@ -42,6 +42,14 @@ import { ChatAuthStore } from './chat-auth.js';
 import { ConfigChangeLedger } from './config-changes.js';
 import { EnableIntentLedger, ENABLE_INTENT_TTL_MS } from './enable-intents.js';
 import { DirectLlm } from './llm-client.js';
+import {
+  ModelCatalog,
+  ModelSelectionError,
+  resolveAuxiliaryModelState,
+  resolveLivePrimarySelection,
+  resolvePrimaryModelState,
+  validateColleagueModels,
+} from './model-selection.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
@@ -161,6 +169,8 @@ export class FeishuColleagueService {
     questionBroker = null,
     memory = null,
     workspaceResolver = null,
+    llm = null,
+    modelCatalog = null,
     registerApp,
     renderQr,
     now,
@@ -204,6 +214,8 @@ export class FeishuColleagueService {
     this.questionBroker = questionBroker;
     this.memory = memory;
     this.workspaceResolver = workspaceResolver;
+    this.llm = llm;
+    this.modelCatalog = modelCatalog;
     this.stores = new Map();
     this.agentSendLastAt = new Map();
     this.disposed = false;
@@ -1776,6 +1788,14 @@ export class FeishuColleagueService {
         recentMessages,
       });
     }
+    let modelCatalog = null;
+    if (this.modelCatalog && typeof this.modelCatalog.getCatalog === 'function') {
+      try {
+        modelCatalog = await this.modelCatalog.getCatalog();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取模型目录失败：${safeLogMessage(error)}`);
+      }
+    }
     return {
       version: 1,
       loadError: this.configStore.loadError,
@@ -1784,6 +1804,7 @@ export class FeishuColleagueService {
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
       defaults: { methodology: config.defaults?.methodology ?? '' },
       sharedKnowledge: config.sharedKnowledge ?? [],
+      ...(modelCatalog ? { modelCatalog } : {}),
       colleagues,
     };
   }
@@ -1846,6 +1867,14 @@ export class FeishuColleagueService {
       : { ...input, id };
     const normalized = normalizeColleague(raw, { defaultWorkspace: this.defaultWorkspace });
     this.#validateWorkspaceConfig(normalized);
+    try {
+      const validatedModels = await validateColleagueModels(this.llm, normalized.models, existing?.models);
+      if (validatedModels === undefined) delete normalized.models;
+      else normalized.models = validatedModels;
+    } catch (error) {
+      if (error instanceof ModelSelectionError) throw new ApiError(400, `模型配置无效：${error.message}`);
+      throw error;
+    }
     const secretInput = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
     if (!existing && secretInput === '') {
       throw new ApiError(400, '首次保存需要填写 App Secret');
@@ -1944,7 +1973,12 @@ export class FeishuColleagueService {
           }
         }
       } else {
-        await this.configStore.upsertColleague(normalized);
+        if (existing) {
+          const written = await this.configStore.compareAndWriteColleague(existing.id, oldConfigFingerprint, () => normalized);
+          if (!written?.applied) throw new ApiError(409, '配置已被其他变更修改，请重试');
+        } else {
+          await this.configStore.upsertColleague(normalized);
+        }
       }
     } catch (error) {
       if (newSecretRef) {
@@ -1971,6 +2005,17 @@ export class FeishuColleagueService {
         });
       } catch (error) {
         this.logger.warn?.(`[colleague-agent] 登记旧凭据退役义务失败（${normalized.id}）：${safeLogMessage(error)}`);
+      }
+    }
+    for (const change of allowChanges) {
+      if (change.newAllowed) continue;
+      const store = this.#tryStore(normalized.id);
+      if (!store) continue;
+      try {
+        store.deleteChatWorkspace?.(`${normalized.id}:${change.chatId}`);
+        store.deleteChatModelStatesForChat?.(normalized.id, change.chatId);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 清理停用群状态失败（${normalized.id} / ${change.chatId}）：${safeLogMessage(error)}`);
       }
     }
     try {
@@ -2393,7 +2438,10 @@ export class FeishuColleagueService {
     }
     if (store) {
       store.deletePendingGroup(chatId);
-      if (!allowed) store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
+      if (!allowed) {
+        store.deleteChatWorkspace?.(`${existing.id}:${chatId}`);
+        store.deleteChatModelStatesForChat?.(existing.id, chatId);
+      }
     }
     if (allowed) {
       this.#track(this.#backfillGroupHistory(existing.id, chatId), `backfill:${existing.id}:${chatId}`);
@@ -2922,7 +2970,85 @@ export class FeishuColleagueService {
 export function apply(ctx) {
   const logger = typeof ctx.logger === 'function' ? ctx.logger('colleague-agent') : (ctx.logger ?? console);
   const workspaceResolver = new WorkspaceResolver({ registry: ctx.workspaceRegistry, logger });
-  const llm = new DirectLlm({ llm: ctx.llm, defaultModel: ctx.agentDefaultModel, logger });
+  const modelCatalog = new ModelCatalog({ llm: ctx.llm, logger });
+  let serviceRef = null;
+  const resolveScopeModels = (scope) => {
+    const service = serviceRef;
+    if (!service) return { primary: null, auxiliary: null };
+    const colleagueId = typeof scope?.colleagueId === 'string' && scope.colleagueId !== ''
+      ? scope.colleagueId
+      : (typeof scope?.colleague?.id === 'string' ? scope.colleague.id : '');
+    let colleague = null;
+    try {
+      if (colleagueId !== '') colleague = service.configStore.findColleague(colleagueId);
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 读取同事模型配置失败（${colleagueId}）：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!colleague) colleague = scope?.colleague ?? null;
+    if (!colleague) return { primary: null, auxiliary: null };
+    const chatId = typeof scope?.chatId === 'string' ? scope.chatId : '';
+    const threadKey = typeof scope?.threadKey === 'string' ? scope.threadKey : '';
+    let store = null;
+    if (chatId !== '') {
+      try {
+        store = service.getColleagueStore(colleague.id);
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 读取同事数据库失败，无法应用对话模型配置（${colleague.id}）：${error instanceof Error ? error.message : String(error)}`);
+        store = null;
+      }
+    }
+    let primaryState = null;
+    let auxiliaryState = null;
+    if (store && chatId !== '') {
+      try {
+        const chatKey = workspaceChatKey(colleague.id, chatId, threadKey);
+        primaryState = store.getChatModelState?.(chatKey, 'primary') ?? null;
+        auxiliaryState = store.getChatModelState?.(chatKey, 'auxiliary') ?? null;
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 读取对话模型覆盖失败，按默认配置处理（${colleague.id} / ${chatId}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    let globalDefault = null;
+    try {
+      const selection = ctx.agentDefaultModel?.currentSelection?.();
+      if (selection && typeof selection.provider === 'string' && typeof selection.model === 'string') {
+        globalDefault = {
+          provider: selection.provider,
+          model: selection.model,
+          ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== ''
+            ? { reasoningEffort: selection.reasoningEffort }
+            : {}),
+        };
+      }
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 读取 DSH 默认模型失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const primary = resolvePrimaryModelState({
+      state: primaryState,
+      colleagueDefault: colleague.models?.primary ?? null,
+      globalDefault,
+    });
+    const auxiliary = resolveAuxiliaryModelState({
+      state: auxiliaryState,
+      colleagueDefault: colleague.models?.auxiliary ?? null,
+    });
+    const livePrimary = primary.selection ?? resolveLivePrimarySelection({
+      agents: ctx.agents,
+      store,
+      colleagueId: colleague.id,
+      chatId,
+      threadKey,
+    });
+    return { primary: livePrimary, auxiliary: auxiliary.selection };
+  };
+  const llm = new DirectLlm({
+    llm: ctx.llm,
+    defaultModel: ctx.agentDefaultModel,
+    logger,
+    rootCtx: ctx,
+    resolveAuxiliary: (scope) => resolveScopeModels(scope).auxiliary,
+    resolvePrimary: (scope) => resolveScopeModels(scope).primary,
+  });
   let sessionRevision = 0;
   const agentRuntime = new DshAgentRuntime({
     rootCtx: ctx,
@@ -2939,6 +3065,7 @@ export function apply(ctx) {
     getActivity: () => service.getActivity(),
     getUnrestrictedAccess: () => service.configStore.snapshot().unrestrictedAccess === true,
     llm,
+    modelCatalog,
     onSessionChange: () => { sessionRevision += 1; },
     logger,
   });
@@ -2949,7 +3076,10 @@ export function apply(ctx) {
     logger,
     agentRuntime,
     workspaceResolver,
+    llm,
+    modelCatalog,
   });
+  serviceRef = service;
   const approvalBroker = new ApprovalBroker({
     gateway: service.gateway,
     logger,
@@ -3015,6 +3145,9 @@ export function apply(ctx) {
     void service.start().catch((error) => {
       logger.error?.(`[colleague-agent] 启动失败：${safeLogMessage(error)}`);
     });
-    return () => service.dispose();
+    return () => {
+      llm.dispose?.();
+      service.dispose();
+    };
   }, 'colleague-agent: runtime');
 }

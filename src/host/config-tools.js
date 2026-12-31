@@ -106,6 +106,48 @@ const CONFIG_PARAMETERS = {
     enabled: { type: 'boolean', description: 'update 可选：启用或暂停同事连接。' },
     diagnosticEcho: { type: 'boolean', description: 'update 可选：是否开启诊断回声。' },
     allowAgentSend: { type: 'boolean', description: 'update 可选：是否允许其他 DSH Agent 通过 colleague_send_message 以该同事机器人身份代发消息（默认关闭）。' },
+    models: {
+      anyOf: [
+        { type: 'null' },
+        {
+          type: 'object',
+          properties: {
+            primary: {
+              anyOf: [
+                { type: 'null' },
+                {
+                  type: 'object',
+                  properties: {
+                    provider: { type: 'string', description: '模型提供方 id，必须来自当前 DSH 模型目录。' },
+                    model: { type: 'string', description: '模型 id，必须来自当前 DSH 模型目录。' },
+                    reasoningEffort: { type: 'string', description: '可选。思考等级 id；省略时主模型使用模型默认档位。' },
+                  },
+                  required: ['provider', 'model'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+            auxiliary: {
+              anyOf: [
+                { type: 'null' },
+                {
+                  type: 'object',
+                  properties: {
+                    provider: { type: 'string', description: '模型提供方 id，必须来自当前 DSH 模型目录。' },
+                    model: { type: 'string', description: '模型 id，必须来自当前 DSH 模型目录。' },
+                    reasoningEffort: { type: 'string', description: '可选。思考等级 id；省略时辅助模型使用该模型最低支持档。' },
+                  },
+                  required: ['provider', 'model'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+          },
+          additionalProperties: false,
+        },
+      ],
+      description: 'update 可选：同事默认模型。primary 为主模型（未配置时跟随 DSH 全局默认），auxiliary 为辅助模型（未配置时跟随 DSH 共享辅助模型）。传 null 清除对应角色或全部 models；省略字段保持原值。',
+    },
     chatId: {
       type: 'string',
       description: 'set_group_allowed 必填：群 chatId（oc_ 开头），可来自 state 返回的 pendingGroups[].chatId 或用户提供。',
@@ -265,7 +307,7 @@ function sanitizeColleague(colleague) {
   const context = isRecord(colleague?.context) ? colleague.context : {};
   const pendingGroups = Array.isArray(colleague?.pendingGroups) ? colleague.pendingGroups : [];
   const notice = isRecord(colleague?.permissionNotice) ? colleague.permissionNotice : null;
-  return {
+  const sanitized = {
     id: colleague.id,
     label: colleague.label,
     enabled: colleague.enabled === true,
@@ -307,6 +349,22 @@ function sanitizeColleague(colleague) {
       lastSeenAt: group?.lastSeenAt ?? null,
     })),
   };
+  if (isRecord(colleague?.models)) {
+    const models = {};
+    for (const role of ['primary', 'auxiliary']) {
+      const selection = colleague.models[role];
+      if (!isRecord(selection)) continue;
+      models[role] = {
+        provider: typeof selection.provider === 'string' ? selection.provider : '',
+        model: typeof selection.model === 'string' ? selection.model : '',
+        ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== ''
+          ? { reasoningEffort: selection.reasoningEffort }
+          : {}),
+      };
+    }
+    sanitized.models = models;
+  }
+  return sanitized;
 }
 
 export function sanitizeConfigState(state, registration = null) {
@@ -373,6 +431,43 @@ function buildUpdatePayload(args, state) {
     if (!Array.isArray(args.switchableWorkspaceIds)) throw new Error('switchableWorkspaceIds 应为工作区 id 数组');
     payload.switchableWorkspaceIds = args.switchableWorkspaceIds;
     changed = true;
+  }
+
+  if (has(args, 'models')) {
+    const raw = args.models;
+    if (raw === null) {
+      payload.models = null;
+      changed = true;
+    } else if (isRecord(raw)) {
+      const unknown = Object.keys(raw).filter((name) => !['primary', 'auxiliary'].includes(name));
+      if (unknown.length > 0) throw new Error(`models 不支持字段：${unknown.join('、')}`);
+      const models = {};
+      for (const role of ['primary', 'auxiliary']) {
+        if (!has(raw, role)) continue;
+        const value = raw[role];
+        if (value === null) {
+          models[role] = null;
+          continue;
+        }
+        if (!isRecord(value)) throw new Error(`models.${role} 应为对象或 null`);
+        const unknownFields = Object.keys(value).filter((name) => !['provider', 'model', 'reasoningEffort'].includes(name));
+        if (unknownFields.length > 0) throw new Error(`models.${role} 不支持字段：${unknownFields.join('、')}`);
+        const picked = {};
+        for (const field of ['provider', 'model', 'reasoningEffort']) {
+          if (has(value, field)) picked[field] = value[field];
+        }
+        if (typeof picked.provider !== 'string' || picked.provider.trim() === ''
+          || typeof picked.model !== 'string' || picked.model.trim() === '') {
+          throw new Error(`models.${role} 需要提供 provider 和 model`);
+        }
+        models[role] = picked;
+      }
+      if (Object.keys(models).length === 0) throw new Error('models 至少需要包含 primary 或 auxiliary');
+      payload.models = models;
+      changed = true;
+    } else {
+      throw new Error('models 应为对象或 null');
+    }
   }
 
   if (has(args, 'groups')) {

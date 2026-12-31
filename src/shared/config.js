@@ -198,6 +198,55 @@ function normalizeDefaults(raw) {
   };
 }
 
+export const MODEL_ROLES = Object.freeze(['primary', 'auxiliary']);
+
+export function normalizeModelSelection(raw, field = 'model') {
+  const input = requireRecord(raw, field);
+  const unknown = Object.keys(input).filter((key) => !['provider', 'model', 'reasoningEffort'].includes(key));
+  if (unknown.length > 0) {
+    throw new ConfigValidationError(field, `不支持字段：${unknown.join('、')}`);
+  }
+  const provider = requiredString(input.provider, `${field}.provider`, { max: 200 });
+  const model = requiredString(input.model, `${field}.model`, { max: 256 });
+  const effort = input.reasoningEffort === undefined || input.reasoningEffort === null
+    ? ''
+    : requiredString(input.reasoningEffort, `${field}.reasoningEffort`, { max: 64 });
+  return effort === '' ? { provider, model } : { provider, model, reasoningEffort: effort };
+}
+
+function normalizeModels(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) throw new ConfigValidationError('models', '应为对象');
+  const unknown = Object.keys(raw).filter((key) => !MODEL_ROLES.includes(key));
+  if (unknown.length > 0) {
+    throw new ConfigValidationError('models', `不支持字段：${unknown.join('、')}`);
+  }
+  const models = {};
+  for (const role of MODEL_ROLES) {
+    const value = raw[role];
+    if (value === undefined || value === null) continue;
+    models[role] = normalizeModelSelection(value, `models.${role}`);
+  }
+  return Object.keys(models).length > 0 ? models : undefined;
+}
+
+function mergeModelsPatch(current, patch) {
+  if (patch === undefined) return current;
+  if (patch === null) return undefined;
+  if (!isRecord(patch)) return patch;
+  const merged = isRecord(current) ? { ...current } : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (MODEL_ROLES.includes(key)) {
+      if (value === undefined) continue;
+      if (value === null) delete merged[key];
+      else merged[key] = value;
+    } else {
+      merged[key] = value;
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const input = requireRecord(raw, 'colleague');
   const id = optionalString(input.id, 'id', { max: 32, pattern: COLLEAGUE_ID_PATTERN })
@@ -245,7 +294,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const baseSecretRef = makeAppSecretRef(id);
   const candidateSecretRef = input.feishu?.appSecretRef;
   const secretRef = appSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
-  return {
+  const result = {
     id,
     label,
     enabled: booleanValue(input.enabled, 'enabled', true),
@@ -289,6 +338,9 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     diagnosticEcho: booleanValue(input.diagnosticEcho, 'diagnosticEcho', false),
     allowAgentSend: booleanValue(input.allowAgentSend, 'allowAgentSend', false),
   };
+  const models = normalizeModels(input.models);
+  if (models !== undefined) result.models = models;
+  return result;
 }
 
 export function mergeColleaguePatch(base, patch) {
@@ -319,6 +371,9 @@ export function mergeColleaguePatch(base, patch) {
       ...(isRecord(update.context) ? update.context : {}),
     },
   };
+  const models = mergeModelsPatch(current.models, update.models);
+  if (models === undefined) delete merged.models;
+  else merged.models = models;
   return merged;
 }
 

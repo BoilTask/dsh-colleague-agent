@@ -18,3 +18,4 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md](feishu-ai-colleague/design/feishu-ai-colleague-运行中注入与排队优化设计.md) | 已实现（2026-12-31，真机验收待执行） | 实现、评审或排查回复进行中新消息注入、综合判断回写、优先处理与多段答案拆卡前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-完成卡片性能与用量设计.md](feishu-ai-colleague/design/feishu-ai-colleague-完成卡片性能与用量设计.md) | 已实现（2026-12-31，自动化测试通过，真机验收待执行） | 实现、评审或排查完成卡片性能用量指标块（Token 用量、TPS、TTFT、缓存命中与模型耗时展示）前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-流式与多轮交互调研.md](feishu-ai-colleague/design/feishu-ai-colleague-流式与多轮交互调研.md) | 阶段 1、2 已实现 | 准备实现流式回复、工具步骤展示或审批卡片交互前读 |
+| [feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md](feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md) | 已实现（2026-12-31，自动化测试通过，真机验收待执行） | 实现、评审或排查同事主/辅助模型、思考等级、同事默认模型与 `chat_model_state` 前读 |
