@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - name: Verify tag matches package version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $expected = "v$version"
+          if ("$env:GITHUB_REF_NAME" -ne $expected) {
+            throw "Tag $env:GITHUB_REF_NAME does not match package.json version $version (expected $expected)"
+          }
+      - run: npm ci
+      - run: npm run check:privacy
+      - run: npm test
+      - run: npm pack --dry-run
+      - name: Pack tarball
+        run: npm pack
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tgz = (Get-ChildItem -Filter 'dsh-colleague-agent-*.tgz' | Select-Object -First 1).FullName
+          if (-not $tgz) { throw 'Tarball not found' }
+          gh release create $env:GITHUB_REF_NAME $tgz --title $env:GITHUB_REF_NAME --generate-notes --verify-tag
+      - name: Stage npm publish (Trusted Publishing / OIDC)
+        if: ${{ vars.NPM_PUBLISH == 'true' }}
+        run: npm stage publish
