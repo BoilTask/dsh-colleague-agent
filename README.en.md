@@ -17,6 +17,7 @@ A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark group
 
 ## Features
 
+- **Positioning**: every app connected through the plugin is an AI colleague that can complete tasks independently — most of the time, you can work with it just like a real colleague.
 - **Multiple colleagues**: add Feishu / Lark custom apps by QR code (new or existing apps) with automatic permission setup, or enter App ID / App Secret manually. Each colleague has its own credential reference, workspace, allowed groups, approval whitelist, persona, and local SQLite database.
 - **Group and private chats**: group messages are judged by a Gate before replying, with a merge window, per-chat minimum interval, queueing, and per-topic sessions. Private chats reply directly. Readable messages from other bots are recognized for limited collaboration.
 - **In-Feishu interaction**: processing reactions, queued / progress / final cards, CardKit streaming cards with PATCH fallback, approval and question cards, attachment send/receive, and sensitive outbound review.
