@@ -11,7 +11,7 @@
 
 | 主题 | 结论 |
 | --- | --- |
-| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏为「性能用量」+ 灰色摘要（`12.3k tokens · 42 tok/s`），嵌套子面板标题不加粗；外层「执行过程」标题保持加粗，卡片底部完成时间和其它面板不变。正文为一行等宽紧凑指标块（单个 `column_set`，`flex_mode: flow`；每格是 `width: fill`、灰底、`corner_radius: 8px`、`padding: 8px` 的 `interactive_container`，挂静默 `noop` 回调；块内两行：标签 notation 灰色、数值 heading 默认色；单位并入标签）+ 单行灰色 notation 页脚：按可用数据依次生成「输入 tokens」「输出 tokens」「缓存读取」「缓存命中」至多四块；页脚依次展示模型、首字延迟、模型耗时、缓存写入、含推理 token 与「不含子任务用量」（按数据存在性追加）。原正文中与标题摘要重复的第一行已删除。 |
+| 位置与样式 | 在 `buildProcessPanel` 的最前面插入嵌套 `collapsible_panel`（`element_id: performance_panel`），默认折叠、沿用 `margin: 0px 0px 0px 12px`。标题栏为「性能用量」+ 灰色摘要（`12.3k tokens · 42 tok/s`），嵌套子面板标题不加粗；外层「执行过程」标题保持加粗，卡片底部完成时间和其它面板不变。正文为一行等宽紧凑指标块（单个 `column_set`，`flex_mode: flow`；每格是 `width: fill`、灰底、`corner_radius: 8px`、`padding: 8px` 的 `interactive_container`，`behaviors` 为不带 `value` 的 `[{ type: 'callback' }]`，客户端按纯展示处理、点不动且可选字；块内两行：标签 notation 灰色、数值 heading 默认色；单位并入标签）+ 单行灰色 notation 页脚：按可用数据依次生成「输入 tokens」「输出 tokens」「缓存读取」「缓存命中」至多四块；页脚依次展示模型、首字延迟、模型耗时、缓存写入、含推理 token 与「不含子任务用量」（按数据存在性追加）。原正文中与标题摘要重复的第一行已删除。 |
 | 数据来源 | 只统计当前主会话根 Agent 的模型请求：在 `runAction` 中监听 DSH 的 `agent/request-finish` waterfall 事件（保持 `next()` 链路），读取 `usage`、`config.provider/model`、`startTime`、`endTime`；在 `agent/assistant-stream` 的 chunk 帧记录每个 `attemptId` 的首个 token 时间（与 DSH `isTokenDelta` 同口径：非空文本/推理增量，或带名称/非空参数的 tool-call 增量）。 |
 | Token 用量口径 | 汇总每次已完成请求的精确 provider 用量：总用量 = 输入侧（未缓存输入 + 缓存读取 + 缓存写入）+ 输出；缓存命中率 = 缓存读取 / 输入侧总量；推理 token 作为输出的子集展示。不折算金额。DSH 的 `TokenUsage.inputTokens` 只含未缓存输入；缺缓存桶但提供 `totalTokens` 时仍可展示输入/输出，只是不展示缓存明细。 |
 | TPS / TTFT / 模型耗时 | TPS（界面标签「输出速度」）= 输出 token / 首字后的解码时长（`endTime - firstTokenAt`），不含 TTFT 与工具时间，与 DSH `sessionStats` 口径一致；TTFT（「首字延迟」）= 每次有首字的请求 `firstTokenAt - startTime` 的平均值，明细里带请求次数；模型耗时为每次请求 `endTime - startTime` 之和。 |
@@ -24,7 +24,7 @@
 
 - `src/host/agent-runtime.js`：`isTokenDeltaChunk`、`plainTokenUsage` 辅助函数；`runAction` 在 `onProgress` 订阅块内维护 `attemptFirstTokenAt`、`startedAttempts`、`finishedAttempts`、`unfinishedAttempts`，新增 `agent/request-finish` 监听并发出 `model-request` 进度事件；`turn-end` 进度事件附带 `incompleteRequests`。监听器沿用现有 `disposers` 释放。
 - `src/host/cards.js`：`CARDKIT_ELEMENT_IDS.performance`；`ProgressState` 收集 `modelRequests`、`turnEndReason`、`modelRequestsIncomplete`；`normalizeAttemptUsage` / `summarizeModelRequests` 校验并汇总；`buildPerformancePanel` 生成嵌套面板；`buildProcessPanel` 支持 `showPerformance` 并把它放在最前面，`buildOutcomeCard` 关闭展示；新增 Token/延迟/速率/缓存命中格式化函数。
-- `src/host/cards.js` 指标块：`performanceMetricTiles` 生成指标块数据，`performanceMetricColumns` 生成单行 `column_set`（`flex_mode: flow`），`performanceMetricColumn` 生成灰底圆角 `interactive_container`，`performanceFooterLines` 生成单行页脚；`plainTextDiv` 统一普通文本字号与颜色。`CARD_NOOP_ACTION` 为胶囊与指标块的静默回调标识，`src/host/index.js` 的 `handleCardAction` 对 `action === 'noop'` 直接返回 `undefined`，不弹提示也不触发审批/问答。
+- `src/host/cards.js` 指标块：`performanceMetricTiles` 生成指标块数据，`performanceMetricColumns` 生成单行 `column_set`（`flex_mode: flow`），`performanceMetricColumn` 生成灰底圆角 `interactive_container`，`performanceFooterLines` 生成单行页脚；`plainTextDiv` 统一普通文本字号与颜色。`interactive_container` 的 `behaviors` 不带 `value`（参考卡片验证：客户端不把它当可点击目标，文字可选中）；`src/host/index.js` 的 `handleCardAction` 对缺少 `value` 的回调直接返回 `undefined`，旧卡片遗留的 `action === 'noop'` 也静默忽略。
 - 测试：`test/agent-runtime.test.mjs` 覆盖 `request-finish` 透传与 `next()` 保留、首字时间、重试/多请求、畸形 usage、流未收尾计数和监听释放；`test/cards.test.mjs` 覆盖面板顺序与指标块结构、指标计算、usage 不完整降级、可选缓存桶、子任务提示、简单回复出现过程面板、结果卡隐藏和缓存命中率不四舍五入到 100%。
 
 ## 已知边界与待验证

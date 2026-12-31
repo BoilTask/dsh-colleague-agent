@@ -3210,7 +3210,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.ok(notesPanel);
   const stepRow = stepsPanel.elements[0];
   assert.equal(stepRow.columns[0].elements[0].content, "<text_tag color='neutral'>1</text_tag>");
-  assert.equal(stepRow.columns[1].elements[0].elements[0].content, '🔍 搜索文件内容');
+  assert.equal(stepRow.columns[1].elements[0].elements[0].content, "<font color='#737a87ff'>搜索文件内容</font>");
   assert.equal(stepRow.columns[2].elements[0].content, '`部署`');
   assert.match(notesPanel.elements[0].content, /我先查一下/);
   assert.equal(lastMarkdownContent(finalCard), '结论是 A。');
@@ -3922,7 +3922,7 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
   assert.equal(failedCard.body.elements[0].tag, 'collapsible_panel');
   assert.equal(failedCard.body.elements[0].expanded, false);
   const failedStep = failedCard.body.elements[0].elements[0].elements[0];
-  assert.equal(failedStep.columns[1].elements[0].elements[0].content, '📄 读取');
+  assert.equal(failedStep.columns[1].elements[0].elements[0].content, "<font color='#737a87ff'>读取</font>");
   assert.match(failedStep.columns[2].elements[0].content, /`cards\.js`/);
   assert.match(failedCard.body.elements.at(-1).content, /没能生成回复/);
 });

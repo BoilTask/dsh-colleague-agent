@@ -23,7 +23,7 @@ export const CARDKIT_ELEMENT_IDS = Object.freeze({
   notes: 'notes_panel',
   answer: 'answer',
 });
-// 纯展示的圆角胶囊和指标块用交互容器实现，挂一个静默回调；点击由宿主忽略，不产生动作。
+// 旧版卡片里圆角胶囊和指标块带过 value.action=noop 的回调；保留标识用于静默忽略这些历史卡片。
 export const CARD_NOOP_ACTION = 'noop';
 export const CARDKIT_STREAMING_CONFIG = Object.freeze({
   print_frequency_ms: Object.freeze({ default: 70, android: 70, ios: 70, pc: 70 }),
@@ -116,6 +116,62 @@ function toolStyle(name) {
     if (key.startsWith(prefix)) return style;
   }
   return DEFAULT_TOOL_STYLE;
+}
+
+// 胶囊里的前缀图标：飞书卡片标准图标 token（线性、灰色），比 emoji 更接近原生智能体卡片的观感。
+const TOOL_ICON_TOKENS = Object.freeze({
+  skill: 'plugin_outlined',
+  read: 'doc_outlined',
+  read_image: 'image_outlined',
+  write: 'edit_outlined',
+  edit: 'edit_outlined',
+  apply_patch: 'edit_outlined',
+  grep: 'search_outlined',
+  glob: 'search_outlined',
+  pwsh: 'command_outlined',
+  bash: 'command_outlined',
+  web_search: 'internet_outlined',
+  web_fetch: 'internet_outlined',
+  ask_user_question: 'maybe_outlined',
+  subagent: 'robot_outlined',
+  subagent_fork: 'robot_outlined',
+  spawn_teammate: 'robot_outlined',
+  list_agents: 'robot_outlined',
+  send_message: 'mail_outlined',
+  wait_agent: 'time_outlined',
+  team_task_create: 'list-check_outlined',
+  team_task_get: 'list-check_outlined',
+  team_task_list: 'list-check_outlined',
+  team_task_update: 'list-check_outlined',
+  cua: 'mouse_outlined',
+  cua_run_code: 'mouse_outlined',
+  present: 'attachment_outlined',
+  colleague_send_attachment: 'attachment_outlined',
+  colleague_read_attachments: 'attachment_outlined',
+  colleague_memory_search: 'label-custom_outlined',
+  colleague_memory_save: 'label-custom_outlined',
+  colleague_memory_forget: 'label-custom_outlined',
+  colleague_history_search: 'history_outlined',
+  colleague_route_midrun_messages: 'forward_outlined',
+  colleague_switch_workspace: 'folder_outlined',
+});
+const TOOL_ICON_PREFIXES = Object.freeze([
+  ['terminal_', 'command_outlined'],
+  ['schedule_', 'alarm-clock_outlined'],
+  ['job_', 'setting_outlined'],
+  ['colleague_', 'plugin_outlined'],
+  ['team_task_', 'list-check_outlined'],
+  ['subagent', 'robot_outlined'],
+]);
+const DEFAULT_TOOL_ICON_TOKEN = 'tool-addblock_outlined';
+
+function toolIconToken(name) {
+  const key = typeof name === 'string' ? name : '';
+  if (Object.hasOwn(TOOL_ICON_TOKENS, key)) return TOOL_ICON_TOKENS[key];
+  for (const [prefix, token] of TOOL_ICON_PREFIXES) {
+    if (key.startsWith(prefix)) return token;
+  }
+  return DEFAULT_TOOL_ICON_TOKEN;
 }
 
 function normalizeText(value) {
@@ -516,7 +572,8 @@ function performanceMetricColumn({ label, value }) {
       corner_radius: '8px',
       padding: '8px',
       vertical_spacing: '4px',
-      behaviors: [{ type: 'callback', value: { action: CARD_NOOP_ACTION } }],
+      // 回调不带 value：客户端不会把它当可点击目标，文字也能正常选中。
+      behaviors: [{ type: 'callback' }],
       elements: [
         plainTextDiv(label, 'notation', 'grey'),
         plainTextDiv(value, 'heading', 'default'),
@@ -1180,20 +1237,23 @@ function stepTargetMarkup(step, style) {
   return step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`;
 }
 
-function stepPill(step, style) {
+function stepPill(step) {
   return {
     tag: 'interactive_container',
     width: 'auto',
     background_style: 'default',
     has_border: true,
-    border_color: 'grey',
-    corner_radius: '40px',
-    padding: '2px 10px',
+    corner_radius: '20px',
+    padding: '4px 10px 4px 10px',
+    direction: 'horizontal',
     vertical_align: 'center',
-    behaviors: [{ type: 'callback', value: { action: CARD_NOOP_ACTION } }],
+    // 与参考卡片一致：callback 不带 value，客户端按纯展示处理，点不动且可选字。
+    behaviors: [{ type: 'callback' }],
     elements: [{
       tag: 'markdown',
-      content: neutralizeMentions(`${style.icon} ${step.action}`),
+      content: neutralizeMentions(`<font color='#737a87ff'>${step.action}</font>`),
+      icon: { tag: 'standard_icon', token: toolIconToken(step.name), color: 'grey' },
+      margin: '-2px 0px 0px 0px',
       text_size: 'notation',
     }],
   };
@@ -1217,7 +1277,7 @@ function stepRowElements(step, number) {
       tag: 'column',
       width: 'auto',
       vertical_align: 'center',
-      elements: [stepPill(step, style)],
+      elements: [stepPill(step)],
     },
   ];
   const parts = [];

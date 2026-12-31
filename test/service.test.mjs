@@ -1497,6 +1497,14 @@ test('service routes question commands and card actions to the question broker a
     await service.handleCardAction(id, { event: { action: { value: { action: 'noop' } } } }),
     undefined,
   );
+  assert.equal(
+    await service.handleCardAction(id, { event: { action: { value: undefined } } }),
+    undefined,
+  );
+  assert.equal(
+    await service.handleCardAction(id, { event: { action: {} } }),
+    undefined,
+  );
   await service.toggleColleague({ id, enabled: false });
   assert.deepEqual(questionCancels, [id]);
   await service.toggleColleague({ id, enabled: true });

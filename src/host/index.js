@@ -2878,6 +2878,8 @@ export class FeishuColleagueService {
     const colleague = this.configStore.findColleague(colleagueId);
     if (!colleague) return { toast: { type: 'error', content: '同事配置不存在' } };
     const value = payload?.event?.action?.value ?? payload?.action?.value;
+    // 纯展示的圆角胶囊和指标块用不带 value 的 callback，客户端不会把它当可点击目标；若仍回调则静默忽略。
+    if (value === undefined || value === null) return undefined;
     const action = value !== null && typeof value === 'object' ? value.action : '';
     // 圆角胶囊与指标块是纯展示的交互容器，点击静默忽略。
     if (action === 'noop') return undefined;
