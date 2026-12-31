@@ -495,12 +495,7 @@ function plainTextDiv(content, textSize, textColor) {
   };
 }
 
-function performanceMetricColumn({ label, value, detail }) {
-  const elements = [
-    plainTextDiv(label, 'notation', 'grey'),
-    plainTextDiv(value, 'heading', 'default'),
-  ];
-  if (detail !== '') elements.push(plainTextDiv(detail, 'notation', 'grey'));
+function performanceMetricColumn({ label, value }) {
   return {
     tag: 'column',
     width: 'weighted',
@@ -509,87 +504,62 @@ function performanceMetricColumn({ label, value, detail }) {
     vertical_spacing: '4px',
     background_style: 'grey',
     padding: '8px',
-    elements,
+    elements: [
+      plainTextDiv(label, 'notation', 'grey'),
+      plainTextDiv(value, 'heading', 'default'),
+    ],
   };
 }
 
 function performanceMetricTiles(summary) {
   const tiles = [];
   if (summary.usageAvailable) {
-    tiles.push({
-      label: '输入',
-      value: formatExactCount(summary.promptTokens),
-      detail: 'tokens',
-    });
-    tiles.push({
-      label: '输出',
-      value: formatExactCount(summary.outputTokens),
-      detail: summary.reasoningTokens !== null && summary.reasoningTokens > 0
-        ? `含推理 ${formatExactCount(summary.reasoningTokens)}`
-        : 'tokens',
-    });
+    tiles.push({ label: '输入 tokens', value: formatExactCount(summary.promptTokens) });
+    tiles.push({ label: '输出 tokens', value: formatExactCount(summary.outputTokens) });
   }
   if (summary.ttftMs !== null) {
-    tiles.push({
-      label: '首字延迟',
-      value: formatLatency(summary.ttftMs),
-      detail: '平均每次请求',
-    });
+    tiles.push({ label: '首字延迟', value: formatLatency(summary.ttftMs) });
   }
   if (summary.usageAvailable && summary.cacheHitPercent !== '') {
-    const cacheParts = [];
-    if (summary.cacheReadTokens !== null) cacheParts.push(`读取 ${formatExactCount(summary.cacheReadTokens)}`);
-    if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) cacheParts.push(`写入 ${formatExactCount(summary.cacheWriteTokens)}`);
-    tiles.push({
-      label: '缓存命中',
-      value: summary.cacheHitPercent,
-      detail: cacheParts.join(' · '),
-    });
+    tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
   }
   return tiles;
 }
 
-function performanceMetricRows(tiles) {
-  if (tiles.length === 0) return [];
-  const perRow = tiles.length > 3 ? 2 : 3;
-  const rows = [];
-  for (let index = 0; index < tiles.length; index += perRow) rows.push(tiles.slice(index, index + perRow));
-  return rows.map((rowTiles, rowIndex) => ({
+function performanceMetricColumns(tiles) {
+  if (tiles.length === 0) return null;
+  return {
     tag: 'column_set',
     horizontal_spacing: '8px',
     horizontal_align: 'left',
-    flex_mode: 'none',
-    margin: rowIndex === 0 ? '0px' : '8px 0px 0px 0px',
-    columns: rowTiles.map((tile) => performanceMetricColumn(tile)),
-  }));
+    // 宽屏四块等宽一行；窄屏由飞书按 flow 自动换行，避免四列被挤压。
+    flex_mode: 'flow',
+    columns: tiles.map((tile) => performanceMetricColumn(tile)),
+  };
 }
 
-function performanceFooterLines(summary, { hasSubtasks = false, showCacheDetail = false } = {}) {
-  const lines = [];
-  const provenance = [];
-  if (summary.routes.length > 0) provenance.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
-  if (summary.llmMs !== null && summary.llmMs > 0) provenance.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
-  if (hasSubtasks) provenance.push('不含子任务用量');
-  lines.push(provenance.join(' · '));
-  if (showCacheDetail) {
-    const cacheParts = [];
-    if (summary.cacheReadTokens !== null) cacheParts.push(`缓存读取 ${formatExactCount(summary.cacheReadTokens)}`);
-    if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) cacheParts.push(`缓存写入 ${formatExactCount(summary.cacheWriteTokens)}`);
-    if (cacheParts.length > 0) lines.push(cacheParts.join(' · '));
-  }
-  return lines;
+function performanceFooterLines(summary, { hasSubtasks = false } = {}) {
+  const parts = [];
+  if (summary.routes.length > 0) parts.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
+  if (summary.llmMs !== null && summary.llmMs > 0) parts.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
+  if (summary.cacheReadTokens !== null) parts.push(`缓存读取 ${formatExactCount(summary.cacheReadTokens)}`);
+  if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) parts.push(`缓存写入 ${formatExactCount(summary.cacheWriteTokens)}`);
+  if (summary.reasoningTokens !== null && summary.reasoningTokens > 0) parts.push(`含推理 ${formatExactCount(summary.reasoningTokens)} tokens`);
+  if (hasSubtasks) parts.push('不含子任务用量');
+  return parts.length > 0 ? [parts.join(' · ')] : [];
 }
 
 function performanceBodyElements(summary, { hasSubtasks = false } = {}) {
   const tiles = performanceMetricTiles(summary);
-  const elements = performanceMetricRows(tiles);
-  const showCacheDetail = !tiles.some((tile) => tile.label === '缓存命中');
-  for (const line of performanceFooterLines(summary, { hasSubtasks, showCacheDetail })) {
+  const elements = [];
+  const columns = performanceMetricColumns(tiles);
+  if (columns) elements.push(columns);
+  for (const line of performanceFooterLines(summary, { hasSubtasks })) {
     elements.push({
       tag: 'markdown',
       content: `<font color='grey'>${line}</font>`,
       text_size: 'notation',
-      margin: '8px 0px 0px 0px',
+      margin: tiles.length > 0 ? '8px 0px 0px 0px' : '0px',
     });
   }
   return elements;

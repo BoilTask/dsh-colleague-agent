@@ -75,7 +75,7 @@ function performanceTiles(panel) {
     if (element.tag !== 'column_set') continue;
     for (const column of element.columns) {
       const texts = column.elements.map((item) => item.text?.content ?? '');
-      tiles.push({ label: texts[0], value: texts[1], detail: texts[2] ?? '' });
+      tiles.push({ label: texts[0], value: texts[1] });
     }
   }
   return tiles;
@@ -1368,22 +1368,24 @@ test('performance panel renders aligned metric tiles and a provenance footer fir
   assert.equal(perf.expanded, false);
   assert.equal(perf.margin, '0px 0px 0px 12px');
   assert.equal(perf.header.title.content, "性能用量 · <font color='grey'>5.4k tokens · 444 tok/s</font>");
-  assert.equal(perf.elements.filter((element) => element.tag === 'column_set').length, 2);
+  assert.equal(perf.elements.filter((element) => element.tag === 'column_set').length, 1);
   assert.deepEqual(performanceTiles(perf), [
-    { label: '输入', value: '4,950', detail: 'tokens' },
-    { label: '输出', value: '400', detail: '含推理 100' },
-    { label: '首字延迟', value: '150ms', detail: '平均每次请求' },
-    { label: '缓存命中', value: '38.4%', detail: '读取 1,900 · 写入 50' },
+    { label: '输入 tokens', value: '4,950' },
+    { label: '输出 tokens', value: '400' },
+    { label: '首字延迟', value: '150ms' },
+    { label: '缓存命中', value: '38.4%' },
   ]);
-  const firstRow = perf.elements[0];
-  assert.equal(firstRow.columns.length, 2);
-  assert.equal(firstRow.columns[0].background_style, 'grey');
-  assert.equal(firstRow.columns[0].padding, '8px');
-  assert.equal(firstRow.columns[0].elements[0].text.text_size, 'notation');
-  assert.equal(firstRow.columns[0].elements[1].text.text_size, 'heading');
+  const row = perf.elements[0];
+  assert.equal(row.flex_mode, 'flow');
+  assert.equal(row.columns.length, 4);
+  assert.equal(row.columns[0].background_style, 'grey');
+  assert.equal(row.columns[0].padding, '8px');
+  assert.equal(row.columns[0].elements.length, 2);
+  assert.equal(row.columns[0].elements[0].text.text_size, 'notation');
+  assert.equal(row.columns[0].elements[1].text.text_size, 'heading');
   const footer = perf.elements.at(-1);
   assert.equal(footer.tag, 'markdown');
-  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1.2s · 不含子任务用量</font>");
+  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1.2s · 缓存读取 1,900 · 缓存写入 50 · 含推理 100 tokens · 不含子任务用量</font>");
   assert.equal(footer.text_size, 'notation');
   assert.equal(elementText(perf).includes('性能与用量'), false);
   const ids = process.elements.map((element) => element.element_id);
@@ -1419,8 +1421,9 @@ test('performance panel withholds token totals when usage accounting is incomple
   assert.ok(progressPerf);
   assert.equal(progressPerf.header.title.content.includes('tokens'), false);
   assert.deepEqual(performanceTiles(progressPerf), [
-    { label: '首字延迟', value: '150ms', detail: '平均每次请求' },
+    { label: '首字延迟', value: '150ms' },
   ]);
+  assert.equal(progressPerf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1s</font>");
   assert.equal(elementText(progressPerf).includes('输出速度'), false);
   assert.equal(elementText(progressPerf).includes('tokens'), false);
   clock = 3000;
@@ -1447,12 +1450,13 @@ test('performance panel respects final outcome rules and optional usage buckets'
   const perf = panelById(progress, 'performance_panel');
   assert.equal(perf.header.title.content, "性能用量 · <font color='grey'>550 tokens · 100 tok/s</font>");
   assert.deepEqual(performanceTiles(perf), [
-    { label: '输入', value: '500', detail: 'tokens' },
-    { label: '输出', value: '50', detail: 'tokens' },
-    { label: '首字延迟', value: '100ms', detail: '平均每次请求' },
+    { label: '输入 tokens', value: '500' },
+    { label: '输出 tokens', value: '50' },
+    { label: '首字延迟', value: '100ms' },
   ]);
   assert.equal(perf.elements.filter((element) => element.tag === 'column_set').length, 1);
   assert.equal(perf.elements[0].columns.length, 3);
+  assert.equal(perf.elements[0].flex_mode, 'flow');
   assert.equal(elementText(perf).includes('缓存'), false);
   clock = 2000;
   state.apply({ type: 'turn-end', reason: 'completed' });
@@ -1496,9 +1500,10 @@ test('performance panel keeps a partial cache hit below 100 percent', () => {
   const card = buildProgressCard({ label: '小同', state });
   const perf = panelById(card, 'performance_panel');
   assert.deepEqual(performanceTiles(perf), [
-    { label: '输入', value: '10,000', detail: 'tokens' },
-    { label: '输出', value: '1', detail: 'tokens' },
-    { label: '首字延迟', value: '100ms', detail: '平均每次请求' },
-    { label: '缓存命中', value: '99.9%', detail: '读取 9,999' },
+    { label: '输入 tokens', value: '10,000' },
+    { label: '输出 tokens', value: '1' },
+    { label: '首字延迟', value: '100ms' },
+    { label: '缓存命中', value: '99.9%' },
   ]);
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1s · 缓存读取 9,999</font>");
 });
