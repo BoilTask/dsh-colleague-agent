@@ -2964,7 +2964,6 @@ export function apply(ctx) {
     approvalBroker,
     logger,
     spinnerCacheFile: path.join(dataDir, 'loading-spinners.json'),
-    dotCacheFile: path.join(dataDir, 'separator-dots.json'),
   });
   const cardMappingObserver = installCardMappingObserver({
     pipeline,

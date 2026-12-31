@@ -3211,8 +3211,8 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   const stepRow = stepsPanel.elements[0];
   assert.equal(stepRow.columns[0].elements[0].content, "<font color='#8f959e'>1</font>");
   const stepContent = stepRow.columns[1].elements;
-  assert.equal(stepContent[0].tag, 'column_set');
-  assert.equal(stepContent[0].columns[1].elements[0].elements[0].text.content, '搜索文件内容');
+  assert.equal(stepContent[0].tag, 'interactive_container');
+  assert.equal(stepContent[0].elements[0].text.content, '搜索文件内容');
   assert.equal(stepContent[1].content, '`部署`');
   assert.match(notesPanel.elements[0].content, /我先查一下/);
   assert.equal(lastMarkdownContent(finalCard), '结论是 A。');
@@ -3675,9 +3675,8 @@ test('progress cards upload the spinner image once per colleague and reuse the p
   first.pipeline.accept(first.state.colleague, message({ messageId: 'om_spin_1' }), first.store);
   await first.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(uploads.length, 2);
+  assert.equal(uploads.length, 1);
   assert.equal(path.basename(uploads[0].imagePath), 'loading-spinner.gif');
-  assert.equal(path.basename(uploads[1].imagePath), 'separator-dot.png');
   const statusRow = gateway.createdCards[0].card.body.elements[0];
   assert.equal(statusRow.tag, 'column_set');
   const spinner = statusRow.columns[0].elements[0];
@@ -3692,10 +3691,6 @@ test('progress cards upload the spinner image once per colleague and reuse the p
   assert.equal(cached.version, 2);
   assert.equal(cached.colleagues['colleague-1'].imageKey, 'img_spinner_cached');
   assert.match(cached.colleagues['colleague-1'].assetFingerprint, /^[0-9a-f]{64}$/);
-  const dotCached = JSON.parse(await readFile(path.join(dir, 'separator-dots.json'), 'utf8'));
-  assert.equal(dotCached.version, 1);
-  assert.equal(dotCached.colleagues['colleague-1'].imageKey, 'img_spinner_cached');
-  assert.match(dotCached.colleagues['colleague-1'].assetFingerprint, /^[0-9a-f]{64}$/);
 
   const restartedGateway = createCardKitGateway();
   let restartedUploads = 0;
@@ -3744,7 +3739,7 @@ test('spinner cache entries from an old format or an old asset fingerprint are r
     ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `om_spin_${label}` }), ctx.store);
     await ctx.scheduler.runPending();
     await waitFor(() => gateway.reactionsRemoved.length === 1);
-    assert.equal(uploads.length, 2, label);
+    assert.equal(uploads.length, 1, label);
     const row = gateway.createdCards[0].card.body.elements[0];
     assert.equal(row.tag, 'column_set', label);
     assert.equal(row.columns[0].elements[0].img_key, `img_spinner_${label}`, label);
@@ -3777,7 +3772,7 @@ test('spinner upload failures fall back to plain status rows and retry after the
     await ctx.scheduler.runPending();
     await waitFor(() => gateway.reactionsRemoved.length === index);
   }
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 1);
   assert.equal(gateway.createdCards[0].card.body.elements[0].tag, 'markdown');
   assert.equal(gateway.createdCards[1].card.body.elements[0].tag, 'markdown');
   assert.match(ctx.logger.warnings.join('\n'), /上传进度转圈图失败，暂时使用无图状态行/);
@@ -3786,7 +3781,7 @@ test('spinner upload failures fall back to plain status rows and retry after the
   ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_fail_3' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 3);
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 2);
   const row = gateway.createdCards[2].card.body.elements[0];
   assert.equal(row.tag, 'column_set');
   assert.equal(row.columns[0].elements[0].img_key, 'img_spinner_retry');
@@ -3819,7 +3814,7 @@ test('a spinner card creation failure clears the cached image, retries without i
   ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_1' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(uploads, 2);
+  assert.equal(uploads, 1);
   assert.equal(createCalls, 2);
   const first = createdCards[0].body.elements[0];
   assert.equal(first.tag, 'column_set');
@@ -3832,11 +3827,11 @@ test('a spinner card creation failure clears the cached image, retries without i
   ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_2' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
-  assert.equal(uploads, 3);
+  assert.equal(uploads, 2);
   assert.equal(createCalls, 3);
   const retried = createdCards[2].body.elements[0];
   assert.equal(retried.tag, 'column_set');
-  assert.equal(retried.columns[0].elements[0].img_key, 'img_spinner_3');
+  assert.equal(retried.columns[0].elements[0].img_key, 'img_spinner_2');
   assert.equal(ctx.store.entries().filter((entry) => entry.status === 'sent').length, 2);
 });
 
@@ -3929,7 +3924,7 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
   assert.equal(failedCard.body.elements[0].tag, 'collapsible_panel');
   assert.equal(failedCard.body.elements[0].expanded, false);
   const failedStep = failedCard.body.elements[0].elements[0].elements[0];
-  assert.equal(failedStep.columns[1].elements[0].columns[1].elements[0].elements[0].text.content, '读取');
+  assert.equal(failedStep.columns[1].elements[0].elements[0].text.content, '读取');
   assert.match(failedStep.columns[1].elements[1].content, /`cards\.js`/);
   assert.match(failedCard.body.elements.at(-1).content, /没能生成回复/);
 });

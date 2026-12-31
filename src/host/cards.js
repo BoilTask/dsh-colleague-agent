@@ -675,7 +675,6 @@ export class ProgressState {
     this.statusDisplay = null;
     this.subtasks = [];
     this.subtaskTotal = 0;
-    this.dotImageKey = '';
     this.modelRequests = [];
     this.modelRequestsIncomplete = false;
     this.turnEndReason = '';
@@ -1265,35 +1264,9 @@ function stepPill(step) {
   };
 }
 
-function stepSeparatorElements(dotImageKey) {
-  if (typeof dotImageKey === 'string' && dotImageKey !== '') {
-    return [{
-      tag: 'img',
-      img_key: dotImageKey,
-      alt: { tag: 'plain_text', content: '' },
-      size: '5px 5px',
-      scale_type: 'crop_center',
-      transparent: true,
-      preview: false,
-    }];
-  }
-  // 上传素材不可用时不放分隔符（留一个空白占位），保证任何情况下都不会出现可被选中的文字圆点。
-  return [{ tag: 'markdown', content: ' ', text_size: 'notation' }];
-}
-
-function stepRowElements(step, number, dotImageKey = '') {
+function stepRowElements(step, number) {
   const style = toolStyle(step.name);
-  const content = [{
-    tag: 'column_set',
-    horizontal_spacing: '4px',
-    horizontal_align: 'left',
-    flex_mode: 'none',
-    vertical_align: 'center',
-    columns: [
-      { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements(dotImageKey) },
-      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
-    ],
-  }];
+  const content = [stepPill(step)];
   const parts = [];
   const target = stepTargetMarkup(step, style);
   if (target !== '') parts.push(target);
@@ -1306,7 +1279,7 @@ function stepRowElements(step, number, dotImageKey = '') {
       text_size: 'notation',
     });
   }
-  // 固定两行式：第一行圆点图 + 胶囊（序号在左列），第二行目标/状态描述。
+  // 固定两行式：序号在左列，右列第一行是胶囊、第二行是目标/状态描述；不再放分隔符，避免任何元素被拖选或复制。
   // flow 在内容过长时仍会出现显示不全，两行式不依赖列宽分配，桌面与手机都稳定。
   return {
     tag: 'column_set',
@@ -1337,14 +1310,14 @@ function stepRowElements(step, number, dotImageKey = '') {
   };
 }
 
-function stepElements(steps, dotImageKey = '') {
+function stepElements(steps) {
   const elements = [];
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
   if (omitted > 0) {
     elements.push({ tag: 'markdown', content: neutralizeMentions(`<font color='grey'>另有 ${omitted} 步已省略</font>`), text_size: 'notation' });
   }
-  for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1, dotImageKey));
+  for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1));
   return elements;
 }
 
@@ -1427,7 +1400,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
       elementId: CARDKIT_ELEMENT_IDS.steps,
       title: summaryLine === '' ? '工具步骤' : `工具步骤 · <font color='grey'>${summaryLine}</font>`,
       expanded: false,
-      elements: stepElements(state.steps, typeof state?.dotImageKey === 'string' ? state.dotImageKey : ''),
+      elements: stepElements(state.steps),
       nested: true,
     }));
   }
