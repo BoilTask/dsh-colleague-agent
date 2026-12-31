@@ -101,6 +101,16 @@ function performanceTiles(panel) {
   return tiles;
 }
 
+function countCardElements(node) {
+  if (!node || typeof node !== 'object') return 0;
+  if (Array.isArray(node)) return node.reduce((sum, item) => sum + countCardElements(item), 0);
+  let count = typeof node.tag === 'string' ? 1 : 0;
+  for (const value of Object.values(node)) {
+    if (value && typeof value === 'object') count += countCardElements(value);
+  }
+  return count;
+}
+
 function processPanel(card) {
   return card.body.elements.find((element) => element.element_id === 'process_panel') ?? null;
 }
@@ -1620,4 +1630,43 @@ test('performance panel keeps a partial cache hit below 100 percent', () => {
     { label: '缓存命中', value: '99.9%' },
   ]);
   assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 100ms · 模型耗时 1s</font>");
+});
+
+test('final card stays within element and byte budgets with max steps, subtasks, notes and denial', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  for (let i = 1; i <= 6; i += 1) {
+    state.apply({ type: 'assistant-message', step: i, text: `思考说明第${i}条，包含一段不算短的解释文本用于占位。`, hasToolCalls: true });
+  }
+  for (let i = 1; i <= 25; i += 1) {
+    const name = i % 3 === 0 ? 'grep' : (i % 3 === 1 ? 'pwsh' : 'read');
+    const args = i % 3 === 0
+      ? { pattern: 'getIsClient|getIsStandalone|getIsServer|network_as_server' }
+      : (i % 3 === 1 ? { description: '检查当前目录中的卡片实现与相关配置', command: 'npm test' } : { file_path: `Projects/main/Engine/Repositories/Engine/Source/file_${i}.h` });
+    state.apply({ type: 'tool-call', callId: `c${i}`, name, arguments: JSON.stringify(args) });
+    clock += 300;
+    state.apply({ type: 'tool-result', callId: `c${i}`, isError: i === 7 });
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    state.apply({ type: 'subtask-start', id: `s${i}`, name: `worker-${i}`, label: '审查相关实现' });
+    state.apply({ type: 'subtask-end', id: `s${i}`, status: i === 5 ? 'failed' : 'completed' });
+  }
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    usage: { inputTokens: 70000, cacheReadTokens: 85000, cacheWriteTokens: 0, outputTokens: 400, reasoningTokens: 0, totalTokens: 155400 },
+    startTime: 1000,
+    endTime: 4924,
+    firstTokenAt: 2500,
+    reason: 'stop',
+  });
+  state.apply({ type: 'tool-denied', name: 'mcp__dbx__dbx_list_tables', reason: '工具未在授权范围内' });
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
+  const card = buildFinalCard({ label: '最坏情况', colleagueLabel: '小同', state, text: '最终回答正文。', completedAt: Date.now() });
+  const stepsPanel = panelById(card, 'steps_panel');
+  assert.equal(stepRows(stepsPanel).length, 10);
+  assert.match(panelById(card, 'process_panel').header.title.content, /24 步已完成 · 1 步未成功/);
+  assert.ok(countCardElements(card) <= 200, '飞书单卡最多 200 个元素');
+  assert.ok(Buffer.byteLength(JSON.stringify(card), 'utf8') <= 29000, '卡片 JSON 应留在 29KB 预算内');
 });
