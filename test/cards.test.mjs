@@ -28,6 +28,7 @@ import {
   buildCardKitProgressCard,
   buildApprovalCard,
   buildAttachmentReviewCard,
+  CARD_NOOP_ACTION,
   ProgressState,
 } from '../src/host/cards.js';
 
@@ -69,12 +70,28 @@ function elementText(element) {
   return parts.join('\n');
 }
 
+function stepRows(panel) {
+  return panel.elements.filter((element) => element.tag === 'column_set');
+}
+
+function stepRowText(row) {
+  const number = row.columns[0].elements[0].content;
+  const pill = row.columns[1].elements[0];
+  const target = row.columns[2]?.elements[0]?.content ?? '';
+  return [number, pill.elements[0].content, target].filter((part) => part !== '').join(' ');
+}
+
+function stepsText(panel) {
+  return panel.elements.map((element) => (element.tag === 'markdown' ? element.content : stepRowText(element))).join('\n');
+}
+
 function performanceTiles(panel) {
   const tiles = [];
   for (const element of panel.elements) {
     if (element.tag !== 'column_set') continue;
     for (const column of element.columns) {
-      const texts = column.elements.map((item) => item.text?.content ?? '');
+      const container = column.elements[0];
+      const texts = container.elements.map((item) => item.text?.content ?? '');
       tiles.push({ label: texts[0], value: texts[1] });
     }
   }
@@ -232,8 +249,8 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   assert.match(panel.header.title.content, /1 步进行中/);
   assert.equal(panelById(toolCard, 'steps_panel').expanded, false);
   assert.equal(
-    panelById(toolCard, 'steps_panel').elements[0].content,
-    "<text_tag color='neutral'>1</text_tag> 🔍 **搜索文件内容** `部署` · **进行中**",
+    stepRowText(stepRows(panelById(toolCard, 'steps_panel'))[0]),
+    "<text_tag color='neutral'>1</text_tag> 🔍 搜索文件内容 `部署` · **进行中**",
   );
   const toolIds = toolCard.body.elements.map((element) => element.element_id);
   assert.ok(toolCard.body.elements.some((element) => element.tag === 'markdown' && element.content.includes('正在搜索文件内容')));
@@ -284,8 +301,8 @@ test('ProgressState streams text, tracks tool steps and reflects waiting states'
   const finalSteps = panelById(final, 'steps_panel');
   assert.match(finalSteps.header.title.content, /工具步骤.*1 步已完成.*1 步未成功/);
   assert.equal(finalSteps.expanded, false);
-  assert.match(finalSteps.elements[0].content, /<text_tag color='neutral'>1<\/text_tag> 🔍 \*\*搜索文件内容\*\* `部署`$/m);
-  assert.match(finalSteps.elements[0].content, /<text_tag color='neutral'>2<\/text_tag> ⚡ \*\*运行命令\*\* `npm test` · <font color='red'>失败<\/font>/);
+  assert.match(stepsText(finalSteps), /^<text_tag color='neutral'>1<\/text_tag> 🔍 搜索文件内容 `部署`$/m);
+  assert.match(stepsText(finalSteps), /^<text_tag color='neutral'>2<\/text_tag> ⚡ 运行命令 `npm test` · <font color='red'>失败<\/font>$/m);
   assert.equal(final.body.elements.at(-1).content, '最终结论');
   assert.equal(final.body.elements[0].tag, 'collapsible_panel');
   assert.equal(final.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
@@ -338,8 +355,8 @@ test('skill tool calls show the concrete skill name instead of a bare tool name'
   state.apply({ type: 'tool-call', callId: 'c1', name: 'skill', arguments: JSON.stringify({ name: 'coding-standards' }) });
   const running = buildProgressCard({ label: '小同', state });
   assert.equal(
-    panelById(running, 'steps_panel').elements[0].content,
-    "<text_tag color='neutral'>1</text_tag> 📚 **加载技能** <text_tag color='wathet'>coding-standards</text_tag> · **进行中**",
+    stepRowText(stepRows(panelById(running, 'steps_panel'))[0]),
+    "<text_tag color='neutral'>1</text_tag> 📚 加载技能 <text_tag color='wathet'>coding-standards</text_tag> · **进行中**",
   );
   assert.equal(cardText(running).includes('工具 `skill`'), false);
   assert.match(cardText(running), /正在加载技能/);
@@ -347,7 +364,7 @@ test('skill tool calls show the concrete skill name instead of a bare tool name'
   state.apply({ type: 'tool-result', callId: 'c1', isError: false });
   state.apply({ type: 'turn-end', reason: 'completed' });
   const final = buildFinalCard({ label: '小同', state, text: '完成' });
-  assert.match(panelById(final, 'steps_panel').elements[0].content, /<text_tag color='neutral'>1<\/text_tag> 📚 \*\*加载技能\*\* <text_tag color='wathet'>coding-standards<\/text_tag>$/m);
+  assert.match(stepsText(panelById(final, 'steps_panel')), /^<text_tag color='neutral'>1<\/text_tag> 📚 加载技能 <text_tag color='wathet'>coding-standards<\/text_tag>$/m);
 });
 
 test('status area puts action, target detail and progress meta on separate lines', () => {
@@ -564,8 +581,8 @@ test('status detail clamps long tool descriptions to one line while process rows
   });
   const card = buildProgressCard({ label: '小同', state });
   assert.equal(card.body.elements[2].content, `\`${'甲'.repeat(23)}…\``);
-  const stepLine = panelById(card, 'steps_panel').elements[0].content;
-  assert.equal(stepLine, `<text_tag color='neutral'>1</text_tag> ⚡ **运行命令** \`${'甲'.repeat(150)}\` · **进行中**`);
+  const row = stepRowText(stepRows(panelById(card, 'steps_panel'))[0]);
+  assert.equal(row, `<text_tag color='neutral'>1</text_tag> ⚡ 运行命令 \`${'甲'.repeat(150)}\` · **进行中**`);
 
   state.apply({
     type: 'tool-call',
@@ -573,8 +590,8 @@ test('status detail clamps long tool descriptions to one line while process rows
     name: 'pwsh',
     arguments: JSON.stringify({ description: '乙'.repeat(200), command: 'echo hi' }),
   });
-  const capped = panelById(buildProgressCard({ label: '小同', state }), 'steps_panel').elements[0].content.split('\n');
-  assert.equal(capped[1], `<text_tag color='neutral'>2</text_tag> ⚡ **运行命令** \`${'乙'.repeat(160)}…\` · **进行中**`);
+  const capped = stepsText(panelById(buildProgressCard({ label: '小同', state }), 'steps_panel')).split('\n');
+  assert.equal(capped[1], `<text_tag color='neutral'>2</text_tag> ⚡ 运行命令 \`${'乙'.repeat(160)}…\` · **进行中**`);
 });
 
 test('recent process narration stays visible in a bounded excerpt after folding and is replaced by new text', () => {
@@ -671,8 +688,10 @@ test('progress cards truncate very long streaming text and cap process rows', ()
   const withTools = buildProgressCard({ label: '小同', state });
   const panel = processPanel(withTools);
   assert.match(panel.header.title.content, /25 步已完成/);
-  const stepsContent = panelById(withTools, 'steps_panel').elements[0].content;
-  assert.match(stepsContent, /另有 5 步已省略/);
+  const stepsPanel = panelById(withTools, 'steps_panel');
+  const stepsContent = stepsText(stepsPanel);
+  assert.equal(stepsPanel.elements[0].content, "<font color='grey'>另有 5 步已省略</font>");
+  assert.equal(stepRows(stepsPanel).length, 20);
   assert.equal((stepsContent.match(/^<text_tag color='neutral'>/gm) ?? []).length, 20);
   assert.equal(stepsContent.includes('file_0.js'), false);
   assert.equal(stepsContent.includes('file_24.js'), true);
@@ -773,15 +792,15 @@ test('tool steps use human action names with short, sanitized targets', () => {
   state.apply({ type: 'tool-call', callId: 'd', name: 'unknown_tool', arguments: '{"x":1}' });
   state.apply({ type: 'tool-call', callId: 'e', name: 'grep', arguments: 'not json' });
   const card = buildProgressCard({ label: '小同', state });
-  const text = panelById(card, 'steps_panel').elements[0].content;
-  assert.match(text, /<text_tag color='neutral'>1<\/text_tag> 📄 \*\*读取\*\* `cards\.js`/);
+  const text = stepsText(panelById(card, 'steps_panel'));
+  assert.match(text, /<text_tag color='neutral'>1<\/text_tag> 📄 读取 `cards\.js`/);
   assert.equal(text.includes('secret-project'), false);
-  assert.match(text, /⚡ \*\*运行命令\*\* `/);
+  assert.match(text, /⚡ 运行命令 `/);
   assert.equal(text.includes('abcdef123456789'), false);
   assert.equal(text.includes('sk-1234567890'), false);
-  assert.match(text, /✏️ \*\*编辑\*\* `a\.js` 等 2 个文件/);
+  assert.match(text, /✏️ 编辑 `a\.js` 等 2 个文件/);
   assert.match(text, /unknown_tool/);
-  assert.match(text, /<text_tag color='neutral'>5<\/text_tag> 🔍 \*\*搜索文件内容\*\* `not json` · \*\*进行中\*\*/);
+  assert.match(text, /<text_tag color='neutral'>5<\/text_tag> 🔍 搜索文件内容 `not json` · \*\*进行中\*\*/);
   assert.equal(state.steps.find((step) => step.callId === 'a').known, true);
   assert.equal(state.steps.find((step) => step.callId === 'd').known, false);
 });
@@ -834,10 +853,10 @@ test('command tool steps prefer the generated description and fall back to the r
   state.apply({ type: 'tool-result', callId: 'd', isError: false });
   state.apply({ type: 'turn-end', reason: 'completed' });
   const finalPanel = processPanel(buildFinalCard({ label: '小同', state, text: '完成' }));
-  const finalText = finalPanel.elements.find((element) => element.element_id === 'steps_panel').elements[0].content;
-  assert.match(finalText, /<text_tag color='neutral'>1<\/text_tag> ⚡ \*\*运行命令\*\* `检查当前目录文件`$/m);
-  assert.match(finalText, /<text_tag color='neutral'>2<\/text_tag> ⚡ \*\*运行命令\*\* `npm test` · \*\*进行中\*\*/);
-  assert.match(finalText, /<text_tag color='neutral'>3<\/text_tag> ⚡ \*\*运行命令\*\* `列出当前目录` · \*\*进行中\*\*/);
+  const finalText = stepsText(finalPanel.elements.find((element) => element.element_id === 'steps_panel'));
+  assert.match(finalText, /<text_tag color='neutral'>1<\/text_tag> ⚡ 运行命令 `检查当前目录文件`$/m);
+  assert.match(finalText, /<text_tag color='neutral'>2<\/text_tag> ⚡ 运行命令 `npm test` · \*\*进行中\*\*/);
+  assert.match(finalText, /<text_tag color='neutral'>3<\/text_tag> ⚡ 运行命令 `列出当前目录` · \*\*进行中\*\*/);
 });
 
 test('tool steps mirror DSH titles and argument summaries for other built-in tools', () => {
@@ -856,16 +875,16 @@ test('tool steps mirror DSH titles and argument summaries for other built-in too
     arguments: JSON.stringify({ description: 'Check which files recent feature commits touched', command: 'git show --stat' }),
   });
   state.apply({ type: 'tool-call', callId: 'i', name: 'pwsh', arguments: JSON.stringify({ description: '甲'.repeat(100), command: 'echo hi' }) });
-  const lines = panelById(buildProgressCard({ label: '小同', state }), 'steps_panel').elements[0].content.split('\n');
-  assert.equal(lines[0], "<text_tag color='neutral'>1</text_tag> 🖼️ **读取图片** `icon.svg` · **进行中**");
-  assert.equal(lines[1], "<text_tag color='neutral'>2</text_tag> ✏️ **编辑** `cards.js` · **进行中**");
-  assert.equal(lines[2], "<text_tag color='neutral'>3</text_tag> 🔍 **查找文件** `**/*.js` · **进行中**");
-  assert.equal(lines[3], "<text_tag color='neutral'>4</text_tag> 🌐 **网页搜索** `部署 文档, release notes` · **进行中**");
-  assert.equal(lines[4], "<text_tag color='neutral'>5</text_tag> 🌐 **网页获取** `https://example.com/docs` · **进行中**");
-  assert.equal(lines[5], "<text_tag color='neutral'>6</text_tag> ❓ **提问** <text_tag color='yellow'>要发布到哪个环境？</text_tag> · **进行中**");
-  assert.equal(lines[6], "<text_tag color='neutral'>7</text_tag> 🔧 **工具调用** `mcp__demo__lookup · 查询演示数据` · **进行中**");
-  assert.equal(lines[7], "<text_tag color='neutral'>8</text_tag> ⚡ **运行命令** `Check which files recent feature commits touched` · **进行中**");
-  assert.equal(lines[8], `<text_tag color='neutral'>9</text_tag> ⚡ **运行命令** \`${'甲'.repeat(100)}\` · **进行中**`);
+  const lines = stepsText(panelById(buildProgressCard({ label: '小同', state }), 'steps_panel')).split('\n');
+  assert.equal(lines[0], "<text_tag color='neutral'>1</text_tag> 🖼️ 读取图片 `icon.svg` · **进行中**");
+  assert.equal(lines[1], "<text_tag color='neutral'>2</text_tag> ✏️ 编辑 `cards.js` · **进行中**");
+  assert.equal(lines[2], "<text_tag color='neutral'>3</text_tag> 🔍 查找文件 `**/*.js` · **进行中**");
+  assert.equal(lines[3], "<text_tag color='neutral'>4</text_tag> 🌐 网页搜索 `部署 文档, release notes` · **进行中**");
+  assert.equal(lines[4], "<text_tag color='neutral'>5</text_tag> 🌐 网页获取 `https://example.com/docs` · **进行中**");
+  assert.equal(lines[5], "<text_tag color='neutral'>6</text_tag> ❓ 提问 <text_tag color='yellow'>要发布到哪个环境？</text_tag> · **进行中**");
+  assert.equal(lines[6], "<text_tag color='neutral'>7</text_tag> 🔧 工具调用 `mcp__demo__lookup · 查询演示数据` · **进行中**");
+  assert.equal(lines[7], "<text_tag color='neutral'>8</text_tag> ⚡ 运行命令 `Check which files recent feature commits touched` · **进行中**");
+  assert.equal(lines[8], `<text_tag color='neutral'>9</text_tag> ⚡ 运行命令 \`${'甲'.repeat(100)}\` · **进行中**`);
   assert.equal(state.steps.at(-1).targetAsCode, true);
   assert.equal(state.steps.at(-1).known, true);
 });
@@ -895,7 +914,7 @@ test('final process panel nests subtasks, tool steps and thinking notes as colla
     assert.equal(child.margin, '0px 0px 0px 12px');
   }
   assert.match(outer.elements[0].elements[0].content, /\*\*reviewer\*\* · 审查改动 · <font color='grey'>完成<\/font>/);
-  assert.match(outer.elements[1].elements[0].content, /<text_tag color='neutral'>1<\/text_tag> ⚡ \*\*运行命令\*\* `检查提交`$/m);
+  assert.match(stepsText(outer.elements[1]), /<text_tag color='neutral'>1<\/text_tag> ⚡ 运行命令 `检查提交`$/m);
   assert.match(outer.elements[2].elements[0].content, /先检查。/);
   assert.equal(final.body.elements[0], outer);
   assert.deepEqual(final.body.elements.map((element) => element.tag), ['collapsible_panel', 'hr', 'markdown']);
@@ -912,7 +931,7 @@ test('failure and cancellation cards use distinct styles and keep collapsed proc
   assert.equal(failure.header.template, 'red');
   const failurePanel = processPanel(failure);
   assert.equal(failurePanel.expanded, false);
-  assert.match(panelById(failure, 'steps_panel').elements[0].content, /📄 \*\*读取\*\* `a\.js`/);
+  assert.match(stepsText(panelById(failure, 'steps_panel')), /📄 读取 `a\.js`/);
   assert.equal(failure.body.elements.at(-1).content, FAILURE_TEXT);
   const cancelled = buildCancelledCard({ label: '排查部署', colleagueLabel: '小同', state });
   assert.equal(cancelled.header.template, 'grey');
@@ -976,7 +995,7 @@ test('workspace switch progress marks the switch tool done and shows the new wor
   assert.match(state.notes.at(-1), /C:\\Other\\sub/);
   const card = buildProgressCard({ label: '小同', state });
   const panel = processPanel(card);
-  assert.match(panelById(card, 'steps_panel').elements[0].content, /📁 \*\*切换工作区\*\* `ws-other`/);
+  assert.match(stepsText(panelById(card, 'steps_panel')), /📁 切换工作区 `ws-other`/);
   assert.match(panel.elements.at(-1).content, /已切换到工作区「Other」/);
   assert.equal(card.body.elements.at(-1).content, '已在 Other 继续处理。');
 });
@@ -1023,8 +1042,8 @@ test('CUA tool steps show a readable action and policy denials are explicit in t
   state.apply({ type: 'assistant-message', text: '没能完成。', hasToolCalls: false });
   state.apply({ type: 'turn-end', reason: 'completed' });
   const progress = buildProgressCard({ label: '小同', state });
-  const stepsContent = panelById(progress, 'steps_panel').elements[0].content;
-  assert.match(stepsContent, /🖱️ \*\*操作电脑\*\* `打开设置页`/);
+  const stepsContent = stepsText(panelById(progress, 'steps_panel'));
+  assert.match(stepsContent, /🖱️ 操作电脑 `打开设置页`/);
   assert.match(stepsContent, /失败/);
   const final = buildFinalCard({ label: '小同', state, text: '没能完成。' });
   const notice = final.body.elements.at(-1);
@@ -1110,8 +1129,8 @@ test('subagent progress shows compact subtask activity instead of only wait_agen
   assert.match(subtaskContent, /\*\*reviewer\*\* · 审查改动 — 📄 正在读取 `reply-pipeline\.js`/);
   assert.match(subtaskContent, /\*\*tester\*\* · 补充测试 — ⚡ 正在运行命令 `npm test`/);
   assert.equal(subtaskContent.includes('wait_agent'), false);
-  const mainSteps = panelById(card, 'steps_panel').elements[0].content;
-  assert.match(mainSteps, /\*\*等待消息…\*\*/);
+  const mainSteps = stepsText(panelById(card, 'steps_panel'));
+  assert.match(mainSteps, /⏳ 等待消息…/);
   assert.equal(mainSteps.includes('正在读取'), false);
 
   state.apply({ type: 'subtask-tool-result', id: 'child-1', callId: 'child-call-1', isError: false });
@@ -1230,12 +1249,12 @@ test('subagent and team task tools use readable action names and targets', () =>
   state.apply({ type: 'tool-call', callId: 'c', name: 'wait_agent', arguments: '{}' });
   state.apply({ type: 'tool-call', callId: 'd', name: 'team_task_create', arguments: JSON.stringify({ subject: '整理测试结果', description: '...' }) });
   state.apply({ type: 'tool-call', callId: 'e', name: 'team_task_update', arguments: JSON.stringify({ task_id: 'task-12', action: 'complete', expected_revision: 2 }) });
-  const content = panelById(buildProgressCard({ label: '小同', state }), 'steps_panel').elements[0].content;
-  assert.match(content, /🤖 \*\*派生子智能体\*\* `复核补丁`/);
-  assert.match(content, /✉️ \*\*发送消息\*\* `reviewer`/);
-  assert.match(content, /⏳ \*\*等待消息…\*\* · \*\*进行中\*\*/);
-  assert.match(content, /📋 \*\*创建团队任务\*\* <text_tag color='violet'>整理测试结果<\/text_tag>/);
-  assert.match(content, /📋 \*\*更新团队任务\*\* `task-12` （完成）/);
+  const content = stepsText(panelById(buildProgressCard({ label: '小同', state }), 'steps_panel'));
+  assert.match(content, /🤖 派生子智能体 `复核补丁`/);
+  assert.match(content, /✉️ 发送消息 `reviewer`/);
+  assert.match(content, /⏳ 等待消息… \*\*进行中\*\*/);
+  assert.match(content, /📋 创建团队任务 <text_tag color='violet'>整理测试结果<\/text_tag>/);
+  assert.match(content, /📋 更新团队任务 `task-12` （完成）/);
   assert.equal(content.includes('expected_revision'), false);
 });
 
@@ -1300,10 +1319,10 @@ test('step numbers keep one consistent neutral text_tag style beyond 99 steps', 
   for (const card of [progress, cardkit, final]) {
     const json = JSON.stringify(card);
     assert.equal(json.includes('<number_tag>'), false, '飞书 number_tag 只支持 0–99，不得再输出三位数编号');
-    const steps = panelById(card, 'steps_panel').elements[0].content;
+    const steps = stepsText(panelById(card, 'steps_panel'));
     assert.match(steps, /^<font color='grey'>另有 100 步已省略<\/font>$/m);
-    assert.match(steps, /<text_tag color='neutral'>101<\/text_tag> ⚡ \*\*运行命令\*\* `step 101`$/m);
-    assert.match(steps, /<text_tag color='neutral'>120<\/text_tag> ⚡ \*\*运行命令\*\* `step 120`$/m);
+    assert.match(steps, /<text_tag color='neutral'>101<\/text_tag> ⚡ 运行命令 `step 101`$/m);
+    assert.match(steps, /<text_tag color='neutral'>120<\/text_tag> ⚡ 运行命令 `step 120`$/m);
   }
 
   const longState = new ProgressState({ label: '小同' });
@@ -1313,7 +1332,37 @@ test('step numbers keep one consistent neutral text_tag style beyond 99 steps', 
   }
   const longCard = buildCardKitProgressCard({ label: '小同', colleagueLabel: '小同', state: longState });
   assert.equal(JSON.stringify(longCard).includes('<number_tag>'), false);
-  assert.match(panelById(longCard, 'steps_panel').elements[0].content, /<text_tag color='neutral'>1000<\/text_tag> ⚡ \*\*运行命令\*\* `step 1000`$/m);
+  assert.match(stepsText(panelById(longCard, 'steps_panel')), /<text_tag color='neutral'>1000<\/text_tag> ⚡ 运行命令 `step 1000`$/m);
+});
+
+test('tool step pills use rounded interactive containers with a silent noop callback', () => {
+  assert.equal(CARD_NOOP_ACTION, 'noop');
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'tool-call', callId: 'c1', name: 'pwsh', arguments: JSON.stringify({ description: '查看提交', command: 'git log' }) });
+  const card = buildProgressCard({ label: '小同', state });
+  const rows = stepRows(panelById(card, 'steps_panel'));
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.tag, 'column_set');
+  assert.equal(row.flex_mode, 'none');
+  assert.equal(row.columns.length, 3);
+  assert.equal(row.columns[0].width, 'auto');
+  assert.equal(row.columns[0].elements[0].content, "<text_tag color='neutral'>1</text_tag>");
+  assert.equal(row.columns[1].width, 'auto');
+  const pill = row.columns[1].elements[0];
+  assert.equal(pill.tag, 'interactive_container');
+  assert.equal(pill.width, 'auto');
+  assert.equal(pill.has_border, true);
+  assert.equal(pill.border_color, 'grey');
+  assert.equal(pill.corner_radius, '40px');
+  assert.equal(pill.padding, '2px 10px');
+  assert.equal(pill.background_style, 'default');
+  assert.deepEqual(pill.behaviors, [{ type: 'callback', value: { action: 'noop' } }]);
+  assert.equal(pill.elements[0].tag, 'markdown');
+  assert.equal(pill.elements[0].content, '⚡ 运行命令');
+  assert.equal(pill.elements[0].text_size, 'notation');
+  assert.equal(row.columns[2].width, 'weighted');
+  assert.equal(row.columns[2].elements[0].content, '`查看提交` · **进行中**');
 });
 
 test('performance panel renders aligned metric tiles and a provenance footer first in the process panel', () => {
@@ -1372,20 +1421,26 @@ test('performance panel renders aligned metric tiles and a provenance footer fir
   assert.deepEqual(performanceTiles(perf), [
     { label: '输入 tokens', value: '4,950' },
     { label: '输出 tokens', value: '400' },
-    { label: '首字延迟', value: '150ms' },
+    { label: '缓存读取', value: '1,900' },
     { label: '缓存命中', value: '38.4%' },
   ]);
   const row = perf.elements[0];
   assert.equal(row.flex_mode, 'flow');
   assert.equal(row.columns.length, 4);
-  assert.equal(row.columns[0].background_style, 'grey');
-  assert.equal(row.columns[0].padding, '8px');
-  assert.equal(row.columns[0].elements.length, 2);
-  assert.equal(row.columns[0].elements[0].text.text_size, 'notation');
-  assert.equal(row.columns[0].elements[1].text.text_size, 'heading');
+  const tile = row.columns[0].elements[0];
+  assert.equal(tile.tag, 'interactive_container');
+  assert.equal(tile.width, 'fill');
+  assert.equal(tile.background_style, 'grey');
+  assert.equal(tile.has_border, false);
+  assert.equal(tile.corner_radius, '8px');
+  assert.equal(tile.padding, '8px');
+  assert.deepEqual(tile.behaviors, [{ type: 'callback', value: { action: 'noop' } }]);
+  assert.equal(tile.elements.length, 2);
+  assert.equal(tile.elements[0].text.text_size, 'notation');
+  assert.equal(tile.elements[1].text.text_size, 'heading');
   const footer = perf.elements.at(-1);
   assert.equal(footer.tag, 'markdown');
-  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1.2s · 缓存读取 1,900 · 缓存写入 50 · 含推理 100 tokens · 不含子任务用量</font>");
+  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 150ms · 模型耗时 1.2s · 缓存写入 50 · 含推理 100 tokens · 不含子任务用量</font>");
   assert.equal(footer.text_size, 'notation');
   assert.equal(elementText(perf).includes('性能与用量'), false);
   const ids = process.elements.map((element) => element.element_id);
@@ -1420,10 +1475,10 @@ test('performance panel withholds token totals when usage accounting is incomple
   const progressPerf = panelById(progress, 'performance_panel');
   assert.ok(progressPerf);
   assert.equal(progressPerf.header.title.content.includes('tokens'), false);
-  assert.deepEqual(performanceTiles(progressPerf), [
-    { label: '首字延迟', value: '150ms' },
-  ]);
-  assert.equal(progressPerf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1s</font>");
+  assert.deepEqual(performanceTiles(progressPerf), []);
+  assert.equal(progressPerf.elements.length, 1);
+  assert.equal(progressPerf.elements[0].content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 150ms · 模型耗时 1s</font>");
+  assert.equal(progressPerf.elements[0].margin, '0px');
   assert.equal(elementText(progressPerf).includes('输出速度'), false);
   assert.equal(elementText(progressPerf).includes('tokens'), false);
   clock = 3000;
@@ -1452,12 +1507,12 @@ test('performance panel respects final outcome rules and optional usage buckets'
   assert.deepEqual(performanceTiles(perf), [
     { label: '输入 tokens', value: '500' },
     { label: '输出 tokens', value: '50' },
-    { label: '首字延迟', value: '100ms' },
   ]);
   assert.equal(perf.elements.filter((element) => element.tag === 'column_set').length, 1);
-  assert.equal(perf.elements[0].columns.length, 3);
+  assert.equal(perf.elements[0].columns.length, 2);
   assert.equal(perf.elements[0].flex_mode, 'flow');
   assert.equal(elementText(perf).includes('缓存'), false);
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-reasoner · 首字延迟 100ms · 模型耗时 600ms</font>");
   clock = 2000;
   state.apply({ type: 'turn-end', reason: 'completed' });
   const final = buildFinalCard({ label: '小同', state, text: '你好' });
@@ -1502,8 +1557,8 @@ test('performance panel keeps a partial cache hit below 100 percent', () => {
   assert.deepEqual(performanceTiles(perf), [
     { label: '输入 tokens', value: '10,000' },
     { label: '输出 tokens', value: '1' },
-    { label: '首字延迟', value: '100ms' },
+    { label: '缓存读取', value: '9,999' },
     { label: '缓存命中', value: '99.9%' },
   ]);
-  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1s · 缓存读取 9,999</font>");
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 100ms · 模型耗时 1s</font>");
 });

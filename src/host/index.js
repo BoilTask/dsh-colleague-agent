@@ -2879,6 +2879,8 @@ export class FeishuColleagueService {
     if (!colleague) return { toast: { type: 'error', content: '同事配置不存在' } };
     const value = payload?.event?.action?.value ?? payload?.action?.value;
     const action = value !== null && typeof value === 'object' ? value.action : '';
+    // 圆角胶囊与指标块是纯展示的交互容器，点击静默忽略。
+    if (action === 'noop') return undefined;
     if (action === 'answer_question' || action === 'submit_question' || action === 'submit_question_form' || action === 'form_field') {
       if (!this.questionBroker) return { toast: { type: 'info', content: '问答功能未启用' } };
       const result = await this.questionBroker.decideFromCard(colleagueId, payload);

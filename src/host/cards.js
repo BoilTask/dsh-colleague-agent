@@ -23,6 +23,8 @@ export const CARDKIT_ELEMENT_IDS = Object.freeze({
   notes: 'notes_panel',
   answer: 'answer',
 });
+// 纯展示的圆角胶囊和指标块用交互容器实现，挂一个静默回调；点击由宿主忽略，不产生动作。
+export const CARD_NOOP_ACTION = 'noop';
 export const CARDKIT_STREAMING_CONFIG = Object.freeze({
   print_frequency_ms: Object.freeze({ default: 70, android: 70, ios: 70, pc: 70 }),
   print_step: Object.freeze({ default: 1, android: 1, ios: 1, pc: 1 }),
@@ -506,13 +508,20 @@ function performanceMetricColumn({ label, value }) {
     width: 'weighted',
     weight: 1,
     vertical_align: 'top',
-    vertical_spacing: '4px',
-    background_style: 'grey',
-    padding: '8px',
-    elements: [
-      plainTextDiv(label, 'notation', 'grey'),
-      plainTextDiv(value, 'heading', 'default'),
-    ],
+    elements: [{
+      tag: 'interactive_container',
+      width: 'fill',
+      background_style: 'grey',
+      has_border: false,
+      corner_radius: '8px',
+      padding: '8px',
+      vertical_spacing: '4px',
+      behaviors: [{ type: 'callback', value: { action: CARD_NOOP_ACTION } }],
+      elements: [
+        plainTextDiv(label, 'notation', 'grey'),
+        plainTextDiv(value, 'heading', 'default'),
+      ],
+    }],
   };
 }
 
@@ -521,12 +530,12 @@ function performanceMetricTiles(summary) {
   if (summary.usageAvailable) {
     tiles.push({ label: '输入 tokens', value: formatExactCount(summary.promptTokens) });
     tiles.push({ label: '输出 tokens', value: formatExactCount(summary.outputTokens) });
-  }
-  if (summary.ttftMs !== null) {
-    tiles.push({ label: '首字延迟', value: formatLatency(summary.ttftMs) });
-  }
-  if (summary.usageAvailable && summary.cacheHitPercent !== '') {
-    tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
+    if (summary.cacheReadTokens !== null) {
+      tiles.push({ label: '缓存读取', value: formatExactCount(summary.cacheReadTokens) });
+    }
+    if (summary.cacheHitPercent !== '') {
+      tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
+    }
   }
   return tiles;
 }
@@ -546,8 +555,8 @@ function performanceMetricColumns(tiles) {
 function performanceFooterLines(summary, { hasSubtasks = false } = {}) {
   const parts = [];
   if (summary.routes.length > 0) parts.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
+  if (summary.ttftMs !== null) parts.push(`首字延迟 ${formatLatency(summary.ttftMs)}`);
   if (summary.llmMs !== null && summary.llmMs > 0) parts.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
-  if (summary.cacheReadTokens !== null) parts.push(`缓存读取 ${formatExactCount(summary.cacheReadTokens)}`);
   if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) parts.push(`缓存写入 ${formatExactCount(summary.cacheWriteTokens)}`);
   if (summary.reasoningTokens !== null && summary.reasoningTokens > 0) parts.push(`含推理 ${formatExactCount(summary.reasoningTokens)} tokens`);
   if (hasSubtasks) parts.push('不含子任务用量');
@@ -1164,31 +1173,83 @@ function stepSummaryText(steps) {
   return parts.join(' · ');
 }
 
-function stepLines(steps) {
-  const lines = [];
+function stepTargetMarkup(step, style) {
+  if (step.name === 'skill' && step.target !== '') return textTag(step.target, style.color);
+  if (step.target === '') return '';
+  const extra = step.targetExtra ? ` ${step.targetExtra}` : '';
+  return step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`;
+}
+
+function stepPill(step, style) {
+  return {
+    tag: 'interactive_container',
+    width: 'auto',
+    background_style: 'default',
+    has_border: true,
+    border_color: 'grey',
+    corner_radius: '40px',
+    padding: '2px 10px',
+    vertical_align: 'center',
+    behaviors: [{ type: 'callback', value: { action: CARD_NOOP_ACTION } }],
+    elements: [{
+      tag: 'markdown',
+      content: neutralizeMentions(`${style.icon} ${step.action}`),
+      text_size: 'notation',
+    }],
+  };
+}
+
+function stepRowElements(step, number) {
+  const style = toolStyle(step.name);
+  const columns = [
+    {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [{
+        tag: 'markdown',
+        // 飞书 Markdown 的 number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）；
+        // 统一改用 neutral text_tag，1 步和 1000 步样式一致。
+        content: textTag(String(number), 'neutral'),
+      }],
+    },
+    {
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [stepPill(step, style)],
+    },
+  ];
+  const parts = [];
+  const target = stepTargetMarkup(step, style);
+  if (target !== '') parts.push(target);
+  const status = stepStatusSuffix(step.status);
+  if (status !== '') parts.push(status);
+  if (parts.length > 0) {
+    columns.push({
+      tag: 'column',
+      width: 'weighted',
+      vertical_align: 'center',
+      elements: [markdownElement(parts.join(' · '))],
+    });
+  }
+  return {
+    tag: 'column_set',
+    horizontal_spacing: '6px',
+    horizontal_align: 'left',
+    flex_mode: 'none',
+    vertical_align: 'center',
+    columns,
+  };
+}
+
+function stepElements(steps) {
+  const elements = [];
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
-  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 步已省略</font>`);
-  for (const [offset, step] of shown.entries()) {
-    const style = toolStyle(step.name);
-    const isSkillName = step.name === 'skill' && step.target !== '';
-    const parts = [
-      // 飞书 Markdown 的 number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）；
-      // 统一改用 neutral text_tag，1 步和 1000 步样式一致。
-      textTag(String(omitted + offset + 1), 'neutral'),
-      style.icon,
-      `**${step.action}**`,
-    ];
-    if (isSkillName) {
-      parts.push(textTag(step.target, style.color));
-    } else if (step.target !== '') {
-      const extra = step.targetExtra ? ` ${step.targetExtra}` : '';
-      parts.push(step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`);
-    }
-    const status = stepStatusSuffix(step.status);
-    lines.push(status === '' ? parts.join(' ') : `${parts.join(' ')} · ${status}`);
-  }
-  return lines;
+  if (omitted > 0) elements.push(markdownElement(`<font color='grey'>另有 ${omitted} 步已省略</font>`));
+  for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1));
+  return elements;
 }
 
 function subtaskSummaryText(state) {
@@ -1270,7 +1331,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
       elementId: CARDKIT_ELEMENT_IDS.steps,
       title: summaryLine === '' ? '工具步骤' : `工具步骤 · <font color='grey'>${summaryLine}</font>`,
       expanded: false,
-      elements: [markdownElement(stepLines(state.steps).join('\n'))],
+      elements: stepElements(state.steps),
       nested: true,
     }));
   }

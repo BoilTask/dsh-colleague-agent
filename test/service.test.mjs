@@ -1493,6 +1493,10 @@ test('service routes question commands and card actions to the question broker a
   assert.deepEqual(await service.handleCardAction(id, { event: { action: { value: {} } } }), {
     toast: { type: 'info', content: 'approval' },
   });
+  assert.equal(
+    await service.handleCardAction(id, { event: { action: { value: { action: 'noop' } } } }),
+    undefined,
+  );
   await service.toggleColleague({ id, enabled: false });
   assert.deepEqual(questionCancels, [id]);
   await service.toggleColleague({ id, enabled: true });

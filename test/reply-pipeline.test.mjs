@@ -23,6 +23,7 @@ function cardText(card) {
     if (node.header) visit(node.header);
     if (node.body) visit(node.body);
     if (node.elements) visit(node.elements);
+    if (node.columns) visit(node.columns);
   };
   visit(card.header);
   visit(card.body);
@@ -3189,7 +3190,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   const contents = gateway.updates.map((update) => cardText(update.card));
   assert.ok(contents.some((content) => content.includes('等待你的审批')));
-  assert.ok(contents.some((content) => /搜索文件内容.*部署.*进行中/.test(content)));
+  assert.ok(contents.some((content) => content.includes('搜索文件内容') && content.includes('部署') && content.includes('进行中')));
   assert.ok(contents.some((content) => content.includes('我先查一下')));
   const runningThinking = gateway.updates
     .map((update) => panelById(update.card, 'notes_panel'))
@@ -3207,8 +3208,10 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   const notesPanel = panel.elements.find((element) => element.element_id === 'notes_panel');
   assert.ok(stepsPanel);
   assert.ok(notesPanel);
-  assert.match(stepsPanel.elements[0].content, /搜索文件内容.*部署/);
-  assert.match(stepsPanel.elements[0].content, /<text_tag color='neutral'>1<\/text_tag> 🔍 \*\*搜索文件内容\*\* `部署`$/);
+  const stepRow = stepsPanel.elements[0];
+  assert.equal(stepRow.columns[0].elements[0].content, "<text_tag color='neutral'>1</text_tag>");
+  assert.equal(stepRow.columns[1].elements[0].elements[0].content, '🔍 搜索文件内容');
+  assert.equal(stepRow.columns[2].elements[0].content, '`部署`');
   assert.match(notesPanel.elements[0].content, /我先查一下/);
   assert.equal(lastMarkdownContent(finalCard), '结论是 A。');
   assert.equal(finalCard.body.elements.some((element) => /正在处理|正在整理回答|等待你的审批/.test(element.content ?? '')), false);
@@ -3918,7 +3921,9 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
   assert.equal(failedCard.header.template, 'red');
   assert.equal(failedCard.body.elements[0].tag, 'collapsible_panel');
   assert.equal(failedCard.body.elements[0].expanded, false);
-  assert.match(failedCard.body.elements[0].elements[0].elements[0].content, /读取.*cards\.js/);
+  const failedStep = failedCard.body.elements[0].elements[0].elements[0];
+  assert.equal(failedStep.columns[1].elements[0].elements[0].content, '📄 读取');
+  assert.match(failedStep.columns[2].elements[0].content, /`cards\.js`/);
   assert.match(failedCard.body.elements.at(-1).content, /没能生成回复/);
 });
 
