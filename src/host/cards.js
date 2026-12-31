@@ -98,6 +98,12 @@ const TOOL_STYLES = Object.freeze({
   colleague_history_search: { icon: '🗂️', label: '历史', color: 'green' },
   colleague_route_midrun_messages: { icon: '🧭', label: '新消息', color: 'green' },
   colleague_switch_workspace: { icon: '📁', label: '工作区', color: 'green' },
+  render_ui: { icon: '🧩', label: '插件', color: 'green' },
+  validate_dsh_ui: { icon: '🧩', label: '插件', color: 'green' },
+  write_visual_file: { icon: '🧩', label: '插件', color: 'green' },
+  sidebar_open: { icon: '🧩', label: '插件', color: 'green' },
+  enter_worktree: { icon: '📁', label: '工作区', color: 'green' },
+  exit_worktree: { icon: '📁', label: '工作区', color: 'green' },
 });
 const DEFAULT_TOOL_STYLE = Object.freeze({ icon: '🔧', label: '工具', color: 'neutral' });
 const TOOL_STYLE_PREFIXES = Object.freeze([
@@ -105,6 +111,11 @@ const TOOL_STYLE_PREFIXES = Object.freeze([
   ['schedule_', { icon: '⏰', label: '自动化', color: 'indigo' }],
   ['job_', { icon: '⚙️', label: '任务', color: 'orange' }],
   ['colleague_', { icon: '🧩', label: '插件', color: 'green' }],
+  ['mcp__', { icon: '🧩', label: 'MCP', color: 'green' }],
+  ['timeline_', { icon: '📋', label: '时间线', color: 'indigo' }],
+  ['deja_', { icon: '🗂️', label: '历史', color: 'green' }],
+  ['dsh_im_', { icon: '✉️', label: '消息', color: 'violet' }],
+  ['user_terminal_', { icon: '💻', label: '终端', color: 'orange' }],
   ['team_task_', { icon: '📋', label: '团队', color: 'violet' }],
   ['subagent', { icon: '🤖', label: '智能体', color: 'violet' }],
 ]);
@@ -154,12 +165,26 @@ const TOOL_ICON_TOKENS = Object.freeze({
   colleague_history_search: 'history_outlined',
   colleague_route_midrun_messages: 'forward_outlined',
   colleague_switch_workspace: 'folder_outlined',
+  render_ui: 'plugin_outlined',
+  validate_dsh_ui: 'plugin_outlined',
+  write_visual_file: 'plugin_outlined',
+  sidebar_open: 'plugin_outlined',
+  enter_worktree: 'folder_outlined',
+  exit_worktree: 'folder_outlined',
+  list_mcp_resources: 'plugin_outlined',
+  list_mcp_resource_templates: 'plugin_outlined',
+  read_mcp_resource: 'plugin_outlined',
 });
 const TOOL_ICON_PREFIXES = Object.freeze([
   ['terminal_', 'command_outlined'],
   ['schedule_', 'alarm-clock_outlined'],
   ['job_', 'setting_outlined'],
   ['colleague_', 'plugin_outlined'],
+  ['mcp__', 'plugin_outlined'],
+  ['timeline_', 'list-check_outlined'],
+  ['deja_', 'history_outlined'],
+  ['dsh_im_', 'mail_outlined'],
+  ['user_terminal_', 'command_outlined'],
   ['team_task_', 'list-check_outlined'],
   ['subagent', 'robot_outlined'],
 ]);
@@ -838,7 +863,7 @@ export class ProgressState {
       case 'tool-call': {
         const callId = typeof event.callId === 'string' ? event.callId : '';
         const name = sanitizeToolName(event.name);
-        const described = describeToolCall(name, event.arguments);
+        const described = describeToolCall(name, event.arguments, event.hint ?? null);
         this.reasoningBuffer = '';
         this.suppressText = true;
         this.steps.push({
@@ -969,7 +994,7 @@ export class ProgressState {
         const subtask = this.#subtaskOf(event.id);
         if (!subtask) break;
         const name = sanitizeToolName(event.name);
-        const described = describeToolCall(name, event.arguments);
+        const described = describeToolCall(name, event.arguments, event.hint ?? null);
         const step = {
           callId: typeof event.callId === 'string' ? event.callId : '',
           name,

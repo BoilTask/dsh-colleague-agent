@@ -896,11 +896,44 @@ test('tool steps mirror DSH titles and argument summaries for other built-in too
   assert.equal(lines[3], "4 网页搜索 `部署 文档, release notes` · **进行中**");
   assert.equal(lines[4], "5 网页获取 `https://example.com/docs` · **进行中**");
   assert.equal(lines[5], "6 提问 <text_tag color='yellow'>要发布到哪个环境？</text_tag> · **进行中**");
-  assert.equal(lines[6], "7 工具调用 `mcp__demo__lookup · 查询演示数据` · **进行中**");
+  assert.equal(lines[6], "7 工具调用 `demo · lookup · 查询演示数据` · **进行中**");
   assert.equal(lines[7], "8 运行命令 `Check which files recent feature commits touched` · **进行中**");
   assert.equal(lines[8], `9 运行命令 \`${'甲'.repeat(100)}\` · **进行中**`);
   assert.equal(state.steps.at(-1).targetAsCode, true);
   assert.equal(state.steps.at(-1).known, true);
+});
+
+test('tool steps use runtime presentCall hints, MCP server labels and semantic argument summaries', () => {
+  const state = new ProgressState({ label: '小同' });
+  state.apply({ type: 'tool-call', callId: 'a', name: 'mcp__dbx__dbx_query', arguments: JSON.stringify({ connection_name: 'prod', sql: 'select 1', limit: 10 }) });
+  state.apply({ type: 'tool-call', callId: 'b', name: 'mcp__tdesign-mcp-server__get-component-docs', arguments: JSON.stringify({ framework: 'vue-next', names: ['Button', 'Dialog'] }) });
+  state.apply({ type: 'tool-call', callId: 'c', name: 'mcp__demo__lookup', arguments: JSON.stringify({ mode: 'fast', id: 42 }) });
+  state.apply({ type: 'tool-call', callId: 'd', name: 'timeline_tree', arguments: JSON.stringify({ action: 'start', title: '排查', description: '对比方案' }) });
+  state.apply({ type: 'tool-call', callId: 'e', name: 'future_tool', arguments: JSON.stringify({ query: '部署' }), hint: { title: '未来工具' } });
+  state.apply({ type: 'tool-call', callId: 'f', name: 'exit_worktree', arguments: '{}' });
+  state.apply({ type: 'tool-call', callId: 'g', name: 'mcp__unity-control__unity_screenshot', arguments: JSON.stringify({ instance_id: 'abc', max_edge: 1024 }) });
+  state.apply({ type: 'tool-call', callId: 'h', name: 'render_ui', arguments: JSON.stringify({ spec: { title: '对比', items: [{ type: 'callout' }, { type: 'table' }] } }) });
+
+  assert.deepEqual(
+    state.steps.map((step) => [step.action, step.target, step.known]),
+    [
+      ['查询数据库', 'dbx_query · select 1', true],
+      ['查组件文档', 'get-component-docs · Button, Dialog', true],
+      ['工具调用', 'demo · lookup', false],
+      ['查看任务树', '对比方案', true],
+      ['未来工具', '部署', true],
+      ['退出工作树', '', true],
+      ['操作 Unity', 'unity_screenshot', true],
+      ['渲染卡片', '对比 · 2 个元素', true],
+    ],
+  );
+  const text = stepsText(panelById(buildProgressCard({ label: '小同', state }), 'steps_panel'));
+  assert.match(text, /1 查询数据库 `dbx_query · select 1`/);
+  assert.match(text, /2 查组件文档 `get-component-docs · Button, Dialog`/);
+  assert.match(text, /3 工具调用 `demo · lookup`/);
+  assert.match(text, /5 未来工具 <text_tag color='neutral'>部署<\/text_tag>/);
+  assert.match(text, /6 退出工作树 \*\*进行中\*\*/);
+  assert.match(text, /8 渲染卡片 <text_tag color='green'>对比 · 2 个元素<\/text_tag>/);
 });
 
 test('final process panel nests subtasks, tool steps and thinking notes as collapsed child panels', () => {

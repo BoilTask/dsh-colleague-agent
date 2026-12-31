@@ -957,6 +957,49 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   await runtime.dispose();
 });
 
+test('runAction reads tool definitions and attaches presentCall titles as tool-call hints', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const progress = [];
+  const lookedUp = [];
+  const setupCtx = {
+    systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
+    tools: {
+      restrict() { return () => {}; },
+      register() { return () => {}; },
+      get(name, scope) {
+        lookedUp.push([name, scope?.id ?? null]);
+        if (name !== 'future_tool') return undefined;
+        return { name, presentCall: (args) => ({ card: 'generic', title: `Future ${args.topic}` }) };
+      },
+    },
+  };
+  const { runtime } = createHarness({
+    setupCtx,
+    onFollowup({ agent }) {
+      agent.emitEvent('session/event', agent.session, {
+        seq: 1,
+        type: 'tool/call',
+        data: { turn: 1, step: 1, callId: 'c1', name: 'future_tool', arguments: '{"topic":"alpha"}' },
+      });
+      agent.append('assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: '完成。' }] } });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '测试',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.text, '完成。');
+  const call = progress.find((event) => event.type === 'tool-call');
+  assert.ok(call);
+  assert.deepEqual(call.hint, { title: 'Future alpha' });
+  assert.equal(lookedUp.some(([name, scopeId]) => name === 'future_tool' && scopeId === 'session-1'), true);
+});
+
 test('runAction emits the current session title and follows session/title events', async (t) => {
   const { colleague } = await withWorkspace(t);
   const titles = new Map();

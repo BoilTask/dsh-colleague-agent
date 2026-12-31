@@ -27,6 +27,7 @@ import { AttachmentReviewer, SUSPICIOUS_SOURCE_MIN_CONFIDENCE } from './outbound
 import { buildAttachmentReviewCard } from './cards.js';
 import { workspaceChatKey } from './workspace-resolver.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
+import { describeToolHint } from './tool-title.js';
 
 const PERSONA_SECTION = 'colleague:persona';
 const CHAT_CONTEXT_SECTION = 'colleague:chat';
@@ -452,6 +453,18 @@ export class DshAgentRuntime {
     }
   }
 
+  #toolCallHint(agent, name, rawArguments) {
+    try {
+      const tools = agent?.ctx?.tools;
+      if (!tools || typeof tools.get !== 'function' || name === '') return null;
+      const definition = tools.get(name, agent);
+      return definition ? describeToolHint(definition, rawArguments) : null;
+    } catch {
+      // 工具自带的展示标题只是补充信息，查不到定义时退回静态标题和参数摘要。
+      return null;
+    }
+  }
+
   #registerRunTree(agent, runContext) {
     runContext.rootSessionId = agent.id;
     runContext.rootAgent = agent;
@@ -647,12 +660,19 @@ export class DshAgentRuntime {
         knownSecrets,
         { sourceLabel: entry.name || entry.label || '子任务' },
       );
+      const toolName = String(event.data?.name ?? '');
+      const redactedArguments = argumentsText === '' ? '' : redactSensitiveText(argumentsText, knownSecrets).text;
       this.#emitRunProgress(runContext, {
         type: 'subtask-tool-call',
         id: session.id,
         callId: String(event.data?.callId ?? ''),
-        name: String(event.data?.name ?? ''),
-        arguments: argumentsText === '' ? '' : redactSensitiveText(argumentsText, knownSecrets).text,
+        name: toolName,
+        arguments: redactedArguments,
+        hint: this.#toolCallHint(
+          this.#agentsService()?.get?.(session.id) ?? runContext.rootAgent ?? null,
+          toolName,
+          redactedArguments,
+        ),
       });
     } else if (event.type === 'tool/result') {
       const message = event.data?.message;
@@ -2531,11 +2551,15 @@ export class DshAgentRuntime {
               step: event.data?.step,
             });
           } else if (event.type === 'tool/call') {
+            const argumentsText = typeof event.data?.arguments === 'string'
+              ? redactSensitiveText(event.data.arguments, knownSecrets).text
+              : '';
             emit({
               type: 'tool-call',
               callId: String(event.data?.callId ?? ''),
               name: String(event.data?.name ?? ''),
-              arguments: typeof event.data?.arguments === 'string' ? redactSensitiveText(event.data.arguments, knownSecrets).text : '',
+              arguments: argumentsText,
+              hint: this.#toolCallHint(agent, String(event.data?.name ?? ''), argumentsText),
             });
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
