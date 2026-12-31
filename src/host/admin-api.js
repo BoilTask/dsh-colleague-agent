@@ -1,4 +1,6 @@
 import { ConfigValidationError } from '../shared/config.js';
+import { localeFromTag } from '../shared/language.js';
+import { API_LOCALE_HEADER, localizeApiErrorMessage } from './api-messages.js';
 
 export const ADMIN_API_PREFIX = '/api/colleague-agent';
 export const REGISTRATION_QR_PATH = `${ADMIN_API_PREFIX}/registration/qr.png`;
@@ -21,12 +23,22 @@ function jsonResponse(status, body) {
   });
 }
 
-function publicErrorMessage(error) {
-  let message = error instanceof Error ? error.message : String(error ?? '未知错误');
-  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已隐藏]');
-  message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, '[已隐藏]');
+function requestLocale(request) {
+  try {
+    return request?.headers?.get?.(API_LOCALE_HEADER) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function publicErrorMessage(error, locale = 'zh-CN') {
+  const english = localeFromTag(locale) === 'en-US';
+  const hidden = english ? '[hidden]' : '[已隐藏]';
+  let message = localizeApiErrorMessage(error, locale);
+  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, `Bearer ${hidden}`);
+  message = message.replace(/\b[tTuU]-[A-Za-z0-9._-]{12,}\b/g, hidden);
   message = message.replace(/\s+/g, ' ').trim();
-  if (message === '') message = '未知错误';
+  if (message === '') message = english ? 'Unknown error' : '未知错误';
   return message.length > 300 ? `${message.slice(0, 300)}…` : message;
 }
 
@@ -84,22 +96,27 @@ export function buildAdminRoutes(service, log = console, {
       methods: [method],
       requestBody: 'buffered',
       fetch: async (request) => {
+        const locale = requestLocale(request);
         try {
           const body = method === 'GET' ? undefined : await readJsonBody(request);
           const result = await handle(body);
           return jsonResponse(200, result);
         } catch (error) {
           if (error instanceof ApiError) {
-            return jsonResponse(error.status, { error: publicErrorMessage(error) });
+            return jsonResponse(error.status, { error: publicErrorMessage(error, locale) });
           }
           if (error instanceof ConfigValidationError) {
-            return jsonResponse(400, { error: publicErrorMessage(error) });
+            return jsonResponse(400, { error: publicErrorMessage(error, locale) });
           }
           if (typeof error?.status === 'number' && error.status >= 400 && error.status < 600) {
-            return jsonResponse(error.status, { error: publicErrorMessage(error) });
+            return jsonResponse(error.status, { error: publicErrorMessage(error, locale) });
           }
           log.error?.(`[colleague-agent] 后台接口失败（${method} ${path}）：${publicErrorMessage(error)}`);
-          return jsonResponse(500, { error: '处理请求时出现内部错误，请查看 DSH 日志' });
+          return jsonResponse(500, {
+            error: localeFromTag(locale) === 'en-US'
+              ? 'An internal error occurred while handling the request. Check the DSH log for details.'
+              : '处理请求时出现内部错误，请查看 DSH 日志',
+          });
         }
       },
     };

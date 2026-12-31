@@ -580,13 +580,24 @@ window.__ModuleLoader__.load({
 
     async function apiRequest(path, options = {}) {
       const { method = 'GET', body } = options;
+      const headers = {};
+      if (body !== undefined) headers['content-type'] = 'application/json';
+      try {
+        const tag = typeof document !== 'undefined' && document.documentElement ? document.documentElement.lang : '';
+        const fallback = typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language : '';
+        const locale = (typeof tag === 'string' && tag.trim() !== '' ? tag : fallback).trim();
+        if (locale !== '') headers['x-colleague-locale'] = locale;
+      } catch {
+        // 读取界面语言失败时由后端回退中文。
+      }
       let response;
       try {
         response = await fetch(`${API_BASE}${path}`, {
           method,
           cache: 'no-store',
           credentials: 'same-origin',
-          ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
       } catch (error) {
         throw new Error(error instanceof Error ? error.message : 'network error');

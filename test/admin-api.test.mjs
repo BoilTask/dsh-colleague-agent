@@ -224,6 +224,68 @@ test('admin route maps ApiError statuses, hides unexpected internals, and never 
   assert.match(logged[0], /\[已隐藏\]/);
 });
 
+test('admin routes localize error responses from the request locale header', async () => {
+  const service = createService();
+  service.toggleColleague = async () => { throw new ApiError(404, '找不到同事：missing'); };
+  service.saveColleague = async () => { throw new ConfigValidationError('label', '不能为空'); };
+  service.testColleague = async () => { throw new Error('internal failure Bearer abcdefghijklmnop'); };
+  const routes = buildAdminRoutes(service, { error() {} });
+  const en = { 'content-type': 'application/json', 'x-colleague-locale': 'en-US' };
+
+  const notFound = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague/toggle`).fetch(
+    new Request('http://local/api/colleague-agent/colleague/toggle', {
+      method: 'POST', headers: en, body: JSON.stringify({ id: 'missing', enabled: false }),
+    }),
+  );
+  assert.equal(notFound.status, 404);
+  assert.equal((await notFound.json()).error, 'Colleague not found: missing');
+
+  const invalid = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague`).fetch(
+    new Request('http://local/api/colleague-agent/colleague', {
+      method: 'POST', headers: en, body: JSON.stringify({ label: '' }),
+    }),
+  );
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, 'label: must not be empty');
+
+  const malformed = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague`).fetch(
+    new Request('http://local/api/colleague-agent/colleague', {
+      method: 'POST', headers: en, body: '{not json',
+    }),
+  );
+  assert.equal(malformed.status, 400);
+  assert.equal((await malformed.json()).error, 'Request body must be valid JSON');
+
+  const internal = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague/test`).fetch(
+    new Request('http://local/api/colleague-agent/colleague/test', {
+      method: 'POST', headers: en, body: JSON.stringify({ id: 'xiaotong' }),
+    }),
+  );
+  assert.equal(internal.status, 500);
+  assert.equal(
+    (await internal.json()).error,
+    'An internal error occurred while handling the request. Check the DSH log for details.',
+  );
+
+  const zh = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague/toggle`).fetch(
+    new Request('http://local/api/colleague-agent/colleague/toggle', {
+      method: 'POST', body: JSON.stringify({ id: 'missing', enabled: false }),
+    }),
+  );
+  assert.equal(zh.status, 404);
+  assert.equal((await zh.json()).error, '找不到同事：missing');
+
+  const other = await findRoute(routes, `${ADMIN_API_PREFIX}/colleague/toggle`).fetch(
+    new Request('http://local/api/colleague-agent/colleague/toggle', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-colleague-locale': 'ja-JP' },
+      body: JSON.stringify({ id: 'missing', enabled: false }),
+    }),
+  );
+  assert.equal(other.status, 404);
+  assert.equal((await other.json()).error, '找不到同事：missing');
+});
+
 test('registration routes forward start, status and cancel to the service', async () => {
   const service = createService();
   const routes = buildAdminRoutes(service);

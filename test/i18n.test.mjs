@@ -28,6 +28,8 @@ import {
 } from '../src/host/cards.js';
 import { buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { createConfigToolDefinitions, sanitizeConfigState } from '../src/host/config-tools.js';
+import { API_LOCALE_HEADER, localizeApiErrorMessage, translateApiMessage } from '../src/host/api-messages.js';
+import { ApiError } from '../src/host/admin-api.js';
 import '../src/host/tool-title.js';
 import '../src/host/approval-broker.js';
 import '../src/host/question-broker.js';
@@ -203,4 +205,25 @@ test('authorized people roles render in the active language', () => {
   const zh = cardText(card('zh-CN'));
   assert.match(zh, /管理员\/触发者/);
   assert.match(zh, /触发者/);
+});
+
+test('admin API messages translate known validation and service errors', () => {
+  assert.equal(API_LOCALE_HEADER, 'x-colleague-locale');
+  assert.equal(translateApiMessage('不能为空', 'en-US'), 'must not be empty');
+  assert.equal(translateApiMessage('不能为空', 'zh-CN'), '不能为空');
+  assert.equal(translateApiMessage('长度不能超过 40', 'en-US'), 'must be at most 40 characters');
+  assert.equal(translateApiMessage('群 ID 格式不正确：bad', 'en-US'), 'group ID has an invalid format: bad');
+  assert.equal(translateApiMessage('不支持字段：foo、bar', 'en-US'), 'Unsupported fields: foo, bar');
+  assert.equal(translateApiMessage('找不到同事：xiaotong', 'en-US'), 'Colleague not found: xiaotong');
+  assert.equal(translateApiMessage('默认工作区 指向的工作区不存在：ws-x', 'en-US'), 'The default workspace does not exist: ws-x');
+  assert.equal(translateApiMessage('找不到记忆：mem_1', 'en-US'), 'Memory not found: mem_1');
+  assert.equal(translateApiMessage('未知错误', 'en-US'), 'Unknown error');
+  assert.equal(
+    localizeApiErrorMessage(new ApiError(400, '模型配置无效：models.primary.provider: 不能为空'), 'en-US'),
+    'Invalid model configuration: models.primary.provider: must not be empty',
+  );
+  assert.equal(
+    localizeApiErrorMessage(new Error('无法读取配置文件 C:/x/config.json：boom'), 'en-US'),
+    'Could not read the configuration file C:/x/config.json: boom',
+  );
 });

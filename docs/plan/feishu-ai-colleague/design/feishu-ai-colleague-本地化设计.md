@@ -29,6 +29,7 @@
 - 卡片词典集中在 `src/host/cards.js` 的 `cards` 命名空间，覆盖进度、排队、最终、取消、失败、中断、审批、提问、附件审核、性能用量与执行过程面板；工具步骤标题在 `src/host/tool-title.js` 的 `tool-title` 命名空间；审批 toast、提问 toast 与注册错误分别在 `approval-broker`、`question-broker`、`registration` 命名空间。内部 logger、面向模型的工具错误和系统提示词主体保持中文（模型可理解并在回复中转述），模型提示词新增“始终使用对方本轮消息的语言回复”。
 - 设置页 `client.js` 继续使用 `ctx.locale.register('colleague-agent', { zh, en })`；插件元数据 `locale/zh.json`、`locale/en.json` 保留标题与描述，并分别用 `meta.detail` 指向 `README.md` / `README.en.md`，DSH 详情页按当前语言显示对应说明（两个文件均在 `package.json.files` 中）。
 - 审批 / 提问卡片中的授权人角色标签按当前语言显示（管理员 / 触发者 / 管理员·触发者）；卡片回调失败 toast 也在当前语言上下文中返回。
+- 设置页后台接口的错误响应按界面语言返回：`client.js` 在请求头 `x-colleague-locale` 携带当前 `<html lang>`（缺失时用 `navigator.language`），`admin-api.js` 在错误边界调用 `src/host/api-messages.js` 的 `localizeApiErrorMessage` 翻译已知的 `ApiError`、`ConfigValidationError`、模型校验与配置存储错误；中文与其它语言保持原文，未登记的消息回退原文，敏感值隐藏标记随语言切换（`[hidden]` / `[已隐藏]`）。
 
 ## 测试
 
@@ -38,6 +39,6 @@
 ## 已知边界
 
 - 工具标题中的运行时 `presentCall` 自定义标题按原样透传，不翻译。
-- 设置页后台接口返回的部分校验 / 业务错误文案仍为中文（`ApiError`、`ConfigValidationError` 等），尚未随界面语言切换。
+- 后台接口错误翻译基于已知中文消息模式匹配；后续新增 `ApiError` / `ConfigValidationError` 文案时需同步在 `src/host/api-messages.js` 登记英文规则，否则英文界面会回退显示原文。
 - 审批 / 提问卡片的 `entry.locale` 依赖新写入的持久化记录；升级前遗留记录没有该字段，恢复时回退中文。
 - 飞书注册授权页的默认应用名称 / 描述属于外部平台资料，保持中文。
