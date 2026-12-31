@@ -1277,13 +1277,24 @@ function stepSeparatorElements() {
 
 function stepRowElements(step, number) {
   const style = toolStyle(step.name);
-  const content = [{
+  const elements = [{
     tag: 'column_set',
     horizontal_spacing: '2px',
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'center',
     columns: [
+      {
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'center',
+        elements: [{
+          tag: 'markdown',
+          // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+          content: `<font color='#8f959e'>${number}</font>`,
+          text_size: 'notation',
+        }],
+      },
       { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements() },
       { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
     ],
@@ -1294,14 +1305,13 @@ function stepRowElements(step, number) {
   const status = stepStatusSuffix(step.status);
   if (status !== '') parts.push(status);
   if (parts.length > 0) {
-    content.push({
+    elements.push({
       tag: 'markdown',
       content: neutralizeMentions(parts.join(' · ')),
       text_size: 'notation',
     });
   }
-  // 固定两行式：序号在左列，右列第一行是图标圆点 + 胶囊、第二行是目标/状态描述。
-  // flow 在内容过长时仍会出现显示不全，两行式不依赖列宽分配，桌面与手机都稳定。
+  // 固定两行式：第一行把序号、圆点、胶囊放进同一个横向 column_set 一起垂直居中；第二行目标/状态描述。
   return {
     tag: 'column_set',
     horizontal_spacing: '6px',
@@ -1310,26 +1320,13 @@ function stepRowElements(step, number) {
     vertical_align: 'top',
     // 整体右缩进，表明这些步骤属于「工具步骤」面板下的内容。
     margin: '0px 0px 0px 12px',
-    columns: [
-      {
-        tag: 'column',
-        width: 'auto',
-        vertical_align: 'top',
-        elements: [{
-          tag: 'markdown',
-          // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-          content: `<font color='#8f959e'>${number}</font>`,
-          text_size: 'notation',
-        }],
-      },
-      {
-        tag: 'column',
-        width: 'weighted',
-        vertical_align: 'top',
-        vertical_spacing: '4px',
-        elements: content,
-      },
-    ],
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      vertical_align: 'top',
+      vertical_spacing: '4px',
+      elements,
+    }],
   };
 }
 
