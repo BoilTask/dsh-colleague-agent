@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   detectMessagesLocale,
@@ -165,4 +166,41 @@ test('config tool and sanitized state expose the per-colleague language', async 
   const state = sanitizeConfigState({ colleagues: [{ ...colleague, language: 'en-US' }], dshWorkspaces: [] });
   assert.equal(state.colleagues[0].language, 'en-US');
   assert.equal(sanitizeConfigState({ colleagues: [colleague], dshWorkspaces: [] }).colleagues[0].language, 'auto');
+});
+
+test('DSH detail metadata points each locale at its own packaged README', () => {
+  const root = new URL('../', import.meta.url);
+  const zh = JSON.parse(readFileSync(new URL('locale/zh.json', root), 'utf8'));
+  const en = JSON.parse(readFileSync(new URL('locale/en.json', root), 'utf8'));
+  assert.equal(zh.meta.detail, 'README.md');
+  assert.equal(en.meta.detail, 'README.en.md');
+  for (const detail of [zh.meta.detail, en.meta.detail]) {
+    assert.equal(existsSync(new URL(detail, root)), true, `${detail} should exist`);
+  }
+  const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
+  assert.ok(pkg.files.includes('README.md'));
+  assert.ok(pkg.files.includes('README.en.md'));
+  assert.ok(pkg.files.includes('locale/*.json'));
+});
+
+test('authorized people roles render in the active language', () => {
+  const card = (locale) => withLocale(locale, () => buildApprovalCard({
+    label: '小同',
+    requester: 'Alice',
+    toolName: 'pwsh',
+    summary: 'ls',
+    code: 'ABC123',
+    expiresAt: Date.now(),
+    authorizedPeople: [
+      { id: 'ou_a', name: 'Alice', role: 'admin+triggerer' },
+      { id: 'ou_b', name: 'Bob', role: 'triggerer' },
+    ],
+  }));
+  const en = cardText(card('en-US'));
+  assert.match(en, /administrator \/ triggerer/);
+  assert.match(en, /triggerer/);
+  assert.doesNotMatch(en, /管理员|触发者/);
+  const zh = cardText(card('zh-CN'));
+  assert.match(zh, /管理员\/触发者/);
+  assert.match(zh, /触发者/);
 });

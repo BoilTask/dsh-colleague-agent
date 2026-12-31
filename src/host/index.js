@@ -77,6 +77,7 @@ registerTranslations('service', {
   'configMissing': { zh: '同事配置不存在', en: 'Colleague configuration not found' },
   'questionsDisabled': { zh: '问答功能未启用', en: 'Questions are not enabled' },
   'approvalDisabled': { zh: '审批功能未启用', en: 'Approvals are not enabled' },
+  'callbackFailed': { zh: '处理失败，请稍后重试', en: 'Something went wrong. Please try again.' },
 });
 
 export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
@@ -2981,20 +2982,27 @@ export class FeishuColleagueService {
   async handleCardAction(colleagueId, payload) {
     const colleague = this.configStore.findColleague(colleagueId);
     const locale = this.#localeFor(colleague ?? {});
-    if (!colleague) return { toast: { type: 'error', content: ts('configMissing', {}, locale) } };
-    const value = payload?.event?.action?.value ?? payload?.action?.value;
-    // 纯展示的圆角胶囊和指标块用不带 value 的 callback，客户端不会把它当可点击目标；若仍回调则静默忽略。
-    if (value === undefined || value === null) return undefined;
-    const action = value !== null && typeof value === 'object' ? value.action : '';
-    // 圆角胶囊与指标块是纯展示的交互容器，点击静默忽略。
-    if (action === 'noop') return undefined;
-    if (action === 'answer_question' || action === 'submit_question' || action === 'submit_question_form' || action === 'form_field') {
-      if (!this.questionBroker) return { toast: { type: 'info', content: ts('questionsDisabled', {}, locale) } };
-      const result = await this.questionBroker.decideFromCard(colleagueId, payload);
-      return result ?? undefined;
-    }
-    if (!this.approvalBroker) return { toast: { type: 'info', content: ts('approvalDisabled', {}, locale) } };
-    return this.approvalBroker.decideFromCard(colleagueId, payload);
+    return withLocale(locale, async () => {
+      try {
+        if (!colleague) return { toast: { type: 'error', content: ts('configMissing', {}, locale) } };
+        const value = payload?.event?.action?.value ?? payload?.action?.value;
+        // 纯展示的圆角胶囊和指标块用不带 value 的 callback，客户端不会把它当可点击目标；若仍回调则静默忽略。
+        if (value === undefined || value === null) return undefined;
+        const action = value !== null && typeof value === 'object' ? value.action : '';
+        // 圆角胶囊与指标块是纯展示的交互容器，点击静默忽略。
+        if (action === 'noop') return undefined;
+        if (action === 'answer_question' || action === 'submit_question' || action === 'submit_question_form' || action === 'form_field') {
+          if (!this.questionBroker) return { toast: { type: 'info', content: ts('questionsDisabled', {}, locale) } };
+          const result = await this.questionBroker.decideFromCard(colleagueId, payload);
+          return result ?? undefined;
+        }
+        if (!this.approvalBroker) return { toast: { type: 'info', content: ts('approvalDisabled', {}, locale) } };
+        return this.approvalBroker.decideFromCard(colleagueId, payload);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 处理卡片回调失败（${colleagueId}）：${safeLogMessage(error)}`);
+        return { toast: { type: 'error', content: ts('callbackFailed', {}, locale) } };
+      }
+    });
   }
 }
 

@@ -1,4 +1,3 @@
-import { roleLabel } from './interaction-auth.js';
 import { redactSensitiveText } from './outbound-policy.js';
 import { describeToolCall, stripActionEllipsis } from './tool-title.js';
 import { createTranslator, registerTranslations } from './i18n.js';
@@ -158,6 +157,9 @@ registerTranslations('cards', {
   'continuation': { zh: '续 {index}/{total}', en: 'Part {index}/{total}' },
   'question.formField': { zh: '问题 {index}', en: 'Question {index}' },
   'answerJoin': { zh: '；', en: '; ' },
+  'role.admin': { zh: '管理员', en: 'administrator' },
+  'role.adminTriggerer': { zh: '管理员/触发者', en: 'administrator / triggerer' },
+  'role.triggerer': { zh: '触发者', en: 'triggerer' },
   'queued.incorporated': { zh: '已在纳入 {count} 条之前的消息，', en: '{count} earlier messages incorporated, ' },
   'queued.priority': { zh: '{incorporated}已优先处理，轮到后立即开始', en: '{incorporated}prioritized; starting as soon as it is this reply’s turn' },
   'queued.ahead': { zh: '前面还有 {count} 条回复，', en: '{count} replies ahead, ' },
@@ -1944,7 +1946,10 @@ function formatPeopleForCard(people, max = 400) {
   for (const person of Array.isArray(people) ? people : []) {
     const id = String(person?.id ?? '').trim();
     const name = String(person?.name ?? '').trim();
-    const role = roleLabel(person?.role);
+    const roleKey = person?.role === 'admin'
+      ? 'role.admin'
+      : (person?.role === 'admin+triggerer' ? 'role.adminTriggerer' : 'role.triggerer');
+    const role = t(roleKey);
     const mention = mentionMarkup(id);
     const who = mention !== '' ? mention : safeInline(name !== '' && name !== id ? name : id, 60);
     const label = [who, role].filter((part) => part !== '').join(' ');

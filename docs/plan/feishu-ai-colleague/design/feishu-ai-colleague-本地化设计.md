@@ -27,7 +27,8 @@
 - 审批与提问 broker 在 `request` / `beginReviewOverride` 时把 `locale` 写入 entry；卡片更新、定时器、abort 回调、卡片按钮回调与历史恢复均按 entry.locale 运行，缺失或非法值回退 `zh-CN`。`pending_approvals`、`question_requests`、`attachment_reviews` 的 `payload_json` 持久化 `locale`。
 - 文本审批 / 回答命令（`批准/拒绝`、`回答/答`）保持中文兼容，英文模式下支持 `approve/reject`、`answer`；`index.js` 在分派前用 `withLocale` 包裹。入群指引、启用确认、诊断回声与通用卡片回调 toast 走 `service` 词典。
 - 卡片词典集中在 `src/host/cards.js` 的 `cards` 命名空间，覆盖进度、排队、最终、取消、失败、中断、审批、提问、附件审核、性能用量与执行过程面板；工具步骤标题在 `src/host/tool-title.js` 的 `tool-title` 命名空间；审批 toast、提问 toast 与注册错误分别在 `approval-broker`、`question-broker`、`registration` 命名空间。内部 logger、面向模型的工具错误和系统提示词主体保持中文（模型可理解并在回复中转述），模型提示词新增“始终使用对方本轮消息的语言回复”。
-- 设置页 `client.js` 继续使用 `ctx.locale.register('colleague-agent', { zh, en })`；插件元数据 `locale/zh.json`、`locale/en.json` 保留标题与描述。`meta.detail` 暂未声明，DSH 详情页仍回退包内 README。
+- 设置页 `client.js` 继续使用 `ctx.locale.register('colleague-agent', { zh, en })`；插件元数据 `locale/zh.json`、`locale/en.json` 保留标题与描述，并分别用 `meta.detail` 指向 `README.md` / `README.en.md`，DSH 详情页按当前语言显示对应说明（两个文件均在 `package.json.files` 中）。
+- 审批 / 提问卡片中的授权人角色标签按当前语言显示（管理员 / 触发者 / 管理员·触发者）；卡片回调失败 toast 也在当前语言上下文中返回。
 
 ## 测试
 
@@ -37,5 +38,6 @@
 ## 已知边界
 
 - 工具标题中的运行时 `presentCall` 自定义标题按原样透传，不翻译。
+- 设置页后台接口返回的部分校验 / 业务错误文案仍为中文（`ApiError`、`ConfigValidationError` 等），尚未随界面语言切换。
 - 审批 / 提问卡片的 `entry.locale` 依赖新写入的持久化记录；升级前遗留记录没有该字段，恢复时回退中文。
 - 飞书注册授权页的默认应用名称 / 描述属于外部平台资料，保持中文。
