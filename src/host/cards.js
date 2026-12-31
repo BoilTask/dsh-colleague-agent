@@ -1268,9 +1268,9 @@ function stepRowElements(step, number) {
       vertical_align: 'center',
       elements: [{
         tag: 'markdown',
-        // 飞书 Markdown 的 number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）；
-        // 统一改用 neutral text_tag，1 步和 1000 步样式一致。
-        content: textTag(String(number), 'neutral'),
+        // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+        content: `<font color='#8f959e'>${number}</font>`,
+        text_size: 'notation',
       }],
     },
     {
@@ -1290,7 +1290,11 @@ function stepRowElements(step, number) {
       tag: 'column',
       width: 'weighted',
       vertical_align: 'center',
-      elements: [markdownElement(parts.join(' · '))],
+      elements: [{
+        tag: 'markdown',
+        content: neutralizeMentions(parts.join(' · ')),
+        text_size: 'notation',
+      }],
     });
   }
   return {
@@ -1307,7 +1311,9 @@ function stepElements(steps) {
   const elements = [];
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
-  if (omitted > 0) elements.push(markdownElement(`<font color='grey'>另有 ${omitted} 步已省略</font>`));
+  if (omitted > 0) {
+    elements.push({ tag: 'markdown', content: neutralizeMentions(`<font color='grey'>另有 ${omitted} 步已省略</font>`), text_size: 'notation' });
+  }
   for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1));
   return elements;
 }

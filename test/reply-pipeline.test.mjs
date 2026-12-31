@@ -3209,7 +3209,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
   assert.ok(stepsPanel);
   assert.ok(notesPanel);
   const stepRow = stepsPanel.elements[0];
-  assert.equal(stepRow.columns[0].elements[0].content, "<text_tag color='neutral'>1</text_tag>");
+  assert.equal(stepRow.columns[0].elements[0].content, "<font color='#8f959e'>1</font>");
   assert.equal(stepRow.columns[1].elements[0].elements[0].content, "<font color='#737a87ff'>搜索文件内容</font>");
   assert.equal(stepRow.columns[2].elements[0].content, '`部署`');
   assert.match(notesPanel.elements[0].content, /我先查一下/);
