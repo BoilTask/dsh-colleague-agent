@@ -2,6 +2,7 @@
 
 - 状态：已实现（2026-12-30）
 - 决定人：用户（2026-12-30 确认做 A：代发调用方写好的内容）
+- 什么时候读我：修改 `colleague_send_message`、`allowAgentSend` 或 `agent_outbox` 前读。
 
 ## 要解决什么
 
