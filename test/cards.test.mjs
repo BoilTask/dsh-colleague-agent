@@ -1383,7 +1383,7 @@ test('performance panel renders aligned metric tiles and a provenance footer fir
   assert.equal(firstRow.columns[0].elements[1].text.text_size, 'heading');
   const footer = perf.elements.at(-1);
   assert.equal(footer.tag, 'markdown');
-  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 2 次模型请求 · 模型耗时 1.2s · 不含子任务用量</font>");
+  assert.equal(footer.content, "<font color='grey'>模型 deepseek/deepseek-chat · 模型耗时 1.2s · 不含子任务用量</font>");
   assert.equal(footer.text_size, 'notation');
   assert.equal(elementText(perf).includes('性能与用量'), false);
   const ids = process.elements.map((element) => element.element_id);

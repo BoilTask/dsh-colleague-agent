@@ -568,7 +568,6 @@ function performanceFooterLines(summary, { hasSubtasks = false, showCacheDetail 
   const lines = [];
   const provenance = [];
   if (summary.routes.length > 0) provenance.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
-  provenance.push(`${summary.attempts} 次模型请求`);
   if (summary.llmMs !== null && summary.llmMs > 0) provenance.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
   if (hasSubtasks) provenance.push('不含子任务用量');
   lines.push(provenance.join(' · '));
