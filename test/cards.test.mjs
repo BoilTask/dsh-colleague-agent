@@ -1379,7 +1379,7 @@ test('tool step pills use rounded non-interactive containers and plain grey step
   assert.equal(pill.elements[0].width, 'auto');
   assert.equal(pill.elements[0].text.tag, 'plain_text');
   assert.equal(pill.elements[0].text.content, '运行命令');
-  assert.equal(pill.elements[0].text.text_size, 'notation');
+  assert.equal(pill.elements[0].text.text_size, 'normal');
   assert.equal(pill.elements[0].text.text_color, 'grey');
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
   assert.equal(content[1].tag, 'markdown');
