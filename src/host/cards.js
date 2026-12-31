@@ -1238,21 +1238,10 @@ function stepTargetMarkup(step, style) {
   return step.targetAsCode ? formatStepTarget(step) : `${textTag(step.target, style.color)}${extra}`;
 }
 
-// 胶囊列用固定像素宽度，避免右侧长描述把 auto 列挤到换行；按动作名估算：x-small 字号下中文约 10px、半角约 5.6px，另加图标 16 + 间距 4 + 左右内边距 16 + 描边 2 + 余量 8。
-function pillWidthPx(action) {
-  let units = 0;
-  for (const ch of Array.from(String(action ?? ''))) {
-    const code = ch.codePointAt(0) ?? 0;
-    const wide = code > 0xffff || /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/u.test(ch);
-    units += wide ? 10 : 5.6;
-  }
-  return `${Math.min(600, Math.max(40, Math.ceil(units) + 46))}px`;
-}
-
 function stepPill(step) {
   return {
     tag: 'interactive_container',
-    width: 'fill',
+    width: 'auto',
     background_style: 'default',
     has_border: true,
     corner_radius: '16px',
@@ -1289,55 +1278,57 @@ function stepSeparatorElements(dotImageKey) {
 
 function stepRowElements(step, number, dotImageKey = '') {
   const style = toolStyle(step.name);
-  const columns = [
-    {
-      tag: 'column',
-      width: 'auto',
-      vertical_align: 'center',
-      elements: [{
-        tag: 'markdown',
-        // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
-        content: `<font color='#8f959e'>${number}</font>`,
-        text_size: 'notation',
-      }],
-    },
-    {
-      tag: 'column',
-      width: 'auto',
-      vertical_align: 'center',
-      elements: stepSeparatorElements(dotImageKey),
-    },
-    {
-      tag: 'column',
-      width: pillWidthPx(step.action),
-      vertical_align: 'center',
-      elements: [stepPill(step)],
-    },
-  ];
+  const content = [{
+    tag: 'column_set',
+    horizontal_spacing: '4px',
+    horizontal_align: 'left',
+    flex_mode: 'none',
+    vertical_align: 'center',
+    columns: [
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: stepSeparatorElements(dotImageKey) },
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [stepPill(step)] },
+    ],
+  }];
   const parts = [];
   const target = stepTargetMarkup(step, style);
   if (target !== '') parts.push(target);
   const status = stepStatusSuffix(step.status);
   if (status !== '') parts.push(status);
   if (parts.length > 0) {
-    columns.push({
-      tag: 'column',
-      width: 'weighted',
-      vertical_align: 'center',
-      elements: [{
-        tag: 'markdown',
-        content: neutralizeMentions(parts.join(' · ')),
-        text_size: 'notation',
-      }],
+    content.push({
+      tag: 'markdown',
+      content: neutralizeMentions(parts.join(' · ')),
+      text_size: 'notation',
     });
   }
+  // 两行式：第一行胶囊（序号在左列），第二行描述。飞书卡片在窄屏会压缩列宽，
+  // 单行四列在手机上会把胶囊或描述挤到很窄；两行式在桌面与手机上都不依赖列宽分配。
   return {
     tag: 'column_set',
-    horizontal_spacing: '4px',
+    horizontal_spacing: '6px',
     horizontal_align: 'left',
     flex_mode: 'none',
-    vertical_align: 'center',
-    columns,
+    vertical_align: 'top',
+    columns: [
+      {
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'top',
+        elements: [{
+          tag: 'markdown',
+          // 序号用普通灰色数字：不再形成第二个色块；number_tag 只支持 0–99，三位数会让整张卡 JSON 被拒（11311）。
+          content: `<font color='#8f959e'>${number}</font>`,
+          text_size: 'notation',
+        }],
+      },
+      {
+        tag: 'column',
+        width: 'weighted',
+        vertical_align: 'top',
+        vertical_spacing: '4px',
+        elements: content,
+      },
+    ],
   };
 }
 
