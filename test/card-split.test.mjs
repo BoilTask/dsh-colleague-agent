@@ -106,7 +106,15 @@ test('model timeout falls back to rule-based cards instead of aborting the reply
       });
     },
   };
-  const plan = await planCardParts({ text: original, buildCard: fakeBuild, llm, budgetBytes, logger, timeoutMs: 20, now: () => 0 });
+  // Node 22 的 AbortSignal.timeout 内部定时器是 unref 的；这个用例等待超时触发，
+  // 需要一个 ref 的定时器保持事件循环，避免 test runner 把等待中的用例误判为 cancelledByParent。
+  const keepAlive = setInterval(() => {}, 10);
+  let plan;
+  try {
+    plan = await planCardParts({ text: original, buildCard: fakeBuild, llm, budgetBytes, logger, timeoutMs: 20, now: () => 0 });
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.equal(plan.source, 'rule');
   assert.equal(plan.parts.join('').replace(/\s+/gu, ''), original.replace(/\s+/gu, ''));
   assert.match(logger.warnings.join('\n'), /模型拆分不可用，改用规则拆卡/);
