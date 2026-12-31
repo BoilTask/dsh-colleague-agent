@@ -28,6 +28,7 @@ const RUN_PATCH_COLUMNS = {
   answerExcerpt: 'answer_excerpt',
   cardRowId: 'card_row_id',
   continuedFromRunId: 'continued_from_run_id',
+  continuationKind: 'continuation_kind',
   deliveryUnknown: 'delivery_unknown',
   plannedParts: 'planned_parts',
   heartbeatAt: 'heartbeat_at',
@@ -465,6 +466,73 @@ export class ReplyMapping {
     });
   }
 
+  listActiveRunsBySession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return [];
+    return this.db.prepare(`
+      SELECT * FROM reply_runs
+      WHERE session_id = ? AND state IN ('queued','preparing','running','finalizing')
+      ORDER BY updated_at DESC
+    `).all(sessionId).map(mapRun);
+  }
+
+  findSessionContinuationAnchor(sessionId, { now = this.now() } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const at = Math.trunc(now);
+    return mapRun(this.db.prepare(`
+      SELECT * FROM reply_runs
+      WHERE session_id = ? AND delivery_unknown = 0 AND continuation_claimed_by IS NULL
+        AND state IN ('interrupted','failed','cancelled','expired','replied')
+        AND (state IN ('interrupted','failed','cancelled','expired') OR continuation_kind = 'session_resume')
+        AND (retention_until IS NULL OR retention_until > ?)
+      ORDER BY updated_at DESC, id DESC LIMIT 1
+    `).get(sessionId, at));
+  }
+
+  claimSessionContinuation(oldRunId, newRunId, { sessionId = '', now = this.now(), requestExcerpt = '' } = {}) {
+    return this.#tx(() => {
+      const at = Math.trunc(now);
+      const oldRun = this.#run(oldRunId);
+      if (!oldRun) return { claimed: false, reason: 'missing' };
+      if (oldRun.deliveryUnknown) return { claimed: false, reason: 'delivery_unknown' };
+      if (oldRun.continuationClaimedBy) return { claimed: false, reason: 'claimed' };
+      const terminalState = ['interrupted', 'failed', 'cancelled', 'expired'].includes(oldRun.state);
+      if (!terminalState && !(oldRun.state === 'replied' && oldRun.continuationKind === 'session_resume')) {
+        return { claimed: false, reason: 'ineligible' };
+      }
+      if (!sessionId || typeof sessionId !== 'string') return { claimed: false, reason: 'missing_session' };
+      const active = this.db.prepare(`
+        SELECT 1 FROM reply_runs
+        WHERE session_id = ? AND state IN ('queued','preparing','running','finalizing') LIMIT 1
+      `).get(sessionId);
+      if (active) return { claimed: false, reason: 'active' };
+      const attempt = Number(this.db.prepare(`
+        SELECT COALESCE(MAX(attempt), 0) AS attempt FROM reply_runs
+        WHERE colleague_id = ? AND trigger_message_id = ?
+      `).get(oldRun.colleagueId, oldRun.triggerMessageId)?.attempt ?? 0) + 1;
+      const inserted = this.db.prepare(`
+        INSERT OR IGNORE INTO reply_runs (
+          id, colleague_id, chat_id, chat_type, thread_key, trigger_message_id, trigger_message_ids_json,
+          reply_to_message_id, state, session_id, request_excerpt, attempt, continued_from_run_id,
+          continuation_kind, started_at, updated_at, retention_until
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, 'session_resume', ?, ?, ?)
+      `).run(
+        newRunId, oldRun.colleagueId, oldRun.chatId, oldRun.chatType, oldRun.threadKey,
+        oldRun.triggerMessageId, JSON.stringify(oldRun.triggerMessageIds.length > 0 ? oldRun.triggerMessageIds : [oldRun.triggerMessageId]),
+        oldRun.replyToMessageId || oldRun.triggerMessageId, sessionId,
+        clip(requestExcerpt || oldRun.requestExcerpt || '', 500), attempt, oldRunId,
+        at, at, at + REPLY_MAPPING_RETENTION_MS,
+      );
+      if (inserted.changes !== 1) return { claimed: false, reason: 'insert_failed' };
+      const updated = this.db.prepare(`
+        UPDATE reply_runs
+        SET continuation_claimed_by = ?, continuation_claimed_at = ?, continuation_kind = 'session_resume', updated_at = ?
+        WHERE id = ? AND continuation_claimed_by IS NULL AND delivery_unknown = 0
+      `).run(newRunId, at, at, oldRunId);
+      if (updated.changes !== 1) throw new Error(`回复任务已被占用：${oldRunId}`);
+      return { claimed: true, oldRun: this.#run(oldRunId), newRun: this.#run(newRunId) };
+    });
+  }
+
   getCard(id) {
     return this.#card(id);
   }
@@ -600,7 +668,7 @@ export class ReplyMapping {
         AND c.state IN ('interrupted','failed','cancelled','expired')
         AND c.message_state = 'confirmed' AND c.card_message_id IS NOT NULL
         AND c.final_write_state = 'none' AND c.final_unknown_seen = 0
-        AND c.progress_sealed = 0 AND c.answer_exposure = 'none'
+        AND c.progress_sealed = 0 AND c.answer_exposure IN ('none','possible')
         AND c.write_uncertain = 0 AND c.write_state = 'idle'
         AND c.interrupted_at IS NOT NULL AND c.continuation_until > ? AND c.retention_until > ?
         AND r.delivery_unknown = 0 AND r.continuation_claimed_by IS NULL

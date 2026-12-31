@@ -324,6 +324,11 @@ export class FeishuColleagueService {
     await this.memory?.dispose?.().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止记忆处理时出错：${safeLogMessage(error)}`);
     });
+    try {
+      this.cardMappingObserver?.dispose?.();
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 停止卡片映射与会话续跑监听时出错：${safeLogMessage(error)}`);
+    }
     this.registrationManager.dispose();
     await this.agentRuntime?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 释放群会话时出错：${safeLogMessage(error)}`);
@@ -2960,6 +2965,8 @@ export function apply(ctx) {
     pipeline,
     storeFor: (colleagueId) => service.getColleagueStore(colleagueId),
     getColleague: (colleagueId) => service.configStore.findColleague(colleagueId),
+    getColleagues: () => service.configStore.snapshot().colleagues ?? [],
+    subscribeSessionEvents: (handler) => ctx.on('session/event', handler, { global: true }),
     llm,
     logger,
     now: () => Date.now(),

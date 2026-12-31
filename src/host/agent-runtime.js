@@ -227,7 +227,7 @@ function extractAssistantText(message) {
     .trim();
 }
 
-function assistantMessageInfo(message) {
+export function assistantMessageInfo(message) {
   const content = Array.isArray(message?.content) ? message.content : [];
   return {
     text: extractAssistantText(message),
@@ -258,7 +258,14 @@ function plainTokenUsage(usage) {
 
 function turnFailure(reason) {
   if (!reason || reason.kind === 'completed') return null;
-  if (reason.kind === 'aborted') return new Error('Agent 回合被中止');
+  if (reason.kind === 'aborted') {
+    const error = new Error('Agent 回合被中止');
+    if (reason.reason?.kind === 'disposed') {
+      error.name = 'AbortError';
+      error.interruptKind = 'agent_disposed';
+    }
+    return error;
+  }
   if (reason.kind === 'error') return new Error(reason.error?.message || reason.error?.code || 'Agent 回合出错');
   if (reason.kind === 'max-tokens') return new Error('Agent 输出达到上限');
   return new Error(`Agent 回合异常结束：${reason.kind}`);
@@ -2279,6 +2286,7 @@ export class DshAgentRuntime {
     runtimeContext = null,
     onInjector = null,
     onRouteMidRunMessages = null,
+    onSession = null,
   }) {
     if (signal?.aborted) throw abortError();
     const defaults = typeof this.getDefaults === 'function' ? this.getDefaults() : null;
@@ -2313,6 +2321,13 @@ export class DshAgentRuntime {
       const workspace = this.#resolveRunWorkspace(colleague, chatId, store, threadKey);
       const { agent, promptState } = await this.#acquire(colleague, chatId, store, systemPrompt, workspace, threadKey, { forceNew: forceNewSession });
       forceNewSession = false;
+      if (typeof onSession === 'function') {
+        try {
+          onSession(agent.id);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 通知 Agent 会话标识失败（已忽略）：${agent.id} / ${safeMessage(error)}`);
+        }
+      }
       await this.#ensureTeamMode(agent, signal);
       if (signal?.aborted) throw abortError();
       const cwd = await this.#ensureCwd(agent, workspace, forcedCwd, signal);

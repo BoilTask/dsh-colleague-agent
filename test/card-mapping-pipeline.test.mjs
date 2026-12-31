@@ -15,6 +15,7 @@ import {
 import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
 import { ConfigChangeLedger } from '../src/host/config-changes.js';
+import { AGENT_INTERRUPTED_TEXT } from '../src/host/cards.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -203,6 +204,39 @@ test('real pipeline failure card is not recorded as a completed final answer', a
   const card = mapping.listCardsForRun(runId).find((item) => item.kind === 'progress');
   assert.notEqual(card.finalWriteState, 'confirmed');
   assert.notEqual(card.state, 'final');
+});
+
+test('agent disposed interruption persists the session id and finishes with an interrupted card', async (t) => {
+  const store = await createRealStore(t);
+  const first = humanMessage({ messageId: 'om_disposed_1' });
+  recordRows(store, [first]);
+  const gateway = addOutbound(createCardGateway());
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
+  const actions = createActions((request) => {
+    request.onSession?.('session-disposed-1');
+    const error = new Error('Agent 回合被中止');
+    error.name = 'AbortError';
+    error.interruptKind = 'agent_disposed';
+    throw error;
+  });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
+  const observer = installCardMappingObserver({
+    pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
+  });
+  const mapping = observer.mappingFor(store);
+  ctx.pipeline.accept(ctx.state.colleague, first, store);
+  await ctx.scheduler.runPending();
+  const runId = 'reply:colleague-test:om_disposed_1';
+  await waitFor(() => mapping.getRun(runId)?.state === 'interrupted');
+  const run = mapping.getRun(runId);
+  assert.equal(run.sessionId, 'session-disposed-1');
+  assert.equal(run.interruptReason, 'pipeline_interrupted');
+  const card = mapping.listCardsForRun(runId).find((item) => item.kind === 'progress');
+  assert.equal(card.state, 'interrupted');
+  assert.equal(card.finalWriteState, 'none');
+  assert.ok(card.continuationUntil > NOW);
+  const updates = gateway.updates.filter((entry) => entry.messageId === card.cardMessageId);
+  assert.ok(updates.some((entry) => JSON.stringify(entry.card).includes(AGENT_INTERRUPTED_TEXT)));
 });
 
 test('group messages outside chat authorization or eligibility window are dropped before pipeline', async (t) => {

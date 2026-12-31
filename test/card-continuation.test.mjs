@@ -76,7 +76,8 @@ test('continuable card eligibility enforces run unknown, sealing, exposure and T
   assert.equal(isContinuableCard(card({ writeUncertain: 1 }), NOW), false);
   assert.equal(isContinuableCard(card({ writeState: 'inflight' }), NOW), false);
   assert.equal(isContinuableCard(card({ finalWriteState: 'confirmed' }), NOW), false);
-  assert.equal(isContinuableCard(card({ answerExposure: 'possible' }), NOW), false);
+  assert.equal(isContinuableCard(card({ answerExposure: 'possible' }), NOW), true);
+  assert.equal(isContinuableCard(card({ answerExposure: 'confirmed' }), NOW), false);
   assert.equal(isContinuableCard(card({ messageState: 'unknown' }), NOW), false);
   assert.equal(isContinuableCard(card({ continuationUntil: NOW - 1 }), NOW), false);
   assert.equal(isContinuableCard(card({ interruptedAt: null }), NOW), false);

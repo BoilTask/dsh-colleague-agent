@@ -51,7 +51,7 @@ export function isContinuableCard(card, now = Date.now()) {
   if (Number(card.finalUnknownSeen ?? 0) !== 0) return false;
   if (Number(card.writeUncertain ?? 0) !== 0) return false;
   if (card.writeState !== 'idle') return false;
-  if (card.answerExposure && card.answerExposure !== 'none') return false;
+  if (card.answerExposure === 'confirmed') return false;
   if (!Number.isFinite(Number(card.interruptedAt)) || Number(card.interruptedAt) <= 0) return false;
   if (!Number.isFinite(Number(card.continuationUntil)) || Number(card.continuationUntil) <= now) return false;
   if (!Number.isFinite(Number(card.retentionUntil)) || Number(card.retentionUntil) <= now) return false;

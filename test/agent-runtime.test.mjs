@@ -559,6 +559,34 @@ test('aborting the signal cancels the live agent turn and rejects with AbortErro
   await runtime.dispose();
 });
 
+test('agent disposal reports the session id early and rejects as an interruption', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const sessionIds = [];
+  const { runtime } = createHarness({
+    onFollowup({ agent }) {
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '半截回答' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'disposed' } } });
+    },
+  });
+  await assert.rejects(
+    () => runtime.runAction({
+      colleague,
+      chatId: 'oc_disposed',
+      store: createStore(),
+      prompt: '测试中断',
+      onSession: (sessionId) => sessionIds.push(sessionId),
+    }),
+    (error) => error?.name === 'AbortError' && error?.interruptKind === 'agent_disposed',
+  );
+  assert.deepEqual(sessionIds, ['session-1']);
+  await runtime.dispose();
+});
+
 test('runAction injects plugin-sourced context before the clean user prompt', async (t) => {
   const { colleague } = await withWorkspace(t);
   const { runtime, handles, records } = createHarness();

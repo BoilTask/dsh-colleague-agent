@@ -10,11 +10,18 @@ import {
   isNegativeOrSwitch,
 } from './card-continuation.js';
 import { CARD_CONTINUATION_TTL_MS, ReplyMapping, replyRunIdFor } from './reply-mapping.js';
-import { CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT, INTERRUPTED_BY_USER_TEXT } from './cards.js';
+import {
+  AGENT_INTERRUPTED_TEXT,
+  CANCELLED_TEXT,
+  FAILURE_TEXT,
+  INTERRUPTED_TEXT,
+  INTERRUPTED_BY_USER_TEXT,
+} from './cards.js';
 import { FeishuGatewayError } from './feishu-gateway.js';
 import { messageThreadKey } from './topic.js';
 import { ReactionLedger } from './reaction-ledger.js';
 import { ChatAuthStore } from './chat-auth.js';
+import { installSessionContinuationObserver } from './session-continuation.js';
 
 const UNKNOWN_NOTICE_TEXT = '上次的回复结果尚未确认，为避免重复发送我没有自动重试；如确认要重新生成请明确说明。';
 const CONFLICT_NOTICE_TEXT = '这个未完成任务已经在另一条消息里接续处理，本次没有重复执行。';
@@ -50,6 +57,7 @@ export function extractCardText(card) {
 
 const OUTCOME_NOTICE_KIND = new Map([
   [INTERRUPTED_TEXT.trim(), 'interrupted'],
+  [AGENT_INTERRUPTED_TEXT.trim(), 'interrupted'],
   [INTERRUPTED_BY_USER_TEXT.trim(), 'interrupted'],
   [CANCELLED_TEXT.trim(), 'cancelled'],
   [FAILURE_TEXT.trim(), 'failed'],
@@ -112,7 +120,8 @@ function cardCarriesAnswer(card) {
  * 仅通过包装 accept / actions.runAction / gateway 记录映射、注入接续上下文并在接续占用时阻止重复执行。
  */
 export function installCardMappingObserver({
-  pipeline, storeFor, getColleague = null, logger = console, llm = null, now = Date.now, claimLeaseMs = 60_000,
+  pipeline, storeFor, getColleague = null, getColleagues = () => [], subscribeSessionEvents = null,
+  logger = console, llm = null, now = Date.now, claimLeaseMs = 60_000,
 }) {
   if (!pipeline || pipeline.__cardMappingInstalled) return null;
   pipeline.__cardMappingInstalled = true;
@@ -614,7 +623,26 @@ export function installCardMappingObserver({
               return { text: resolved.blocked, sessionId: null };
             }
             mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), { state: 'running', threadKey, heartbeatAt: now() }, now());
-            const nextInput = { ...input, injectedContext: resolved.injectedContext };
+            const nextInput = {
+              ...input,
+              injectedContext: resolved.injectedContext,
+              onSession: (sessionId) => {
+                if (typeof sessionId === 'string' && sessionId !== '') {
+                  try {
+                    mapping.updateRun(run.id, { sessionId, heartbeatAt: now() }, now());
+                  } catch (error) {
+                    logger.warn?.(`[colleague-agent] 记录回复任务会话标识失败（${run.id}）：${error instanceof Error ? error.message : String(error)}`);
+                  }
+                }
+                if (typeof input.onSession === 'function') {
+                  try {
+                    input.onSession(sessionId);
+                  } catch (error) {
+                    logger.warn?.(`[colleague-agent] 通知外部会话标识监听失败（${run.id}）：${error instanceof Error ? error.message : String(error)}`);
+                  }
+                }
+              },
+            };
             try {
               const result = await target.runAction.call(target, nextInput);
               const runId = replyRunIdFor(colleague.id, triggerMessageId);
@@ -633,13 +661,14 @@ export function installCardMappingObserver({
               const aborted = error?.name === 'AbortError';
               const userStop = aborted && isUserInterrupt(input.signal);
               const colleagueStop = aborted && Boolean(input.signal?.cancelReason);
+              const disposed = error?.interruptKind === 'agent_disposed';
               pendingFinalRuns.delete(replyRunIdFor(colleague.id, triggerMessageId));
               mapping.updateRun(replyRunIdFor(colleague.id, triggerMessageId), {
                 state: userStop || colleagueStop ? 'cancelled' : (aborted ? 'interrupted' : 'failed'),
                 finishedAt: now(),
                 interruptReason: userStop
                   ? 'user_interrupt'
-                  : (colleagueStop ? 'colleague_stopped' : (aborted ? 'agent_aborted' : 'agent_failed')),
+                  : (colleagueStop ? 'colleague_stopped' : (disposed ? 'agent_disposed' : (aborted ? 'agent_aborted' : 'agent_failed'))),
                 lastError: error instanceof Error ? error.message : String(error),
               }, now());
               releaseClaim();
@@ -1124,11 +1153,27 @@ export function installCardMappingObserver({
     return closed;
   };
 
+  const sessionContinuationObserver = installSessionContinuationObserver({
+    subscribe: subscribeSessionEvents,
+    getColleagues,
+    storeFor,
+    mappingFor,
+    gateway: originalGateway,
+    logger,
+    now,
+  });
+
   return {
     mappingFor,
     setLlm,
     probes,
     pendingFinalRuns,
+    dispose() {
+      sessionContinuationObserver.dispose();
+      for (const timer of settleTimers.values()) clearTimeout(timer);
+      settleTimers.clear();
+      pendingFinalRuns.clear();
+    },
     async recoverAll(colleagues = []) {
       for (const colleague of colleagues) {
         const { store, mapping } = mappingContext(colleague.id);

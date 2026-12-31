@@ -6,7 +6,7 @@ import test from 'node:test';
 import { openColleagueStore } from '../src/host/sqlite.js';
 import { cardOutcomeKind, installCardMappingObserver } from '../src/host/card-mapping-observer.js';
 import {
-  buildCancelledCard, buildFailureCard, buildFinalCard, buildInterruptedByUserCard, buildInterruptedCard,
+  buildAgentInterruptedCard, buildCancelledCard, buildFailureCard, buildFinalCard, buildInterruptedByUserCard, buildInterruptedCard,
   CANCELLED_TEXT, FAILURE_TEXT, INTERRUPTED_TEXT,
 } from '../src/host/cards.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
@@ -499,6 +499,7 @@ test('card outcome classification matches notice elements exactly instead of ans
   assert.equal(cardOutcomeKind(buildFailureCard({ label: '小同' })), 'failed');
   assert.equal(cardOutcomeKind(buildCancelledCard({ label: '小同' })), 'cancelled');
   assert.equal(cardOutcomeKind(buildInterruptedByUserCard({ label: '小同' })), 'interrupted');
+  assert.equal(cardOutcomeKind(buildAgentInterruptedCard({ label: '小同' })), 'interrupted');
   const longInterrupted = { body: { elements: [{ tag: 'markdown', content: '过程说明'.repeat(300) }, { tag: 'markdown', content: INTERRUPTED_TEXT }] } };
   assert.equal(cardOutcomeKind(longInterrupted), 'interrupted', '长卡片尾部的中断提示仍可识别');
 });

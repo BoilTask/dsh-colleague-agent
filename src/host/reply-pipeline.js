@@ -49,6 +49,7 @@ import {
   FAILURE_TEXT,
   CANCELLED_TEXT,
   INTERRUPTED_TEXT,
+  AGENT_INTERRUPTED_TEXT,
   INTERRUPTED_BY_USER_TEXT,
   buildThinkingCard,
   buildQueuedCard,
@@ -68,6 +69,7 @@ import {
   buildIncorporatedCard,
   buildSilentCard,
   buildInterruptedCard,
+  buildAgentInterruptedCard,
   buildInterruptedByUserCard,
   buildAttachmentReviewCard,
   MERGED_TEXT,
@@ -247,6 +249,7 @@ function outcomeCardFor(kind, colleague, state) {
     state: state ?? null,
   };
   if (kind === 'interrupted') return buildInterruptedCard(options);
+  if (kind === 'agent-interrupted') return buildAgentInterruptedCard(options);
   if (kind === 'user-interrupted') return buildInterruptedByUserCard(options);
   if (kind === 'merged') return buildMergedCard(options);
   if (kind === 'incorporated') return buildIncorporatedCard(options);
@@ -256,6 +259,7 @@ function outcomeCardFor(kind, colleague, state) {
 
 function outcomeTextFor(kind) {
   if (kind === 'interrupted') return INTERRUPTED_TEXT;
+  if (kind === 'agent-interrupted') return AGENT_INTERRUPTED_TEXT;
   if (kind === 'user-interrupted') return INTERRUPTED_BY_USER_TEXT;
   if (kind === 'merged') return MERGED_TEXT;
   if (kind === 'incorporated') return INCORPORATED_TEXT;
@@ -4969,6 +4973,11 @@ export class ReplyPipeline {
     return { kind: 'cancelled', text: CANCELLED_TEXT };
   }
 
+  #errorOutcome(run, error, cancelled) {
+    if (error?.interruptKind === 'agent_disposed') return { kind: 'agent-interrupted', text: AGENT_INTERRUPTED_TEXT };
+    return cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
+  }
+
   #watchCardTitle({ key, colleague, initialTitle = '', sessionId = '', titleState = null, targets = [] }) {
     this.#stopTitleWatcher(key);
     if (!sessionId || typeof this.actions.watchSessionTitle !== 'function') return;
@@ -7435,7 +7444,7 @@ export class ReplyPipeline {
         });
       } catch (error) {
         const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
-        const outcome = cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
+        const outcome = this.#errorOutcome(run, error, cancelled);
         await stream?.close();
         if (answer?.attempt) {
           const state = adapter.getAnswerState(answer.base);
@@ -7760,7 +7769,7 @@ export class ReplyPipeline {
       if (progress.mode === 'card' && !progress.finished) {
         await stream?.close();
         const cancelled = error?.name === 'AbortError' || controller.signal.aborted;
-        const outcome = cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
+        const outcome = this.#errorOutcome(run, error, cancelled);
         await this.#finishProgressCard({
           progress,
           colleague,
@@ -7776,7 +7785,7 @@ export class ReplyPipeline {
       if (answer?.attempt) {
         const state = adapter?.getAnswerState(answer.base);
         if (state?.status === 'sending' && state.attempt === answer.attempt) {
-          const outcome = this.#abortOutcome(run);
+          const outcome = this.#errorOutcome(run, error, cancelled);
           if ((state.exposure ?? 'none') === 'none') {
             answer.adapter.markAnswerFailed(answer.base, answer.attempt, cancelled ? `cancelled:${outcome.kind}` : `failed:${safeMessage(error)}`);
           } else {

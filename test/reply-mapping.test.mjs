@@ -75,6 +75,46 @@ test('continuation claim is exclusive and refuses unknown delivery', () => {
   assert.equal(result.reason, 'delivery_unknown');
 });
 
+test('session continuation claims the interrupted run and chains later resumed turns', () => {
+  const { mapping } = setup();
+  const oldRun = start(mapping, { triggerMessageId: 'om_old' });
+  mapping.updateRun(oldRun.run.id, { state: 'failed', sessionId: 'sess-1', interruptReason: 'agent_disposed' }, NOW);
+  const card = createProgress(mapping, oldRun);
+  mapping.markCardSent(card.id, { messageId: 'om_card_old', now: NOW });
+  mapping.updateCard(card.id, {
+    state: 'failed', answerExposure: 'possible', interruptedAt: NOW, continuationUntil: NOW + DAY,
+  }, NOW);
+  assert.deepEqual(
+    mapping.listContinuationCandidates({ colleagueId: 'col1', chatId: 'oc_1', threadKey: '', now: NOW }).map((item) => item.id),
+    [card.id],
+  );
+
+  const anchor = mapping.findSessionContinuationAnchor('sess-1', { now: NOW });
+  assert.equal(anchor.id, oldRun.run.id);
+  const first = mapping.claimSessionContinuation(oldRun.run.id, 'reply:col1:om_old:resume:1', { sessionId: 'sess-1', now: NOW });
+  assert.equal(first.claimed, true);
+  assert.equal(first.newRun.sessionId, 'sess-1');
+  assert.equal(first.newRun.continuedFromRunId, oldRun.run.id);
+  assert.equal(first.newRun.continuationKind, 'session_resume');
+  assert.equal(mapping.getRun(oldRun.run.id).continuationClaimedBy, first.newRun.id);
+  assert.equal(mapping.findSessionContinuationAnchor('sess-1', { now: NOW }), null);
+  assert.equal(
+    mapping.claimSessionContinuation(oldRun.run.id, 'reply:col1:om_old:resume:duplicate', { sessionId: 'sess-1', now: NOW }).claimed,
+    false,
+  );
+
+  mapping.updateRun(first.newRun.id, { state: 'replied', finishedAt: NOW + 10 }, NOW + 10);
+  const nextAnchor = mapping.findSessionContinuationAnchor('sess-1', { now: NOW + 10 });
+  assert.equal(nextAnchor.id, first.newRun.id);
+  const second = mapping.claimSessionContinuation(first.newRun.id, 'reply:col1:om_old:resume:2', { sessionId: 'sess-1', now: NOW + 10 });
+  assert.equal(second.claimed, true);
+  assert.equal(second.newRun.continuedFromRunId, first.newRun.id);
+
+  const normalRun = start(mapping, { triggerMessageId: 'om_normal' });
+  mapping.updateRun(normalRun.run.id, { state: 'replied', sessionId: 'sess-normal', finishedAt: NOW }, NOW);
+  assert.equal(mapping.findSessionContinuationAnchor('sess-normal', { now: NOW }), null);
+});
+
 test('write barrier persists inflight, classifies unknown progress vs answer, and seals final', () => {
   const { mapping } = setup();
   const run = start(mapping);
