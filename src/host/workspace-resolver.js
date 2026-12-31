@@ -31,7 +31,7 @@ function isDirectory(target) {
 
 function realDirectory(target) {
   try {
-    return realpathSync(target);
+    return realpathSync.native(target);
   } catch {
     return null;
   }

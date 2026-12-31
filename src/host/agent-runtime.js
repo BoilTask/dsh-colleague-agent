@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -79,7 +80,18 @@ function boundContextSummary(value, fallback = '飞书会话上下文') {
 
 function normalizeProvenancePath(filePath) {
   const resolved = path.resolve(String(filePath ?? ''));
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  let canonical = resolved;
+  try {
+    canonical = realpathSync.native(resolved);
+  } catch {
+    // 文件尚未创建时，对父目录做同样的真实路径归一化，避免短路径/符号链接导致写入路径与审核路径不一致。
+    try {
+      canonical = path.join(realpathSync.native(path.dirname(resolved)), path.basename(resolved));
+    } catch {
+      canonical = resolved;
+    }
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 function provenancePathKey(filePath) {
