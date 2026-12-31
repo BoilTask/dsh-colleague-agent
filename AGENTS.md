@@ -43,7 +43,7 @@
 
 ## 怎么跑
 
-本机已验证环境：DSH Desktop `0.4.0-rc.1`、Node.js `v26.14.0`；DSH 自带的 Electron Node `24.22.3` 也跑过测试。
+本机已验证环境：DSH Desktop `0.4.0-rc.2`、Node.js `v26.14.0`；DSH 自带的 Electron Node `24.22.3` 也跑过测试。
 
 | 目的 | 命令 | 说明 |
 | --- | --- | --- |
