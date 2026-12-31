@@ -58,6 +58,26 @@ import { openColleagueStore, pruneExpiredBackups } from './sqlite.js';
 import { loadKnownSecretValues, redactSensitiveText } from './outbound-policy.js';
 import { messageThreadKey } from './topic.js';
 import { WorkspaceResolver, workspaceChatKey } from './workspace-resolver.js';
+import {
+  createTranslator,
+  readDshLocalePreference,
+  registerTranslations,
+  resolveColleagueLocale,
+  withLocale,
+} from './i18n.js';
+
+const ts = createTranslator('service');
+registerTranslations('service', {
+  'echo': { zh: '诊断回声：{label} 已收到这条群消息，飞书收发链路正常。', en: 'Diagnostic echo: {label} received this group message; Feishu send/receive is working.' },
+  'enabled': { zh: '本群已启用，现在可以 @我 或直接提问了。', en: 'This group is now enabled. You can @ me or ask a question directly.' },
+  'onboarding.operator': { zh: '请把我拉进群的同学直接 @我 说明问题或需求，我会在启用本群的同时开始处理；只发送「启用本群」也可以。', en: 'Ask the person who added me to @ me directly with the question or request; I will start working while enabling this group. Sending “enable” also works.' },
+  'onboarding.admin': { zh: '请管理员在 DSH 设置 → AI 同事 中允许本群后，我再开始工作。', en: 'Ask an administrator to allow this group in DSH Settings → AI colleagues, and I will start working.' },
+  'onboarding.text': { zh: '大家好，我是「{label}」。本群还没有启用：{hint}', en: 'Hi everyone, I am “{label}”. This group is not enabled yet: {hint}' },
+  'autoEnabled': { zh: '大家好，我是「{label}」。本群已自动启用，直接 @我 或提问即可。', en: 'Hi everyone, I am “{label}”. This group was enabled automatically; just @ me or ask a question.' },
+  'configMissing': { zh: '同事配置不存在', en: 'Colleague configuration not found' },
+  'questionsDisabled': { zh: '问答功能未启用', en: 'Questions are not enabled' },
+  'approvalDisabled': { zh: '审批功能未启用', en: 'Approvals are not enabled' },
+});
 
 export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
 
@@ -178,6 +198,7 @@ export class FeishuColleagueService {
     clearTimeoutFn,
     setIntervalFn = setInterval,
     clearIntervalFn = clearInterval,
+    resolveHostLocale = null,
   }) {
     if (typeof dataDir !== 'string' || dataDir === '') throw new TypeError('dataDir 不能为空');
     this.dataDir = dataDir;
@@ -186,6 +207,7 @@ export class FeishuColleagueService {
     this.now = typeof now === 'function' ? now : Date.now;
     this.setIntervalFn = setIntervalFn;
     this.clearIntervalFn = clearIntervalFn;
+    this.resolveHostLocale = typeof resolveHostLocale === 'function' ? resolveHostLocale : null;
     this.defaultWorkspace = defaultWorkspace;
     this.configStore = new ConfigStore({ dataDir, defaultWorkspace });
     this.credentials = new CredentialStore(credentials);
@@ -288,6 +310,17 @@ export class FeishuColleagueService {
       updatedAt: Date.now(),
       disposed: this.disposed,
     };
+  }
+
+  #localeFor(colleague, message = null) {
+    let hostPreference = '';
+    try { hostPreference = this.resolveHostLocale?.() ?? ''; } catch { /* 语言偏好不可用时回退系统/中文 */ }
+    return resolveColleagueLocale(colleague, {
+      text: typeof message?.contentText === 'string' ? message.contentText : '',
+    }, {
+      hostPreference,
+      hostLocale: Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN',
+    });
   }
 
   publishActivity() {
@@ -1420,7 +1453,7 @@ export class FeishuColleagueService {
             store,
             dedupeKey: `auto-enable:${group.chatId}`,
             chatId: group.chatId,
-            text: '本群已启用，现在可以 @我 或直接提问了。',
+            text: ts('enabled', {}, this.#localeFor(updated)),
             logLabel: '自动启用通知',
           });
         }
@@ -2655,7 +2688,7 @@ export class FeishuColleagueService {
           return;
         }
         const command = (message.contentText ?? '').replace(/@_user_\d+/g, '').trim();
-        if (message.msgType === 'text' && /^启用(本群)?$/.test(command)) {
+        if (message.msgType === 'text' && /^(?:启用(本群)?|enable(\s+this\s+group)?)$/i.test(command)) {
           this.#enqueueEnableConfirm(colleague, message, store);
           return;
         }
@@ -2696,11 +2729,12 @@ export class FeishuColleagueService {
       return;
     }
     const trustedHuman = isTrustedHumanSender(enrichedMessage);
-    if (trustedHuman && this.approvalBroker && await this.approvalBroker.handleTextCommand(colleague, enrichedMessage)) {
+    const locale = this.#localeFor(colleague, enrichedMessage);
+    if (trustedHuman && this.approvalBroker && await withLocale(locale, () => this.approvalBroker.handleTextCommand(colleague, enrichedMessage))) {
       this.logger.info?.(`[colleague-agent] 已处理审批指令：${colleagueId} / ${message.messageId}`);
       return;
     }
-    if (trustedHuman && this.questionBroker && await this.questionBroker.handleTextCommand(colleague, enrichedMessage)) {
+    if (trustedHuman && this.questionBroker && await withLocale(locale, () => this.questionBroker.handleTextCommand(colleague, enrichedMessage))) {
       this.logger.info?.(`[colleague-agent] 已处理提问回答：${colleagueId} / ${message.messageId}`);
       return;
     }
@@ -2709,7 +2743,7 @@ export class FeishuColleagueService {
       this.pipeline?.accept(colleague, enrichedMessage, store);
     } else if (colleague.diagnosticEcho) {
       if (enrichedMessage.msgType === 'text' && enrichedMessage.contentText && enrichedMessage.mentionedAccount) {
-        this.#enqueueDiagnosticEcho(colleague, enrichedMessage, store);
+        this.#enqueueDiagnosticEcho(colleague, enrichedMessage, store, locale);
       }
     } else if (this.pipeline) {
       this.pipeline.accept(colleague, enrichedMessage, store);
@@ -2738,14 +2772,14 @@ export class FeishuColleagueService {
     );
   }
 
-  #enqueueDiagnosticEcho(colleague, message, store) {
+  #enqueueDiagnosticEcho(colleague, message, store, locale = this.#localeFor(colleague, message)) {
     this.#queueTextReply({
       colleague,
       store,
       dedupeKey: `diagnostic-echo:${message.messageId}`,
       chatId: message.chatId,
       replyToMessageId: message.messageId,
-      text: `诊断回声：${colleague.label} 已收到这条群消息，飞书收发链路正常。`,
+      text: ts('echo', { label: colleague.label }, locale),
       replyInThread: messageThreadKey(message) !== '',
       logLabel: '诊断回声',
     });
@@ -2758,22 +2792,23 @@ export class FeishuColleagueService {
       dedupeKey: `enable-confirm:${message.messageId}`,
       chatId: message.chatId,
       replyToMessageId: message.messageId,
-      text: '本群已启用，现在可以 @我 或直接提问了。',
+      text: ts('enabled', {}, this.#localeFor(colleague, message)),
       replyInThread: messageThreadKey(message) !== '',
       logLabel: '启用确认',
     });
   }
 
   #enqueueOnboarding(colleague, chatId, operatorId, eventId, store) {
+    const locale = this.#localeFor(colleague);
     const hint = operatorId
-      ? '请把我拉进群的同学直接 @我 说明问题或需求，我会在启用本群的同时开始处理；只发送「启用本群」也可以。'
-      : '请管理员在 DSH 设置 → AI 同事 中允许本群后，我再开始工作。';
+      ? ts('onboarding.operator', {}, locale)
+      : ts('onboarding.admin', {}, locale);
     this.#queueTextReply({
       colleague,
       store,
       dedupeKey: `onboarding:${eventId}`,
       chatId,
-      text: `大家好，我是「${colleague.label}」。本群还没有启用：${hint}`,
+      text: ts('onboarding.text', { label: colleague.label, hint }, locale),
       logLabel: '入群指引',
     });
   }
@@ -2784,7 +2819,7 @@ export class FeishuColleagueService {
       store,
       dedupeKey: `onboarding-auto:${eventId}`,
       chatId,
-      text: `大家好，我是「${colleague.label}」。本群已自动启用，直接 @我 或提问即可。`,
+      text: ts('autoEnabled', { label: colleague.label }, this.#localeFor(colleague)),
       logLabel: '自动启用欢迎',
     });
   }
@@ -2945,7 +2980,8 @@ export class FeishuColleagueService {
 
   async handleCardAction(colleagueId, payload) {
     const colleague = this.configStore.findColleague(colleagueId);
-    if (!colleague) return { toast: { type: 'error', content: '同事配置不存在' } };
+    const locale = this.#localeFor(colleague ?? {});
+    if (!colleague) return { toast: { type: 'error', content: ts('configMissing', {}, locale) } };
     const value = payload?.event?.action?.value ?? payload?.action?.value;
     // 纯展示的圆角胶囊和指标块用不带 value 的 callback，客户端不会把它当可点击目标；若仍回调则静默忽略。
     if (value === undefined || value === null) return undefined;
@@ -2953,11 +2989,11 @@ export class FeishuColleagueService {
     // 圆角胶囊与指标块是纯展示的交互容器，点击静默忽略。
     if (action === 'noop') return undefined;
     if (action === 'answer_question' || action === 'submit_question' || action === 'submit_question_form' || action === 'form_field') {
-      if (!this.questionBroker) return { toast: { type: 'info', content: '问答功能未启用' } };
+      if (!this.questionBroker) return { toast: { type: 'info', content: ts('questionsDisabled', {}, locale) } };
       const result = await this.questionBroker.decideFromCard(colleagueId, payload);
       return result ?? undefined;
     }
-    if (!this.approvalBroker) return { toast: { type: 'info', content: '审批功能未启用' } };
+    if (!this.approvalBroker) return { toast: { type: 'info', content: ts('approvalDisabled', {}, locale) } };
     return this.approvalBroker.decideFromCard(colleagueId, payload);
   }
 }
@@ -3073,6 +3109,9 @@ export function apply(ctx) {
     workspaceResolver,
     llm,
     modelCatalog,
+    resolveHostLocale: () => readDshLocalePreference(ctx)
+      || Intl.DateTimeFormat().resolvedOptions().locale
+      || 'zh-CN',
   });
   serviceRef = service;
   const approvalBroker = new ApprovalBroker({
@@ -3117,6 +3156,9 @@ export function apply(ctx) {
     approvalBroker,
     logger,
     spinnerCacheFile: path.join(dataDir, 'loading-spinners.json'),
+    resolveHostLocale: () => readDshLocalePreference(ctx)
+      || Intl.DateTimeFormat().resolvedOptions().locale
+      || 'zh-CN',
   });
   const cardMappingObserver = installCardMappingObserver({
     pipeline,

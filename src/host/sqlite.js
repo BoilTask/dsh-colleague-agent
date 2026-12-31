@@ -3131,6 +3131,7 @@ export class ColleagueStore {
       messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
       status: typeof entry.status === 'string' ? entry.status : 'pending',
       decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
+      locale: entry.locale === 'en-US' ? 'en-US' : 'zh-CN',
       settled: entry.settled === true,
     };
     this.db.prepare(`
@@ -3196,6 +3197,7 @@ export class ColleagueStore {
       messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
       status: typeof entry.status === 'string' ? entry.status : 'pending',
       decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
+      locale: entry.locale === 'en-US' ? 'en-US' : 'zh-CN',
       settled: entry.settled === true,
     };
     this.db.prepare(`
@@ -3254,6 +3256,7 @@ export class ColleagueStore {
       settled: entry.settled === true,
       outcome: typeof entry.outcome === 'string' ? entry.outcome : null,
       decidedBy: typeof entry.decidedBy === 'string' ? entry.decidedBy : null,
+      locale: entry.locale === 'en-US' ? 'en-US' : 'zh-CN',
       createdAt: Number.isFinite(createdAt) ? Math.trunc(createdAt) : Date.now(),
     };
     this.db.prepare(`

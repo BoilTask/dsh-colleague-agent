@@ -45,12 +45,7 @@ import {
 } from './memory-tools.js';
 import {
   THINKING_TEXT,
-  QUEUED_TEXT,
-  FAILURE_TEXT,
-  CANCELLED_TEXT,
-  INTERRUPTED_TEXT,
-  AGENT_INTERRUPTED_TEXT,
-  INTERRUPTED_BY_USER_TEXT,
+  localizedCardText,
   buildThinkingCard,
   buildQueuedCard,
   buildAnswerCard,
@@ -72,10 +67,8 @@ import {
   buildAgentInterruptedCard,
   buildInterruptedByUserCard,
   buildAttachmentReviewCard,
-  MERGED_TEXT,
-  INCORPORATED_TEXT,
-  SILENT_TEXT,
 } from './cards.js';
+import { resolveColleagueLocale, withLocale } from './i18n.js';
 
 const DEFAULT_GUARD = Object.freeze({
   debounceMs: 5000,
@@ -258,14 +251,18 @@ function outcomeCardFor(kind, colleague, state) {
 }
 
 function outcomeTextFor(kind) {
-  if (kind === 'interrupted') return INTERRUPTED_TEXT;
-  if (kind === 'agent-interrupted') return AGENT_INTERRUPTED_TEXT;
-  if (kind === 'user-interrupted') return INTERRUPTED_BY_USER_TEXT;
-  if (kind === 'merged') return MERGED_TEXT;
-  if (kind === 'incorporated') return INCORPORATED_TEXT;
-  if (kind === 'silent') return SILENT_TEXT;
-  if (kind === 'cancelled') return CANCELLED_TEXT;
-  return FAILURE_TEXT;
+  if (kind === 'interrupted') return localizedCardText('outcome.interrupted');
+  if (kind === 'agent-interrupted') return localizedCardText('outcome.agentInterrupted');
+  if (kind === 'user-interrupted') return localizedCardText('outcome.interruptedByUser');
+  if (kind === 'merged') return localizedCardText('outcome.merged');
+  if (kind === 'incorporated') return localizedCardText('outcome.incorporated');
+  if (kind === 'silent') return localizedCardText('outcome.silent');
+  if (kind === 'cancelled') return localizedCardText('outcome.cancelled');
+  return localizedCardText('outcome.failure');
+}
+
+function isPlaceholderOutboxText(text) {
+  return text === THINKING_TEXT || text === localizedCardText('outcome.thinking');
 }
 
 /**
@@ -745,7 +742,7 @@ function mergeContextMessages(messages, selfReplies, excludeIds, limit) {
     const key = typeof entry.dedupeKey === 'string' ? entry.dedupeKey : '';
     if (isControlOutboxKey(key)) continue;
     if (key !== '' && closedKeys.has(key)) continue;
-    if (!isStructuredOutboxKey(key) && entry.text === THINKING_TEXT) continue;
+    if (!isStructuredOutboxKey(key) && isPlaceholderOutboxText(entry.text)) continue;
     const selfMessage = toSelfContextMessage(entry);
     const existing = merged.get(selfMessage.messageId);
     if (existing && existing.senderType === 'self') continue;
@@ -1205,6 +1202,7 @@ export class ReplyPipeline {
     answerRenewIntervalMs = ANSWER_RENEW_INTERVAL_MS,
     spinnerImagePath = SPINNER_IMAGE_PATH,
     spinnerCacheFile = null,
+    resolveHostLocale = null,
   }) {
     if (typeof getColleague !== 'function' || typeof storeFor !== 'function') {
       throw new TypeError('ReplyPipeline 需要配置读取回调');
@@ -1214,6 +1212,7 @@ export class ReplyPipeline {
     if (!actions || typeof actions.runAction !== 'function') throw new TypeError('ReplyPipeline 需要 Agent 运行时');
     this.getColleague = getColleague;
     this.getColleagues = getColleagues;
+    this.resolveHostLocale = typeof resolveHostLocale === 'function' ? resolveHostLocale : null;
     this.gateway = gateway;
     this.storeFor = storeFor;
     this.gate = gate;
@@ -1500,6 +1499,11 @@ export class ReplyPipeline {
   }
 
   accept(colleague, message, store) {
+    const locale = this.#localeFor(colleague, [message]);
+    return withLocale(locale, () => this.#accept(colleague, message, store));
+  }
+
+  #accept(colleague, message, store) {
     if (this.#lifecycle !== 'running') return;
     if (!colleague || !colleague.enabled || !message) return;
     const isBot = isBotSenderType(message.senderType);
@@ -1527,7 +1531,17 @@ export class ReplyPipeline {
 
   // 公开机器人准入入口：index.js 首次入站调用；内部 refresh/recheck 共用同一私有准入逻辑。
   admitBotMessage(colleague, message, store) {
-    return this.#acceptBotMessage(colleague, message, store, { source: 'admit' });
+    const locale = this.#localeFor(colleague, [message]);
+    return withLocale(locale, () => this.#acceptBotMessage(colleague, message, store, { source: 'admit' }));
+  }
+
+  #localeFor(colleague, messages) {
+    let hostPreference = '';
+    try { hostPreference = this.resolveHostLocale?.() ?? ''; } catch { /* 语言偏好不可用时回退系统/中文 */ }
+    return resolveColleagueLocale(colleague, { messages }, {
+      hostPreference,
+      hostLocale: Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN',
+    });
   }
 
   #pendingKey(key, threadKey) {
@@ -3214,7 +3228,7 @@ export class ReplyPipeline {
       if (!entry || entry.status !== 'sent') continue;
       const key = typeof entry.dedupeKey === 'string' ? entry.dedupeKey : '';
       if (isControlOutboxKey(key)) continue;
-      if (!isStructuredOutboxKey(key) && entry.text === THINKING_TEXT) continue;
+      if (!isStructuredOutboxKey(key) && isPlaceholderOutboxText(entry.text)) continue;
       const providerId = typeof entry.providerMessageId === 'string' ? entry.providerMessageId.trim() : '';
       if (providerId === '') continue;
       selfByProviderId.set(providerId, toSelfContextMessage(entry));
@@ -4028,11 +4042,15 @@ export class ReplyPipeline {
 
   #queuedHint(item) {
     const ahead = this.#replyUnitsAhead(item.key, item);
-    const incorporated = Number(item.incorporatedCount) > 0 ? `已在纳入 ${item.incorporatedCount} 条之前的消息，` : '';
-    if (item.priority === true) return `${incorporated}已优先处理，轮到后立即开始`;
-    const prefix = ahead > 0 ? `前面还有 ${ahead} 条回复，` : '';
-    if (item.messages.length > 1) return `${incorporated}${prefix}已合并 ${item.messages.length} 条消息，轮到后一起处理`;
-    return `${incorporated}${prefix}轮到后自动开始`;
+    const incorporated = Number(item.incorporatedCount) > 0
+      ? localizedCardText('queued.incorporated', { count: item.incorporatedCount })
+      : '';
+    if (item.priority === true) return localizedCardText('queued.priority', { incorporated });
+    const prefix = ahead > 0 ? localizedCardText('queued.ahead', { count: ahead }) : '';
+    if (item.messages.length > 1) {
+      return localizedCardText('queued.merged', { incorporated, prefix, count: item.messages.length });
+    }
+    return localizedCardText('queued.auto', { incorporated, prefix });
   }
 
   #refreshQueuedHint(item) {
@@ -4047,7 +4065,7 @@ export class ReplyPipeline {
   }
 
   #minIntervalQueuedHint(waitMs) {
-    return `等待发送间隔约 ${Math.max(1, Math.ceil(waitMs / 1000))} 秒，随后自动开始`;
+    return localizedCardText('queued.minInterval', { seconds: Math.max(1, Math.ceil(waitMs / 1000)) });
   }
 
   #stopQueuedTimer(state) {
@@ -4321,7 +4339,7 @@ export class ReplyPipeline {
         baseKey,
         chatId: message.chatId,
         replyToMessageId: message.messageId,
-        text: isQueued ? QUEUED_TEXT : THINKING_TEXT,
+        text: isQueued ? localizedCardText('outcome.queued') : localizedCardText('outcome.thinking'),
         instance,
       });
     } catch (error) {
@@ -4420,7 +4438,7 @@ export class ReplyPipeline {
         baseKey,
         chatId: message.chatId,
         replyToMessageId: message.messageId,
-        text: isQueued ? QUEUED_TEXT : THINKING_TEXT,
+        text: isQueued ? localizedCardText('outcome.queued') : localizedCardText('outcome.thinking'),
         instance,
       });
     } catch (error) {
@@ -4970,14 +4988,14 @@ export class ReplyPipeline {
   }
 
   #abortOutcome(run = null) {
-    if (this.#shutdownInterrupted) return { kind: 'interrupted', text: INTERRUPTED_TEXT };
-    if (run?.abortReason?.kind === 'user') return { kind: 'user-interrupted', text: INTERRUPTED_BY_USER_TEXT };
-    return { kind: 'cancelled', text: CANCELLED_TEXT };
+    if (this.#shutdownInterrupted) return { kind: 'interrupted', text: localizedCardText('outcome.interrupted') };
+    if (run?.abortReason?.kind === 'user') return { kind: 'user-interrupted', text: localizedCardText('outcome.interruptedByUser') };
+    return { kind: 'cancelled', text: localizedCardText('outcome.cancelled') };
   }
 
   #errorOutcome(run, error, cancelled) {
-    if (error?.interruptKind === 'agent_disposed') return { kind: 'agent-interrupted', text: AGENT_INTERRUPTED_TEXT };
-    return cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: FAILURE_TEXT };
+    if (error?.interruptKind === 'agent_disposed') return { kind: 'agent-interrupted', text: localizedCardText('outcome.agentInterrupted') };
+    return cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: localizedCardText('outcome.failure') };
   }
 
   #watchCardTitle({ key, colleague, initialTitle = '', sessionId = '', titleState = null, targets = [] }) {
@@ -5452,7 +5470,7 @@ export class ReplyPipeline {
           colleague,
           store,
           card: this.#outcomeCard('cancelled', colleague, null),
-          text: CANCELLED_TEXT,
+          text: localizedCardText('outcome.cancelled'),
           outcomeKind: 'cancelled',
         });
       }
@@ -6289,7 +6307,7 @@ export class ReplyPipeline {
           colleague,
           store,
           card: this.#outcomeCard('failure', colleague, state),
-          text: FAILURE_TEXT,
+          text: localizedCardText('outcome.failure'),
           outcomeKind: 'failure',
         });
       }
@@ -6593,7 +6611,9 @@ export class ReplyPipeline {
       if (result.status !== 'rejected') break;
     }
     if (failures.length > 0 && this.#outboundGuard('FOLLOW_UP', { answer, run }) && (await this.#verifyBatchForOutbound(run, store))) {
-      const noticeText = `附件发送失败：${failures.map((item) => `「${item.name}」${item.error}`).join('；')}`.slice(0, 3800);
+      const noticeText = localizedCardText('attachment.sendFailed', {
+        details: failures.map((item) => localizedCardText('attachment.sendFailedItem', { name: item.name, error: item.error })).join(localizedCardText('answerJoin')),
+      }).slice(0, 3800);
       const noticeKey = noticeKeyFor(answer.base, answer.attempt, instance, 'fail');
       let notice;
       try {
@@ -6731,6 +6751,11 @@ export class ReplyPipeline {
   }
 
   async #processBatch(item) {
+    const locale = item.locale || this.#localeFor(this.getColleague(item.colleagueId), item.messages);
+    return withLocale(locale, () => this.#processBatchInLocale(item));
+  }
+
+  async #processBatchInLocale(item) {
     const { key, colleagueId, chatId, chatType = 'group', threadKey = '', early = null, progressTask = null } = item;
     let messages = Array.isArray(item.messages) ? [...item.messages] : [];
     const isDirect = chatType === 'p2p';
@@ -7188,7 +7213,7 @@ export class ReplyPipeline {
           colleague: this.#activeColleague(colleagueId, chatId, chatType) ?? { id: colleagueId, label: '' },
           store,
           card: this.#outcomeCard('cancelled', { id: colleagueId, label: '' }, null),
-          text: CANCELLED_TEXT,
+          text: localizedCardText('outcome.cancelled'),
           outcomeKind: 'cancelled',
         });
         return;
@@ -7247,7 +7272,7 @@ export class ReplyPipeline {
           colleague,
           store,
           card: this.#outcomeCard('cancelled', colleague, null),
-          text: CANCELLED_TEXT,
+          text: localizedCardText('outcome.cancelled'),
           outcomeKind: 'cancelled',
         });
         return;
@@ -7338,7 +7363,7 @@ export class ReplyPipeline {
             colleague,
             store,
             card: this.#outcomeCard('cancelled', colleague, null),
-            text: CANCELLED_TEXT,
+            text: localizedCardText('outcome.cancelled'),
             outcomeKind: 'cancelled',
           });
         }
@@ -7577,7 +7602,7 @@ export class ReplyPipeline {
             colleague,
             store,
             card: this.#outcomeCard('failure', colleague, stream?.state ?? null),
-            text: FAILURE_TEXT,
+            text: localizedCardText('outcome.failure'),
             outcomeKind: 'failure',
           });
         }
@@ -7602,7 +7627,9 @@ export class ReplyPipeline {
       }
       const replyText = segments.length > 0
         ? segments.join('\n\n')
-        : `已生成附件：${attachments.map((item) => `「${item.name}」`).join('、')}。`;
+        : localizedCardText('attachment.generated', {
+          names: attachments.map((item) => localizedCardText('attachment.generatedName', { name: item.name })).join(localizedCardText('listSeparator')),
+        });
       const latest = this.#activeColleague(colleagueId, chatId, chatType);
       if (!latest) {
         this.logger.info?.(`[colleague-agent] 回复发送前取消（同事停用或该聊天不再允许）：${colleagueId} / ${chatId}`);
@@ -7614,7 +7641,7 @@ export class ReplyPipeline {
             colleague,
             store,
             card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
-            text: CANCELLED_TEXT,
+            text: localizedCardText('outcome.cancelled'),
             outcomeKind: 'cancelled',
           });
         }
@@ -7678,7 +7705,7 @@ export class ReplyPipeline {
             colleague,
             store,
             card: this.#outcomeCard('cancelled', colleague, stream?.state ?? null),
-            text: CANCELLED_TEXT,
+            text: localizedCardText('outcome.cancelled'),
             outcomeKind: 'cancelled',
           });
         }

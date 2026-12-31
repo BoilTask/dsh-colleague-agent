@@ -1,6 +1,178 @@
 import { roleLabel } from './interaction-auth.js';
 import { redactSensitiveText } from './outbound-policy.js';
 import { describeToolCall, stripActionEllipsis } from './tool-title.js';
+import { createTranslator, registerTranslations } from './i18n.js';
+
+const t = createTranslator('cards');
+
+registerTranslations('cards', {
+  'outcome.thinking': { zh: '正在处理…', en: 'Working…' },
+  'outcome.queued': { zh: '已排队', en: 'Queued' },
+  'outcome.failure': { zh: '抱歉，这次没能生成回复，请稍后再试。', en: 'Sorry, I could not generate a reply this time. Please try again later.' },
+  'outcome.cancelled': { zh: '已取消这次回复。', en: 'This reply was cancelled.' },
+  'outcome.interrupted': { zh: '插件正在重载或服务重启，这次回复被中断；请稍后重新发送。', en: 'The plugin is reloading or the service restarted, so this reply was interrupted. Please send it again later.' },
+  'outcome.agentInterrupted': { zh: '这次回复被中断；发送「继续」可接着做，或稍后重新发送。', en: 'This reply was interrupted. Send “continue” to resume, or send it again later.' },
+  'outcome.interruptedByUser': { zh: '已按你的要求中断这次回复，接下来按新消息继续。', en: 'This reply was interrupted at your request. Continuing with the new message.' },
+  'outcome.merged': { zh: '已并入这条回复', en: 'Merged into this reply' },
+  'outcome.incorporated': { zh: '已在纳入之前的对话里', en: 'Included in the conversation above' },
+  'outcome.silent': { zh: '本轮未回复', en: 'No reply this round' },
+  'status.thinking': { zh: '正在处理…', en: 'Working…' },
+  'status.answering': { zh: '正在整理回答…', en: 'Drafting the answer…' },
+  'status.tool': { zh: '正在调用工具…', en: 'Calling a tool…' },
+  'status.waiting-approval': { zh: '等待你的审批…', en: 'Waiting for your approval…' },
+  'status.finalizing': { zh: '正在整理回答…', en: 'Finalizing the answer…' },
+  'hint.thinking': { zh: '正在理解问题，规划下一步…', en: 'Understanding the request and planning the next step…' },
+  'hint.tool': { zh: '正在准备工具调用…', en: 'Preparing a tool call…' },
+  'hint.toolRunning': { zh: '正在执行这一步…', en: 'Running this step…' },
+  'hint.answering': { zh: '正在组织回答…', en: 'Composing the answer…' },
+  'hint.finalizing': { zh: '正在整理回答…', en: 'Finalizing the answer…' },
+  'hint.waiting-approval': { zh: '等待你的确认后继续', en: 'Waiting for your confirmation to continue' },
+  'reasoningPrefix': { zh: '思考：', en: 'Thinking: ' },
+  'aiColleague': { zh: 'AI 同事', en: 'AI colleague' },
+  'tool': { zh: '工具', en: 'Tool' },
+  'listSeparator': { zh: '、', en: ', ' },
+  'elapsed': { zh: '已用时 {duration}', en: 'Elapsed {duration}' },
+  'duration.seconds': { zh: '{seconds} 秒', en: '{seconds}s' },
+  'duration.minutes': { zh: '{minutes} 分', en: '{minutes}m' },
+  'duration.minutesSeconds': { zh: '{minutes} 分 {seconds} 秒', en: '{minutes}m {seconds}s' },
+  'truncated': { zh: '{text}\n\n…（内容较长，完成后继续发送）', en: '{text}\n\n… (Long content; continuing in the next card when ready)' },
+  'perf.firstToken': { zh: '首字 {latency}', en: 'First token {latency}' },
+  'perf.input': { zh: '输入 tokens', en: 'Input tokens' },
+  'perf.output': { zh: '输出 tokens', en: 'Output tokens' },
+  'perf.cacheRead': { zh: '缓存读取', en: 'Cache read' },
+  'perf.cacheHit': { zh: '缓存命中', en: 'Cache hit' },
+  'perf.model': { zh: '模型 {routes}', en: 'Model {routes}' },
+  'perf.ttft': { zh: '首字延迟 {latency}', en: 'Time to first token {latency}' },
+  'perf.llm': { zh: '模型耗时 {latency}', en: 'Model time {latency}' },
+  'perf.cacheWrite': { zh: '缓存写入 {count}', en: 'Cache write {count}' },
+  'perf.reasoning': { zh: '含推理 {count} tokens', en: 'Reasoning {count} tokens' },
+  'perf.noSubtaskUsage': { zh: '不含子任务用量', en: 'Excludes subtask usage' },
+  'perf.title': { zh: '性能用量', en: 'Performance' },
+  'perf.titleWith': { zh: '性能用量 · <font color=\'grey\'>{summary}</font>', en: 'Performance · <font color=\'grey\'>{summary}</font>' },
+  'workspace.new': { zh: '新工作区', en: 'New workspace' },
+  'workspace.switched': { zh: '已切换到工作区「{title}」{cwd}', en: 'Switched to workspace “{title}”{cwd}' },
+  'workspace.cwdSuffix': { zh: '（{cwd}）', en: ' ({cwd})' },
+  'waitingSubtasks': { zh: '等待子任务完成…', en: 'Waiting for subtasks…' },
+  'runningAction': { zh: '正在{action}…', en: '{action}…' },
+  'step.failed': { zh: '失败', en: 'failed' },
+  'step.aborted': { zh: '已中断', en: 'interrupted' },
+  'step.running': { zh: '进行中', en: 'in progress' },
+  'subtask.callingTool': { zh: '正在调用工具', en: 'Calling a tool' },
+  'subtask.working': { zh: '正在{action}', en: '{action}' },
+  'subtask.processing': { zh: '正在处理', en: 'Working' },
+  'subtask.failed': { zh: '未完成', en: 'Failed' },
+  'subtask.aborted': { zh: '已中断', en: 'Interrupted' },
+  'subtask.done': { zh: '完成', en: 'Done' },
+  'notes.omitted': { zh: '另有 {count} 条较早的过程说明已省略', en: '{count} earlier progress notes omitted' },
+  'completedAt': { zh: '完成于 {time}', en: 'Completed {time}' },
+  'steps.done': { zh: '{count} 步已完成', en: '{count} done' },
+  'steps.running': { zh: '{count} 步进行中', en: '{count} running' },
+  'steps.failed': { zh: '{count} 步未成功', en: '{count} failed' },
+  'steps.omitted': { zh: '另有 {count} 步已省略', en: '{count} more steps omitted' },
+  'subtasks.active': { zh: '{count} 个进行中', en: '{count} active' },
+  'subtasks.ended': { zh: '{count} 个已结束', en: '{count} finished' },
+  'subtasks.compactActive': { zh: '{count} 进行中', en: '{count} active' },
+  'subtasks.compactEnded': { zh: '{count} 已结束', en: '{count} finished' },
+  'subtasks.omitted': { zh: '另有 {count} 个子任务已省略', en: '{count} more subtasks omitted' },
+  'process.title': { zh: '执行过程', en: 'Progress' },
+  'process.summarySubtask': { zh: '子任务 {summary}', en: 'Subtasks: {summary}' },
+  'process.summaryThoughts': { zh: '思考 {count} 条', en: '{count} notes' },
+  'process.summaryElapsed': { zh: '用时 {elapsed}', en: 'Elapsed {elapsed}' },
+  'process.header': { zh: '**执行过程**', en: '**Progress**' },
+  'process.headerWith': { zh: '**执行过程** · <font color=\'grey\'>{summary}</font>', en: '**Progress** · <font color=\'grey\'>{summary}</font>' },
+  'process.prefix': { zh: '执行过程 · ', en: 'Progress · ' },
+  'process.subtasks': { zh: '子任务', en: 'Subtasks' },
+  'process.subtasksWith': { zh: '子任务 · <font color=\'grey\'>{summary}</font>', en: 'Subtasks · <font color=\'grey\'>{summary}</font>' },
+  'process.tools': { zh: '工具步骤', en: 'Tool steps' },
+  'process.toolsWith': { zh: '工具步骤 · <font color=\'grey\'>{summary}</font>', en: 'Tool steps · <font color=\'grey\'>{summary}</font>' },
+  'process.notes': { zh: '思考过程 · <font color=\'grey\'>{count} 条</font>', en: 'Reasoning · <font color=\'grey\'>{count} notes</font>' },
+  'status.doneSteps': { zh: '已完成 {count} 步', en: '{count} steps done' },
+  'recentNote': { zh: '最近说明：{excerpt}', en: 'Latest note: {excerpt}' },
+  'denial.title': { zh: '已拒绝的工具调用', en: 'Denied tool calls' },
+  'denial.line': { zh: '- 工具 `{name}` 未执行：{reason}', en: '- Tool `{name}` was not run: {reason}' },
+  'denial.defaultReason': { zh: '未在授权范围内', en: 'Not authorized' },
+  'approval.colleague': { zh: '**同事**：{value}', en: '**Colleague**: {value}' },
+  'approval.requester': { zh: '**请求人**：{value}', en: '**Requester**: {value}' },
+  'approval.tool': { zh: '**工具**：`{value}`', en: '**Tool**: `{value}`' },
+  'approval.action': { zh: '**操作**：{value}', en: '**Action**: {value}' },
+  'approval.type': { zh: '**审批类型**：敏感外发（仅管理员可审批）', en: '**Approval type**: Sensitive sharing (administrators only)' },
+  'approval.reason': { zh: '**原因**：{value}', en: '**Reason**: {value}' },
+  'approval.authorized': { zh: '**可操作人**：{value}', en: '**Authorized people**: {value}' },
+  'approval.code': { zh: '**审批码**：**{code}**（{time} 前有效，仅本次有效）', en: '**Approval code**: **{code}** (valid until {time}, for this request only)' },
+  'approval.unknownTool': { zh: '未知工具', en: 'Unknown tool' },
+  'approval.noSummary': { zh: '（无参数摘要）', en: '(No argument summary)' },
+  'approval.approveOnce': { zh: '批准一次', en: 'Approve once' },
+  'approval.reject': { zh: '拒绝', en: 'Reject' },
+  'approval.hintAdmins': { zh: '仅管理员可操作，其他成员无权限。若按钮无法点击，请在本对话回复：批准 {code} 或 拒绝 {code}。', en: 'Administrators only; other members cannot approve. If the buttons are unavailable, reply in this chat: approve {code} or reject {code}.' },
+  'approval.hintMembers': { zh: '仅管理员和本次触发消息的发送者可操作。若按钮无法点击，请在本对话回复：批准 {code} 或 拒绝 {code}。', en: 'Administrators and the sender of the triggering message only. If the buttons are unavailable, reply in this chat: approve {code} or reject {code}.' },
+  'approval.status.approved': { zh: '已批准（仅本次有效）', en: 'Approved (this request only)' },
+  'approval.status.rejected': { zh: '已拒绝', en: 'Rejected' },
+  'approval.status.expired': { zh: '已过期，未执行', en: 'Expired; not executed' },
+  'approval.status.cancelled': { zh: '已取消', en: 'Cancelled' },
+  'approval.status.ended': { zh: '已结束', en: 'Ended' },
+  'approval.state': { zh: '**状态**：{status}{actor}', en: '**Status**: {status}{actor}' },
+  'approval.actor': { zh: '\n**操作者**：{actor}', en: '\n**Actor**: {actor}' },
+  'question.status.answered': { zh: '已回答', en: 'Answered' },
+  'question.status.cancelled': { zh: '已取消', en: 'Cancelled' },
+  'question.status.expired': { zh: '已超时', en: 'Timed out' },
+  'question.status.ended': { zh: '已结束', en: 'Ended' },
+  'question.title': { zh: '**问题 {index}**：{text}', en: '**Question {index}**: {text}' },
+  'question.detail': { zh: '> {detail}', en: '> {detail}' },
+  'question.option': { zh: '{label}：{description}', en: '{label}: {description}' },
+  'question.alwaysHint': { zh: '「始终允许/始终拒绝」会保存为持久授权，可在 DSH 插件设置中管理。', en: '“Always allow” / “Always deny” saves a persistent permission that can be managed in DSH plugin settings.' },
+  'question.current': { zh: '当前回答：{value}', en: 'Current answer: {value}' },
+  'question.multiHint': { zh: '可多选，选完后点击“提交回答”。', en: 'Select one or more, then click “Submit answer”.' },
+  'question.selectMulti': { zh: '请选择（可多选）', en: 'Select one or more' },
+  'question.select': { zh: '请选择', en: 'Select' },
+  'question.submit': { zh: '提交回答', en: 'Submit answer' },
+  'question.typeApproval': { zh: '**类型**：需要审批（批准后才会继续执行）', en: '**Type**: Approval required (execution continues after approval)' },
+  'question.typeNotice': { zh: '**类型**：自动电脑操作说明', en: '**Type**: Computer use notice' },
+  'question.answerCode': { zh: '**回答码**：**{code}**', en: '**Answer code**: **{code}**' },
+  'question.hint': { zh: '仅管理员和本次触发消息的发送者可操作。也可在本对话回复：回答 {code} <答案>{multiple}。', en: 'Administrators and the sender of the triggering message only. You can also reply in this chat: answer {code} <answer>{multiple}.' },
+  'question.multipleFormat': { zh: '（多个问题用 1=答案 2=答案）', en: ' (use 1=answer 2=answer for multiple questions)' },
+  'question.unanswered': { zh: '未回答', en: 'Unanswered' },
+  'question.subtitleApproval': { zh: '需要你审批', en: 'Approval required' },
+  'question.subtitleNotice': { zh: '电脑操作说明', en: 'Computer use notice' },
+  'question.subtitleQuestion': { zh: '需要你回答', en: 'Answer required' },
+  'attachment.checking.title': { zh: '正在检查附件', en: 'Checking attachment' },
+  'attachment.checking.detail': { zh: '正在检查附件是否包含敏感信息，可能需要一点时间；检查通过后会随回复发出。', en: 'Checking the attachment for sensitive information. This may take a moment; it will be sent with the reply after it passes.' },
+  'attachment.checking.subtitle': { zh: '附件检查中', en: 'Checking attachment' },
+  'attachment.passed.title': { zh: '附件检查通过', en: 'Attachment passed checks' },
+  'attachment.passed.detail': { zh: '检查通过，附件会在本轮回复后发出。', en: 'The check passed. The attachment will be sent after this reply.' },
+  'attachment.passed.subtitle': { zh: '附件检查通过', en: 'Attachment passed checks' },
+  'attachment.approval.title': { zh: '附件需要管理员确认', en: 'Attachment requires administrator approval' },
+  'attachment.approval.detail': { zh: '检查发现需要管理员确认的内容，已转交管理员审批；批准后会随回复发出。', en: 'The check found content requiring confirmation. It has been sent to administrators and will be delivered after approval.' },
+  'attachment.approval.subtitle': { zh: '等待管理员确认', en: 'Waiting for administrator' },
+  'attachment.sent.title': { zh: '附件已发出', en: 'Attachment sent' },
+  'attachment.sent.detail': { zh: '附件已检查通过，并随本轮回复发出。', en: 'The attachment passed checks and was sent with this reply.' },
+  'attachment.sent.subtitle': { zh: '附件已发出', en: 'Attachment sent' },
+  'attachment.failed.title': { zh: '附件未发送', en: 'Attachment not sent' },
+  'attachment.failed.detail': { zh: '附件检查未通过或本轮未发送该附件。', en: 'The attachment did not pass checks or was not sent this round.' },
+  'attachment.failed.subtitle': { zh: '附件未发送', en: 'Attachment not sent' },
+  'attachment.unnamed': { zh: '未命名文件', en: 'Unnamed file' },
+  'attachment.title': { zh: '**{title}**：「{name}」', en: '**{title}**: {name}' },
+  'attachment.approve': { zh: '管理员确认可发送', en: 'Approve sending' },
+  'attachment.adminsOnly': { zh: '仅管理员可操作；其他成员点击会提示无权限。', en: 'Administrators only; other members will be told they do not have permission.' },
+  'unknown': { zh: '未知', en: 'Unknown' },
+  'unknownTime': { zh: '未知时间', en: 'Unknown time' },
+  'continuation': { zh: '续 {index}/{total}', en: 'Part {index}/{total}' },
+  'question.formField': { zh: '问题 {index}', en: 'Question {index}' },
+  'answerJoin': { zh: '；', en: '; ' },
+  'queued.incorporated': { zh: '已在纳入 {count} 条之前的消息，', en: '{count} earlier messages incorporated, ' },
+  'queued.priority': { zh: '{incorporated}已优先处理，轮到后立即开始', en: '{incorporated}prioritized; starting as soon as it is this reply’s turn' },
+  'queued.ahead': { zh: '前面还有 {count} 条回复，', en: '{count} replies ahead, ' },
+  'queued.merged': { zh: '{incorporated}{prefix}已合并 {count} 条消息，轮到后一起处理', en: '{incorporated}{prefix}{count} messages combined; they will be processed together when it is this reply’s turn' },
+  'queued.auto': { zh: '{incorporated}{prefix}轮到后自动开始', en: '{incorporated}{prefix}Starts automatically when it is this reply’s turn' },
+  'queued.minInterval': { zh: '等待发送间隔约 {seconds} 秒，随后自动开始', en: 'Waiting about {seconds}s for the send interval, then starting automatically' },
+  'attachment.sendFailed': { zh: '附件发送失败：{details}', en: 'Failed to send attachments: {details}' },
+  'attachment.sendFailedItem': { zh: '「{name}」{error}', en: '"{name}": {error}' },
+  'attachment.generated': { zh: '已生成附件：{names}。', en: 'Attachments generated: {names}.' },
+  'attachment.generatedName': { zh: '「{name}」', en: '"{name}"' },
+});
+
+export function localizedCardText(key, params = {}) {
+  return t(key, params);
+}
 
 export const THINKING_TEXT = '正在处理…';
 export const QUEUED_TEXT = '已排队';
@@ -276,7 +448,7 @@ function preserveValidatedMentions(text) {
 
 function buildCardWithElements({ label, elements, template = 'blue', subtitle = '' }) {
   const normalized = normalizeText(label);
-  const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : 'AI 同事';
+  const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : t('aiColleague');
   const subtitleText = normalizeText(subtitle);
   const header = {
     title: { tag: 'plain_text', content: title },
@@ -315,16 +487,16 @@ export function buildThinkingCard({ label, spinnerImageKey = '' }) {
   return buildCardWithElements({
     label,
     template: 'wathet',
-    subtitle: '正在处理',
+    subtitle: t('outcome.thinking').replace(/…$/, ''),
     elements: initialStatusElements({ spinnerImageKey }),
   });
 }
 
 function queuedCardContent(hint, elapsedMs = null) {
   const detail = clampChars(normalizeText(hint), 80);
-  const lines = [`**${QUEUED_TEXT}**`];
+  const lines = [`**${t('outcome.queued')}**`];
   if (detail !== '') lines.push(`<font color='grey'>${neutralizeMentions(detail)}</font>`);
-  if (Number.isFinite(elapsedMs)) lines.push(`<font color='grey'>已用时 ${formatElapsed(elapsedMs)}</font>`);
+  if (Number.isFinite(elapsedMs)) lines.push(`<font color='grey'>${t('elapsed', { duration: formatElapsed(elapsedMs) })}</font>`);
   return lines.join('\n');
 }
 
@@ -332,7 +504,7 @@ export function buildQueuedCard({ label, hint = '', elapsedMs = null }) {
   return buildCardWithElements({
     label,
     template: 'wathet',
-    subtitle: QUEUED_TEXT,
+    subtitle: t('outcome.queued'),
     elements: [{ tag: 'markdown', content: queuedCardContent(hint, elapsedMs) }],
   });
 }
@@ -348,62 +520,66 @@ export function buildAnswerCard({ label, text, colleagueLabel = '' }) {
 }
 
 export function buildFailureCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'red', notice: FAILURE_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'red', notice: t('outcome.failure') });
 }
 
 export function buildCancelledCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: CANCELLED_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: t('outcome.cancelled') });
 }
 
 export function buildMergedCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: MERGED_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: t('outcome.merged') });
 }
 
 export function buildIncorporatedCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: INCORPORATED_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: t('outcome.incorporated') });
 }
 
 export function buildSilentCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: SILENT_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'grey', notice: t('outcome.silent') });
 }
 
 export function buildInterruptedCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: INTERRUPTED_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: t('outcome.interrupted') });
 }
 
 export function buildAgentInterruptedCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: AGENT_INTERRUPTED_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: t('outcome.agentInterrupted') });
 }
 
 export function buildInterruptedByUserCard({ label, colleagueLabel = '', state = null }) {
-  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: INTERRUPTED_BY_USER_TEXT });
+  return buildOutcomeCard({ label, colleagueLabel, state, template: 'orange', notice: t('outcome.interruptedByUser') });
 }
 
 function sanitizeToolName(name) {
   const value = String(name ?? '').replace(/[`\n\r]/g, ' ').trim().slice(0, 60);
-  return value === '' ? '工具' : value;
+  return value === '' ? t('tool') : value;
 }
 
 function truncateForCard(text, maxChars) {
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n\n…（内容较长，完成后继续发送）`;
+  return t('truncated', { text: text.slice(0, maxChars) });
 }
 
 function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 1000) return '';
   const totalSeconds = Math.floor(ms / 1000);
-  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+  if (totalSeconds < 60) return t('duration.seconds', { seconds: totalSeconds });
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes} 分` : `${minutes} 分 ${seconds} 秒`;
+  return seconds === 0
+    ? t('duration.minutes', { minutes })
+    : t('duration.minutesSeconds', { minutes, seconds });
 }
 
 function formatElapsed(ms) {
   const totalSeconds = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
-  if (totalSeconds < 60) return `${totalSeconds} 秒`;
+  if (totalSeconds < 60) return t('duration.seconds', { seconds: totalSeconds });
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return seconds === 0 ? `${minutes} 分` : `${minutes} 分 ${seconds} 秒`;
+  return seconds === 0
+    ? t('duration.minutes', { minutes })
+    : t('duration.minutesSeconds', { minutes, seconds });
 }
 
 function isTokenCount(value) {
@@ -566,7 +742,9 @@ function performanceSummaryText(summary) {
   const parts = [];
   if (summary.usageAvailable) parts.push(`${formatCompactTokenCount(summary.totalTokens)} tokens`);
   if (summary.tps !== null) parts.push(`${formatRate(summary.tps)} tok/s`);
-  if (parts.length === 0 && summary.ttftMs !== null) parts.push(`首字 ${formatLatency(summary.ttftMs)}`);
+  if (parts.length === 0 && summary.ttftMs !== null) {
+    parts.push(t('perf.firstToken', { latency: formatLatency(summary.ttftMs) }));
+  }
   return parts.join(' · ');
 }
 
@@ -610,13 +788,13 @@ function performanceMetricColumn({ label, value }) {
 function performanceMetricTiles(summary) {
   const tiles = [];
   if (summary.usageAvailable) {
-    tiles.push({ label: '输入 tokens', value: formatExactCount(summary.promptTokens) });
-    tiles.push({ label: '输出 tokens', value: formatExactCount(summary.outputTokens) });
+    tiles.push({ label: t('perf.input'), value: formatExactCount(summary.promptTokens) });
+    tiles.push({ label: t('perf.output'), value: formatExactCount(summary.outputTokens) });
     if (summary.cacheReadTokens !== null) {
-      tiles.push({ label: '缓存读取', value: formatExactCount(summary.cacheReadTokens) });
+      tiles.push({ label: t('perf.cacheRead'), value: formatExactCount(summary.cacheReadTokens) });
     }
     if (summary.cacheHitPercent !== '') {
-      tiles.push({ label: '缓存命中', value: summary.cacheHitPercent });
+      tiles.push({ label: t('perf.cacheHit'), value: summary.cacheHitPercent });
     }
   }
   return tiles;
@@ -636,12 +814,18 @@ function performanceMetricColumns(tiles) {
 
 function performanceFooterLines(summary, { hasSubtasks = false } = {}) {
   const parts = [];
-  if (summary.routes.length > 0) parts.push(`模型 ${safeInline(summary.routes.join('、'), 80)}`);
-  if (summary.ttftMs !== null) parts.push(`首字延迟 ${formatLatency(summary.ttftMs)}`);
-  if (summary.llmMs !== null && summary.llmMs > 0) parts.push(`模型耗时 ${formatLatency(summary.llmMs)}`);
-  if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) parts.push(`缓存写入 ${formatExactCount(summary.cacheWriteTokens)}`);
-  if (summary.reasoningTokens !== null && summary.reasoningTokens > 0) parts.push(`含推理 ${formatExactCount(summary.reasoningTokens)} tokens`);
-  if (hasSubtasks) parts.push('不含子任务用量');
+  if (summary.routes.length > 0) {
+    parts.push(t('perf.model', { routes: safeInline(summary.routes.join(t('listSeparator')), 80) }));
+  }
+  if (summary.ttftMs !== null) parts.push(t('perf.ttft', { latency: formatLatency(summary.ttftMs) }));
+  if (summary.llmMs !== null && summary.llmMs > 0) parts.push(t('perf.llm', { latency: formatLatency(summary.llmMs) }));
+  if (summary.cacheWriteTokens !== null && summary.cacheWriteTokens > 0) {
+    parts.push(t('perf.cacheWrite', { count: formatExactCount(summary.cacheWriteTokens) }));
+  }
+  if (summary.reasoningTokens !== null && summary.reasoningTokens > 0) {
+    parts.push(t('perf.reasoning', { count: formatExactCount(summary.reasoningTokens) }));
+  }
+  if (hasSubtasks) parts.push(t('perf.noSubtaskUsage'));
   return parts.length > 0 ? [parts.join(' · ')] : [];
 }
 
@@ -675,7 +859,7 @@ function buildPerformancePanel(state, { final = false } = {}) {
   const hasSubtasks = Number.isSafeInteger(state.subtaskTotal) && state.subtaskTotal > 0;
   return buildCollapsiblePanel({
     elementId: CARDKIT_ELEMENT_IDS.performance,
-    title: summaryText === '' ? '性能用量' : `性能用量 · <font color='grey'>${summaryText}</font>`,
+    title: summaryText === '' ? t('perf.title') : t('perf.titleWith', { summary: summaryText }),
     expanded: false,
     elements: performanceBodyElements(summary, { hasSubtasks }),
     nested: true,
@@ -923,9 +1107,10 @@ export class ProgressState {
         for (const step of this.steps) {
           if (step.name === 'colleague_switch_workspace' && step.status === 'running') step.status = 'done';
         }
-        const title = typeof event.title === 'string' && event.title.trim() !== '' ? event.title.trim() : '新工作区';
+        const title = typeof event.title === 'string' && event.title.trim() !== '' ? event.title.trim() : t('workspace.new');
         const targetCwd = typeof event.cwd === 'string' ? event.cwd.trim() : '';
-        const note = `已切换到工作区「${title}」${targetCwd ? `（${targetCwd}）` : ''}`;
+        const cwd = targetCwd ? t('workspace.cwdSuffix', { cwd: targetCwd }) : '';
+        const note = t('workspace.switched', { title, cwd });
         this.notes.push(note.slice(0, 500));
         if (this.notes.length > 3) this.notes = this.notes.slice(-3);
         this.status = this.waiting > 0 ? 'waiting-approval' : 'thinking';
@@ -1064,13 +1249,15 @@ function isWaitingForSubtasks(state) {
 }
 
 function currentStatusText(state) {
-  if (isWaitingForSubtasks(state)) return '等待子任务完成…';
+  if (isWaitingForSubtasks(state)) return t('waitingSubtasks');
   if (state.status === 'tool') {
     const step = runningStep(state);
-    if (step?.known) return `正在${stripActionEllipsis(step.action)}…`;
-    if (step) return STATUS_LABELS.tool;
+    if (step?.known) return t('runningAction', { action: stripActionEllipsis(step.action) });
+    if (step) return t('status.tool');
   }
-  return STATUS_LABELS[state.status] ?? STATUS_LABELS.thinking;
+  return t(`status.${state.status}`) !== `status.${state.status}`
+    ? t(`status.${state.status}`)
+    : t('status.thinking');
 }
 
 function formatStatusDetail(step) {
@@ -1106,9 +1293,10 @@ function reasoningPreview(state) {
   if (latest === '') return '';
   const safe = sanitizeStatusText(latest);
   if (displayWidth(safe) < REASONING_PREVIEW_MIN_WIDTH) return '';
-  return `${REASONING_PREVIEW_PREFIX}${clampDisplayWidth(
+  const prefix = t('reasoningPrefix');
+  return `${prefix}${clampDisplayWidth(
     safe,
-    STATUS_DETAIL_MAX_WIDTH - displayWidth(REASONING_PREVIEW_PREFIX),
+    STATUS_DETAIL_MAX_WIDTH - displayWidth(prefix),
   )}`;
 }
 
@@ -1116,7 +1304,7 @@ function resolveStatusDetail(state) {
   if (state.status === 'waiting-approval') {
     const waitingStep = runningStep(state);
     const target = waitingStep ? formatStatusDetail(waitingStep) : '';
-    return target !== '' ? target : mutedDetail(STATUS_DETAIL_HINTS['waiting-approval']);
+    return target !== '' ? target : mutedDetail(t('hint.waiting-approval'));
   }
   if (isWaitingForSubtasks(state)) {
     const active = activeSubtaskDetail(state);
@@ -1126,14 +1314,16 @@ function resolveStatusDetail(state) {
   const target = running ? formatStatusDetail(running) : '';
   if (target !== '') return target;
   if (state.status === 'tool') {
-    return mutedDetail(running ? STATUS_DETAIL_HINTS.toolRunning : STATUS_DETAIL_HINTS.tool);
+    return mutedDetail(running ? t('hint.toolRunning') : t('hint.tool'));
   }
   if (state.status === 'answering' || state.status === 'finalizing') {
-    return mutedDetail(STATUS_DETAIL_HINTS[state.status]);
+    return mutedDetail(t(`hint.${state.status}`));
   }
   const preview = reasoningPreview(state);
   if (preview !== '') return mutedDetail(preview);
-  const hint = STATUS_DETAIL_HINTS[state.status] ?? STATUS_DETAIL_HINTS.thinking;
+  const key = `hint.${state.status}`;
+  const translated = t(key);
+  const hint = translated !== key ? translated : t('hint.thinking');
   return mutedDetail(clampDisplayWidth(hint, STATUS_DETAIL_MAX_WIDTH));
 }
 
@@ -1144,9 +1334,9 @@ function formatStepTarget(step) {
 }
 
 function stepStatusSuffix(status) {
-  if (status === 'failed') return "<font color='red'>失败</font>";
-  if (status === 'aborted') return "<font color='grey'>已中断</font>";
-  if (status === 'running') return '**进行中**';
+  if (status === 'failed') return `<font color='red'>${t('step.failed')}</font>`;
+  if (status === 'aborted') return `<font color='grey'>${t('step.aborted')}</font>`;
+  if (status === 'running') return `**${t('step.running')}**`;
   return '';
 }
 
@@ -1173,22 +1363,22 @@ function subtaskLine(subtask) {
     const step = subtask.currentStep;
     if (step && step.status === 'running') {
       const icon = toolStyle(step.name).icon;
-      if (!step.known) return `- ${head} — ${icon} 正在调用工具`;
+      if (!step.known) return `- ${head} — ${icon} ${t('subtask.callingTool')}`;
       const target = formatStepTarget(step);
-      return `- ${head} — ${icon} 正在${stripActionEllipsis(step.action)}${target ? ` ${target}` : ''}`;
+      return `- ${head} — ${icon} ${t('subtask.working', { action: stripActionEllipsis(step.action) })}${target ? ` ${target}` : ''}`;
     }
-    return `- ${head} — 正在处理`;
+    return `- ${head} — ${t('subtask.processing')}`;
   }
-  if (subtask.status === 'failed') return `- ${head} · <font color='red'>未完成</font>`;
-  if (subtask.status === 'aborted') return `- ${head} · <font color='grey'>已中断</font>`;
-  return `- ${head} · <font color='grey'>完成</font>`;
+  if (subtask.status === 'failed') return `- ${head} · <font color='red'>${t('subtask.failed')}</font>`;
+  if (subtask.status === 'aborted') return `- ${head} · <font color='grey'>${t('subtask.aborted')}</font>`;
+  return `- ${head} · <font color='grey'>${t('subtask.done')}</font>`;
 }
 
 function buildProgressNoteLines(progressNotes) {
   const shown = progressNotes.slice(-PROCESS_PANEL_VISIBLE_PROGRESS_NOTES);
   const omitted = progressNotes.length - shown.length;
   const lines = [];
-  if (omitted > 0) lines.push(`<font color='grey'>另有 ${omitted} 条较早的过程说明已省略</font>`);
+  if (omitted > 0) lines.push(`<font color='grey'>${t('notes.omitted', { count: omitted })}</font>`);
   for (const note of shown) lines.push(`- ${clampChars(note.text, PROGRESS_NOTE_EXCERPT_MAX_CHARS)}`);
   return lines;
 }
@@ -1236,7 +1426,7 @@ function buildCompletionNote(completedAt) {
     tag: 'div',
     text: {
       tag: 'plain_text',
-      content: `完成于 ${time}`,
+      content: t('completedAt', { time }),
       text_size: 'notation',
       text_color: 'grey',
       text_align: 'right',
@@ -1249,9 +1439,9 @@ function stepSummaryText(steps) {
   const failed = steps.filter((step) => step.status === 'failed').length;
   const running = steps.filter((step) => step.status === 'running').length;
   const parts = [];
-  if (done > 0) parts.push(`${done} 步已完成`);
-  if (running > 0) parts.push(`${running} 步进行中`);
-  if (failed > 0) parts.push(`${failed} 步未成功`);
+  if (done > 0) parts.push(t('steps.done', { count: done }));
+  if (running > 0) parts.push(t('steps.running', { count: running }));
+  if (failed > 0) parts.push(t('steps.failed', { count: failed }));
   return parts.join(' · ');
 }
 
@@ -1364,7 +1554,7 @@ function stepElements(steps) {
   const shown = steps.slice(-PROCESS_PANEL_VISIBLE_STEPS);
   const omitted = steps.length - shown.length;
   if (omitted > 0) {
-    elements.push({ tag: 'markdown', content: neutralizeMentions(`<font color='grey'>另有 ${omitted} 步已省略</font>`), text_size: 'notation' });
+    elements.push({ tag: 'markdown', content: neutralizeMentions(`<font color='grey'>${t('steps.omitted', { count: omitted })}</font>`), text_size: 'notation' });
   }
   for (const [offset, step] of shown.entries()) elements.push(stepRowElements(step, omitted + offset + 1));
   return elements;
@@ -1376,9 +1566,9 @@ function subtaskSummaryText(state) {
   const active = activeSubtaskCount(state);
   const ended = Math.max(0, subtaskTotal - active);
   const parts = [];
-  if (active > 0) parts.push(`${active} 个进行中`);
-  if (ended > 0) parts.push(`${ended} 个已结束`);
-  return parts.join('、');
+  if (active > 0) parts.push(t('subtasks.active', { count: active }));
+  if (ended > 0) parts.push(t('subtasks.ended', { count: ended }));
+  return parts.join(t('listSeparator'));
 }
 
 function compactSubtaskSummaryText(state) {
@@ -1387,9 +1577,9 @@ function compactSubtaskSummaryText(state) {
   const active = activeSubtaskCount(state);
   const ended = Math.max(0, subtaskTotal - active);
   const parts = [];
-  if (active > 0) parts.push(`${active} 进行中`);
-  if (ended > 0) parts.push(`${ended} 已结束`);
-  return parts.join('、');
+  if (active > 0) parts.push(t('subtasks.compactActive', { count: active }));
+  if (ended > 0) parts.push(t('subtasks.compactEnded', { count: ended }));
+  return parts.join(t('listSeparator'));
 }
 
 function subtaskLines(state) {
@@ -1398,7 +1588,7 @@ function subtaskLines(state) {
   const shownSubtasks = visibleSubtasks(state);
   const omittedSubtasks = Math.max(0, subtaskTotal - shownSubtasks.length);
   const lines = [];
-  if (omittedSubtasks > 0) lines.push(`<font color='grey'>另有 ${omittedSubtasks} 个子任务已省略</font>`);
+  if (omittedSubtasks > 0) lines.push(`<font color='grey'>${t('subtasks.omitted', { count: omittedSubtasks })}</font>`);
   for (const subtask of shownSubtasks) lines.push(subtaskLine(subtask));
   return lines;
 }
@@ -1415,21 +1605,21 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
   if (stepsSummary !== '') summary.push(stepsSummary);
   if (subtaskTotal > 0) {
     const subtaskSummary = final ? subtaskSummaryText(state) : compactSubtaskSummaryText(state);
-    if (subtaskSummary !== '') summary.push(`子任务 ${subtaskSummary}`);
+    if (subtaskSummary !== '') summary.push(t('process.summarySubtask', { summary: subtaskSummary }));
   }
-  if (progressNotes.length > 0) summary.push(`思考 ${progressNotes.length} 条`);
+  if (progressNotes.length > 0) summary.push(t('process.summaryThoughts', { count: progressNotes.length }));
   if (final) {
     const elapsed = formatDuration((state.finishedAt ?? state.now()) - state.startedAt);
-    if (elapsed !== '') summary.push(`用时 ${elapsed}`);
+    if (elapsed !== '') summary.push(t('process.summaryElapsed', { elapsed }));
   }
   const summaryText = summary.join(final ? ' · ' : '·');
   let headerContent = summaryText === ''
-    ? '**执行过程**'
-    : `**执行过程** · <font color='grey'>${summaryText}</font>`;
+    ? t('process.header')
+    : t('process.headerWith', { summary: summaryText });
   if (!final && summaryText !== '') {
-    const prefix = '执行过程 · ';
+    const prefix = t('process.prefix');
     const visible = clampDisplayWidth(`${prefix}${summaryText}`, PROCESS_ENTRY_TITLE_MAX_WIDTH);
-    headerContent = `**执行过程** · <font color='grey'>${visible.slice(prefix.length)}</font>`;
+    headerContent = t('process.headerWith', { summary: visible.slice(prefix.length) });
   }
   const elements = [];
   if (performance) elements.push(performance);
@@ -1437,7 +1627,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
     const subtaskSummary = subtaskSummaryText(state);
     elements.push(buildCollapsiblePanel({
       elementId: CARDKIT_ELEMENT_IDS.subtasks,
-      title: subtaskSummary === '' ? '子任务' : `子任务 · <font color='grey'>${subtaskSummary}</font>`,
+      title: subtaskSummary === '' ? t('process.subtasks') : t('process.subtasksWith', { summary: subtaskSummary }),
       expanded: false,
       elements: [markdownElement(subtaskLines(state).join('\n'))],
       nested: true,
@@ -1447,7 +1637,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
     const summaryLine = stepSummaryText(state.steps);
     elements.push(buildCollapsiblePanel({
       elementId: CARDKIT_ELEMENT_IDS.steps,
-      title: summaryLine === '' ? '工具步骤' : `工具步骤 · <font color='grey'>${summaryLine}</font>`,
+      title: summaryLine === '' ? t('process.tools') : t('process.toolsWith', { summary: summaryLine }),
       expanded: false,
       elements: stepElements(state.steps),
       nested: true,
@@ -1456,7 +1646,7 @@ function buildProcessPanel(state, { final = false, showPerformance = true } = {}
   if (progressNotes.length > 0) {
     elements.push(buildCollapsiblePanel({
       elementId: CARDKIT_ELEMENT_IDS.notes,
-      title: `思考过程 · <font color='grey'>${progressNotes.length} 条</font>`,
+      title: t('process.notes', { count: progressNotes.length }),
       expanded: false,
       elements: [markdownElement(buildProgressNoteLines(progressNotes).join('\n'))],
       nested: true,
@@ -1484,8 +1674,8 @@ function buildStatusParts(state) {
     : `**${base}${'·'.repeat(lit)}**<font color='grey'>${'·'.repeat(3 - lit)}</font>`;
   const done = state.steps.filter((step) => step.status === 'done').length;
   const meta = [];
-  if (done > 0) meta.push(`已完成 ${done} 步`);
-  meta.push(`已用时 ${formatElapsed(elapsed)}`);
+  if (done > 0) meta.push(t('status.doneSteps', { count: done }));
+  meta.push(t('elapsed', { duration: formatElapsed(elapsed) }));
   return {
     action: pulse,
     detail: displayed.detail,
@@ -1556,9 +1746,9 @@ function buildStatusElements({
 
 function initialStatusElements({ spinnerImageKey = '', markdownId = null, detailId = null, metaId = null } = {}) {
   return buildStatusElements({
-    action: `**${THINKING_TEXT}**`,
-    detail: mutedDetail(STATUS_DETAIL_HINTS.thinking),
-    meta: "<font color='grey'>已用时 0 秒</font>",
+    action: `**${t('outcome.thinking')}**`,
+    detail: mutedDetail(t('hint.thinking')),
+    meta: `<font color='grey'>${t('elapsed', { duration: formatElapsed(0) })}</font>`,
     spinnerImageKey,
     markdownId,
     detailId,
@@ -1570,16 +1760,19 @@ function buildRecentNoteExcerpt(state) {
   const note = normalizeText(state?.recentNote ?? '');
   if (note === '') return '';
   const excerpt = clampDisplayWidth(sanitizeStatusText(note), RECENT_NOTE_EXCERPT_MAX_WIDTH);
-  return mutedDetail(`最近说明：${excerpt}`);
+  return mutedDetail(t('recentNote', { excerpt }));
 }
 
 function buildDenialNotice(state) {
   const denials = Array.isArray(state?.denials) ? state.denials : [];
   if (denials.length === 0) return null;
   const lines = denials.slice(-3).map((item) => (
-    `- 工具 \`${safeInline(item.name, 60)}\` 未执行：${safeInline(item.reason || '未在授权范围内', 160)}`
+    t('denial.line', {
+      name: safeInline(item.name, 60),
+      reason: safeInline(item.reason || t('denial.defaultReason'), 160),
+    })
   ));
-  return { tag: 'markdown', content: neutralizeMentions(`**已拒绝的工具调用**\n${lines.join('\n')}`) };
+  return { tag: 'markdown', content: neutralizeMentions(`**${t('denial.title')}**\n${lines.join('\n')}`) };
 }
 
 function buildOutcomeCard({ label, colleagueLabel, state, template, notice }) {
@@ -1630,7 +1823,7 @@ function buildCardKitCard({ label, elements, template = 'blue', subtitle = '', s
 export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
   return buildCardKitCard({
     label,
-    subtitle: '正在处理',
+    subtitle: t('outcome.thinking').replace(/…$/, ''),
     template: 'wathet',
     elements: initialStatusElements({
       spinnerImageKey,
@@ -1644,7 +1837,7 @@ export function buildCardKitThinkingCard({ label, spinnerImageKey = '' }) {
 export function buildCardKitQueuedCard({ label, hint = '', elapsedMs = null }) {
   return buildCardKitCard({
     label,
-    subtitle: QUEUED_TEXT,
+    subtitle: t('outcome.queued'),
     template: 'wathet',
     elements: [{
       tag: 'markdown',
@@ -1713,7 +1906,7 @@ export function buildContinuationCard({ label, text, colleagueLabel = '', index,
   const body = preserveValidatedMentions(String(text ?? '').trim());
   const title = label || '';
   const colleague = colleagueSubtitle(title, colleagueLabel);
-  const continuation = `续 ${index + 1}/${total}`;
+  const continuation = t('continuation', { index: index + 1, total });
   const subtitle = colleague === '' ? continuation : `${colleague} · ${continuation}`;
   return buildCardWithElements({
     label: title,
@@ -1737,10 +1930,10 @@ function mentionMarkup(value) {
 function formatRequesterForCard(requester, requesterId) {
   const mention = mentionMarkup(requesterId) || mentionMarkup(requester);
   if (mention !== '') return mention;
-  return safeInline(requester || '未知', 80);
+  return safeInline(requester || t('unknown'), 80);
 }
 
-function formatActorForCard(value, fallback = '未知') {
+function formatActorForCard(value, fallback = t('unknown')) {
   const mention = mentionMarkup(value);
   if (mention !== '') return mention;
   return safeInline(value || fallback, 80);
@@ -1757,13 +1950,13 @@ function formatPeopleForCard(people, max = 400) {
     const label = [who, role].filter((part) => part !== '').join(' ');
     if (label !== '') parts.push(label);
   }
-  const chars = [...parts.join('、')];
+  const chars = [...parts.join(t('listSeparator'))];
   return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
 }
 
 function formatClock(ms) {
   const date = new Date(ms);
-  if (!Number.isFinite(date.getTime())) return '未知时间';
+  if (!Number.isFinite(date.getTime())) return t('unknownTime');
   const pad = (value) => String(value).padStart(2, '0');
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
@@ -1798,48 +1991,51 @@ export function buildApprovalCard({
   authorizedPeople = [],
   adminsOnly = false,
 }) {
-  const colleagueLabel = safeInline(label || 'AI 同事', 60);
+  const colleagueLabel = safeInline(label || t('aiColleague'), 60);
   const lines = [
-    `**同事**：${colleagueLabel}`,
-    `**请求人**：${formatRequesterForCard(requester, requesterId)}`,
-    `**工具**：\`${safeInline(toolName || '未知工具', 60)}\``,
-    `**操作**：${safeInline(redactSensitiveText(summary || '（无参数摘要）').text, 320)}`,
+    t('approval.colleague', { value: colleagueLabel }),
+    t('approval.requester', { value: formatRequesterForCard(requester, requesterId) }),
+    t('approval.tool', { value: safeInline(toolName || t('approval.unknownTool'), 60) }),
+    t('approval.action', { value: safeInline(redactSensitiveText(summary || t('approval.noSummary')).text, 320) }),
   ];
-  if (adminsOnly) lines.push('**审批类型**：敏感外发（仅管理员可审批）');
-  if (reason) lines.push(`**原因**：${safeInline(redactSensitiveText(reason).text, 200)}`);
+  if (adminsOnly) lines.push(t('approval.type'));
+  if (reason) lines.push(t('approval.reason', { value: safeInline(redactSensitiveText(reason).text, 200) }));
   if (status === 'pending' && Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
-    lines.push(`**可操作人**：${formatPeopleForCard(authorizedPeople)}`);
+    lines.push(t('approval.authorized', { value: formatPeopleForCard(authorizedPeople) }));
   }
   if (status === 'pending') {
-    lines.push(`**审批码**：**${safeInline(code, 12)}**（${formatClock(expiresAt)} 前有效，仅本次有效）`);
+    lines.push(t('approval.code', { code: safeInline(code, 12), time: formatClock(expiresAt) }));
   }
   const elements = [{ tag: 'markdown', content: lines.join('\n') }];
   if (status === 'pending') {
     elements.push(
       {
         tag: 'button',
-        text: { tag: 'plain_text', content: '批准一次' },
+        text: { tag: 'plain_text', content: t('approval.approveOnce') },
         type: 'primary',
         behaviors: [{ type: 'callback', value: { action: 'approve_tool', approvalId, decision: 'allow' } }],
       },
       {
         tag: 'button',
-        text: { tag: 'plain_text', content: '拒绝' },
+        text: { tag: 'plain_text', content: t('approval.reject') },
         type: 'default',
         behaviors: [{ type: 'callback', value: { action: 'deny_tool', approvalId, decision: 'deny' } }],
       },
       {
         tag: 'markdown',
         content: adminsOnly
-          ? `仅管理员可操作，其他成员无权限。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`
-          : `仅管理员和本次触发消息的发送者可操作。若按钮无法点击，请在本对话回复：批准 ${safeInline(code, 12)} 或 拒绝 ${safeInline(code, 12)}。`,
+          ? t('approval.hintAdmins', { code: safeInline(code, 12) })
+          : t('approval.hintMembers', { code: safeInline(code, 12) }),
       },
     );
   } else {
-    const statusLine = APPROVAL_STATUS_TEXT[status] ?? '已结束';
+    const statusKey = `approval.status.${status}`;
+    const translated = t(statusKey);
+    const statusLine = translated !== statusKey ? translated : t('approval.status.ended');
+    const actor = decidedBy ? t('approval.actor', { actor: formatActorForCard(decidedBy) }) : '';
     elements.push({
       tag: 'markdown',
-      content: `**状态**：${statusLine}${decidedBy ? `\n**操作者**：${formatActorForCard(decidedBy)}` : ''}`,
+      content: t('approval.state', { status: statusLine, actor }),
     });
   }
   return buildCardWithElements({
@@ -1870,9 +2066,9 @@ function answerText(answer, question = null) {
       .map((option) => [option.label, option.displayLabel ?? option.label]),
   );
   const parts = [];
-  if (selected.length > 0) parts.push(selected.map((label) => labels.get(label) ?? label).join('、'));
+  if (selected.length > 0) parts.push(selected.map((label) => labels.get(label) ?? label).join(t('listSeparator')));
   if (custom !== '') parts.push(custom);
-  return parts.join('；');
+  return parts.join(t('answerJoin'));
 }
 
 const QUESTION_FORM_NAME = 'question_form';
@@ -1883,20 +2079,26 @@ export function questionFormFieldName(questionIndex) {
 }
 
 function questionPromptLines(question, questionIndex, { current = '', multiSelectHint = false } = {}) {
-  const lines = [`**问题 ${questionIndex + 1}**：${safeInline(question.displayQuestion ?? question.question, 300)}`];
+  const lines = [t('question.title', {
+    index: questionIndex + 1,
+    text: safeInline(question.displayQuestion ?? question.question, 300),
+  })];
   const detail = question.displayDetail ?? question.detail;
-  if (detail) lines.push(`> ${safeInline(detail, 300)}`);
+  if (detail) lines.push(t('question.detail', { detail: safeInline(detail, 300) }));
   for (const option of question.options ?? []) {
     if (typeof option.description === 'string' && option.description.trim() !== '') {
-      lines.push(`<font color='grey'>${safeInline(option.displayLabel ?? option.label, 40)}：${safeInline(option.description, 120)}</font>`);
+      lines.push(`<font color='grey'>${t('question.option', {
+        label: safeInline(option.displayLabel ?? option.label, 40),
+        description: safeInline(option.description, 120),
+      })}</font>`);
     }
   }
   if (question.kind === 'approval' && (question.options ?? []).some((option) => option.label === 'Always allow' || option.label === 'Always deny')) {
-    lines.push("<font color='grey'>「始终允许/始终拒绝」会保存为持久授权，可在 DSH 插件设置中管理。</font>");
+    lines.push(`<font color='grey'>${t('question.alwaysHint')}</font>`);
   }
-  if (current !== '') lines.push(`<font color='grey'>当前回答：${safeInline(current, 200)}</font>`);
+  if (current !== '') lines.push(`<font color='grey'>${t('question.current', { value: safeInline(current, 200) })}</font>`);
   if (multiSelectHint && question.multiSelect === true && (question.options?.length ?? 0) > 0) {
-    lines.push("<font color='grey'>可多选，选完后点击“提交回答”。</font>");
+    lines.push(`<font color='grey'>${t('question.multiHint')}</font>`);
   }
   return lines;
 }
@@ -1911,7 +2113,7 @@ function buildQuestionFormField(question, questionIndex, questionId) {
     name: questionFormFieldName(questionIndex),
     required: true,
     width: 'fill',
-    placeholder: { tag: 'plain_text', content: question.multiSelect === true ? '请选择（可多选）' : '请选择' },
+    placeholder: { tag: 'plain_text', content: question.multiSelect === true ? t('question.selectMulti') : t('question.select') },
     options,
     behaviors: [{ type: 'callback', value: { action: 'form_field', questionId } }],
   };
@@ -1928,7 +2130,7 @@ function buildQuestionForm(questions, questionId) {
   });
   elements.push({
     tag: 'button',
-    text: { tag: 'plain_text', content: '提交回答' },
+    text: { tag: 'plain_text', content: t('question.submit') },
     type: 'primary',
     form_action_type: 'submit',
     name: 'submit_question',
@@ -1949,7 +2151,7 @@ export function buildQuestionCard({
   answeredBy = null,
   questionId = '',
 }) {
-  const colleagueLabel = safeInline(label || 'AI 同事', 60);
+  const colleagueLabel = safeInline(label || t('aiColleague'), 60);
   const answerById = new Map(
     (Array.isArray(answers) ? answers : [])
       .filter((item) => item && typeof item.id === 'string')
@@ -1959,12 +2161,12 @@ export function buildQuestionCard({
   const isNotice = questions.length === 1 && questions[0]?.kind === 'notice';
   const elements = [];
   const headerLines = [
-    `**同事**：${colleagueLabel}`,
-    `**请求人**：${formatRequesterForCard(requester, requesterId)}`,
+    t('approval.colleague', { value: colleagueLabel }),
+    t('approval.requester', { value: formatRequesterForCard(requester, requesterId) }),
   ];
-  if (isApproval) headerLines.push('**类型**：需要审批（批准后才会继续执行）');
-  else if (isNotice) headerLines.push('**类型**：自动电脑操作说明');
-  if (status === 'pending') headerLines.push(`**回答码**：**${safeInline(code, 12)}**`);
+  if (isApproval) headerLines.push(t('question.typeApproval'));
+  else if (isNotice) headerLines.push(t('question.typeNotice'));
+  if (status === 'pending') headerLines.push(t('question.answerCode', { code: safeInline(code, 12) }));
   elements.push({ tag: 'markdown', content: headerLines.join('\n') });
 
   const useForm = status === 'pending'
@@ -2009,7 +2211,7 @@ export function buildQuestionCard({
     if (needsSubmit) {
       elements.push({
         tag: 'button',
-        text: { tag: 'plain_text', content: '提交回答' },
+        text: { tag: 'plain_text', content: t('question.submit') },
         type: 'primary',
         behaviors: [{ type: 'callback', value: { action: 'submit_question', questionId } }],
       });
@@ -2017,22 +2219,30 @@ export function buildQuestionCard({
     if (Array.isArray(authorizedPeople) && authorizedPeople.length > 0) {
       elements.push({
         tag: 'markdown',
-        content: `**可操作人**：${formatPeopleForCard(authorizedPeople)}`,
+        content: t('approval.authorized', { value: formatPeopleForCard(authorizedPeople) }),
       });
     }
     const multiple = questions.length > 1;
     elements.push({
       tag: 'markdown',
-      content: `仅管理员和本次触发消息的发送者可操作。也可在本对话回复：回答 ${safeInline(code, 12)} <答案>${multiple ? '（多个问题用 1=答案 2=答案）' : ''}。`,
+      content: t('question.hint', {
+        code: safeInline(code, 12),
+        multiple: multiple ? t('question.multipleFormat') : '',
+      }),
     });
   } else {
-    const statusText = QUESTION_STATUS_TEXT[status] ?? '已结束';
-    const lines = [`**状态**：${statusText}`];
-    if (answeredBy) lines.push(`**操作者**：${formatActorForCard(answeredBy)}`);
+    const statusKey = `question.status.${status}`;
+    const translated = t(statusKey);
+    const statusText = translated !== statusKey ? translated : t('question.status.ended');
+    const actor = answeredBy ? t('approval.actor', { actor: formatActorForCard(answeredBy) }) : '';
+    const lines = [t('approval.state', { status: statusText, actor })];
     if (status === 'answered') {
       questions.forEach((question, questionIndex) => {
         const text = answerText(answerById.get(question.id), question);
-        lines.push(`**问题 ${questionIndex + 1}**：${safeInline(text || '未回答', 240)}`);
+        lines.push(t('question.title', {
+          index: questionIndex + 1,
+          text: safeInline(text || t('question.unanswered'), 240),
+        }));
       });
     }
     elements.push({ tag: 'markdown', content: lines.join('\n') });
@@ -2041,8 +2251,12 @@ export function buildQuestionCard({
   return buildCardWithElements({
     label: colleagueLabel,
     subtitle: status === 'pending'
-      ? (isApproval ? '需要你审批' : (isNotice ? '电脑操作说明' : '需要你回答'))
-      : (QUESTION_STATUS_TEXT[status] ?? ''),
+      ? (isApproval ? t('question.subtitleApproval') : (isNotice ? t('question.subtitleNotice') : t('question.subtitleQuestion')))
+      : (() => {
+        const key = `question.status.${status}`;
+        const translated = t(key);
+        return translated !== key ? translated : '';
+      })(),
     elements,
     template: QUESTION_TEMPLATES[status] ?? 'orange',
   });
@@ -2050,62 +2264,62 @@ export function buildQuestionCard({
 
 const ATTACHMENT_REVIEW_STATES = Object.freeze({
   checking: {
-    title: '正在检查附件',
-    detail: '正在检查附件是否包含敏感信息，可能需要一点时间；检查通过后会随回复发出。',
-    subtitle: '附件检查中',
+    titleKey: 'attachment.checking.title',
+    detailKey: 'attachment.checking.detail',
+    subtitleKey: 'attachment.checking.subtitle',
     template: 'wathet',
   },
   passed: {
-    title: '附件检查通过',
-    detail: '检查通过，附件会在本轮回复后发出。',
-    subtitle: '附件检查通过',
+    titleKey: 'attachment.passed.title',
+    detailKey: 'attachment.passed.detail',
+    subtitleKey: 'attachment.passed.subtitle',
     template: 'green',
   },
   approval: {
-    title: '附件需要管理员确认',
-    detail: '检查发现需要管理员确认的内容，已转交管理员审批；批准后会随回复发出。',
-    subtitle: '等待管理员确认',
+    titleKey: 'attachment.approval.title',
+    detailKey: 'attachment.approval.detail',
+    subtitleKey: 'attachment.approval.subtitle',
     template: 'orange',
   },
   sent: {
-    title: '附件已发出',
-    detail: '附件已检查通过，并随本轮回复发出。',
-    subtitle: '附件已发出',
+    titleKey: 'attachment.sent.title',
+    detailKey: 'attachment.sent.detail',
+    subtitleKey: 'attachment.sent.subtitle',
     template: 'green',
   },
   failed: {
-    title: '附件未发送',
-    detail: '附件检查未通过或本轮未发送该附件。',
-    subtitle: '附件未发送',
+    titleKey: 'attachment.failed.title',
+    detailKey: 'attachment.failed.detail',
+    subtitleKey: 'attachment.failed.subtitle',
     template: 'grey',
   },
 });
 
 export function buildAttachmentReviewCard({ label, fileName = '', status = 'checking', reviewId = '' } = {}) {
-  const colleagueLabel = safeInline(label || 'AI 同事', 60);
-  const name = safeInline(fileName || '未命名文件', 120);
+  const colleagueLabel = safeInline(label || t('aiColleague'), 60);
+  const name = safeInline(fileName || t('attachment.unnamed'), 120);
   const state = ATTACHMENT_REVIEW_STATES[status] ?? ATTACHMENT_REVIEW_STATES.checking;
   const elements = [{
     tag: 'markdown',
-    content: `**${state.title}**：「${name}」\n<font color='grey'>${state.detail}</font>`,
+    content: `${t('attachment.title', { title: t(state.titleKey), name })}\n<font color='grey'>${t(state.detailKey)}</font>`,
   }];
   if (status === 'checking' && typeof reviewId === 'string' && reviewId !== '') {
     elements.push(
       {
         tag: 'button',
-        text: { tag: 'plain_text', content: '管理员确认可发送' },
+        text: { tag: 'plain_text', content: t('attachment.approve') },
         type: 'primary',
         behaviors: [{ type: 'callback', value: { action: 'approve_attachment_review', reviewId } }],
       },
       {
         tag: 'markdown',
-        content: '仅管理员可操作；其他成员点击会提示无权限。',
+        content: t('attachment.adminsOnly'),
       },
     );
   }
   return buildCardWithElements({
     label: colleagueLabel,
-    subtitle: state.subtitle,
+    subtitle: t(state.subtitleKey),
     elements,
     template: state.template,
   });
