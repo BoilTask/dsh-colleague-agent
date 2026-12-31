@@ -1538,9 +1538,12 @@ export class ReplyPipeline {
   #localeFor(colleague, messages) {
     let hostPreference = '';
     try { hostPreference = this.resolveHostLocale?.() ?? ''; } catch { /* 语言偏好不可用时回退系统/中文 */ }
+    const hostLocale = this.resolveHostLocale
+      ? (Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN')
+      : 'zh-CN';
     return resolveColleagueLocale(colleague, { messages }, {
       hostPreference,
-      hostLocale: Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN',
+      hostLocale,
     });
   }
 

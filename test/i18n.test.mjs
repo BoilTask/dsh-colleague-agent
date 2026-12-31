@@ -30,6 +30,7 @@ import { buildActionSystemPrompt } from '../src/host/agent-runtime.js';
 import { createConfigToolDefinitions, sanitizeConfigState } from '../src/host/config-tools.js';
 import { API_LOCALE_HEADER, localizeApiErrorMessage, translateApiMessage } from '../src/host/api-messages.js';
 import { ApiError } from '../src/host/admin-api.js';
+import { resolveServiceLocale } from '../src/host/index.js';
 import '../src/host/tool-title.js';
 import '../src/host/approval-broker.js';
 import '../src/host/question-broker.js';
@@ -226,4 +227,14 @@ test('admin API messages translate known validation and service errors', () => {
     localizeApiErrorMessage(new Error('无法读取配置文件 C:/x/config.json：boom'), 'en-US'),
     'Could not read the configuration file C:/x/config.json: boom',
   );
+});
+
+test('service locale without a DSH resolver keeps a deterministic Chinese default', () => {
+  assert.equal(resolveServiceLocale({ language: 'auto' }, null, null), 'zh-CN');
+  assert.equal(resolveServiceLocale({ language: 'auto' }, null, () => 'en-US'), 'en-US');
+  assert.equal(resolveServiceLocale({ language: 'auto' }, { contentText: '你好' }, () => 'en-US'), 'zh-CN');
+  assert.equal(resolveServiceLocale({ language: 'en-US' }, { contentText: '你好' }, null), 'en-US');
+  assert.ok(['zh-CN', 'en-US'].includes(
+    resolveServiceLocale({ language: 'auto' }, null, () => { throw new Error('unavailable'); }),
+  ));
 });

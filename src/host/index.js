@@ -80,6 +80,22 @@ registerTranslations('service', {
   'callbackFailed': { zh: '处理失败，请稍后重试', en: 'Something went wrong. Please try again.' },
 });
 
+export function resolveServiceLocale(colleague, message = null, resolveHostLocale = null) {
+  let hostPreference = '';
+  try { hostPreference = resolveHostLocale?.() ?? ''; } catch { /* 语言偏好不可用时回退系统/中文 */ }
+  // 未接入 DSH 语言解析器时（例如单元测试或直接构造服务）保持确定的中文默认，
+  // 避免不同机器/CI 的系统语言改变无文本场景（入群引导、通用 toast）的输出。
+  const hostLocale = resolveHostLocale
+    ? (Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN')
+    : 'zh-CN';
+  return resolveColleagueLocale(colleague, {
+    text: typeof message?.contentText === 'string' ? message.contentText : '',
+  }, {
+    hostPreference,
+    hostLocale,
+  });
+}
+
 export const inject = ['credentials', 'agents', 'llm', 'agentDefaultModel', 'approval', 'agentPresets', 'workspaceRegistry', 'workingDirectory', 'sessionTitle'];
 
 const RECENT_MESSAGE_LIMIT = 5;
@@ -314,14 +330,7 @@ export class FeishuColleagueService {
   }
 
   #localeFor(colleague, message = null) {
-    let hostPreference = '';
-    try { hostPreference = this.resolveHostLocale?.() ?? ''; } catch { /* 语言偏好不可用时回退系统/中文 */ }
-    return resolveColleagueLocale(colleague, {
-      text: typeof message?.contentText === 'string' ? message.contentText : '',
-    }, {
-      hostPreference,
-      hostLocale: Intl.DateTimeFormat().resolvedOptions().locale || 'zh-CN',
-    });
+    return resolveServiceLocale(colleague, message, this.resolveHostLocale);
   }
 
   publishActivity() {
