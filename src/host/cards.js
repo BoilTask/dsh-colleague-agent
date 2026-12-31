@@ -1243,8 +1243,8 @@ function stepPill(step) {
     width: 'auto',
     background_style: 'default',
     has_border: true,
-    corner_radius: '20px',
-    padding: '4px 10px 4px 10px',
+    corner_radius: '16px',
+    padding: '2px 8px 2px 8px',
     direction: 'horizontal',
     vertical_align: 'center',
     // 与参考卡片一致：callback 不带 value，客户端按纯展示处理，点不动且可选字。
@@ -1254,7 +1254,7 @@ function stepPill(step) {
       content: neutralizeMentions(`<font color='#737a87ff'>${step.action}</font>`),
       icon: { tag: 'standard_icon', token: toolIconToken(step.name), color: 'grey' },
       margin: '-2px 0px 0px 0px',
-      text_size: 'notation',
+      text_size: 'x-small',
     }],
   };
 }

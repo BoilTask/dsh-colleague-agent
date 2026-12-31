@@ -1355,8 +1355,8 @@ test('tool step pills use rounded interactive containers with a silent noop call
   assert.equal(pill.width, 'auto');
   assert.equal(pill.has_border, true);
   assert.equal(pill.border_color, undefined);
-  assert.equal(pill.corner_radius, '20px');
-  assert.equal(pill.padding, '4px 10px 4px 10px');
+  assert.equal(pill.corner_radius, '16px');
+  assert.equal(pill.padding, '2px 8px 2px 8px');
   assert.equal(pill.direction, 'horizontal');
   assert.equal(pill.background_style, 'default');
   assert.deepEqual(pill.behaviors, [{ type: 'callback' }]);
@@ -1364,7 +1364,7 @@ test('tool step pills use rounded interactive containers with a silent noop call
   assert.equal(pill.elements[0].content, "<font color='#737a87ff'>运行命令</font>");
   assert.deepEqual(pill.elements[0].icon, { tag: 'standard_icon', token: 'command_outlined', color: 'grey' });
   assert.equal(pill.elements[0].margin, '-2px 0px 0px 0px');
-  assert.equal(pill.elements[0].text_size, 'notation');
+  assert.equal(pill.elements[0].text_size, 'x-small');
   assert.equal(row.columns[2].width, 'weighted');
   assert.equal(row.columns[2].elements[0].content, '`查看提交` · **进行中**');
 });
