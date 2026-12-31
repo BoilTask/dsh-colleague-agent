@@ -1294,7 +1294,7 @@ function stepRowElements(step, number) {
   const style = toolStyle(step.name);
   const elements = [{
     tag: 'column_set',
-    horizontal_spacing: '0px',
+    horizontal_spacing: '4px',
     horizontal_align: 'left',
     flex_mode: 'none',
     vertical_align: 'center',
