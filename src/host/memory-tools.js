@@ -1,6 +1,7 @@
 import { describeFeishuMessage, describeMessageAttachments } from './feishu-content.js';
 import { isBotSenderType } from './event-normalizer.js';
 import { buildMemoryTerms } from './memory.js';
+import { formatModelTime, parseTimeBoundaryMs } from './time-format.js';
 
 export const MEMORY_TOOL_NAMES = Object.freeze([
   'colleague_memory_search',
@@ -28,13 +29,7 @@ function originLabel(chatId, chatType, currentChatId) {
 }
 
 function formatTime(ms) {
-  const value = Number(ms);
-  if (!Number.isFinite(value)) return '未知时间';
-  try {
-    return new Date(value).toISOString();
-  } catch {
-    return '未知时间';
-  }
+  return formatModelTime(ms);
 }
 
 function truncate(text, maxChars) {
@@ -439,15 +434,15 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
 
   const searchHistoryTool = {
     name: 'colleague_history_search',
-    description: '检索或读取当前飞书聊天（含本群话题）的消息历史：用 query 按关键词检索、before/after 按时间范围查、message_ids 按消息 ID 精确读取；只返回当前聊天，不跨群。默认每条正文摘要最多 500 字；需要完整原文时传 full: true（配合 message_ids 使用，每条最多 6000 字）。按消息 ID 查询时，本地没有的消息会尝试从飞书回源并补入本地历史（需要应用有读取该消息的权限）；原文已清理的消息会标注，需要时可凭消息 ID 回源核对。查看图片/文件等附件内容请另用 colleague_read_attachments。',
+    description: '检索或读取当前飞书聊天（含本群话题）的消息历史：用 query 按关键词检索、before/after 按时间范围查、message_ids 按消息 ID 精确读取；只返回当前聊天，不跨群。返回的时间为本机本地时间（含 UTC 偏移与时区）。默认每条正文摘要最多 500 字；需要完整原文时传 full: true（配合 message_ids 使用，每条最多 6000 字）。按消息 ID 查询时，本地没有的消息会尝试从飞书回源并补入本地历史（需要应用有读取该消息的权限）；原文已清理的消息会标注，需要时可凭消息 ID 回源核对。查看图片/文件等附件内容请另用 colleague_read_attachments。',
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', description: '关键词（可选）。不填时按时间或消息 ID 查询。' },
         message_ids: { type: 'array', items: { type: 'string' }, description: '要按 ID 查看的消息列表（可选）。' },
         full: { type: 'boolean', description: '可选。true 时返回匹配消息的完整可读正文（每条最多 6000 字）；默认 false，正文摘要最多 500 字。' },
-        before: { type: 'integer', description: '只返回早于此毫秒时间戳的消息（可选）。' },
-        after: { type: 'integer', description: '只返回晚于此毫秒时间戳的消息（可选）。' },
+        before: { anyOf: [{ type: 'integer' }, { type: 'string' }], description: '只返回早于此时间的消息（可选）。支持 Unix 毫秒时间戳，或 ISO 8601 时间字符串（如 2027-01-01T00:30:00+08:00；不带时区的按本机本地时间理解）。' },
+        after: { anyOf: [{ type: 'integer' }, { type: 'string' }], description: '只返回晚于此时间的消息（可选）。支持 Unix 毫秒时间戳，或 ISO 8601 时间字符串（如 2027-01-01T00:30:00+08:00；不带时区的按本机本地时间理解）。' },
         limit: { type: 'integer', description: '最多返回多少条，默认 10，最大 30。' },
       },
       additionalProperties: false,
@@ -508,8 +503,10 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
           .slice(0, limit)
           .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
       } else {
+        const before = parseTimeBoundaryMs(input.before);
+        const after = parseTimeBoundaryMs(input.after);
         const candidates = typeof store.listChatMessages === 'function'
-          ? store.listChatMessages(chatId, { before: input.before ?? null, after: input.after ?? null, limit: 100 })
+          ? store.listChatMessages(chatId, { before, after, limit: 100 })
           : [];
         const visible = (Array.isArray(candidates) ? candidates : []).filter((message) => isMessageVisibleForModel(store, message));
         messages = visible.length > limit ? visible.slice(-limit) : visible;

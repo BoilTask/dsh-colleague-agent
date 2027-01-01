@@ -5066,7 +5066,10 @@ test('context messages omitted by the injection budget keep their ids for follow
   });
   const text = result.injectedContext[0].text;
   assert.match(text, /更早的上下文已压缩为摘要/);
-  assert.match(text, /- \[om_budget_0\]/);
+  assert.match(
+    text,
+    /更早的上下文已压缩为摘要（\d+ 条）：\n(?:- 另有 \d+ 条更早记录未展开\n)?- \[om_budget_\d+\][^\n]*甲/,
+  );
 });
 
 test('Gate receives resolved parent context for a quote reply without direct mention', async (t) => {

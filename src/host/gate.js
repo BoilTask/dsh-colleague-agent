@@ -1,5 +1,6 @@
 import { isBotSenderType } from './event-normalizer.js';
 import { describeFeishuMessage, describeMessageAttachments, isSupportedMessageType } from './feishu-content.js';
+import { formatCurrentTimeForModel, formatModelTime } from './time-format.js';
 
 export const GATE_MAX_TOKENS = 256;
 export const GATE_REASON_MAX_CHARS = 200;
@@ -60,12 +61,11 @@ function safeMessage(error) {
 }
 
 function formatTime(ms) {
-  if (!Number.isFinite(ms)) return '未知时间';
-  try {
-    return new Date(ms).toISOString();
-  } catch {
-    return '未知时间';
-  }
+  return formatModelTime(ms);
+}
+
+function formatNow(ms) {
+  return formatCurrentTimeForModel(ms);
 }
 
 function batchHasDirectMention(batch) {
@@ -318,7 +318,7 @@ export function buildGateUserPrompt({
   const hintLines = buildWaitForMoreHintLines(messages, waitForMoreHints);
   return [
     `你是群里的 AI 同事「${colleague.label}」。`,
-    `群${chatName ? `「${chatName}」` : ''}：${chatId}；当前时间：${formatTime(now)}`,
+    `群${chatName ? `「${chatName}」` : ''}：${chatId}；当前时间：${formatNow(now)}`,
     '',
     isTopic ? '本话题上下文（按时间从旧到新）：' : '最近的群聊上下文（按时间从旧到新）：',
     context,
@@ -853,7 +853,7 @@ export function buildGatePlanUserPrompt({
     .map((message) => message.messageId);
   return [
     `你是群里的 AI 同事「${colleague.label}」。`,
-    `群${chatName ? `「${chatName}」` : ''}：${chatId}；当前时间：${formatTime(now)}`,
+    `群${chatName ? `「${chatName}」` : ''}：${chatId}；当前时间：${formatNow(now)}`,
     '',
     `本批是排队合并后的待分组消息（按输入顺序，共 ${messages.length} 条）。请先分组，再逐组判断是否回复。`,
     '',

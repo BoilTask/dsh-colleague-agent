@@ -189,6 +189,14 @@ test('colleague_history_search only reads the current chat and supports keywords
   assert.deepEqual(byTime.count, 2);
   assert.match(byTime.message, /om_mid/);
   assert.match(byTime.message, /om_new/);
+  const byIsoTime = await search.execute({
+    after: new Date(1_500).toISOString(),
+    before: new Date(3_500).toISOString(),
+  });
+  assert.equal(byIsoTime.count, 2);
+  assert.match(byIsoTime.message, /om_mid/);
+  assert.match(byIsoTime.message, /om_new/);
+  await assert.rejects(() => search.execute({ after: '今晚' }), /时间参数无效/);
   const byId = await search.execute({ message_ids: ['om_old', 'om_other'] });
   assert.equal(byId.count, 1);
   assert.match(byId.message, /om_old/);

@@ -7,6 +7,7 @@ import {
   buildMidRunMessageLine,
   buildMidRunNoticeText,
 } from '../src/host/midrun-input.js';
+import { formatModelTime } from '../src/host/time-format.js';
 
 function message(overrides = {}) {
   return {
@@ -27,7 +28,8 @@ test('short mid-run messages are injected in full with id, sender, time and rout
   assert.match(text, /【回复进行中新收到的消息/);
   assert.match(text, /om_mid_1/);
   assert.match(text, /Alice/);
-  assert.match(text, /2023-11-14T22:13:20\.000Z/);
+  assert.equal(text.includes(formatModelTime(1_700_000_000_000)), true);
+  assert.match(text, /UTC[+-]\d{2}:\d{2}/);
   assert.match(text, /补充一下：用蓝色主题/);
   assert.match(text, /colleague_route_midrun_messages/);
   assert.match(text, /incorporated/);

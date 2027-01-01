@@ -1,5 +1,6 @@
 import { describeFeishuMessage, describeMessageAttachments } from './feishu-content.js';
 import { isBotSenderType } from './event-normalizer.js';
+import { formatModelTime } from './time-format.js';
 
 export const MIDRUN_ROUTE_TOOL_NAME = 'colleague_route_midrun_messages';
 export const MIDRUN_FULL_TEXT_MAX_CHARS = 500;
@@ -23,13 +24,7 @@ function senderLabel(message) {
 }
 
 function formatTime(value) {
-  const ms = Number(value);
-  if (!Number.isFinite(ms)) return '未知时间';
-  try {
-    return new Date(ms).toISOString();
-  } catch {
-    return '未知时间';
-  }
+  return formatModelTime(value);
 }
 
 function messageText(message) {

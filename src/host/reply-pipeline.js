@@ -35,6 +35,7 @@ import { MAX_OUTBOUND_ATTACHMENTS } from './attachments.js';
 import { planCardParts } from './card-split.js';
 import { resolveExplicitInterrupt } from './interrupt-intent.js';
 import { MIDRUN_INJECTION_CHAR_BUDGET, MIDRUN_NOTICE_SUMMARY, buildMidRunNoticeText } from './midrun-input.js';
+import { formatCurrentTimeForModel } from './time-format.js';
 import { messageThreadKey } from './topic.js';
 import { buildMemoryTerms } from './memory.js';
 import {
@@ -1019,7 +1020,7 @@ export function buildActionPrompt({
   });
   const backgroundLines = [
     '【会话背景：自动注入，不是用户当前直接输入】',
-    `当前时间：${new Date(now).toISOString()}`,
+    `当前时间：${formatCurrentTimeForModel(now)}`,
     contextTitle,
     budgetedContext.text || '（本轮没有新的上下文消息；更早的对话已在本会话历史中）',
     '（以上为自动注入的上下文，有条数和长度上限；如需更早消息、被省略或被截断消息的完整原文，可用 colleague_history_search 按关键词、时间范围或 message_ids 查询当前聊天历史，需要完整原文时给 message_ids 加 full: true（每条最多 6000 字），历史里本地没有的消息会按消息 ID 回源；需要看上下文或历史消息里的附件时用 colleague_read_attachments 按需读取。）',

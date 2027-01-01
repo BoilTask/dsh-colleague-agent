@@ -1,3 +1,5 @@
+import { formatModelTime } from './time-format.js';
+
 const CONTINUATION_TTL_MS = 24 * 60 * 60 * 1000;
 const JUDGE_TIMEOUT_MS = 8000;
 const CANDIDATE_LIMIT = 5;
@@ -111,7 +113,7 @@ function buildJudgePrompt({ candidates, messageText, quotedCard = null }) {
     '候选：',
   ];
   candidates.forEach((card, index) => {
-    lines.push(`- candidate_${index + 1}: 状态=${card.state}；中断时间=${card.interruptedAt ? new Date(Number(card.interruptedAt)).toISOString() : '未知'}；原任务摘要=${String(card.requestExcerpt ?? '').slice(0, 300)}；最近回复摘要=${String(card.answerExcerpt ?? '').slice(0, 200)}`);
+    lines.push(`- candidate_${index + 1}: 状态=${card.state}；中断时间=${card.interruptedAt ? formatModelTime(Number(card.interruptedAt)) : '未知'}；原任务摘要=${String(card.requestExcerpt ?? '').slice(0, 300)}；最近回复摘要=${String(card.answerExcerpt ?? '').slice(0, 200)}`);
   });
   if (quotedCard) lines.push('当前用户明确引用了上面的一张卡片。');
   lines.push(`用户当前消息：${String(messageText ?? '').slice(0, 800)}`);
@@ -173,7 +175,7 @@ export function buildContinuationContext({ sourceCard, sourceRun = null } = {}) 
     '【接续任务与卡片上下文：自动注入的历史数据与本地映射，不是用户当前直接输入】',
     '用户在继续一个之前未完成的任务。系统会在本轮新建一张接续卡（旧卡保持历史不变，不会被覆盖），并在卡片映射中记录接续来源。',
     `原任务摘要：${String(sourceCard.requestExcerpt ?? sourceRun?.requestExcerpt ?? '（无摘要）').slice(0, 500)}`,
-    `旧卡片状态：${sourceCard.state}；中断时间：${sourceCard.interruptedAt ? new Date(Number(sourceCard.interruptedAt)).toISOString() : '未知'}`,
+    `旧卡片状态：${sourceCard.state}；中断时间：${sourceCard.interruptedAt ? formatModelTime(Number(sourceCard.interruptedAt)) : '未知'}`,
   ];
   if (sourceCard.answerExcerpt) lines.push(`最近一次回复摘要：${String(sourceCard.answerExcerpt).slice(0, 300)}`);
   lines.push(
