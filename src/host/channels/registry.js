@@ -3,6 +3,7 @@ import {
   CHANNEL_METHOD_SPECS,
   CHANNEL_OUTBOUND_METHODS,
 } from './feishu-adapter.js';
+import { FEISHU_PRESENTATION } from './presentation.js';
 
 export class ChannelRegistry {
   #adapters = new Map();
@@ -55,6 +56,11 @@ export class ChannelRegistry {
 
   supports(colleagueId, capability) {
     return this.capabilitiesFor(colleagueId)[capability] === true;
+  }
+
+  presentationFor(colleagueId) {
+    const adapter = this.adapterFor(colleagueId);
+    return adapter.presentation ?? FEISHU_PRESENTATION;
   }
 
   #adapterForColleagueObject(colleague) {

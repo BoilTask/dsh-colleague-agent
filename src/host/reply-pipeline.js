@@ -47,30 +47,24 @@ import {
 import {
   THINKING_TEXT,
   localizedCardText,
-  buildThinkingCard,
-  buildQueuedCard,
-  buildAnswerCard,
-  buildFinalCard,
-  buildContinuationCard,
-  buildProgressCard,
-  buildCardKitThinkingCard,
-  buildCardKitQueuedCard,
-  buildCardKitProgressCard,
   CARDKIT_ELEMENT_IDS,
   CARDKIT_STREAMING_CONFIG,
   ProgressState,
-  buildFailureCard,
-  buildCancelledCard,
-  buildMergedCard,
-  buildIncorporatedCard,
-  buildSilentCard,
-  buildInterruptedCard,
-  buildAgentInterruptedCard,
-  buildInterruptedByUserCard,
-  buildAttachmentReviewCard,
   sanitizeCardTitle,
 } from './cards.js';
+import { FEISHU_PRESENTATION } from './channels/presentation.js';
 import { resolveColleagueLocale, withLocale } from './i18n.js';
+
+function presentationForGateway(gateway, colleagueId) {
+  if (gateway && typeof gateway.presentationFor === 'function') {
+    try {
+      return gateway.presentationFor(colleagueId) ?? FEISHU_PRESENTATION;
+    } catch {
+      return FEISHU_PRESENTATION;
+    }
+  }
+  return FEISHU_PRESENTATION;
+}
 
 const DEFAULT_GUARD = Object.freeze({
   debounceMs: 5000,
@@ -237,19 +231,19 @@ function isControlOutboxKey(key) {
   );
 }
 
-function outcomeCardFor(kind, colleague, state) {
+function outcomeCardFor(kind, colleague, state, presentation = FEISHU_PRESENTATION) {
   const options = {
     label: state?.sessionTitle || colleague.label,
     colleagueLabel: colleague.label,
     state: state ?? null,
   };
-  if (kind === 'interrupted') return buildInterruptedCard(options);
-  if (kind === 'agent-interrupted') return buildAgentInterruptedCard(options);
-  if (kind === 'user-interrupted') return buildInterruptedByUserCard(options);
-  if (kind === 'merged') return buildMergedCard(options);
-  if (kind === 'incorporated') return buildIncorporatedCard(options);
-  if (kind === 'silent') return buildSilentCard(options);
-  return kind === 'cancelled' ? buildCancelledCard(options) : buildFailureCard(options);
+  if (kind === 'interrupted') return presentation.buildInterruptedCard(options);
+  if (kind === 'agent-interrupted') return presentation.buildAgentInterruptedCard(options);
+  if (kind === 'user-interrupted') return presentation.buildInterruptedByUserCard(options);
+  if (kind === 'merged') return presentation.buildMergedCard(options);
+  if (kind === 'incorporated') return presentation.buildIncorporatedCard(options);
+  if (kind === 'silent') return presentation.buildSilentCard(options);
+  return kind === 'cancelled' ? presentation.buildCancelledCard(options) : presentation.buildFailureCard(options);
 }
 
 function outcomeTextFor(kind) {
@@ -4170,9 +4164,10 @@ export class ReplyPipeline {
           const key = `${state.hint}\u0000${Math.floor(elapsedMs / 1000)}`;
           if (!forceNow && key === state.lastRenderedKey) break;
           try {
+            const presentation = presentationForGateway(this.gateway, state.colleague.id);
             const card = progress.cardkit
-              ? buildCardKitQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs })
-              : buildQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs });
+              ? presentation.buildCardKitQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs })
+              : presentation.buildQueuedCard({ label: state.colleague.label, hint: state.hint, elapsedMs });
             if (progress.cardkit) {
               await this.#updateCardKitCard(state.colleague, progress, card);
             } else {
@@ -4230,9 +4225,9 @@ export class ReplyPipeline {
     }
     try {
       if (progress.cardkit) {
-        await this.#updateCardKitCard(colleague, progress, buildCardKitQueuedCard({ label: colleague.label, hint }));
+        await this.#updateCardKitCard(colleague, progress, presentationForGateway(this.gateway, colleague.id).buildCardKitQueuedCard({ label: colleague.label, hint }));
       } else {
-        await this.gateway.updateCard(colleague.id, progress.messageId, buildQueuedCard({ label: colleague.label, hint }));
+        await this.gateway.updateCard(colleague.id, progress.messageId, presentationForGateway(this.gateway, colleague.id).buildQueuedCard({ label: colleague.label, hint }));
       }
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 更新排队卡片失败：${colleague.id} / ${progress.messageId} / ${safeMessage(error)}`);
@@ -4353,9 +4348,10 @@ export class ReplyPipeline {
     const isQueued = typeof queuedHint === 'string';
     const resolvedVersion = version ?? effectiveMessageVersion(message);
     const baseKey = answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, resolvedVersion);
+    const presentation = presentationForGateway(this.gateway, colleague.id);
     const buildInitialCard = (imageKey) => (isQueued
-      ? buildCardKitQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
-      : buildCardKitThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
+      ? presentation.buildCardKitQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
+      : presentation.buildCardKitThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
     let cardId;
     try {
       try {
@@ -4424,9 +4420,10 @@ export class ReplyPipeline {
         this.logger.warn?.(`[colleague-agent] 发送 CardKit 卡片未成功，回退 PATCH 卡片：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
         try {
           store.updateOutboxStatus(intent.entry.id, 'sending');
+          const fallbackPresentation = presentationForGateway(this.gateway, colleague.id);
           const fallbackCard = isQueued
-            ? buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
-            : buildThinkingCard({ label: colleague.label, spinnerImageKey });
+            ? fallbackPresentation.buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
+            : fallbackPresentation.buildThinkingCard({ label: colleague.label, spinnerImageKey });
           const fallback = await this.gateway.replyCard(colleague.id, message.messageId, fallbackCard, {
             replyInThread,
           });
@@ -4471,9 +4468,10 @@ export class ReplyPipeline {
     const isQueued = typeof queuedHint === 'string';
     const resolvedVersion = version ?? effectiveMessageVersion(message);
     const baseKey = answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, resolvedVersion);
+    const presentation = presentationForGateway(this.gateway, colleague.id);
     const buildInitialCard = (imageKey) => (isQueued
-      ? buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
-      : buildThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
+      ? presentation.buildQueuedCard({ label: colleague.label, hint: queuedHint, elapsedMs: queuedElapsedMs })
+      : presentation.buildThinkingCard({ label: colleague.label, spinnerImageKey: imageKey }));
     const adapter = this.#answerAdapter(store);
     let intent;
     try {
@@ -4640,7 +4638,7 @@ export class ReplyPipeline {
       if (closed || failed || inFlight || !dirty) return;
       dirty = false;
       lastSentAt = this.now();
-      const card = buildProgressCard({
+      const card = presentationForGateway(this.gateway, colleague.id).buildProgressCard({
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
         state,
@@ -4728,7 +4726,7 @@ export class ReplyPipeline {
     let lastRenewAt = -Infinity;
 
     const snapshot = () => {
-      const card = buildCardKitProgressCard({
+      const card = presentationForGateway(this.gateway, colleague.id).buildCardKitProgressCard({
         label: state.sessionTitle || colleague.label,
         colleagueLabel: colleague.label,
         state,
@@ -5031,7 +5029,7 @@ export class ReplyPipeline {
   }
 
   #outcomeCard(kind, colleague, state) {
-    return outcomeCardFor(kind, colleague, state);
+    return outcomeCardFor(kind, colleague, state, presentationForGateway(this.gateway, colleague.id));
   }
 
   #abortOutcome(run = null) {
@@ -6136,14 +6134,15 @@ export class ReplyPipeline {
     let completedAt = this.now();
     const initialTitle = state?.sessionTitle || '';
     const titleState = { current: initialTitle };
+    const presentation = presentationForGateway(this.gateway, colleague.id);
     const buildCardFor = (part, meta, title = titleState.current) => {
       const label = title || colleague.label;
       if (meta.index === 0) {
         return state
-          ? buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label, completedAt })
-          : buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
+          ? presentation.buildFinalCard({ label, state, text: part, colleagueLabel: colleague.label, completedAt })
+          : presentation.buildAnswerCard({ label, text: part, colleagueLabel: colleague.label });
       }
-      return buildContinuationCard({
+      return presentation.buildContinuationCard({
         label,
         text: part,
         colleagueLabel: colleague.label,
@@ -6566,7 +6565,7 @@ export class ReplyPipeline {
       if (noticeId === '') return;
       attachmentNotices?.delete(noticeId);
       const noticeKey = noticeCtx?.noticeKeyForProvider(noticeId) ?? null;
-      const card = buildAttachmentReviewCard({ label: colleague.label, fileName: attachment.name, status });
+      const card = presentationForGateway(this.gateway, colleague.id).buildAttachmentReviewCard({ label: colleague.label, fileName: attachment.name, status });
       if (!noticeKey) {
         if (this.#outboundGuard('FOLLOW_UP', { answer, run })) {
           await this.#callGateway('updateCard', [colleague.id, noticeId, card]);
@@ -7980,7 +7979,7 @@ export class ReplyPipeline {
             noticeKey,
             index: info.index,
             fileName: info.fileName ?? '',
-            card: buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName: info.fileName ?? '', status: 'failed' }),
+            card: presentationForGateway(this.gateway, colleagueId).buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName: info.fileName ?? '', status: 'failed' }),
           });
         } catch {
           // 双收尾幂等，失败不阻断。
@@ -7995,7 +7994,7 @@ export class ReplyPipeline {
               await this.#callGateway('updateCard', [
                 colleagueId,
                 messageId,
-                buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
+                presentationForGateway(this.gateway, colleagueId).buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
               ]);
             } catch {
               // 忽略
@@ -8008,7 +8007,7 @@ export class ReplyPipeline {
             noticeKey,
             index: 0,
             fileName,
-            card: buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
+          card: presentationForGateway(this.gateway, colleagueId).buildAttachmentReviewCard({ label: colleague?.label ?? 'AI 同事', fileName, status: 'failed' }),
           });
         } catch {
           // 忽略

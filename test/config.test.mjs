@@ -359,6 +359,16 @@ test('normalizeConfig accepts codingDelegation and ConfigStore preserves and tog
   assert.equal(await store.setCodingDelegation(true), true);
   assert.equal('codingDelegation' in store.snapshot(), false);
   await assert.rejects(() => store.setCodingDelegation('no'), /codingDelegation/);
+  assert.equal(store.codingTimeoutMinutes(), 30);
+  assert.equal(await store.setCodingTimeoutMinutes(45), 45);
+  assert.equal(store.codingTimeoutMinutes(), 45);
+  await store.upsertDefaults({ methodology: '保留超时设置' });
+  assert.equal(store.codingTimeoutMinutes(), 45);
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')).codingTimeoutMinutes, 45);
+  await assert.rejects(() => store.setCodingTimeoutMinutes(0), /codingTimeoutMinutes/);
+  await assert.rejects(() => store.setCodingTimeoutMinutes(241), /codingTimeoutMinutes/);
+  await assert.rejects(() => store.setCodingTimeoutMinutes(1.5), /codingTimeoutMinutes/);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], codingTimeoutMinutes: 0 }), /codingTimeoutMinutes/);
 });
 
 test('ConfigStore compareAndWriteColleague applies only when the colleague fingerprint matches', async (t) => {

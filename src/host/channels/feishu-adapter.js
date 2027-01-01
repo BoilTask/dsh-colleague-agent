@@ -4,6 +4,7 @@ import {
   toNativeChatId,
   toNativeMessageId,
 } from './conversation.js';
+import { FEISHU_PRESENTATION } from './presentation.js';
 
 export const FEISHU_CAPABILITIES = Object.freeze({
   text: true,
@@ -67,6 +68,7 @@ export class FeishuChannelAdapter {
     this.gateway = gateway;
     this.platform = platform;
     this.capabilities = FEISHU_CAPABILITIES;
+    this.presentation = FEISHU_PRESENTATION;
     this.#bindMethods();
     this.#bindOutbound();
   }

@@ -9,10 +9,12 @@ import {
   reviewWorktreeChanges,
   runGit,
 } from './coding-workspace.js';
+import { setTimeout as defaultSetTimeout, clearTimeout as defaultClearTimeout } from 'node:timers';
 
 export { CODING_CHANGES_TOOL_NAME, CODING_DELEGATION_TOOL_NAME };
 
 export const CODING_DELEGATION_SECTION = 'colleague:coding-delegation';
+export const DEFAULT_CODING_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const CODING_EXPERTS = Object.freeze([
   Object.freeze({ id: 'codex', provider: 'codex', label: 'Codex' }),
@@ -58,6 +60,7 @@ export function buildCodingDelegationPrompt({
   experts = [],
   toolReady = false,
   userText = '',
+  timeoutMinutes = 30,
 } = {}) {
   const available = Array.isArray(experts)
     ? experts.filter((expert) => expert && typeof expert.id === 'string' && expert.id !== '')
@@ -85,6 +88,7 @@ export function buildCodingDelegationPrompt({
     '委派时用 `colleague_delegate_coding`，提供完整、自包含的任务说明：目标、工作目录或仓库、约束、验收标准、不要做什么、输出要求。不要把完整聊天记录或整个记忆库交给它。',
     '委派后等待完成通知，核对结果和隔离工作树，再向用户汇报；不要冒充专家，不要编造内部步骤、token 用量或文件变更。受控模式下委派需要白名单成员批准；外部专家的模型、思考强度和进度由官方插件配置决定。',
     '外部专家在独立 Git 工作树中运行，不会直接改同事主工作区；委派要求当前工作区是干净的 Git 仓库，并且 DSH 工作树服务可用。完成后用 `colleague_coding_changes` 的 review 查看差异；把改动应用到主工作区前必须取得用户确认，再调用 apply；不需要改动时可在用户确认后调用 discard 清理。',
+    `单个外部编码任务超过 ${timeoutMinutes} 分钟会自动中断并保留隔离工作树；任务超时或状态未知时，apply / discard 需要用户明确确认并传入 confirm: true。`,
     '已注册只代表官方提供方存在，启动仍可能因未登录、平台载荷或配置问题失败；失败时说明原因和管理员检查建议，不笼统说「不可用」。',
   ];
   if (!toolReady) {
@@ -112,6 +116,10 @@ export function createCodingDelegationController({
   restoreCwd = null,
   getStore = () => null,
   git = runGit,
+  getTimeoutMs = () => DEFAULT_CODING_TIMEOUT_MS,
+  now = () => Date.now(),
+  setTimer = defaultSetTimeout,
+  clearTimer = defaultClearTimeout,
 } = {}) {
   if (!agent || typeof agent !== 'object') throw new TypeError('编码专家委派需要同事 Agent');
   const tools = agent.ctx?.tools;
@@ -126,6 +134,10 @@ export function createCodingDelegationController({
   let disposed = false;
   let starting = false;
   let lastUserText = '';
+  const taskTimers = new Map();
+  const taskControllers = new Map();
+  let reconciling = null;
+  let reconciledStore = null;
 
   const bind = (name, handler) => {
     if (!rootCtx || typeof rootCtx.on !== 'function') return;
@@ -142,14 +154,128 @@ export function createCodingDelegationController({
     if (typeof info.id === 'string' && info.id !== '') {
       ended.delete(info.id);
       active.add(info.id);
+      const record = findRecordByChildId(info.id);
+      if (record && (record.status === 'starting' || record.status === 'running')) {
+        record.status = 'running';
+        persistWorkspaces();
+      }
     }
   });
   bind('subagent/end', (info) => {
     if (typeof info?.id === 'string') {
-      active.delete(info.id);
-      ended.add(info.id);
+      finishTask(info.id, info.stopReason);
     }
   });
+
+  const findRecordByChildId = (childId) => {
+    for (const record of workspaces.values()) {
+      if (record.childId === childId) return record;
+    }
+    return null;
+  };
+
+  const clearTaskTimer = (childId) => {
+    const timer = taskTimers.get(childId);
+    if (!timer) return;
+    clearTimer(timer);
+    taskTimers.delete(childId);
+  };
+
+  const clearTaskController = (childId) => {
+    taskControllers.delete(childId);
+  };
+
+  const finishTask = (childId, stopReason = null, { preserveTimeout = true } = {}) => {
+    active.delete(childId);
+    ended.add(childId);
+    clearTaskTimer(childId);
+    clearTaskController(childId);
+    const record = findRecordByChildId(childId);
+    if (!record) return;
+    if (preserveTimeout && record.status === 'timed_out') {
+      persistWorkspaces();
+      return;
+    }
+    const reason = typeof stopReason === 'string' ? stopReason : '';
+    if (record.status === 'timed_out') {
+      record.stopReason = 'timeout';
+    } else if (reason === 'completed') {
+      record.status = 'completed';
+      record.stopReason = 'completed';
+    } else if (reason === 'aborted') {
+      record.status = 'cancelled';
+      record.stopReason = 'aborted';
+    } else if (reason === 'error' || reason === 'max-tokens' || reason === 'refusal') {
+      record.status = 'failed';
+      record.stopReason = reason;
+    } else {
+      record.status = 'completed';
+      record.stopReason = reason || 'completed';
+    }
+    record.finishedAt = now();
+    persistWorkspaces();
+    sync({ userText: lastUserText });
+  };
+
+  const timeoutTask = (record) => {
+    const childId = record.childId;
+    if (!childId || !['starting', 'running'].includes(record.status)) return;
+    if (!active.has(childId)) active.add(childId);
+    const subagents = typeof getSubagents === 'function' ? getSubagents() : null;
+    const controller = taskControllers.get(childId);
+    if (controller && !controller.signal.aborted) {
+      try {
+        controller.abort(new Error('编码专家任务超时'));
+      } catch {
+        // AbortController.abort 不会失败；保留兼容包装。
+      }
+    }
+    if (subagents && typeof subagents.interrupt === 'function') {
+      try {
+        subagents.interrupt(childId, { kind: 'ancestor', agent });
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 超时中断编码专家任务失败（${childId}）：${safeErrorMessage(error)}`);
+      }
+    }
+    record.status = 'timed_out';
+    record.stopReason = 'timeout';
+    record.finishedAt = now();
+    active.delete(childId);
+    ended.add(childId);
+    clearTaskTimer(childId);
+    clearTaskController(childId);
+    persistWorkspaces();
+    sync({ userText: lastUserText });
+    logger.warn?.(`[colleague-agent] 编码专家任务超时：${record.expert ?? ''} / ${childId} / ${record.path}`);
+  };
+
+  const scheduleTaskTimeout = (record) => {
+    const childId = record.childId;
+    if (!childId) return;
+    clearTaskTimer(childId);
+    const timeoutMs = resolveTimeoutMs();
+    const startedAt = Number.isFinite(Number(record.startedAt)) ? Number(record.startedAt) : now();
+    const deadlineAt = Number.isFinite(Number(record.deadlineAt))
+      ? Number(record.deadlineAt)
+      : startedAt + timeoutMs;
+    record.deadlineAt = deadlineAt;
+    const delay = Math.max(0, deadlineAt - now());
+    const timer = setTimer(() => timeoutTask(record), delay);
+    if (typeof timer.unref === 'function') timer.unref();
+    taskTimers.set(childId, timer);
+  };
+
+  const resolveTimeoutMs = () => {
+    let value;
+    try {
+      value = typeof getTimeoutMs === 'function' ? getTimeoutMs() : getTimeoutMs;
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 读取编码专家超时配置失败，使用默认值：${safeErrorMessage(error)}`);
+      value = DEFAULT_CODING_TIMEOUT_MS;
+    }
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : DEFAULT_CODING_TIMEOUT_MS;
+  };
 
   const readEnabled = () => {
     try {
@@ -240,6 +366,74 @@ export function createCodingDelegationController({
     }
   };
 
+  const reconcileTasks = () => {
+    const store = typeof getStore === 'function' ? getStore() : null;
+    if (!store || reconciledStore === store) return Promise.resolve();
+    const pending = [...workspaces.values()].filter((record) => (
+      typeof record.childId === 'string' && record.childId !== ''
+      && (record.status === 'starting' || record.status === 'running')
+    ));
+    if (pending.length === 0) {
+      reconciledStore = store;
+      return Promise.resolve();
+    }
+    if (reconciling) return reconciling;
+    reconciling = (async () => {
+      const subagents = typeof getSubagents === 'function' ? getSubagents() : null;
+      if (!subagents || typeof subagents.listDescendants !== 'function') {
+        for (const record of pending) {
+          record.status = 'unknown';
+          record.stopReason = 'unreconciled';
+          record.finishedAt = now();
+        }
+        reconciledStore = store;
+        persistWorkspaces();
+        return;
+      }
+      let rows;
+      try {
+        rows = await subagents.listDescendants(agent.id);
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 重载后查询编码专家任务状态失败：${safeErrorMessage(error)}`);
+        return;
+      }
+      const byId = new Map(
+        (Array.isArray(rows) ? rows : [])
+          .filter((row) => row && row.kind !== 'diagnostic' && typeof row.id === 'string')
+          .map((row) => [row.id, row]),
+      );
+      for (const record of pending) {
+        const row = byId.get(record.childId);
+        if (row && row.activity === 'running') {
+          record.status = 'running';
+          active.add(record.childId);
+          ended.delete(record.childId);
+          scheduleTaskTimeout(record);
+        } else if (row) {
+          record.status = 'completed';
+          record.stopReason = 'reconciled';
+          record.finishedAt = now();
+        } else {
+          record.status = 'unknown';
+          record.stopReason = 'unreconciled';
+          record.finishedAt = now();
+        }
+      }
+      reconciledStore = store;
+      persistWorkspaces();
+    })().catch((error) => {
+      logger.warn?.(`[colleague-agent] 重载后对账编码专家任务失败：${safeErrorMessage(error)}`);
+    }).finally(() => {
+      reconciling = null;
+    });
+    return reconciling;
+  };
+
+  const hasRunningTask = () => (
+    active.size > 0
+    || [...workspaces.values()].some((record) => record.status === 'starting' || record.status === 'running')
+  );
+
   const failure = (expert, message) => ({
     started: false,
     expert: typeof expert === 'string' ? expert : '',
@@ -271,7 +465,7 @@ export function createCodingDelegationController({
     if (!subagents || typeof subagents.startActivation !== 'function') {
       return failure(expert.id, 'DSH 子代理服务不可用，无法启动外部编码专家；请使用 DSH 自己的工具完成。');
     }
-    if (starting || active.size > 0) {
+    if (starting || hasRunningTask()) {
       return failure(expert.id, '已有外部编码专家任务在运行，请等待它完成或停止当前任务后再委派下一个。');
     }
     const parent = exec?.agent ?? agent;
@@ -286,7 +480,11 @@ export function createCodingDelegationController({
     if (!gitWorkspace.ok) return failure(expert.id, gitWorkspace.message);
     const rawLabel = typeof input.label === 'string' ? input.label.trim() : '';
     const label = (rawLabel || task.split(/\r?\n/, 1)[0] || task).slice(0, 80);
-    const requestSignal = signal ?? new AbortController().signal;
+    const taskController = new AbortController();
+    const forwardAbort = () => taskController.abort(signal?.reason);
+    if (signal?.aborted) taskController.abort(signal.reason);
+    else signal?.addEventListener('abort', forwardAbort, { once: true });
+    const requestSignal = taskController.signal;
     starting = true;
     let created = null;
     try {
@@ -326,7 +524,13 @@ export function createCodingDelegationController({
           : gitWorkspace.repositoryRoot,
         expert: expert.id,
         label,
-        createdAt: Date.now(),
+        createdAt: now(),
+        childId: '',
+        status: 'starting',
+        startedAt: null,
+        deadlineAt: null,
+        finishedAt: null,
+        stopReason: null,
       };
       let started;
       try {
@@ -350,8 +554,21 @@ export function createCodingDelegationController({
         logger.warn?.(`[colleague-agent] 启动编码专家 ${expert.id} 失败：${safeErrorMessage(error)}`);
         return failure(expert.id, `启动 ${expert.label} 失败：${safeErrorMessage(error)}。请管理员检查 DSH 官方插件是否已启用并登录；不会自动改用其他专家${cleanupNote}。`);
       }
-      if (typeof started?.childId === 'string' && started.childId !== '' && !ended.has(started.childId)) {
-        active.add(started.childId);
+      const childId = typeof started?.childId === 'string' ? started.childId : '';
+      record.childId = childId;
+      record.status = 'running';
+      record.startedAt = now();
+      record.deadlineAt = record.startedAt + resolveTimeoutMs();
+      if (childId !== '' && !ended.has(childId)) active.add(childId);
+      if (childId !== '') {
+        taskControllers.set(childId, taskController);
+        scheduleTaskTimeout(record);
+      }
+      if (started?.result && typeof started.result.then === 'function') {
+        started.result.then(
+          (result) => finishTask(childId, result?.stopReason ?? 'completed'),
+          () => finishTask(childId, 'error'),
+        );
       }
       const name = typeof started?.name === 'string' ? started.name : '';
       workspaces.set(record.path, record);
@@ -364,7 +581,7 @@ export function createCodingDelegationController({
         name,
         workspace: record.path,
         branch: record.branch,
-        message: `已启动 ${expert.label}${name === '' ? '' : ` 子任务 ${name}`}；隔离工作树：${record.path}${record.branch === '' ? '' : `（分支 ${record.branch}）`}。完成后会收到通知。`,
+        message: `已启动 ${expert.label}${name === '' ? '' : ` 子任务 ${name}`}；隔离工作树：${record.path}${record.branch === '' ? '' : `（分支 ${record.branch}）`}。完成后会收到通知；超过 ${Math.round(resolveTimeoutMs() / 60000)} 分钟会自动中断。`,
       };
     } catch (error) {
       logger.warn?.(`[colleague-agent] 启动编码专家 ${expert.id} 失败：${safeErrorMessage(error)}`);
@@ -389,7 +606,7 @@ export function createCodingDelegationController({
     const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
     const action = input.action === 'apply' ? 'apply' : (input.action === 'discard' ? 'discard' : 'review');
     if (disposed) return changesFailure(action, '编码专家委派已停止，无法处理隔离工作树改动。');
-    if (starting || active.size > 0) {
+    if (starting || hasRunningTask()) {
       return changesFailure(action, '外部编码任务仍在运行，请等待完成后再查看或应用改动。');
     }
     const requested = typeof input.workspace === 'string' ? input.workspace.trim() : '';
@@ -397,6 +614,17 @@ export function createCodingDelegationController({
     const record = workspaces.get(workspacePath);
     if (!record) {
       return changesFailure(action, '没有找到对应的隔离编码工作树；请提供本次委派返回的工作树路径，或先完成一次编码专家委派。');
+    }
+    const needsConfirmation = ['unknown', 'timed_out'].includes(record.status)
+      && (action === 'apply' || action === 'discard')
+      && input.confirm !== true;
+    if (needsConfirmation) {
+      const statusText = record.status === 'timed_out' ? '已超时中断' : '状态未知';
+      return changesFailure(
+        action,
+        `外部编码任务${statusText}，工作树可能包含不完整改动；请先 review，并在用户明确确认后传入 confirm: true 再执行 ${action}。`,
+        record,
+      );
     }
     if (action === 'apply' && record.appliedAt) {
       return changesFailure(action, '这个隔离工作树的改动已经应用过；请先确认主工作区状态，或使用 discard 清理。', record);
@@ -502,6 +730,10 @@ export function createCodingDelegationController({
           type: 'string',
           description: '可选，隔离工作树路径；省略时使用最近一次编码任务。',
         },
+        confirm: {
+          type: 'boolean',
+          description: '任务超时或状态未知时，apply / discard 必须显式传 true，表示用户已确认。',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -534,12 +766,14 @@ export function createCodingDelegationController({
     experts: typeof getSubagents === 'function' ? getAvailableCodingExperts(getSubagents()) : [],
     toolReady: registrations.has(CODING_DELEGATION_TOOL_NAME),
     changesReady: registrations.has(CODING_CHANGES_TOOL_NAME),
+    timeoutMinutes: Math.round(resolveTimeoutMs() / 60000),
   });
 
   const sync = ({ userText = lastUserText } = {}) => {
     lastUserText = typeof userText === 'string' ? userText : '';
-    if (disposed) return { enabled: false, experts: [], toolReady: false, changesReady: false };
+    if (disposed) return { enabled: false, experts: [], toolReady: false, changesReady: false, timeoutMinutes: 30 };
     loadWorkspaces();
+    void reconcileTasks();
     const enabled = readEnabled();
     const subagents = typeof getSubagents === 'function' ? getSubagents() : null;
     const experts = getAvailableCodingExperts(subagents);
@@ -559,7 +793,7 @@ export function createCodingDelegationController({
     } else {
       disposeTool(CODING_CHANGES_TOOL_NAME);
     }
-    return { enabled, experts, toolReady, changesReady };
+    return { enabled, experts, toolReady, changesReady, timeoutMinutes: Math.round(resolveTimeoutMs() / 60000) };
   };
 
   const dispose = () => {
@@ -568,6 +802,9 @@ export function createCodingDelegationController({
     for (const name of [...registrations.keys()]) disposeTool(name);
     workspaces.clear();
     latestWorkspacePath = '';
+    for (const timer of taskTimers.values()) clearTimer(timer);
+    taskTimers.clear();
+    taskControllers.clear();
     active.clear();
     ended.clear();
     for (const disposeListener of disposers.splice(0)) {

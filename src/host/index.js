@@ -1182,20 +1182,40 @@ export class FeishuColleagueService {
   }
 
   async saveCodingDelegation(input) {
-    if (!isRecord(input) || typeof input.codingDelegation !== 'boolean') {
+    if (!isRecord(input)) throw new ConfigValidationError('codingDelegation', '应为对象');
+    const hasEnabled = input.codingDelegation !== undefined;
+    const hasTimeout = input.codingTimeoutMinutes !== undefined;
+    if (!hasEnabled && !hasTimeout) throw new ConfigValidationError('codingDelegation', '需要提供 codingDelegation 或 codingTimeoutMinutes');
+    if (hasEnabled && typeof input.codingDelegation !== 'boolean') {
       throw new ConfigValidationError('codingDelegation', '应为布尔值');
     }
+    if (hasTimeout && (!Number.isInteger(input.codingTimeoutMinutes)
+      || input.codingTimeoutMinutes < 1 || input.codingTimeoutMinutes > 240)) {
+      throw new ConfigValidationError('codingTimeoutMinutes', '应为 1 到 240 的整数');
+    }
     const before = this.configStore.snapshot();
-    let saved;
+    const timeoutNow = () => (typeof this.configStore.codingTimeoutMinutes === 'function'
+      ? this.configStore.codingTimeoutMinutes()
+      : 30);
     try {
-      saved = await this.configStore.setCodingDelegation(input.codingDelegation);
+      if (hasEnabled) await this.configStore.setCodingDelegation(input.codingDelegation);
+      if (hasTimeout) {
+        if (typeof this.configStore.setCodingTimeoutMinutes !== 'function') {
+          throw new ConfigValidationError('codingTimeoutMinutes', '当前配置存储不支持保存超时设置');
+        }
+        await this.configStore.setCodingTimeoutMinutes(input.codingTimeoutMinutes);
+      }
     } catch (error) {
       if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
       throw error;
     }
-    const changed = (before.codingDelegation !== false) !== saved;
+    const beforeEnabled = before.codingDelegation !== false;
+    const afterEnabled = hasEnabled ? input.codingDelegation : beforeEnabled;
+    const beforeTimeout = before.codingTimeoutMinutes ?? 30;
+    const afterTimeout = hasTimeout ? input.codingTimeoutMinutes : timeoutNow();
+    const changed = beforeEnabled !== afterEnabled || beforeTimeout !== afterTimeout;
     if (changed) this.agentRuntime?.refreshCodingDelegation?.();
-    this.logger.info?.(`[colleague-agent] 保存编码专家委派（${saved ? '开启' : '关闭'}${changed ? '，已切换' : '，未变化'}）`);
+    this.logger.info?.(`[colleague-agent] 保存编码专家委派（${afterEnabled ? '开启' : '关闭'}，超时 ${afterTimeout} 分钟${changed ? '，已切换' : '，未变化'}）`);
     return this.getState();
   }
 
@@ -1911,6 +1931,7 @@ export class FeishuColleagueService {
       unrestrictedAccess: config.unrestrictedAccess === true,
       codingDelegation: {
         enabled: config.codingDelegation !== false,
+        timeoutMinutes: this.configStore.codingTimeoutMinutes(),
         experts: codingStatus?.experts ?? [],
         worktrees: codingStatus?.worktrees === true,
       },
@@ -3203,6 +3224,7 @@ export function apply(ctx) {
     getActivity: () => service.getActivity(),
     getUnrestrictedAccess: () => service.configStore.snapshot().unrestrictedAccess === true,
     getCodingDelegationEnabled: () => service.configStore.snapshot().codingDelegation !== false,
+    getCodingTimeoutMs: () => service.configStore.codingTimeoutMinutes() * 60 * 1000,
     llm,
     modelCatalog,
     onSessionChange: () => { sessionRevision += 1; },

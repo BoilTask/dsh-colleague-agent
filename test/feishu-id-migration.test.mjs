@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -393,6 +394,33 @@ test('a failed schema 35 migration rolls back all ID rewrites and leaves the bac
     assert.equal(check.prepare('PRAGMA user_version').get().user_version, 34);
     const ids = check.prepare('SELECT message_id FROM messages ORDER BY message_id').all().map((row) => row.message_id);
     assert.deepEqual(ids, ['feishu:om_dup', 'om_dup']);
+  } finally {
+    check.close();
+  }
+});
+
+test('migrate:db CLI upgrades a legacy database and reports the backup path', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-id-cli-'));
+  const dbPath = path.join(dir, 'state.sqlite');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = openColleagueStore({ dbPath, now: () => NOW });
+  store.recordInboundMessage(message());
+  store.close();
+  const raw = new DatabaseSync(dbPath);
+  downgradeToV34(raw);
+  raw.close();
+
+  const output = execFileSync(process.execPath, [
+    path.join(process.cwd(), 'scripts', 'migrate-db.mjs'),
+    dbPath,
+  ], { encoding: 'utf8' });
+  assert.match(output, /schema 34 -> 35/);
+  assert.match(output, /v34\.bak/);
+  assert.equal(existsSync(`${dbPath}.v34.bak`), true);
+  const check = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 35);
+    assert.equal(check.prepare('SELECT message_id FROM messages').get().message_id, 'feishu:om_m1');
   } finally {
     check.close();
   }

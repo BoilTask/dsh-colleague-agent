@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
       meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', primaryModel: '默认主模型', auxiliaryModel: '默认辅助模型', followGlobalDefault: '跟随 DSH 全局默认', followSharedAuxiliary: '跟随 DSH 共享辅助模型', name: '机器人' },
+      channel: { label: '渠道平台', hint: '当前只支持飞书；QQ、微信等平台会在后续版本加入。', feishu: '飞书' },
       language: { label: '飞书消息语言', hint: '自动模式优先识别当前消息语言，无法识别时跟随 DSH 界面语言；也可以固定为中文或 English。', auto: '自动（识别消息 / 跟随 DSH）', zh: '简体中文', en: 'English' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
@@ -156,6 +157,8 @@ window.__ModuleLoader__.load({
         detected: '检测到的官方提供方：',
         noExperts: '未检测到官方 Codex / Claude Code 子智能体，可在 DSH 插件页启用。',
         noWorktreeService: '未检测到 DSH 工作树服务；外部编码专家委派需要该服务才能创建隔离工作区。',
+        timeoutLabel: '单个外部编码任务超时（分钟）',
+        timeoutHint: '默认 30 分钟，可设 1 到 240。超时后会尝试中断外部任务并保留隔离工作树，供你查看差异后决定是否应用或丢弃。',
         save: '保存委派设置',
         saved: '已保存编码专家委派设置；已有同事会话会同步更新。',
         failed: '操作失败：{error}',
@@ -318,6 +321,7 @@ window.__ModuleLoader__.load({
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
       meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', primaryModel: 'Default primary model', auxiliaryModel: 'Default auxiliary model', followGlobalDefault: 'Follow the DSH global default', followSharedAuxiliary: 'Follow the DSH shared auxiliary model', name: 'Bot' },
+      channel: { label: 'Channel platform', hint: 'Only Feishu is supported for now; QQ, WeChat and other platforms will be added in later versions.', feishu: 'Feishu' },
       language: { label: 'Feishu message language', hint: 'Auto detects the current chat message and otherwise follows the DSH interface language. Chinese and English force a fixed language.', auto: 'Auto (detect message / DSH)', zh: '简体中文', en: 'English' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
@@ -442,6 +446,8 @@ window.__ModuleLoader__.load({
         detected: 'Detected official providers: ',
         noExperts: 'No official Codex or Claude Code subagent detected. Enable them on the DSH Plugins page.',
         noWorktreeService: 'The DSH worktree service was not detected; external coding delegation needs it to create an isolated workspace.',
+        timeoutLabel: 'Timeout per external coding task (minutes)',
+        timeoutHint: 'Defaults to 30 minutes, range 1–240. On timeout the plugin tries to interrupt the external task and keeps the isolated worktree so you can review the diff before applying or discarding it.',
         save: 'Save delegation setting',
         saved: 'Saved coding expert delegation. Existing colleague sessions are updated.',
         failed: 'Operation failed: {error}',
@@ -784,6 +790,7 @@ window.__ModuleLoader__.load({
 
     function ColleagueForm({ t, editing, busy, onCancel, onSubmit, workspaces, modelCatalog }) {
       const [label, setLabel] = useState(editing?.label ?? '');
+      const [channel, setChannel] = useState(editing?.channel ?? 'feishu');
       const [brand, setBrand] = useState(editing?.feishu?.brand ?? 'feishu');
       const [appId, setAppId] = useState(editing?.feishu?.appId ?? '');
       const [appSecret, setAppSecret] = useState('');
@@ -843,6 +850,7 @@ window.__ModuleLoader__.load({
         const payload = {
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
+          channel,
           feishu: { brand, appId: cleanAppId },
           persona: persona.trim(),
           methodology: methodology.trim(),
@@ -880,6 +888,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'fcol-form-grid' },
           h(Field, { id: 'fcol-label', label: t('form.label') },
             h('input', { id: 'fcol-label', className: 'fcol-input', value: label, onChange: (e) => setLabel(e.target.value), placeholder: t('form.labelPlaceholder'), maxLength: 40, autoComplete: 'off' })),
+          h(Field, { id: 'fcol-channel', label: t('channel.label'), hint: t('channel.hint') },
+            h('select', { id: 'fcol-channel', className: 'fcol-input', value: channel, onChange: (e) => setChannel(e.target.value) },
+              h('option', { value: 'feishu' }, t('channel.feishu')))),
           h(Field, { id: 'fcol-brand', label: t('form.brand') },
             h('select', { id: 'fcol-brand', className: 'fcol-input', value: brand, onChange: (e) => setBrand(e.target.value) },
               h('option', { value: 'feishu' }, t('brand.feishu')),
@@ -1473,6 +1484,7 @@ window.__ModuleLoader__.load({
 
     function CodingDelegationPanel({ t, value, reload }) {
       const [enabled, setEnabled] = useState(value?.enabled !== false);
+      const [timeoutMinutes, setTimeoutMinutes] = useState(String(value?.timeoutMinutes ?? 30));
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [notice, setNotice] = useState('');
@@ -1481,6 +1493,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setEnabled(value?.enabled !== false);
       }, [value?.enabled]);
+      useEffect(() => {
+        setTimeoutMinutes(String(value?.timeoutMinutes ?? 30));
+      }, [value?.timeoutMinutes]);
 
       const save = async (event) => {
         event.preventDefault();
@@ -1488,7 +1503,11 @@ window.__ModuleLoader__.load({
         setError('');
         setNotice('');
         try {
-          await apiRequest('/coding-delegation/save', { method: 'POST', body: { codingDelegation: enabled } });
+          const minutes = Number(timeoutMinutes);
+          await apiRequest('/coding-delegation/save', {
+            method: 'POST',
+            body: { codingDelegation: enabled, codingTimeoutMinutes: minutes },
+          });
           setNotice(t('codingDelegation.saved'));
           await reload();
         } catch (err) {
@@ -1513,6 +1532,18 @@ window.__ModuleLoader__.load({
             }),
             ` ${t('codingDelegation.toggle')}`),
           h('p', { className: 'fcol-hint' }, enabled ? t('codingDelegation.enabledHint') : t('codingDelegation.disabledHint')),
+          h('label', { className: 'fcol-field-label', htmlFor: 'fcol-coding-timeout' }, t('codingDelegation.timeoutLabel')),
+          h('input', {
+            id: 'fcol-coding-timeout',
+            className: 'fcol-input',
+            type: 'number',
+            min: 1,
+            max: 240,
+            step: 1,
+            value: timeoutMinutes,
+            onChange: (e) => setTimeoutMinutes(e.target.value),
+          }),
+          h('p', { className: 'fcol-hint' }, t('codingDelegation.timeoutHint')),
           h('p', { className: 'fcol-hint' }, experts.length > 0
             ? `${t('codingDelegation.detected')}${experts.map((expert) => expert.label ?? expert.id ?? '').filter(Boolean).join('、')}`
             : t('codingDelegation.noExperts')),
@@ -2067,7 +2098,8 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openEditForm(colleague) }, t('btn.edit')),
                 h('button', { type: 'button', className: `fcol-btn ${removeArmed === colleague.id ? 'fcol-btn-danger' : ''}`, disabled: working, onClick: () => removeColleague(colleague) }, t(removeArmed === colleague.id ? 'btn.confirm' : 'btn.remove')))),
             h('div', { className: 'fcol-meta' },
-              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.feishu.appId)),
+      h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.feishu.appId)),
+      h('div', null, h('span', { className: 'fcol-meta-key' }, t('channel.label')), h('span', null, t(`channel.${colleague.channel ?? 'feishu'}`))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu.brand}`))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, boundWorkspace ? `${boundWorkspace.title}（${boundWorkspace.mainDirectory}）` : colleague.workspace)),
               boundWorkspace ? h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.switchable')), h('span', null, interpolate(t('meta.switchableCount'), { count: colleague.switchableWorkspaceIds?.length ?? 0 }))) : null,

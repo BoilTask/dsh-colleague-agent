@@ -4,6 +4,8 @@ import { canonicalChatId } from './platform-ids.js';
 export { LANGUAGE_MODES };
 
 export const CONFIG_VERSION = 1;
+export const DEFAULT_CODING_TIMEOUT_MINUTES = 30;
+export const MAX_CODING_TIMEOUT_MINUTES = 240;
 export const MAX_COLLEAGUES = 50;
 export const MAX_GROUPS_PER_COLLEAGUE = 200;
 export const MAX_APPROVERS_PER_COLLEAGUE = 200;
@@ -381,6 +383,13 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   if (raw.codingDelegation !== undefined && typeof raw.codingDelegation !== 'boolean') {
     throw new ConfigValidationError('codingDelegation', '应为布尔值');
   }
+  if (raw.codingTimeoutMinutes !== undefined) {
+    if (!Number.isInteger(raw.codingTimeoutMinutes)
+      || raw.codingTimeoutMinutes < 1
+      || raw.codingTimeoutMinutes > MAX_CODING_TIMEOUT_MINUTES) {
+      throw new ConfigValidationError('codingTimeoutMinutes', `应为 1 到 ${MAX_CODING_TIMEOUT_MINUTES} 的整数`);
+    }
+  }
   const colleaguesInput = raw.colleagues === undefined ? [] : raw.colleagues;
   if (!Array.isArray(colleaguesInput)) throw new ConfigValidationError('colleagues', '应为数组');
   if (colleaguesInput.length > MAX_COLLEAGUES) {
@@ -410,5 +419,6 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   if (sharedKnowledge.length > 0) config.sharedKnowledge = sharedKnowledge;
   if (raw.unrestrictedAccess === true) config.unrestrictedAccess = true;
   if (raw.codingDelegation === false) config.codingDelegation = false;
+  if (raw.codingTimeoutMinutes !== undefined) config.codingTimeoutMinutes = raw.codingTimeoutMinutes;
   return config;
 }

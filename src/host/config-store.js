@@ -7,6 +7,8 @@ import {
   ConfigValidationError,
   generateKnowledgeId,
   normalizeColleague,
+  DEFAULT_CODING_TIMEOUT_MINUTES,
+  MAX_CODING_TIMEOUT_MINUTES,
   normalizeConfig,
   normalizeSharedKnowledge,
 } from '../shared/config.js';
@@ -150,6 +152,7 @@ export class ConfigStore {
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
         codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -171,6 +174,7 @@ export class ConfigStore {
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
         codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -187,6 +191,7 @@ export class ConfigStore {
         defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
         codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -204,6 +209,7 @@ export class ConfigStore {
         defaults: this.#config.defaults,
         unrestrictedAccess: value,
         codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -221,11 +227,36 @@ export class ConfigStore {
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
         codingDelegation: value,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
       return next.codingDelegation !== false;
     });
+  }
+
+  async setCodingTimeoutMinutes(value) {
+    if (!Number.isInteger(value) || value < 1 || value > MAX_CODING_TIMEOUT_MINUTES) {
+      throw new ConfigValidationError('codingTimeoutMinutes', `应为 1 到 ${MAX_CODING_TIMEOUT_MINUTES} 的整数`);
+    }
+    return this.#enqueue(async () => {
+      const next = normalizeConfig({
+        version: CONFIG_VERSION,
+        colleagues: this.#config.colleagues,
+        sharedKnowledge: this.#config.sharedKnowledge,
+        defaults: this.#config.defaults,
+        unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: value,
+      }, { defaultWorkspace: this.defaultWorkspace });
+      await this.#writeConfig(next);
+      this.#config = next;
+      return next.codingTimeoutMinutes;
+    });
+  }
+
+  codingTimeoutMinutes() {
+    return this.#config.codingTimeoutMinutes ?? DEFAULT_CODING_TIMEOUT_MINUTES;
   }
 
   colleagueFingerprint(id) {
@@ -261,6 +292,7 @@ export class ConfigStore {
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
         codingDelegation: this.#config.codingDelegation,
+        codingTimeoutMinutes: this.#config.codingTimeoutMinutes,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;

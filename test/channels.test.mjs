@@ -9,6 +9,7 @@ import { ChannelRegistry } from '../src/host/channels/registry.js';
 import { platformChatId, platformMessageId } from '../src/host/channels/conversation.js';
 import { workspaceChatKey } from '../src/host/workspace-resolver.js';
 import { normalizeColleague, mergeColleaguePatch } from '../src/shared/config.js';
+import { FEISHU_PRESENTATION } from '../src/host/channels/presentation.js';
 
 function createFeishuGateway() {
   const calls = [];
@@ -49,6 +50,7 @@ test('FeishuChannelAdapter exposes Feishu capabilities and only delegates method
   assert.equal(adapter.platform, 'feishu');
   assert.equal(adapter.capabilities, FEISHU_CAPABILITIES);
   assert.equal(adapter.capabilities.cards, true);
+  assert.equal(adapter.presentation, FEISHU_PRESENTATION);
   assert.equal(typeof adapter.getStatus, 'function');
   assert.equal(typeof adapter.sendText, 'function');
   assert.equal(typeof adapter.replyCard, 'undefined');
@@ -77,6 +79,7 @@ test('ChannelRegistry routes calls by colleague platform and exposes only suppor
   assert.deepEqual(await registry.getStatuses(), { feishu: { connected: true } });
   assert.deepEqual(await registry.stopAll(), [undefined]);
   assert.deepEqual(registry.outbound.sendText('c1', 'chat-1', 'hi'), { platform: 'feishu' });
+  assert.equal(registry.presentationFor('c1'), FEISHU_PRESENTATION);
   assert.equal(typeof registry.replyCard, 'undefined');
   assert.throws(() => registry.getStatus('missing-platform'), /不支持的聊天平台：qq/);
   assert.deepEqual(feishu.calls, [

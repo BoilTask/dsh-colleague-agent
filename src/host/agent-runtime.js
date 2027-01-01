@@ -404,6 +404,7 @@ export class DshAgentRuntime {
     getDefaults = null,
     getActivity = null,
     getCodingDelegationEnabled = null,
+    getCodingTimeoutMs = null,
     codingGit = null,
     memory = null,
     llm = null,
@@ -430,6 +431,7 @@ export class DshAgentRuntime {
     this.getDefaults = getDefaults;
     this.getActivity = typeof getActivity === 'function' ? getActivity : null;
     this.getCodingDelegationEnabled = typeof getCodingDelegationEnabled === 'function' ? getCodingDelegationEnabled : null;
+    this.getCodingTimeoutMs = typeof getCodingTimeoutMs === 'function' ? getCodingTimeoutMs : null;
     this.codingGit = typeof codingGit === 'function' ? codingGit : null;
     this.memory = memory;
     this.llm = llm;
@@ -564,6 +566,7 @@ export class DshAgentRuntime {
         return context?.workspace?.cwd ?? context?.workspace?.mainDirectory ?? '';
       },
       getStore: () => this.#runContexts.get(agent.id)?.store ?? null,
+      getTimeoutMs: () => (this.getCodingTimeoutMs ? this.getCodingTimeoutMs() : undefined),
       restoreCwd: async (target, cwd, signal) => {
         if (!this.workingDirectory || typeof this.workingDirectory.set !== 'function') return;
         await this.workingDirectory.set(target, cwd, signal);
@@ -612,6 +615,7 @@ export class DshAgentRuntime {
       enabled: this.#codingDelegationEnabled(),
       experts: getAvailableCodingExperts(this.#subagentService()).map((expert) => ({ id: expert.id, label: expert.label })),
       worktrees: Boolean(this.rootCtx?.get?.('worktrees') ?? this.rootCtx?.worktrees),
+      timeoutMinutes: this.getCodingTimeoutMs ? Math.round(this.getCodingTimeoutMs() / 60000) : 30,
     };
   }
 
