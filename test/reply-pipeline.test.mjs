@@ -2713,8 +2713,9 @@ test('answers beyond the card budget are split by the model into follow-up cards
   assert.equal(followup.replyTo, 'om_split');
   assert.deepEqual(followup.options, gateway.cardCalls[0].options);
   assert.equal(followup.card.header.subtitle.content, '续 2/2');
-  assert.equal(followup.card.body.elements.length, 1);
+  assert.equal(followup.card.body.elements.length, 2);
   assert.equal(followup.card.body.elements[0].content, continuation);
+  assert.equal(followup.card.body.elements[1].content, "<font color='grey'>性能用量见第 1 张卡</font>");
   const entries = ctx.store.entries();
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
     replyKey('om_split', {}, ':card'),

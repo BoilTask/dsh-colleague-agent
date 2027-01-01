@@ -2400,6 +2400,66 @@ test('runAction counts streams that end without request-finish and tolerates mal
   assert.equal(turnEnd.incompleteRequests, 1);
 });
 
+test('runAction clears an attempt from incomplete streams once request-finish reports a failed retry', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const progress = [];
+  const { runtime } = createHarness({
+    onFollowup: async ({ agent }) => {
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'r1', revision: 1, turn: 1, step: 1 } });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'end', attemptId: 'r1', revision: 2, index: 0, outcome: { kind: 'committed', eventType: 'assistant/attempt', seq: 1 } },
+      });
+      await agent.invokeEvent('agent/request-finish', {
+        agent,
+        attemptId: 'r1',
+        turn: 1,
+        step: 1,
+        config: { provider: 'deepseek', model: 'deepseek-chat' },
+        reason: { kind: 'error' },
+        startTime: 1000,
+        endTime: 1100,
+      }, async () => undefined);
+      agent.emitEvent('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'r2', revision: 3, turn: 1, step: 1 } });
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'chunk', attemptId: 'r2', revision: 4, index: 0, time: 2100, chunk: { type: 'text-delta', index: 0, text: '重试成功' } },
+      });
+      await agent.invokeEvent('agent/request-finish', {
+        agent,
+        attemptId: 'r2',
+        turn: 1,
+        step: 1,
+        config: { provider: 'deepseek', model: 'deepseek-chat' },
+        reason: { kind: 'stop' },
+        usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 120 },
+        startTime: 2000,
+        endTime: 2500,
+      }, async () => undefined);
+      agent.emitEvent('agent/assistant-stream', {
+        agent,
+        frame: { type: 'end', attemptId: 'r2', revision: 5, index: 1, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 2 } },
+      });
+      agent.emitEvent('session/event', agent.session, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      agent.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '重试成功' }] } });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const result = await runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store: createStore(),
+    prompt: '查一下',
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(result.text, '重试成功');
+  const metrics = progress.filter((event) => event.type === 'model-request');
+  assert.deepEqual(metrics.map((metric) => metric.reason), ['error', 'stop']);
+  assert.equal(metrics[0].usage, null);
+  const turnEnd = progress.find((event) => event.type === 'turn-end');
+  assert.equal(turnEnd.incompleteRequests, 0);
+});
+
 function createModelTestLlm(infos = {}) {
   const calls = [];
   return {

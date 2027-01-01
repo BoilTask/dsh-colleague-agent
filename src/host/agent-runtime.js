@@ -3074,6 +3074,7 @@ export class DshAgentRuntime {
                 : null;
               if (attemptId !== '') {
                 finishedAttempts.add(attemptId);
+                unfinishedAttempts.delete(attemptId);
                 attemptFirstTokenAt.delete(attemptId);
               }
               emit({

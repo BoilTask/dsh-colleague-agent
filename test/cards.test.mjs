@@ -1139,8 +1139,9 @@ test('buildContinuationCard marks continuation cards and keeps only the answer b
   assert.equal(card.header.subtitle.content, '小同 · 续 2/2');
   assert.equal(card.header.template, 'blue');
   assert.equal(card.config.update_multi, true);
-  assert.equal(card.body.elements.length, 1);
+  assert.equal(card.body.elements.length, 2);
   assert.equal(card.body.elements[0].content, '<at id=ou_alice></at> 继续说明');
+  assert.equal(card.body.elements[1].content, "<font color='grey'>性能用量见第 1 张卡</font>");
 
   const sameLabel = buildContinuationCard({ label: '小同', colleagueLabel: '小同', text: '<at id=all></at> 内容', index: 2, total: 3 });
   assert.equal(sameLabel.header.subtitle.content, '续 3/3');
@@ -1550,7 +1551,7 @@ test('performance panel renders aligned metric tiles and a provenance footer fir
   assert.ok(ids.includes('steps_panel'));
 });
 
-test('performance panel withholds token totals when usage accounting is incomplete', () => {
+test('performance panel ignores failed retry attempts that returned no usage', () => {
   let clock = 1000;
   const state = new ProgressState({ label: '小同', now: () => clock });
   state.apply({
@@ -1576,18 +1577,88 @@ test('performance panel withholds token totals when usage accounting is incomple
   const progress = buildProgressCard({ label: '小同', state });
   const progressPerf = panelById(progress, 'performance_panel');
   assert.ok(progressPerf);
-  assert.equal(progressPerf.header.title.content.includes('tokens'), false);
-  assert.deepEqual(performanceTiles(progressPerf), []);
-  assert.equal(progressPerf.elements.length, 1);
-  assert.equal(progressPerf.elements[0].content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 150ms · 模型耗时 1s</font>");
-  assert.equal(progressPerf.elements[0].margin, '0px');
-  assert.equal(elementText(progressPerf).includes('输出速度'), false);
-  assert.equal(elementText(progressPerf).includes('tokens'), false);
+  assert.equal(progressPerf.header.title.content, "性能用量 · <font color='grey'>1.5k tokens · 250 tok/s</font>");
+  assert.deepEqual(performanceTiles(progressPerf), [
+    { label: '输入 tokens', value: '1,400' },
+    { label: '输出 tokens', value: '100' },
+    { label: '缓存读取', value: '400' },
+    { label: '缓存命中', value: '28.6%' },
+  ]);
+  assert.equal(progressPerf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 200ms · 模型耗时 600ms</font>");
+  assert.equal(elementText(progressPerf).includes('未返回用量'), false);
+  assert.equal(elementText(progressPerf).includes('未汇总'), false);
   clock = 3000;
   state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
   const final = buildFinalCard({ label: '小同', state, text: '完成' });
-  assert.equal(panelById(final, 'performance_panel'), null);
-  assert.equal(processPanel(final), null);
+  const finalPerf = panelById(final, 'performance_panel');
+  assert.ok(finalPerf);
+  assert.equal(finalPerf.header.title.content, "性能用量 · <font color='grey'>1.5k tokens · 250 tok/s</font>");
+  assert.deepEqual(performanceTiles(finalPerf), performanceTiles(progressPerf));
+  assert.equal(elementText(finalPerf).includes('未汇总'), false);
+});
+
+test('performance panel withholds totals and explains missing usage on a completed request', () => {
+  let clock = 1000;
+  const state = new ProgressState({ label: '小同', now: () => clock });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: null,
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1200,
+    reason: 'stop',
+  });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: { inputTokens: 500, outputTokens: 50, cacheReadTokens: 200, cacheWriteTokens: 0, totalTokens: 750 },
+    startTime: 2000,
+    endTime: 2600,
+    firstTokenAt: 2100,
+    reason: 'stop',
+  });
+  const progress = buildProgressCard({ label: '小同', state });
+  const progressPerf = panelById(progress, 'performance_panel');
+  assert.ok(progressPerf);
+  assert.equal(progressPerf.header.title.content, "性能用量 · <font color='grey'>首字 150ms</font>");
+  assert.deepEqual(performanceTiles(progressPerf), []);
+  assert.equal(progressPerf.elements[0].content, "<font color='grey'>部分请求缺少用量或未正常收尾，未汇总 tokens</font>");
+  assert.equal(progressPerf.elements[0].text_size, 'notation');
+  assert.equal(progressPerf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 150ms · 模型耗时 1.2s</font>");
+  assert.equal(elementText(progressPerf).includes('输出速度'), false);
+  clock = 3000;
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  const finalPerf = panelById(final, 'performance_panel');
+  assert.ok(finalPerf);
+  assert.equal(finalPerf.header.title.content, "性能用量 · <font color='grey'>首字 150ms</font>");
+  assert.deepEqual(performanceTiles(finalPerf), []);
+  assert.equal(elementText(finalPerf).includes('未汇总 tokens'), true);
+});
+
+test('performance panel says when a completed turn returned no usage at all', () => {
+  const state = new ProgressState({ label: '小同', now: () => 1000 });
+  state.apply({
+    type: 'model-request',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    usage: null,
+    startTime: 1000,
+    endTime: 1600,
+    firstTokenAt: 1200,
+    reason: 'stop',
+  });
+  state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 0 });
+  const final = buildFinalCard({ label: '小同', state, text: '完成' });
+  const perf = panelById(final, 'performance_panel');
+  assert.ok(perf);
+  assert.equal(perf.header.title.content, "性能用量 · <font color='grey'>首字 200ms</font>");
+  assert.deepEqual(performanceTiles(perf), []);
+  assert.equal(perf.elements[0].content, "<font color='grey'>本次未返回用量数据</font>");
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 200ms · 模型耗时 600ms</font>");
 });
 
 test('performance panel respects final outcome rules and optional usage buckets', () => {
@@ -1613,8 +1684,9 @@ test('performance panel respects final outcome rules and optional usage buckets'
   assert.equal(perf.elements.filter((element) => element.tag === 'column_set').length, 1);
   assert.equal(perf.elements[0].columns.length, 2);
   assert.equal(perf.elements[0].flex_mode, 'flow');
-  assert.equal(elementText(perf).includes('缓存'), false);
-  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-reasoner · 首字延迟 100ms · 模型耗时 600ms</font>");
+  assert.equal(performanceTiles(perf).some((tile) => tile.label.includes('缓存')), false);
+  assert.equal(elementText(perf).includes('缓存读取与命中率未提供'), true);
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-reasoner · 首字延迟 100ms · 模型耗时 600ms · 缓存读取与命中率未提供</font>");
   clock = 2000;
   state.apply({ type: 'turn-end', reason: 'completed' });
   const final = buildFinalCard({ label: '小同', state, text: '你好' });
@@ -1624,7 +1696,7 @@ test('performance panel respects final outcome rules and optional usage buckets'
   assert.equal(panelById(buildCancelledCard({ label: '小同', state }), 'performance_panel'), null);
 });
 
-test('performance panel hides final data when a model attempt never finished', () => {
+test('performance panel withholds totals and explains when a model attempt never finished', () => {
   const state = new ProgressState({ label: '小同', now: () => 1000 });
   state.apply({
     type: 'model-request',
@@ -1638,8 +1710,13 @@ test('performance panel hides final data when a model attempt never finished', (
   });
   state.apply({ type: 'turn-end', reason: 'completed', incompleteRequests: 1 });
   const final = buildFinalCard({ label: '小同', state, text: '完成' });
-  assert.equal(panelById(final, 'performance_panel'), null);
-  assert.equal(processPanel(final), null);
+  const perf = panelById(final, 'performance_panel');
+  assert.ok(perf);
+  assert.equal(perf.header.title.content, "性能用量 · <font color='grey'>首字 100ms</font>");
+  assert.deepEqual(performanceTiles(perf), []);
+  assert.equal(perf.elements[0].content, "<font color='grey'>部分请求缺少用量或未正常收尾，未汇总 tokens</font>");
+  assert.equal(perf.elements.at(-1).content, "<font color='grey'>模型 deepseek/deepseek-chat · 首字延迟 100ms · 模型耗时 600ms</font>");
+  assert.ok(processPanel(final));
 });
 
 test('performance panel keeps a partial cache hit below 100 percent', () => {

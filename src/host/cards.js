@@ -35,6 +35,7 @@ registerTranslations('cards', {
   'duration.minutes': { zh: '{minutes} 分', en: '{minutes}m' },
   'duration.minutesSeconds': { zh: '{minutes} 分 {seconds} 秒', en: '{minutes}m {seconds}s' },
   'truncated': { zh: '{text}\n\n…（内容较长，完成后继续发送）', en: '{text}\n\n… (Long content; continuing in the next card when ready)' },
+  'continuation.perfHint': { zh: '性能用量见第 1 张卡', en: 'See card 1 for performance usage' },
   'perf.firstToken': { zh: '首字 {latency}', en: 'First token {latency}' },
   'perf.input': { zh: '输入 tokens', en: 'Input tokens' },
   'perf.output': { zh: '输出 tokens', en: 'Output tokens' },
@@ -46,6 +47,9 @@ registerTranslations('cards', {
   'perf.cacheWrite': { zh: '缓存写入 {count}', en: 'Cache write {count}' },
   'perf.reasoning': { zh: '含推理 {count} tokens', en: 'Reasoning {count} tokens' },
   'perf.noSubtaskUsage': { zh: '不含子任务用量', en: 'Excludes subtask usage' },
+  'perf.incomplete': { zh: '部分请求缺少用量或未正常收尾，未汇总 tokens', en: 'Some requests returned no usage or did not finish; token totals are withheld' },
+  'perf.unavailable': { zh: '本次未返回用量数据', en: 'Usage data was not returned for this run' },
+  'perf.cacheReadMissing': { zh: '缓存读取与命中率未提供', en: 'Cache read and hit rate not provided' },
   'perf.title': { zh: '性能用量', en: 'Performance' },
   'perf.titleWith': { zh: '性能用量 · <font color=\'grey\'>{summary}</font>', en: 'Performance · <font color=\'grey\'>{summary}</font>' },
   'workspace.new': { zh: '新工作区', en: 'New workspace' },
@@ -666,6 +670,7 @@ function summarizeModelRequests(requests) {
   const list = Array.isArray(requests) ? requests : [];
   if (list.length === 0) return null;
   let usageComplete = true;
+  let usageAttempts = 0;
   let promptTokens = 0;
   let totalTokens = 0;
   let outputTokens = 0;
@@ -686,8 +691,11 @@ function summarizeModelRequests(requests) {
   for (const request of list) {
     const usage = normalizeAttemptUsage(request?.usage);
     if (!usage) {
+      // 失败/中止的重试尝试通常没有 usage，也没有产出，不计入汇总也不拖累完整性。
+      if (request?.reason === 'error' || request?.reason === 'aborted') continue;
       usageComplete = false;
     } else {
+      usageAttempts += 1;
       promptTokens += usage.promptTokens;
       totalTokens += usage.totalTokens;
       outputTokens += usage.outputTokens;
@@ -720,9 +728,10 @@ function summarizeModelRequests(requests) {
       }
     }
   }
-  const usageAvailable = usageComplete;
+  const usageAvailable = usageComplete && usageAttempts > 0;
   return {
     attempts: list.length,
+    usageAttempts,
     usageAvailable,
     totalTokens: usageAvailable ? totalTokens : null,
     promptTokens: usageAvailable ? promptTokens : null,
@@ -827,13 +836,22 @@ function performanceFooterLines(summary, { hasSubtasks = false } = {}) {
   if (summary.reasoningTokens !== null && summary.reasoningTokens > 0) {
     parts.push(t('perf.reasoning', { count: formatExactCount(summary.reasoningTokens) }));
   }
+  if (summary.usageAvailable && summary.cacheReadTokens === null) parts.push(t('perf.cacheReadMissing'));
   if (hasSubtasks) parts.push(t('perf.noSubtaskUsage'));
   return parts.length > 0 ? [parts.join(' · ')] : [];
 }
 
-function performanceBodyElements(summary, { hasSubtasks = false } = {}) {
+function performanceBodyElements(summary, { hasSubtasks = false, notice = '' } = {}) {
   const tiles = performanceMetricTiles(summary);
   const elements = [];
+  if (notice !== '') {
+    elements.push({
+      tag: 'markdown',
+      content: `<font color='grey'>${notice}</font>`,
+      text_size: 'notation',
+      margin: '0px',
+    });
+  }
   const columns = performanceMetricColumns(tiles);
   if (columns) elements.push(columns);
   for (const line of performanceFooterLines(summary, { hasSubtasks })) {
@@ -850,20 +868,37 @@ function performanceBodyElements(summary, { hasSubtasks = false } = {}) {
 function buildPerformancePanel(state, { final = false } = {}) {
   const summary = summarizeModelRequests(state?.modelRequests);
   if (!summary) return null;
-  if (!summary.usageAvailable && summary.ttftMs === null && summary.tps === null) return null;
+  const reason = typeof state.turnEndReason === 'string' ? state.turnEndReason : '';
   if (final) {
-    if (state.modelRequestsIncomplete === true) return null;
-    const reason = typeof state.turnEndReason === 'string' ? state.turnEndReason : '';
     if (reason !== '' && reason !== 'completed' && reason !== 'max-tokens') return null;
-    if (!summary.usageAvailable) return null;
   }
-  const summaryText = performanceSummaryText(summary);
+  const streamsIncomplete = final && state.modelRequestsIncomplete === true;
+  const withheld = streamsIncomplete || !summary.usageAvailable;
+  if (!final && withheld && summary.ttftMs === null) return null;
+  const shown = withheld
+    ? {
+      ...summary,
+      usageAvailable: false,
+      totalTokens: null,
+      promptTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      reasoningTokens: null,
+      cacheHitPercent: '',
+      tps: null,
+    }
+    : summary;
+  const notice = withheld
+    ? (streamsIncomplete || summary.usageAttempts > 0 ? t('perf.incomplete') : t('perf.unavailable'))
+    : '';
+  const summaryText = performanceSummaryText(shown);
   const hasSubtasks = Number.isSafeInteger(state.subtaskTotal) && state.subtaskTotal > 0;
   return buildCollapsiblePanel({
     elementId: CARDKIT_ELEMENT_IDS.performance,
     title: summaryText === '' ? t('perf.title') : t('perf.titleWith', { summary: summaryText }),
     expanded: false,
-    elements: performanceBodyElements(summary, { hasSubtasks }),
+    elements: performanceBodyElements(shown, { hasSubtasks, notice }),
     nested: true,
   });
 }
@@ -1910,10 +1945,14 @@ export function buildContinuationCard({ label, text, colleagueLabel = '', index,
   const colleague = colleagueSubtitle(title, colleagueLabel);
   const continuation = t('continuation', { index: index + 1, total });
   const subtitle = colleague === '' ? continuation : `${colleague} · ${continuation}`;
+  const elements = [{ tag: 'markdown', content: body === '' ? '…' : body }];
+  if (Number.isInteger(index) && index > 0) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${t('continuation.perfHint')}</font>`, text_size: 'notation' });
+  }
   return buildCardWithElements({
     label: title,
     subtitle,
-    elements: [{ tag: 'markdown', content: body === '' ? '…' : body }],
+    elements,
     template: 'blue',
   });
 }
