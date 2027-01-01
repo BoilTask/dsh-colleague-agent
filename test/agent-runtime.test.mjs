@@ -2767,12 +2767,18 @@ test('coding delegation tool follows provider availability and the admin switch'
   await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '看看测试' });
   assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
   assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前没有可用的外部编码专家/);
+  assert.deepEqual(harness.runtime.getCodingDelegationStatus(), { enabled: true, experts: [], worktrees: false });
 
   available.add('codex');
   harness.emitRoot('subagent/provider-added', { name: 'codex' });
   assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), true);
   assert.deepEqual(registeredTools.get(CODING_DELEGATION_TOOL_NAME).parameters.properties.expert.enum, ['codex']);
   assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前可用的外部编码专家：Codex/);
+  assert.deepEqual(harness.runtime.getCodingDelegationStatus(), {
+    enabled: true,
+    experts: [{ id: 'codex', label: 'Codex' }],
+    worktrees: false,
+  });
 
   enabled = false;
   await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '再看一次' });

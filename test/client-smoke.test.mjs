@@ -83,6 +83,10 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.equal(registeredLocales[0].dicts.zh['defaults.title'], '插件默认工作方法（所有同事共用）');
   assert.match(registeredLocales[0].dicts.zh['defaults.hint'], /同事级为准/);
   assert.match(registeredLocales[0].dicts.en['defaults.hint'], /colleague section wins/);
+  assert.match(registeredLocales[0].dicts.zh['codingDelegation.hint'], /独立 Git 工作树/);
+  assert.match(registeredLocales[0].dicts.en['codingDelegation.hint'], /isolated Git worktree/);
+  assert.match(registeredLocales[0].dicts.zh['codingDelegation.noWorktreeService'], /工作树服务/);
+  assert.match(registeredLocales[0].dicts.en['codingDelegation.noWorktreeService'], /worktree service/);
   assert.equal(registeredLocales[0].dicts.zh['form.methodology'], '工作方法（可选）');
   assert.match(registeredLocales[0].dicts.zh['form.methodologyHint'], /任何对话者/);
   assert.match(registeredLocales[0].dicts.en['form.methodologyHint'], /every conversation/);
@@ -107,6 +111,14 @@ test('client entry registers locale dictionaries and the AI colleagues settings 
   assert.deepEqual(Object.keys(startSessionCalls[0][1]).sort(), ['prompt', 'whenDraftExists']);
   assert.equal(startSessionCalls[0][1].prompt, 'colleague-agent:aiConfig.prompt');
   assert.equal(startSessionCalls[0][1].whenDraftExists, 'append');
+});
+
+test('client exposes the coding expert delegation panel and save endpoint', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.match(source, /function CodingDelegationPanel/);
+  assert.match(source, /apiRequest\('\/coding-delegation\/save'/);
+  assert.match(source, /h\(CodingDelegationPanel, \{ t, value: state\?\.codingDelegation, reload \}\)/);
+  assert.match(source, /codingDelegation\.noWorktreeService/);
 });
 
 test('client polls the host revision and reloads its own module without a page refresh', async () => {
