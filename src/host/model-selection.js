@@ -4,6 +4,7 @@ import {
   normalizeModelSelection,
 } from '../shared/config.js';
 import { workspaceChatKey } from './workspace-resolver.js';
+import { platformChatId } from './channels/conversation.js';
 
 const DEFAULT_CATALOG_TTL_MS = 60_000;
 
@@ -60,16 +61,17 @@ export function resolveAuxiliaryModelState({ state = null, colleagueDefault = nu
   return { selection: null, source: 'unset' };
 }
 
-export function resolveLivePrimarySelection({ agents, store, colleagueId, chatId, threadKey = '' } = {}) {
+export function resolveLivePrimarySelection({ agents, store, colleagueId, chatId, threadKey = '', platform = 'feishu' } = {}) {
   if (!agents || typeof agents.get !== 'function' || !store || !colleagueId || !chatId) return null;
-  const chatKey = workspaceChatKey(colleagueId, chatId, threadKey);
+  const chatKey = workspaceChatKey(colleagueId, chatId, threadKey, platform);
   let workspaceId = '';
   try {
     workspaceId = store.getChatWorkspace?.(chatKey)?.workspaceId ?? '';
   } catch {
     return null;
   }
-  const base = workspaceId !== '' ? `${colleagueId}:${chatId}:${workspaceId}` : `${colleagueId}:${chatId}`;
+  const channelChatId = platformChatId(platform, chatId);
+  const base = workspaceId !== '' ? `${colleagueId}:${channelChatId}:${workspaceId}` : `${colleagueId}:${channelChatId}`;
   const sessionKey = threadKey ? `${base}:thread:${threadKey}` : base;
   let sessionId = null;
   try {

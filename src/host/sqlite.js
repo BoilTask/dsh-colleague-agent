@@ -11,7 +11,7 @@ import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
 
-const SCHEMA_VERSION = 33;
+const SCHEMA_VERSION = 34;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS seen_events (
 
 CREATE TABLE IF NOT EXISTS messages (
   message_id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL DEFAULT 'feishu',
   chat_id TEXT NOT NULL,
   chat_type TEXT NOT NULL,
   thread_id TEXT,
@@ -289,6 +290,7 @@ CREATE TABLE IF NOT EXISTS protected_messages (
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
   chat_id TEXT NOT NULL,
+  platform TEXT NOT NULL DEFAULT 'feishu',
   scope TEXT NOT NULL DEFAULT 'colleague',
   share_status TEXT NOT NULL DEFAULT 'none',
   kind TEXT NOT NULL DEFAULT 'fact',
@@ -357,6 +359,7 @@ function mapMessage(row) {
   if (!row) return null;
   return {
     messageId: row.message_id,
+    platform: row.platform ?? 'feishu',
     chatId: row.chat_id,
     chatType: row.chat_type,
     threadId: row.thread_id ?? null,
@@ -408,6 +411,7 @@ function mapMemory(row) {
   return {
     id: row.id,
     chatId: row.chat_id,
+    platform: row.platform ?? 'feishu',
     scope: row.scope,
     shareStatus: row.share_status,
     kind: row.kind,
@@ -1438,6 +1442,13 @@ function migrate(db, dbPath) {
       }
     }
     const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    if (!messageColumns.includes('platform')) {
+      db.exec("ALTER TABLE messages ADD COLUMN platform TEXT NOT NULL DEFAULT 'feishu'");
+    }
+    const memoryColumns = db.prepare('PRAGMA table_info(memories)').all().map((row) => row.name);
+    if (!memoryColumns.includes('platform')) {
+      db.exec("ALTER TABLE memories ADD COLUMN platform TEXT NOT NULL DEFAULT 'feishu'");
+    }
     if (!messageColumns.includes('purged_at')) {
       db.exec('ALTER TABLE messages ADD COLUMN purged_at INTEGER');
     }
@@ -1569,6 +1580,7 @@ export class ColleagueStore {
 
   recordInboundMessage(message) {
     const messageId = requireNonEmptyString(message?.messageId, 'message.messageId');
+    const platform = optionalString(message?.platform) ?? 'feishu';
     const chatId = requireNonEmptyString(message?.chatId, 'message.chatId');
     const senderId = requireNonEmptyString(message?.senderId, 'message.senderId');
     const msgType = requireNonEmptyString(message?.msgType, 'message.msgType');
@@ -1638,13 +1650,14 @@ export class ColleagueStore {
       const sourceReadable = message.sourceReadable === false ? 0 : 1;
       this.db.prepare(`
         INSERT INTO messages(
-          message_id, chat_id, chat_type, thread_id, root_id, parent_id,
+          message_id, platform, chat_id, chat_type, thread_id, root_id, parent_id,
           sender_id, sender_type, sender_name, msg_type, content_text, raw_content, update_time,
           mentions_json, mentioned_account, created_at, received_at, deleted, source,
           source_version, source_readable
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `).run(
         messageId,
+        platform,
         chatId,
         chatType,
         optionalString(message.threadId),
@@ -3806,6 +3819,7 @@ export class ColleagueStore {
   createMemory(entry) {
     this.#assertOpen();
     const chatId = requireNonEmptyString(entry?.chatId, 'memory.chatId');
+    const platform = optionalString(entry?.platform) ?? 'feishu';
     const content = normalizeMemoryContent(entry?.content);
     const kind = normalizeMemoryKind(entry?.kind);
     const status = normalizeMemoryStatus(entry?.status);
@@ -3825,12 +3839,13 @@ export class ColleagueStore {
     const now = this.now();
     this.db.prepare(`
       INSERT INTO memories(
-        id, chat_id, scope, share_status, kind, content, source_message_ids,
+        id, chat_id, platform, scope, share_status, kind, content, source_message_ids,
         created_by, status, created_at, updated_at, verified_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       chatId,
+      platform,
       scope,
       shareStatus,
       kind,
@@ -3902,7 +3917,7 @@ export class ColleagueStore {
     return this.db.prepare('DELETE FROM memories WHERE id = ?').run(memoryId).changes > 0;
   }
 
-  listMemories({ chatId = null, scope = null, status = null, shareStatus = null, limit = 100 } = {}) {
+  listMemories({ chatId = null, platform = null, scope = null, status = null, shareStatus = null, limit = 100 } = {}) {
     this.#assertOpen();
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 100), 1), 200);
     const conditions = [];
@@ -3910,6 +3925,10 @@ export class ColleagueStore {
     if (chatId !== null) {
       conditions.push('chat_id = ?');
       params.push(requireNonEmptyString(chatId, 'chatId'));
+    }
+    if (platform !== null) {
+      conditions.push('platform = ?');
+      params.push(requireNonEmptyString(platform, 'platform'));
     }
     if (scope !== null) {
       if (!MEMORY_SCOPES.has(scope)) throw new TypeError(`未知的记忆范围：${scope}`);
@@ -3934,9 +3953,10 @@ export class ColleagueStore {
     `).all(...params, bounded).map(mapMemory);
   }
 
-  searchMemories({ chatId, terms, limit = 10, includeCrossChat = true } = {}) {
+  searchMemories({ chatId, platform = 'feishu', terms, limit = 10, includeCrossChat = true } = {}) {
     this.#assertOpen();
     const id = requireNonEmptyString(chatId, 'chatId');
+    const platformId = requireNonEmptyString(platform, 'platform');
     const normalized = [];
     for (const value of Array.isArray(terms) ? terms : []) {
       if (typeof value !== 'string') continue;
@@ -3949,13 +3969,13 @@ export class ColleagueStore {
       ? this.db.prepare(`
         SELECT * FROM memories
         WHERE status = 'active' AND (
-          scope IN ('colleague', 'shared') OR (scope = 'local' AND chat_id = ?)
+          scope IN ('colleague', 'shared') OR (scope = 'local' AND chat_id = ? AND platform = ?)
         )
-      `).all(id)
+      `).all(id, platformId)
       : this.db.prepare(`
         SELECT * FROM memories
-        WHERE status = 'active' AND chat_id = ?
-      `).all(id);
+        WHERE status = 'active' AND chat_id = ? AND platform = ?
+      `).all(id, platformId);
     return rows
       .map(mapMemory)
       .map((memory) => ({ memory, score: memoryScore(memory.content, normalized) }))

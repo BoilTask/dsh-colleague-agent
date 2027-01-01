@@ -3139,17 +3139,18 @@ export class ReplyPipeline {
     return messages;
   }
 
-  #recallMemoryEntries(store, chatId, messages) {
+  #recallMemoryEntries(store, chatId, messages, platform = 'feishu') {
     if (!store || typeof store.searchMemories !== 'function') return [];
     try {
       const terms = buildMemoryTerms(messages);
       if (terms.length === 0) return [];
-      const found = store.searchMemories({ chatId, terms, limit: 50, includeCrossChat: true });
+      const found = store.searchMemories({ chatId, platform, terms, limit: 50, includeCrossChat: true });
       if (!Array.isArray(found)) return [];
       // 自动注入与记忆检索共用统一可见性：引用已撤回/已删除消息或非最终展示卡来源的记忆不得进入上下文。
       const usable = found.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
-      const current = usable.filter((memory) => memory.chatId === chatId).slice(0, 4);
-      const cross = usable.filter((memory) => memory.chatId !== chatId).slice(0, 2);
+      const isCurrent = (memory) => memory.chatId === chatId && (memory.platform ?? 'feishu') === platform;
+      const current = usable.filter(isCurrent).slice(0, 4);
+      const cross = usable.filter((memory) => !isCurrent(memory)).slice(0, 2);
       const allowed = new Set([...current, ...cross].map((memory) => memory.id));
       return usable
         .filter((memory) => allowed.has(memory.id))
@@ -7373,7 +7374,7 @@ export class ReplyPipeline {
       );
       if (isDirect || !isBotSenderType(replyTarget.senderType)) processingIds.add(replyTarget.messageId);
       await Promise.all([...processingIds].map((messageId) => this.#reactions.processing(colleagueId, messageId)));
-      let memoryEntries = this.#recallMemoryEntries(store, chatId, messages);
+      let memoryEntries = this.#recallMemoryEntries(store, chatId, messages, colleague.channel ?? 'feishu');
       if (memoryEntries.length > 0 && this.memory && typeof this.memory.verifyMemorySources === 'function') {
         try {
           const verified = await this.memory.verifyMemorySources({ store, colleagueId, memories: memoryEntries });

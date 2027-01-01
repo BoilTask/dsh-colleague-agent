@@ -338,10 +338,11 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const terms = built.length > 0 ? built : [query.toLowerCase()];
       const store = context.store;
       const chatId = context.chatId;
+      const platform = context.platform ?? 'feishu';
       // 先在更大候选集上过滤禁止来源，再截断到 limit，避免隐藏记忆挤占返回名额。
       const candidateLimit = Math.min(Math.max(limit * 4, 20), 50);
       let memories = typeof store.searchMemories === 'function'
-        ? store.searchMemories({ chatId, terms, limit: candidateLimit, includeCrossChat: true })
+        ? store.searchMemories({ chatId, platform, terms, limit: candidateLimit, includeCrossChat: true })
         : [];
       // 已知撤回/删除/非最终展示卡来源的记忆不再返回，也不送入来源回源。
       memories = memories.filter((memory) => memory && !memoryHasForbiddenSource(store, memory));
@@ -588,6 +589,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const input = args && typeof args === 'object' ? args : {};
       const store = context.store;
       const chatId = context.chatId;
+      const platform = context.platform ?? 'feishu';
       const content = typeof input.content === 'string' ? input.content : '';
       const kind = 'kind' in input ? input.kind : 'fact';
       const requestedSources = Array.isArray(input.source_message_ids)
@@ -600,8 +602,8 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
         if (typeof store.getMemory !== 'function') throw new Error('当前环境不支持更新记忆');
         const existing = store.getMemory(existingId);
         if (!existing) throw new Error(`找不到要更新的记忆：${existingId}`);
-        if (existing.scope === 'shared' || existing.chatId !== chatId) {
-          throw new Error('只能更新当前聊天产生的同事级或仅本聊天记忆；公开共享记忆、其他聊天的记忆与团队公共资料由管理员维护');
+        if (existing.scope === 'shared' || existing.chatId !== chatId || (existing.platform ?? 'feishu') !== platform) {
+          throw new Error('只能更新当前聊天产生的同事级或仅本聊天记忆；公开共享记忆、其他聊天或其他平台的记忆与团队公共资料由管理员维护');
         }
         if (input.share_candidate === true && visibilityArg === 'local') {
           throw new Error('只在本群的记忆不能提名公开共享');
@@ -628,6 +630,7 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       }
       const created = store.createMemory({
         chatId,
+        platform,
         content,
         kind,
         sourceMessageIds: ids,

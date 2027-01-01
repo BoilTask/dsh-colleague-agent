@@ -986,8 +986,10 @@ export class FeishuColleagueService {
     }
     const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
     if (scope === 'local' && chatId === '') throw new ConfigValidationError('chatId', '仅本聊天记忆需要填写 chatId');
+    const platform = typeof input.platform === 'string' && input.platform.trim() !== '' ? input.platform.trim() : 'feishu';
     const created = store.createMemory({
       chatId: chatId || 'global',
+      platform,
       scope,
       kind,
       content: input.content,
@@ -3091,7 +3093,7 @@ export function apply(ctx) {
     let auxiliaryState = null;
     if (store && chatId !== '') {
       try {
-        const chatKey = workspaceChatKey(colleague.id, chatId, threadKey);
+    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey, colleague.channel ?? 'feishu');
         primaryState = store.getChatModelState?.(chatKey, 'primary') ?? null;
         auxiliaryState = store.getChatModelState?.(chatKey, 'auxiliary') ?? null;
       } catch (error) {
@@ -3128,6 +3130,7 @@ export function apply(ctx) {
       colleagueId: colleague.id,
       chatId,
       threadKey,
+      platform: colleague.channel ?? 'feishu',
     });
     return { primary: livePrimary, auxiliary: auxiliary.selection };
   };
@@ -3201,7 +3204,7 @@ export function apply(ctx) {
     resolveWorkspace: (colleague, chatId, store, threadKey = '') => {
       let activeRecord = null;
       try {
-        activeRecord = store.getChatWorkspace?.(workspaceChatKey(colleague.id, chatId, threadKey)) ?? null;
+        activeRecord = store.getChatWorkspace?.(workspaceChatKey(colleague.id, chatId, threadKey, colleague.channel ?? 'feishu')) ?? null;
       } catch {
         // 读取聊天工作区失败时按默认工作区解析，后续运行时仍会重新校验并记录日志。
       }

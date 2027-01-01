@@ -27,6 +27,7 @@ import {
 import { AttachmentReviewer, SUSPICIOUS_SOURCE_MIN_CONFIDENCE } from './outbound-review.js';
 import { buildAttachmentReviewCard } from './cards.js';
 import { workspaceChatKey } from './workspace-resolver.js';
+import { platformChatId } from './channels/conversation.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 import { describeToolHint } from './tool-title.js';
 import { ACTIVITY_TOOL_NAME } from './tool-names.js';
@@ -1654,7 +1655,7 @@ export class DshAgentRuntime {
     const store = context.store;
     if (!store) throw new Error('当前无法保存模型选择');
     const colleague = this.#latestColleague(context.colleague);
-    const chatKey = workspaceChatKey(colleague.id, context.chatId, context.threadKey || '');
+    const chatKey = workspaceChatKey(colleague.id, context.chatId, context.threadKey || '', colleague.channel ?? 'feishu');
     const signal = exec?.signal ?? context.signal ?? null;
 
     const respond = (value, selection) => {
@@ -2516,14 +2517,15 @@ export class DshAgentRuntime {
   }
 
   #workspaceSessionKey(colleague, chatId, workspace, threadKey = '') {
+    const channelChatId = platformChatId(colleague.channel ?? 'feishu', chatId);
     const base = workspace.mode === 'dsh'
-      ? `${colleague.id}:${chatId}:${workspace.workspaceId}`
-      : `${colleague.id}:${chatId}`;
+      ? `${colleague.id}:${channelChatId}:${workspace.workspaceId}`
+      : `${colleague.id}:${channelChatId}`;
     return threadKey ? `${base}:thread:${threadKey}` : base;
   }
 
   #resolveRunWorkspace(colleague, chatId, store, threadKey = '') {
-    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey);
+    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey, colleague.channel ?? 'feishu');
     if (!this.workspaceResolver) {
       if (colleague.workspaceId) throw new Error('DSH 工作区服务不可用，无法解析已绑定的工作区');
       const root = typeof colleague.workspace === 'string' ? colleague.workspace : '';
@@ -2576,7 +2578,7 @@ export class DshAgentRuntime {
   }
 
   #resolveRunPrimaryModel(colleague, chatId, store, threadKey = '') {
-    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey || '');
+    const chatKey = workspaceChatKey(colleague.id, chatId, threadKey || '', colleague.channel ?? 'feishu');
     let state = null;
     try {
       state = store?.getChatModelState?.(chatKey, 'primary') ?? null;
@@ -3051,6 +3053,7 @@ export class DshAgentRuntime {
         colleague,
         chatId,
         chatType,
+        platform: colleague.channel ?? 'feishu',
         threadKey: threadKey || '',
         store,
         triggerers,

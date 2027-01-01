@@ -6,6 +6,8 @@ import test from 'node:test';
 import { FeishuColleagueService } from '../src/host/index.js';
 import { FeishuChannelAdapter, FEISHU_CAPABILITIES } from '../src/host/channels/feishu-adapter.js';
 import { ChannelRegistry } from '../src/host/channels/registry.js';
+import { platformChatId } from '../src/host/channels/conversation.js';
+import { workspaceChatKey } from '../src/host/workspace-resolver.js';
 import { normalizeColleague, mergeColleaguePatch } from '../src/shared/config.js';
 
 function createFeishuGateway() {
@@ -119,4 +121,13 @@ test('colleague config records the channel platform with Feishu as the only supp
   assert.throws(() => normalizeColleague({ ...base, channel: 'qq' }), /channel/);
   const merged = mergeColleaguePatch(normalizeColleague(base), { persona: '新的人设' });
   assert.equal(normalizeColleague(merged).channel, 'feishu');
+});
+
+test('conversation keys keep Feishu compatibility while namespacing other platforms', () => {
+  assert.equal(platformChatId('feishu', 'oc_group1'), 'oc_group1');
+  assert.equal(platformChatId('qq', 'oc_group1'), 'qq:oc_group1');
+  assert.equal(platformChatId('', 'chat-1'), 'chat-1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'feishu'), 'colleague-1:oc_group1:thread:topic-1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', '', 'feishu'), 'colleague-1:oc_group1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'qq'), 'colleague-1:qq:oc_group1:thread:topic-1');
 });

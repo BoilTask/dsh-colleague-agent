@@ -1,11 +1,12 @@
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { platformChatId } from './channels/conversation.js';
 
 const LEGACY_CONFIG_BINDING = 'legacy';
 const LEGACY_WORKSPACE_TITLE = '默认工作区';
 
-export function workspaceChatKey(colleagueId, chatId, threadKey = '') {
-  const base = `${colleagueId}:${chatId}`;
+export function workspaceChatKey(colleagueId, chatId, threadKey = '', platform = 'feishu') {
+  const base = `${colleagueId}:${platformChatId(platform, chatId)}`;
   return threadKey ? `${base}:thread:${threadKey}` : base;
 }
 
