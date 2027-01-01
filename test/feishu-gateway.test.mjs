@@ -318,6 +318,31 @@ test('replyText and sendText call the expected SDK methods with JSON text conten
   assert.equal(gateway.getStatus('unknown').state, 'stopped');
 });
 
+test('stopReceiving closes the inbound long connection but keeps outbound HTTP available for draining replies', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const received = [];
+  const gateway = new FeishuGateway({
+    sdk,
+    logger: silentLogger,
+    connectTimeoutMs: 1000,
+    onMessage: async (_colleagueId, payload) => received.push(payload),
+  });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const ws = state.websockets[0];
+  await gateway.stopReceivingAll();
+  assert.equal(ws.closed, true);
+  assert.equal(ws.forceClosed, true);
+  assert.equal(gateway.getStatus('xiaotong').state, 'stopped');
+  await ws.emit('im.message.receive_v1', { message: { message_id: 'om_late' } });
+  assert.equal(received.length, 0);
+  const reply = await gateway.replyText('xiaotong', 'om_1', '收尾');
+  assert.deepEqual(reply, { providerMessageId: 'om_reply_1' });
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  assert.equal(state.websockets.length, 2);
+  assert.equal(gateway.getStatus('xiaotong').state, 'connected');
+});
+
 test('sendCard creates an interactive message with serialized card content', async (t) => {
   const { sdk, state } = createFakeSdk();
   const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });

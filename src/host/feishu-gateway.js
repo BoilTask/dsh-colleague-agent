@@ -442,6 +442,7 @@ export class FeishuGateway {
       client: null,
       wsClient: null,
       stopping: false,
+      inboundStopped: false,
     };
     this.#entries.set(colleague.id, entry);
     this.#setStatus(colleague.id, {
@@ -498,7 +499,7 @@ export class FeishuGateway {
     };
 
     const dispatch = async (callback) => {
-      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+      if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
       try {
         await callback();
       } catch (error) {
@@ -507,7 +508,7 @@ export class FeishuGateway {
     };
 
     const failConnection = (error) => {
-      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+      if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
       this.logger.warn?.(`[colleague-agent] 长连接异常（${colleague.id}）：${sanitizeText(error, appSecret)}`);
       this.#entries.delete(colleague.id);
       try {
@@ -540,6 +541,7 @@ export class FeishuGateway {
         'im.chat.member.bot.deleted_v1': (payload) => dispatch(() => this.onBotRemoved(colleague.id, payload)),
         'im.chat.updated_v1': (payload) => dispatch(() => this.onChatUpdated(colleague.id, payload)),
         'card.action.trigger': async (payload) => {
+          if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
           try {
             return await this.onCardAction(colleague.id, payload);
           } catch (error) {
@@ -558,17 +560,17 @@ export class FeishuGateway {
         autoReconnect: true,
         handshakeTimeoutMs: this.connectTimeoutMs,
         onReady: () => {
-          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
           this.#setStatus(colleague.id, { state: 'connected', error: null });
           settleReady();
         },
         onError: (error) => failConnection(error),
         onReconnecting: () => {
-          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
           this.#setStatus(colleague.id, { state: 'reconnecting', error: null });
         },
         onReconnected: () => {
-          if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) return;
+          if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) return;
           this.#setStatus(colleague.id, { state: 'connected', error: null });
         },
       });
@@ -590,13 +592,13 @@ export class FeishuGateway {
       } finally {
         clearTimeout(timer);
       }
-      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
+      if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) {
         throw new FeishuGatewayError('连接在就绪前被停止');
       }
       this.logger.info?.(`[colleague-agent] 长连接已就绪：${colleague.id}（${verified.name ?? '未命名机器人'}）`);
       return this.getStatus(colleague.id);
     } catch (error) {
-      if (entry.stopping || this.#entries.get(colleague.id)?.generation !== generation) {
+      if (entry.stopping || entry.inboundStopped || this.#entries.get(colleague.id)?.generation !== generation) {
         throw error instanceof FeishuGatewayError ? error : new FeishuGatewayError(sanitizeText(error, appSecret), { cause: error });
       }
       this.#entries.delete(colleague.id);
@@ -629,6 +631,25 @@ export class FeishuGateway {
     if (current) {
       this.#setStatus(colleagueId, { state: 'stopped', error: null });
     }
+  }
+
+  /** 只停止入站事件（长连接），保留 HTTP 客户端给在途回复收尾；之后必须由 `stopAll`/`disconnect` 释放。 */
+  stopReceiving(colleagueId) {
+    const entry = this.#entries.get(colleagueId);
+    if (!entry || entry.stopping || entry.inboundStopped) return;
+    entry.inboundStopped = true;
+    try {
+      entry.wsClient?.close?.({ force: true });
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 关闭旧实例长连接失败（${colleagueId}）：${sanitizeText(error, entry.appSecret)}`);
+    }
+    if (this.#entries.get(colleagueId) === entry) {
+      this.#setStatus(colleagueId, { state: 'stopped', error: null });
+    }
+  }
+
+  async stopReceivingAll() {
+    for (const id of [...this.#entries.keys()]) this.stopReceiving(id);
   }
 
   async stopAll() {

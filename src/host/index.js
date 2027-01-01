@@ -365,7 +365,11 @@ export class FeishuColleagueService {
       this.#catchupTimer = null;
     }
     this.#catchupScanners.clear();
-    // 先让回复管道在宽限期内自然收尾在途任务；此时审批/提问与长连接仍可用。
+    // 先断开入站长连接，避免新旧实例并存时飞书事件落到旧连接后被丢弃；HTTP 客户端留给在途回复收尾。
+    await Promise.resolve(this.gateway.stopReceivingAll?.()).catch((error) => {
+      this.logger.warn?.(`[colleague-agent] 停止入站长连接时出错：${safeLogMessage(error)}`);
+    });
+    // 再让回复管道在宽限期内自然收尾在途任务；此时出站 HTTP 与审批/提问仍可用，入站事件已由上面的 stopReceivingAll 断开。
     await this.pipeline?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 停止回复管道时出错：${safeLogMessage(error)}`);
     });
@@ -1247,6 +1251,7 @@ export class FeishuColleagueService {
     let secret;
     try {
       secret = await this.credentials.resolve(colleague.feishu.appSecretRef);
+      if (this.disposed) return;
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 读取凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
       await this.gateway.connect(colleague, '').catch(() => {});
@@ -1254,6 +1259,10 @@ export class FeishuColleagueService {
     }
     try {
       await this.gateway.ensureConnected(colleague, secret ?? '');
+      if (this.disposed) {
+        await Promise.resolve(this.gateway.disconnect?.(colleague.id)).catch(() => {});
+        return;
+      }
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
       return;
@@ -3202,7 +3211,7 @@ export function apply(ctx) {
     });
     return () => {
       llm.dispose?.();
-      service.dispose();
+      return service.dispose();
     };
   }, 'colleague-agent: runtime');
 }

@@ -73,6 +73,40 @@ test('service writes activity.json and exposes live pipeline activity in state',
   assert.equal(written.pendingMessages, 1);
 });
 
+test('service stops inbound intake before draining in-flight replies on dispose', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-dispose-order-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const credentials = {
+    async resolve() { return undefined; },
+    async describe() { return { configured: false, source: null, writable: true }; },
+    async set() {},
+    async unset() {},
+  };
+  const gateway = new FakeGateway();
+  const order = [];
+  gateway.stopReceivingAll = async () => { order.push('stopReceivingAll'); };
+  const originalStopAll = gateway.stopAll.bind(gateway);
+  gateway.stopAll = async () => { order.push('stopAll'); await originalStopAll(); };
+  const pipeline = {
+    accept() {},
+    stopColleague() {},
+    async dispose() { order.push('pipelineDispose'); },
+    getActivity() { return { idle: true, activeReplies: [], queuedBatches: 0, pendingMessages: 0 }; },
+    setActivityListener() {},
+  };
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    gateway,
+    pipeline,
+  });
+  t.after(async () => { await service.dispose(); });
+  await service.start();
+  await service.dispose();
+  assert.deepEqual(order, ['stopReceivingAll', 'pipelineDispose', 'stopAll']);
+});
+
 class FakeGateway {
   constructor() {
     this.statuses = new Map();
