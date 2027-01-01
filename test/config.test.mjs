@@ -6,12 +6,16 @@ import test from 'node:test';
 import {
   appSecretRefVersion,
   ConfigValidationError,
+  channelCredentials,
   generateColleagueId,
   makeAppSecretRef,
+  makeQqAppSecretRef,
   mergeColleaguePatch,
   nextAppSecretRef,
+  nextQqAppSecretRef,
   normalizeColleague,
   normalizeConfig,
+  qqAppSecretRefVersion,
 } from '../src/shared/config.js';
 import { ConfigStore } from '../src/host/config-store.js';
 import { CredentialStore } from '../src/host/credentials.js';
@@ -165,6 +169,28 @@ test('versioned app secret refs are kept only for the same colleague', () => {
   assert.equal(foreign.feishu.appSecretRef, base);
   const merged = mergeColleaguePatch(kept, { persona: '新的人设' });
   assert.equal(normalizeColleague(merged).feishu.appSecretRef, `${base}:v2`, '保存其他配置不应回退到旧引用');
+});
+
+test('QQ app secret refs are namespaced separately from Feishu and channelCredentials unifies both', () => {
+  const base = makeQqAppSecretRef('xiaotong');
+  assert.equal(base, 'DSH_COLLEAGUE_XIAOTONG_QQ_APP_SECRET');
+  assert.notEqual(base, makeAppSecretRef('xiaotong'));
+  assert.throws(() => makeQqAppSecretRef('Bad Id'), /id/);
+  assert.equal(qqAppSecretRefVersion('xiaotong', base), 1);
+  assert.equal(qqAppSecretRefVersion('xiaotong', `${base}:v2`), 2);
+  assert.equal(qqAppSecretRefVersion('xiaotong', makeAppSecretRef('xiaotong')), null);
+  assert.equal(nextQqAppSecretRef('xiaotong', base), `${base}:v2`);
+  assert.equal(nextQqAppSecretRef('xiaotong', 'OTHER_SECRET'), `${base}:v2`);
+
+  assert.deepEqual(channelCredentials({
+    channel: 'feishu',
+    feishu: { brand: 'lark', appId: 'cli_abc123', appSecretRef: 'REF' },
+  }), { channel: 'feishu', appId: 'cli_abc123', appSecretRef: 'REF', brand: 'lark' });
+  assert.deepEqual(channelCredentials({
+    channel: 'qq',
+    qq: { appId: '190000001', appSecretRef: base },
+  }), { channel: 'qq', appId: '190000001', appSecretRef: base, brand: 'qq' });
+  assert.equal(channelCredentials({}).appId, '');
 });
 
 test('mergeColleaguePatch preserves identity and nested settings while allowing partial updates', () => {

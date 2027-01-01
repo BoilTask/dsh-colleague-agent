@@ -17,6 +17,10 @@ export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
 export const GROUP_ID_PATTERN = /^(?:feishu:)?oc_[A-Za-z0-9_-]{1,124}$/;
 export const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,124}$/;
+export const QQ_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export const QQ_GROUP_ID_PATTERN = /^(?:qq:)?(?!ou_|oc_|om_)[A-Za-z0-9_-]{1,128}$/;
+export const QQ_OPEN_ID_PATTERN = /^(?:qq:)?(?!ou_|oc_|om_)[A-Za-z0-9_-]{1,128}$/;
+export const SUPPORTED_CHANNELS = Object.freeze(['feishu', 'qq']);
 export const WORKSPACE_PATTERN = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
 export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const KNOWLEDGE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -121,6 +125,47 @@ export function nextAppSecretRef(colleagueId, currentRef) {
   const base = makeAppSecretRef(colleagueId);
   const version = appSecretRefVersion(colleagueId, currentRef) ?? 1;
   return `${base}:v${version + 1}`;
+}
+
+export function makeQqAppSecretRef(colleagueId) {
+  if (typeof colleagueId !== 'string' || !COLLEAGUE_ID_PATTERN.test(colleagueId)) {
+    throw new ConfigValidationError('id', '格式不正确');
+  }
+  return `DSH_COLLEAGUE_${colleagueId.replaceAll('-', '_').toUpperCase()}_QQ_APP_SECRET`;
+}
+
+export function qqAppSecretRefVersion(colleagueId, ref) {
+  const base = makeQqAppSecretRef(colleagueId);
+  if (typeof ref !== 'string') return null;
+  if (ref === base) return 1;
+  const match = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:v([1-9][0-9]*)$`).exec(ref);
+  return match ? Number(match[1]) : null;
+}
+
+export function nextQqAppSecretRef(colleagueId, currentRef) {
+  const base = makeQqAppSecretRef(colleagueId);
+  const version = qqAppSecretRefVersion(colleagueId, currentRef) ?? 1;
+  return `${base}:v${version + 1}`;
+}
+
+/** 读取同事当前渠道对应的应用凭据配置，飞书与 QQ 的字段形状不同，对上层统一成同一组。 */
+export function channelCredentials(colleague) {
+  if (!isRecord(colleague)) return { channel: 'feishu', appId: '', appSecretRef: '', brand: 'feishu' };
+  const channel = colleague.channel === 'qq' ? 'qq' : 'feishu';
+  if (channel === 'qq') {
+    return {
+      channel,
+      appId: typeof colleague.qq?.appId === 'string' ? colleague.qq.appId.trim() : '',
+      appSecretRef: typeof colleague.qq?.appSecretRef === 'string' ? colleague.qq.appSecretRef : '',
+      brand: 'qq',
+    };
+  }
+  return {
+    channel,
+    appId: typeof colleague.feishu?.appId === 'string' ? colleague.feishu.appId.trim() : '',
+    appSecretRef: typeof colleague.feishu?.appSecretRef === 'string' ? colleague.feishu.appSecretRef : '',
+    brand: colleague.feishu?.brand === 'lark' ? 'lark' : 'feishu',
+  };
 }
 
 export function generateColleagueId(existingIds = []) {
@@ -239,13 +284,9 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   if (!COLLEAGUE_ID_PATTERN.test(id)) throw new ConfigValidationError('id', '格式不正确');
   const label = requiredString(input.label, 'label', { max: 40 });
   const channel = optionalString(input.channel, 'channel', { max: 32 }) || 'feishu';
-  if (channel !== 'feishu') throw new ConfigValidationError('channel', '当前只支持 feishu');
-  const feishu = requireRecord(input.feishu, 'feishu');
-  const brand = feishu.brand === undefined ? 'feishu' : feishu.brand;
-  if (brand !== 'feishu' && brand !== 'lark') {
-    throw new ConfigValidationError('feishu.brand', '只能是 feishu 或 lark');
+  if (!SUPPORTED_CHANNELS.includes(channel)) {
+    throw new ConfigValidationError('channel', `只支持 ${SUPPORTED_CHANNELS.join('、')}`);
   }
-  const appId = requiredString(feishu.appId, 'feishu.appId', { max: 128, pattern: APP_ID_PATTERN });
   const fallbackWorkspace = typeof defaultWorkspace === 'function'
     ? defaultWorkspace(id)
     : defaultWorkspace;
@@ -262,7 +303,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const context = isRecord(input.context) ? input.context : {};
   const allow = normalizedIdList(groups.allow, 'groups.allow', {
     maxItems: MAX_GROUPS_PER_COLLEAGUE,
-    pattern: GROUP_ID_PATTERN,
+    pattern: channel === 'qq' ? QQ_GROUP_ID_PATTERN : GROUP_ID_PATTERN,
     label: '群 ID ',
   }).map((entry) => canonicalChatId(entry, channel));
   const workspaceId = optionalString(input.workspaceId, 'workspaceId', { max: 128, pattern: WORKSPACE_ID_PATTERN });
@@ -277,26 +318,39 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     throw new ConfigValidationError('context.historyMode', '首版只支持 on-demand');
   }
 
-  const baseSecretRef = makeAppSecretRef(id);
   let language;
   try {
     language = normalizeLanguageMode(input.language);
   } catch (error) {
     throw new ConfigValidationError('language', '只能是 auto、zh-CN 或 en-US');
   }
-  const candidateSecretRef = input.feishu?.appSecretRef;
-  const secretRef = appSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
+  let channelConfig;
+  if (channel === 'qq') {
+    const qq = requireRecord(input.qq, 'qq');
+    const appId = requiredString(qq.appId, 'qq.appId', { max: 128, pattern: QQ_APP_ID_PATTERN });
+    const baseSecretRef = makeQqAppSecretRef(id);
+    const candidateSecretRef = qq.appSecretRef;
+    const secretRef = qqAppSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
+    channelConfig = { qq: { appId, appSecretRef: secretRef } };
+  } else {
+    const feishu = requireRecord(input.feishu, 'feishu');
+    const brand = feishu.brand === undefined ? 'feishu' : feishu.brand;
+    if (brand !== 'feishu' && brand !== 'lark') {
+      throw new ConfigValidationError('feishu.brand', '只能是 feishu 或 lark');
+    }
+    const appId = requiredString(feishu.appId, 'feishu.appId', { max: 128, pattern: APP_ID_PATTERN });
+    const baseSecretRef = makeAppSecretRef(id);
+    const candidateSecretRef = feishu.appSecretRef;
+    const secretRef = appSecretRefVersion(id, candidateSecretRef) !== null ? candidateSecretRef : baseSecretRef;
+    channelConfig = { feishu: { brand, appId, appSecretRef: secretRef } };
+  }
   const result = {
     id,
     label,
     channel,
     enabled: booleanValue(input.enabled, 'enabled', true),
     language,
-    feishu: {
-      brand,
-      appId,
-      appSecretRef: secretRef,
-    },
+    ...channelConfig,
     persona: optionalString(input.persona, 'persona', { max: 6000 }),
     methodology: optionalString(input.methodology, 'methodology', { max: MAX_METHODOLOGY_LENGTH }),
     workspace,
@@ -309,9 +363,9 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     approvals: {
       whitelist: normalizedIdList(approvals.whitelist, 'approvals.whitelist', {
         maxItems: MAX_APPROVERS_PER_COLLEAGUE,
-        pattern: OPEN_ID_PATTERN,
-        label: '审批人 open_id ',
-      }),
+        pattern: channel === 'qq' ? QQ_OPEN_ID_PATTERN : OPEN_ID_PATTERN,
+        label: channel === 'qq' ? '审批人 QQ openid ' : '审批人 open_id ',
+      }).map((entry) => (channel === 'qq' && entry.startsWith('qq:') ? entry.slice(3) : entry)),
     },
     replyGuard: {
       debounceMs: integerInRange(guard.debounceMs, 'replyGuard.debounceMs', DEFAULT_REPLY_GUARD.debounceMs, 0, 60000),
@@ -346,6 +400,10 @@ export function mergeColleaguePatch(base, patch) {
     feishu: {
       ...(isRecord(current.feishu) ? current.feishu : {}),
       ...(isRecord(update.feishu) ? update.feishu : {}),
+    },
+    qq: {
+      ...(isRecord(current.qq) ? current.qq : {}),
+      ...(isRecord(update.qq) ? update.qq : {}),
     },
     groups: {
       ...(isRecord(current.groups) ? current.groups : {}),

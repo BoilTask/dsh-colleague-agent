@@ -112,7 +112,7 @@ test('FeishuColleagueService uses the channel registry as its gateway facade', a
   assert.deepEqual(service.gateway.getStatus('colleague-1'), { appId: 'cli_abc123', connected: true });
 });
 
-test('colleague config records the channel platform with Feishu as the only supported value', () => {
+test('colleague config records the channel platform and accepts Feishu or QQ', () => {
   const base = {
     id: 'xiaotong',
     label: '小同',
@@ -121,7 +121,8 @@ test('colleague config records the channel platform with Feishu as the only supp
   };
   assert.equal(normalizeColleague(base).channel, 'feishu');
   assert.equal(normalizeColleague({ ...base, channel: 'feishu' }).channel, 'feishu');
-  assert.throws(() => normalizeColleague({ ...base, channel: 'qq' }), /channel/);
+  assert.throws(() => normalizeColleague({ ...base, channel: 'qq' }), /qq: 应为对象/);
+  assert.throws(() => normalizeColleague({ ...base, channel: 'wechat' }), /channel/);
   const merged = mergeColleaguePatch(normalizeColleague(base), { persona: '新的人设' });
   assert.equal(normalizeColleague(merged).channel, 'feishu');
   const withGroups = normalizeColleague({
@@ -129,6 +130,37 @@ test('colleague config records the channel platform with Feishu as the only supp
     groups: { allow: ['oc_group1', 'feishu:oc_group2'] },
   });
   assert.deepEqual(withGroups.groups.allow, ['feishu:oc_group1', 'feishu:oc_group2']);
+});
+
+test('QQ colleague config stores QQ app credentials and QQ namespaced allowlists', () => {
+  const base = {
+    id: 'qq-colleague',
+    label: 'QQ 小同',
+    channel: 'qq',
+    qq: { appId: '190000001', appSecretRef: 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET:v2' },
+    workspace: 'C:/dsh-colleagues/qq-colleague',
+    groups: { allow: ['GROUP_OPENID_1', 'qq:group_openid_2'] },
+    approvals: { whitelist: ['USER_OPENID_1', 'qq:user_openid_2'] },
+  };
+  const normalized = normalizeColleague(base);
+  assert.equal(normalized.channel, 'qq');
+  assert.equal(normalized.qq.appId, '190000001');
+  assert.equal(normalized.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET:v2');
+  assert.equal(normalized.feishu, undefined);
+  assert.deepEqual(normalized.groups.allow, ['qq:GROUP_OPENID_1', 'qq:group_openid_2']);
+  assert.deepEqual(normalized.approvals.whitelist, ['USER_OPENID_1', 'user_openid_2']);
+
+  const fresh = normalizeColleague({ ...base, qq: { appId: '190000001' } });
+  assert.equal(fresh.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET');
+  const foreignRef = normalizeColleague({ ...base, qq: { appId: '190000001', appSecretRef: 'OTHER_SECRET' } });
+  assert.equal(foreignRef.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET');
+  assert.throws(() => normalizeColleague({ ...base, qq: { appId: 'bad app id' } }), /qq\.appId/);
+  assert.throws(() => normalizeColleague({ ...base, groups: { allow: ['feishu:oc_group1'] } }), /groups\.allow/);
+  assert.throws(() => normalizeColleague({ ...base, approvals: { whitelist: ['ou_not_qq'] } }), /approvals\.whitelist/);
+
+  const merged = mergeColleaguePatch(normalized, { qq: { appId: '190000002' } });
+  assert.equal(normalizeColleague(merged).qq.appId, '190000002');
+  assert.equal(normalizeColleague(merged).qq.appSecretRef, normalized.qq.appSecretRef);
 });
 
 test('conversation keys keep Feishu compatibility while namespacing other platforms', () => {

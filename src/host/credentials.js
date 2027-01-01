@@ -1,4 +1,4 @@
-import { makeAppSecretRef } from '../shared/config.js';
+import { makeAppSecretRef, makeQqAppSecretRef } from '../shared/config.js';
 
 function assertProvider(provider) {
   const missing = ['resolve', 'describe', 'set', 'unset']
@@ -21,8 +21,8 @@ export class CredentialStore {
     this.provider = provider;
   }
 
-  refFor(colleagueId) {
-    return makeAppSecretRef(colleagueId);
+  refFor(colleagueId, channel = 'feishu') {
+    return channel === 'qq' ? makeQqAppSecretRef(colleagueId) : makeAppSecretRef(colleagueId);
   }
 
   async resolve(ref) {
