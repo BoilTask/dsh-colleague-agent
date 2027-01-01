@@ -1655,7 +1655,7 @@ export class FeishuColleagueService {
         }
         if (pendingConfigChange) continue;
         if (message.chatType !== 'p2p') {
-          const verdict = chatAuth?.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: this.now() });
+          const verdict = chatAuth?.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, messageId: message.messageId, now: this.now() });
           if (verdict && !verdict.allowed) {
             if (verdict.reason === 'membership_pending') continue;
             target.updateMessageReplyState(message.messageId, { replyState: 'skipped', phase: 'unauthorized' });

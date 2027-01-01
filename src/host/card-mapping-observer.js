@@ -384,7 +384,7 @@ export function installCardMappingObserver({
           }
           if (message.chatType !== 'p2p') {
             const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: colleague.id, now });
-            const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, now: now() });
+            const verdict = chatAuth.checkEligibility({ chatId: message.chatId, createdAt: message.createdAt, messageId: message.messageId, now: now() });
             if (!verdict.allowed) {
               logger.info?.(`[colleague-agent] 跳过不在授权或资格期内的群消息（${colleague.id} / ${message.chatId} / ${message.messageId}）：${verdict.reason}`);
               if (verdict.reason === 'membership_pending') {

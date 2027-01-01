@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
+import { EnableIntentLedger } from '../src/host/enable-intents.js';
 
 const NOW = 1_800_000_000_000;
 
@@ -190,4 +191,46 @@ test('member event without trusted time fails closed and requires a new cycle', 
   const audit = auth.completeMembershipAudit({ chatId: 'feishu:oc_g', inGroup: true, now: NOW + 30 });
   assert.equal(audit.chat.authorized, true);
   assert.equal(audit.chat.membershipVerificationPending, false);
+});
+
+test('only the completed enable trigger message may cross the eligible window of its own enable cycle', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  const intents = new EnableIntentLedger({ db, colleagueId: 'c1', now: () => NOW });
+  const chatId = 'feishu:oc_new';
+  const enabled = auth.setAllowedConfig({ chatId, allowed: true, now: NOW }).chat;
+  const begun = intents.begin({ chatId, policy: 'self', addedBy: 'ou_adder', triggerMessageId: 'feishu:om_trigger', now: NOW + 50 });
+  intents.complete({ intentId: begun.intent.intentId, boundAuthEpoch: enabled.authEpoch, now: NOW + 50 });
+
+  const createdBeforeEnable = NOW - 1000;
+  assert.equal(auth.checkEligibility({ chatId, createdAt: createdBeforeEnable, messageId: 'feishu:om_trigger' }).reason, 'enable_trigger');
+  assert.equal(auth.checkEligibility({ chatId, createdAt: createdBeforeEnable }).reason, 'before_eligible');
+  assert.equal(auth.checkEligibility({ chatId, createdAt: createdBeforeEnable, messageId: 'feishu:om_other' }).reason, 'before_eligible');
+
+  const otherChat = 'feishu:oc_other';
+  auth.setAllowedConfig({ chatId: otherChat, allowed: true, now: NOW });
+  assert.equal(auth.checkEligibility({ chatId: otherChat, createdAt: createdBeforeEnable, messageId: 'feishu:om_trigger' }).reason, 'before_eligible');
+
+  const cancelledChat = 'feishu:oc_cancelled';
+  auth.setAllowedConfig({ chatId: cancelledChat, allowed: true, now: NOW });
+  const cancelled = intents.begin({ chatId: cancelledChat, policy: 'self', addedBy: 'ou_adder', triggerMessageId: 'feishu:om_cancel', now: NOW + 50 });
+  intents.cancel({ intentId: cancelled.intent.intentId, reason: 'expired', now: NOW + 60 });
+  assert.equal(auth.checkEligibility({ chatId: cancelledChat, createdAt: createdBeforeEnable, messageId: 'feishu:om_cancel' }).reason, 'before_eligible');
+
+  const staleChat = 'feishu:oc_stale';
+  const staleEnabled = auth.setAllowedConfig({ chatId: staleChat, allowed: true, now: NOW }).chat;
+  const stale = intents.begin({ chatId: staleChat, policy: 'self', addedBy: 'ou_adder', triggerMessageId: 'feishu:om_stale', now: NOW + 50 });
+  intents.complete({ intentId: stale.intent.intentId, boundAuthEpoch: staleEnabled.authEpoch - 1, now: NOW + 50 });
+  assert.equal(auth.checkEligibility({ chatId: staleChat, createdAt: createdBeforeEnable, messageId: 'feishu:om_stale' }).reason, 'before_eligible');
+
+  auth.setAllowedConfig({ chatId, allowed: false, now: NOW + 100 });
+  auth.setAllowedConfig({ chatId, allowed: true, now: NOW + 200 });
+  assert.equal(auth.checkEligibility({ chatId, createdAt: createdBeforeEnable, messageId: 'feishu:om_trigger' }).reason, 'before_eligible', '重新允许后旧启用周期的触发消息不再放行');
+});
+
+test('missing enable intent table keeps the eligibility window closed', () => {
+  const db = new DatabaseSync(':memory:');
+  const auth = new ChatAuthStore({ db, colleagueId: 'c1', now: () => NOW });
+  auth.setAllowedConfig({ chatId: 'feishu:oc_g', allowed: true, now: NOW });
+  assert.equal(auth.checkEligibility({ chatId: 'feishu:oc_g', createdAt: NOW - 1, messageId: 'feishu:om_trigger' }).reason, 'before_eligible');
 });

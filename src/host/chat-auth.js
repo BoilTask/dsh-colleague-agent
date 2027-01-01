@@ -292,15 +292,36 @@ export class ChatAuthStore {
     return { failures, backoff, chat };
   }
 
-  checkEligibility({ chatId, createdAt, now = this.now() }) {
+  checkEligibility({ chatId, createdAt, messageId = null, now = this.now() }) {
     const chat = this.getChat(chatId);
     if (!chat) return { allowed: true, reason: 'untracked', chat: null };
     if (chat.membershipVerificationPending) return { allowed: false, reason: 'membership_pending', chat };
     if (!chat.authorized) return { allowed: false, reason: 'unauthorized', chat };
     const created = Number(createdAt);
     if (Number.isFinite(created) && created < chat.eligibleFrom) {
+      if (this.#isEnableTrigger({ chatId, messageId, authEpoch: chat.authEpoch })) {
+        return { allowed: true, reason: 'enable_trigger', chat };
+      }
       return { allowed: false, reason: 'before_eligible', chat };
     }
     return { allowed: true, reason: 'authorized', chat };
+  }
+
+  // 自助启用把 eligible_from 推到启用完成时刻，触发启用的那条消息创建时间必然更早；
+  // 只对该意图绑定、且仍属于当前授权周期的那一条放行，不回拨群级资格窗口。
+  #isEnableTrigger({ chatId, messageId, authEpoch }) {
+    if (typeof messageId !== 'string' || messageId === '') return false;
+    try {
+      const row = this.db.prepare(`
+        SELECT 1 AS matched FROM enable_intents
+        WHERE colleague_id = ? AND chat_id = ? AND trigger_message_id = ?
+          AND status = 'completed' AND bound_auth_epoch = ?
+        LIMIT 1
+      `).get(this.colleagueId, chatId, messageId, authEpoch);
+      return row !== undefined;
+    } catch {
+      // enable_intents 由 openColleagueStore 建表；只有单独构造的局部库可能缺表，缺表时按无例外处理。
+      return false;
+    }
   }
 }

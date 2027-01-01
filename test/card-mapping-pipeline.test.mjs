@@ -14,6 +14,7 @@ import {
 } from './reply-pipeline-test-helpers.mjs';
 import { installCardMappingObserver } from '../src/host/card-mapping-observer.js';
 import { ChatAuthStore } from '../src/host/chat-auth.js';
+import { EnableIntentLedger } from '../src/host/enable-intents.js';
 import { ConfigChangeLedger } from '../src/host/config-changes.js';
 import { AGENT_INTERRUPTED_TEXT } from '../src/host/cards.js';
 
@@ -291,4 +292,37 @@ test('group messages outside chat authorization or eligibility window are droppe
   ctx.pipeline.accept(ctx.state.colleague, frozen, store);
   await ctx.scheduler.runPending();
   assert.equal(actions.calls.length, 2, '存在待恢复配置变更时冻结消息');
+});
+
+test('self-enabled group accepts only the trigger message that crossed its own enable window', async (t) => {
+  const store = await createRealStore(t);
+  const gateway = addOutbound(createCardGateway());
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
+  const actions = createActions({ text: '你好，我在。', sessionId: 'session-enable-trigger-1' });
+  const ctx = setup(t, { store, gateway, gate, actions, colleague: colleagueFast(), now: NOW });
+  installCardMappingObserver({
+    pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
+  });
+  const auth = new ChatAuthStore({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
+  const intents = new EnableIntentLedger({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
+  const enabledAt = NOW + 2000;
+  const enabled = auth.setAllowedConfig({ chatId: 'feishu:oc_g1', allowed: true, now: enabledAt }).chat;
+  const begun = intents.begin({
+    chatId: 'feishu:oc_g1', policy: 'self', addedBy: 'ou_adder', triggerMessageId: 'feishu:om_trigger', now: enabledAt,
+  });
+  intents.complete({ intentId: begun.intent.intentId, boundAuthEpoch: enabled.authEpoch, now: enabledAt });
+
+  const older = humanMessage({ messageId: 'feishu:om_older', createdAt: NOW - 1000, updateTime: NOW - 1000 });
+  const trigger = humanMessage({ messageId: 'feishu:om_trigger', createdAt: NOW + 1000, updateTime: NOW + 1000 });
+  recordRows(store, [older, trigger]);
+  ctx.pipeline.accept(ctx.state.colleague, older, store);
+  assert.equal(store.getMessage('feishu:om_older').replyState, 'skipped');
+  assert.equal(store.getMessage('feishu:om_older').inboundPhase, 'before_eligible');
+  assert.equal(actions.calls.length, 0);
+
+  ctx.pipeline.accept(ctx.state.colleague, trigger, store);
+  await ctx.scheduler.runPending();
+  await waitFor(() => store.getMessage('feishu:om_trigger').replyState === 'replied');
+  assert.equal(actions.calls.length, 1);
+  assert.equal(store.getMessage('feishu:om_older').replyState, 'skipped', '群级资格窗口不回拨');
 });
