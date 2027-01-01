@@ -2,6 +2,7 @@ import * as defaultSdk from '@larksuiteoapi/node-sdk';
 import { createReadStream } from 'node:fs';
 import { parseFeishuContent } from './feishu-content.js';
 import { extractPermissionScopes, PERMISSION_DENIED_CODE } from './permissions.js';
+import { ChannelError } from './channels/contract.js';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -17,15 +18,10 @@ const CARD_STRUCTURE_KEYS = ['schema', 'body', 'elements', 'header', 'config', '
 const CARD_TEXT_KEYS = new Set(['text', 'content', 'title', 'subtitle', 'description', 'placeholder', 'label', 'alt', 'fallback']);
 const PLACEHOLDER_TEXT_PATTERN = /^\[(?:卡片消息|富文本消息|[^\]]*消息，内容未展开)\]$/;
 
-export class FeishuGatewayError extends Error {
+export class FeishuGatewayError extends ChannelError {
   constructor(message, { outcome = null, code = null, cause, outbound = null } = {}) {
-    super(message, cause ? { cause } : undefined);
+    super(message, { outcome, code, cause, outbound, platform: 'feishu' });
     this.name = 'FeishuGatewayError';
-    this.outcome = outcome ?? (outbound?.status === 'unknown' ? 'unknown' : 'failed');
-    this.code = code;
-    this.outbound = outbound ? { ...outbound } : null;
-    this.status = this.outbound?.status ?? null;
-    this.reasonKind = this.outbound?.reasonKind ?? null;
   }
 }
 

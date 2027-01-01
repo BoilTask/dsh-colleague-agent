@@ -235,6 +235,8 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     || generateColleagueId();
   if (!COLLEAGUE_ID_PATTERN.test(id)) throw new ConfigValidationError('id', '格式不正确');
   const label = requiredString(input.label, 'label', { max: 40 });
+  const channel = optionalString(input.channel, 'channel', { max: 32 }) || 'feishu';
+  if (channel !== 'feishu') throw new ConfigValidationError('channel', '当前只支持 feishu');
   const feishu = requireRecord(input.feishu, 'feishu');
   const brand = feishu.brand === undefined ? 'feishu' : feishu.brand;
   if (brand !== 'feishu' && brand !== 'lark') {
@@ -284,6 +286,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
   const result = {
     id,
     label,
+    channel,
     enabled: booleanValue(input.enabled, 'enabled', true),
     language,
     feishu: {

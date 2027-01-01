@@ -10,7 +10,7 @@ import {
   buildProgressCard,
 } from './cards.js';
 import { CARD_CONTINUATION_TTL_MS } from './reply-mapping.js';
-import { FeishuGatewayError } from './feishu-gateway.js';
+import { ChannelError } from './channels/contract.js';
 import { ChatAuthStore } from './chat-auth.js';
 
 const PROGRESS_UPDATE_DELAY_MS = 250;
@@ -20,7 +20,7 @@ function safeMessage(error) {
 }
 
 function gatewayOutcome(error) {
-  if (error instanceof FeishuGatewayError) return error.outcome === 'failed' ? 'failed' : 'unknown';
+  if (error instanceof ChannelError) return error.outcome === 'failed' ? 'failed' : 'unknown';
   return 'unknown';
 }
 

@@ -43,6 +43,7 @@ test('normalizeMessageEvent handles flattened Feishu WS payloads and marks menti
   assert.equal(sourceVersion, contentVersion);
   assert.deepEqual(rest, {
     kind: 'message',
+    platform: 'feishu',
     eventId: 'evt_1',
     eventType: 'im.message.receive_v1',
     appId: 'cli_abc123',

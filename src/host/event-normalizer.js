@@ -122,6 +122,7 @@ export function normalizeMessageEvent(payload, { botOpenId = null } = {}) {
   const appId = identifier(header?.app_id) ?? identifier(body.app_id);
   const messageEvent = {
     kind: 'message',
+    platform: 'feishu',
     eventId,
     eventType: eventType ?? 'im.message.receive_v1',
     appId,

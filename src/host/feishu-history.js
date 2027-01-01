@@ -39,6 +39,7 @@ export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId 
     : [];
   const historyMessage = {
     kind: 'message',
+    platform: 'feishu',
     eventId: `history:${messageId}`,
     eventType: 'history',
     appId: null,

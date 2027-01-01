@@ -26,7 +26,10 @@ import {
   normalizeRecallEvent,
 } from './event-normalizer.js';
 import { isTrustedHumanSender } from './interaction-auth.js';
-import { FeishuGateway, FeishuGatewayError } from './feishu-gateway.js';
+import { FeishuGateway } from './feishu-gateway.js';
+import { ChannelError } from './channels/contract.js';
+import { FeishuChannelAdapter } from './channels/feishu-adapter.js';
+import { ChannelRegistry } from './channels/registry.js';
 import { normalizeHistoryMessage } from './feishu-history.js';
 import { ApprovalBroker } from './approval-broker.js';
 import { QuestionBroker } from './question-broker.js';
@@ -228,7 +231,7 @@ export class FeishuColleagueService {
     this.defaultWorkspace = defaultWorkspace;
     this.configStore = new ConfigStore({ dataDir, defaultWorkspace });
     this.credentials = new CredentialStore(credentials);
-    this.gateway = gateway ?? new FeishuGateway({
+    const rawGateway = gateway ?? new FeishuGateway({
       logger,
       onMessage: (colleagueId, payload) => this.handleMessageEvent(colleagueId, payload),
       onRecall: (colleagueId, payload) => this.handleRecallEvent(colleagueId, payload),
@@ -236,6 +239,11 @@ export class FeishuColleagueService {
       onBotRemoved: (colleagueId, payload) => this.handleBotRemovedEvent(colleagueId, payload),
       onChatUpdated: (colleagueId, payload) => this.handleChatUpdatedEvent(colleagueId, payload),
       onCardAction: (colleagueId, payload) => this.handleCardAction(colleagueId, payload),
+    });
+    this.gateway = rawGateway instanceof ChannelRegistry ? rawGateway : new ChannelRegistry({
+      adapters: { feishu: new FeishuChannelAdapter({ gateway: rawGateway }) },
+      resolvePlatform: (colleagueId) => this.configStore.findColleague(colleagueId)?.channel ?? 'feishu',
+      logger,
     });
     const registrationOptions = {
       logger,
@@ -1771,7 +1779,7 @@ export class FeishuColleagueService {
       try {
         items = await this.gateway.listChatMessages(colleagueId, chatId, { max: 100 });
       } catch (error) {
-        const code = error instanceof FeishuGatewayError ? error.code : null;
+        const code = error instanceof ChannelError ? error.code : null;
         if (code === 230050 || code === 230073 || code === 10050) {
           store.recordSimpleEvent({ eventId: marker, kind: 'history_backfill' });
           this.logger.info?.(`[colleague-agent] 群历史不可见，之后只从入群后开始：${colleagueId} / ${chatId}`);
@@ -2282,7 +2290,7 @@ export class FeishuColleagueService {
         await this.gateway.connect(existing, secret);
       }
     } catch (error) {
-      if (error instanceof FeishuGatewayError) {
+      if (error instanceof ChannelError) {
         throw new ApiError(502, `连接测试失败：${safeLogMessage(error)}`);
       }
       throw error;
@@ -2417,7 +2425,7 @@ export class FeishuColleagueService {
         message: `已以同事「${colleague.label}」向群 ${chatId} 代发${kind === 'text' ? '文本' : '互动卡片'}（message_id=${sent.providerMessageId}）。`,
       };
     } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const outcome = error instanceof ChannelError ? error.outcome : 'unknown';
       store.updateAgentOutboxStatus(intent.entry.id, outcome === 'unknown' ? 'unknown' : 'failed', {
         error: safeLogMessage(error),
       });
@@ -2879,7 +2887,7 @@ export class FeishuColleagueService {
       store.updateOutboxStatus(entry.id, 'sent', { providerMessageId: sent.providerMessageId });
       this.logger.info?.(`[colleague-agent] ${logLabel}已发送：${colleagueId} / ${entry.replyToMessageId ?? entry.chatId}`);
     } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const outcome = error instanceof ChannelError ? error.outcome : 'unknown';
       const status = outcome === 'failed' ? 'failed' : 'unknown';
       try {
         store.updateOutboxStatus(entry.id, status, { error: safeLogMessage(error) });

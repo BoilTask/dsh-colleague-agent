@@ -3,7 +3,7 @@ import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:f
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FeishuGatewayError } from './feishu-gateway.js';
+import { ChannelError } from './channels/contract.js';
 import { AttachmentUploadLedger } from './attachment-uploads.js';
 import {
   formatMessageForPrompt,
@@ -4381,7 +4381,7 @@ export class ReplyPipeline {
         cardkit: { cardId, sequence: 0, createdAt: this.now() },
       };
     } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const outcome = error instanceof ChannelError ? error.outcome : 'unknown';
       if (outcome === 'failed') {
         this.logger.warn?.(`[colleague-agent] 发送 CardKit 卡片未成功，回退 PATCH 卡片：${colleague.id} / ${message.messageId} / ${safeMessage(error)}`);
         try {
@@ -4397,7 +4397,7 @@ export class ReplyPipeline {
           if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
           return { ...baseProgress, messageId: fallback.providerMessageId };
         } catch (fallbackError) {
-          const fallbackOutcome = fallbackError instanceof FeishuGatewayError ? fallbackError.outcome : 'unknown';
+          const fallbackOutcome = fallbackError instanceof ChannelError ? fallbackError.outcome : 'unknown';
           const fallbackStatus = fallbackOutcome === 'failed' ? 'failed' : 'unknown';
           try {
             store.updateOutboxStatus(intent.entry.id, fallbackStatus, { error: safeMessage(fallbackError) });
@@ -4474,7 +4474,7 @@ export class ReplyPipeline {
           replyInThread,
         });
       } catch (error) {
-        const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+        const outcome = error instanceof ChannelError ? error.outcome : 'unknown';
         if (outcome !== 'failed' || spinnerImageKey === '') throw error;
         this.#invalidateSpinnerImage(colleague.id);
         spinnerImageKey = '';
@@ -4488,7 +4488,7 @@ export class ReplyPipeline {
       if (stopTitleWatcher) this.#stopTitleWatcher(this.#chatKey(colleague.id, message.chatId));
       return { ...baseProgress, messageId: result.providerMessageId, spinnerImageKey };
     } catch (error) {
-      const outcome = error instanceof FeishuGatewayError ? error.outcome : 'unknown';
+      const outcome = error instanceof ChannelError ? error.outcome : 'unknown';
       const status = outcome === 'failed' ? 'failed' : 'unknown';
       try {
         store.updateOutboxStatus(intent.entry.id, status, { error: safeMessage(error) });
@@ -5086,7 +5086,7 @@ export class ReplyPipeline {
 
   async #callGateway(op, args = []) {
     const mapThrown = (error) => {
-      if (error instanceof FeishuGatewayError) {
+      if (error instanceof ChannelError) {
         if (error.outbound?.status) {
           return {
             status: error.outbound.status,
@@ -6418,7 +6418,7 @@ export class ReplyPipeline {
           return {
             ok: false,
             result: {
-              status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+              status: error instanceof ChannelError && error.outcome === 'failed' ? 'rejected' : 'unknown',
               error,
             },
           };
@@ -6472,7 +6472,7 @@ export class ReplyPipeline {
         return {
           ok: false,
           result: {
-            status: error instanceof FeishuGatewayError && error.outcome === 'failed' ? 'rejected' : 'unknown',
+            status: error instanceof ChannelError && error.outcome === 'failed' ? 'rejected' : 'unknown',
             error,
           },
         };

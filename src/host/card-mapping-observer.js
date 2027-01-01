@@ -17,7 +17,7 @@ import {
   INTERRUPTED_TEXT,
   INTERRUPTED_BY_USER_TEXT,
 } from './cards.js';
-import { FeishuGatewayError } from './feishu-gateway.js';
+import { ChannelError } from './channels/contract.js';
 import { messageThreadKey } from './topic.js';
 import { ReactionLedger } from './reaction-ledger.js';
 import { ChatAuthStore } from './chat-auth.js';
@@ -87,7 +87,7 @@ export function cardOutcomeKind(card) {
 }
 
 function errorOutcome(error) {
-  if (error instanceof FeishuGatewayError) return error.outcome === 'failed' ? 'failed' : 'unknown';
+  if (error instanceof ChannelError) return error.outcome === 'failed' ? 'failed' : 'unknown';
   return 'unknown';
 }
 
