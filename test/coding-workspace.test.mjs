@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -34,7 +34,7 @@ test('inspectGitWorkspace rejects non-git and dirty workspaces', async (t) => {
   const repo = await createRepo(t);
   const clean = await inspectGitWorkspace(repo);
   assert.equal(clean.ok, true);
-  assert.equal(clean.repositoryRoot, repo);
+  assert.equal(await realpath(clean.repositoryRoot), await realpath(repo));
 
   await mkdir(path.join(repo, '.colleague-agent', 'inbound', 'msg'), { recursive: true });
   await writeFile(path.join(repo, '.colleague-agent', 'inbound', 'msg', '1-file.txt'), 'plugin data\n', 'utf8');
