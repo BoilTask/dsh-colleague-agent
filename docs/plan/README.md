@@ -20,3 +20,4 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-流式与多轮交互调研.md](feishu-ai-colleague/design/feishu-ai-colleague-流式与多轮交互调研.md) | 阶段 1、2 已实现 | 准备实现流式回复、工具步骤展示或审批卡片交互前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md](feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md) | 已实现（2026-12-31，自动化测试通过，真机验收待执行） | 实现、评审或排查同事主/辅助模型、思考等级、同事默认模型与 `chat_model_state` 前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-本地化设计.md](feishu-ai-colleague/design/feishu-ai-colleague-本地化设计.md) | 已实现（2026-12-31，自动化测试通过） | 修改插件语言设置、文案词典、语言检测或本地化测试前读 |
+| [multi-channel/design/multi-channel-讨论稿.md](multi-channel/design/multi-channel-讨论稿.md) | 讨论中（尚未确认方案，未实施） | 继续讨论多平台接入、跨平台记忆、身份关联或 DSH 入口前读 |
