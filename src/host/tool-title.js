@@ -575,7 +575,9 @@ function specializedSummary(name, args, locale = currentLocale()) {
     return null;
   }
   if (name === 'colleague_coding_changes') {
-    const action = args?.action === 'apply' ? '应用改动' : '查看差异';
+    const action = args?.action === 'apply'
+      ? '应用改动'
+      : (args?.action === 'discard' ? '丢弃工作树改动' : '查看差异');
     return { target: action, asCode: false };
   }
   if (name === 'cua' || name === 'cua_run_code') {

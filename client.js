@@ -149,7 +149,7 @@ window.__ModuleLoader__.load({
       },
       codingDelegation: {
         title: '编码专家委派',
-        hint: '允许同事把适合的编码任务交给 DSH 已启用的官方 Codex / Claude Code 子智能体。委派会在独立 Git 工作树中运行，要求当前工作区干净且 DSH 工作树服务可用。没有启用官方插件时，不会显示委派工具，也不影响正常回复。',
+        hint: '允许同事把适合的编码任务交给 DSH 已启用的官方 Codex / Claude Code 子智能体。委派会在独立 Git 工作树中运行，要求当前工作区干净且 DSH 工作树服务可用；完成后可查看差异、应用到主工作区或丢弃工作树。没有启用官方插件时，不会显示委派工具，也不影响正常回复。',
         toggle: '允许同事使用外部编码专家',
         enabledHint: '开启后同事可按任务判断是否委派；受控模式下每次委派仍需审批白名单成员批准。外部专家的模型、思考强度和进度由官方插件配置决定。',
         disabledHint: '当前已关闭外部编码专家委派；同事仍可使用 DSH 自己的工具和子任务。',
@@ -435,7 +435,7 @@ window.__ModuleLoader__.load({
       },
       codingDelegation: {
         title: 'Coding expert delegation',
-        hint: 'Lets colleagues hand suitable coding tasks to the official Codex or Claude Code subagents enabled in DSH. Delegation runs in an isolated Git worktree and requires a clean current workspace plus the DSH worktree service. Without those plugins, no delegation tool is shown and normal replies keep working.',
+        hint: 'Lets colleagues hand suitable coding tasks to the official Codex or Claude Code subagents enabled in DSH. Delegation runs in an isolated Git worktree and requires a clean current workspace plus the DSH worktree service; afterwards the diff can be reviewed, applied to the main workspace, or discarded. Without those plugins, no delegation tool is shown and normal replies keep working.',
         toggle: 'Allow colleagues to use external coding experts',
         enabledHint: 'When enabled, colleagues decide per task whether to delegate. In controlled mode every delegation still needs approval from the whitelist. The external expert’s model, reasoning effort, and progress are controlled by the official plugin configuration.',
         disabledHint: 'External coding expert delegation is off. Colleagues can still use DSH’s own tools and subagents.',

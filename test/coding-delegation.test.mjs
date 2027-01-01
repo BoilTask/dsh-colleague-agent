@@ -115,6 +115,15 @@ function createFakeGit() {
   return git;
 }
 
+function createMetaStore() {
+  const meta = new Map();
+  return {
+    meta,
+    getMeta(key, fallback = null) { return meta.has(key) ? meta.get(key) : fallback; },
+    setMeta(key, value) { meta.set(key, value); },
+  };
+}
+
 test('coding expert prompt distinguishes disabled, no providers, available and unavailable mentions', () => {
   const disabled = buildCodingDelegationPrompt({ enabled: false, experts: [], toolReady: false });
   assert.match(disabled, /管理员已关闭/);
@@ -312,6 +321,7 @@ test('coding delegation tool serializes external runs and reports provider start
   assert.equal(failed.started, false);
   assert.match(failed.message, /启动 Codex 失败：initialize failed/);
   assert.match(failed.message, /不会自动改用其他专家/);
+  assert.equal(git.calls.some((args) => args.includes('worktree') && args.includes('remove')), true);
 });
 
 test('coding delegation requires an isolated clean git worktree and does not start when it is unavailable', async () => {
@@ -396,4 +406,90 @@ test('coding changes tool reviews and applies changes from the latest isolated w
   const missing = await changesTool.execute({ action: 'review', workspace: '/tmp/not-found' }, { agent, signal });
   assert.equal(missing.ok, false);
   assert.match(missing.message, /没有找到对应的隔离编码工作树/);
+});
+
+test('coding worktree records survive a controller restart through the colleague store', async () => {
+  const { agent, tools } = createAgent();
+  const rootCtx = createRoot();
+  const subagents = createSubagents(['codex']);
+  const worktrees = createWorktrees();
+  const git = createFakeGit();
+  const store = createMetaStore();
+  const signal = new AbortController().signal;
+
+  const first = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    getStore: () => store,
+    git,
+  });
+  first.sync();
+  const started = await tools.tools.get(CODING_DELEGATION_TOOL_NAME).execute({ expert: 'codex', task: '修复测试' }, { agent, signal });
+  assert.equal(started.started, true);
+  assert.equal(store.meta.has('coding.worktrees:agent-1'), true);
+  first.dispose();
+  rootCtx.emit('subagent/end', { id: 'child-1' });
+
+  const second = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    getStore: () => store,
+    git,
+  });
+  const restored = second.sync();
+  assert.equal(restored.changesReady, true);
+  const changesTool = tools.tools.get(CODING_CHANGES_TOOL_NAME);
+  assert.ok(changesTool);
+  const review = await changesTool.execute({ action: 'review' }, { agent, signal });
+  assert.equal(review.ok, true);
+  assert.equal(review.workspace, '/tmp/colleague-worktrees/wt-1');
+  const applied = await changesTool.execute({ action: 'apply' }, { agent, signal });
+  assert.equal(applied.ok, true);
+  const stored = JSON.parse(store.meta.get('coding.worktrees:agent-1'));
+  assert.equal(stored.length, 1);
+  assert.equal(typeof stored[0].appliedAt, 'number');
+  assert.equal(tools.tools.has(CODING_CHANGES_TOOL_NAME), true);
+  const discarded = await changesTool.execute({ action: 'discard' }, { agent, signal });
+  assert.equal(discarded.ok, true);
+  assert.deepEqual(JSON.parse(store.meta.get('coding.worktrees:agent-1')), []);
+  assert.equal(tools.tools.has(CODING_CHANGES_TOOL_NAME), false);
+});
+
+test('coding changes tool can discard an unapplied worktree and remove its record', async () => {
+  const { agent, tools } = createAgent();
+  const rootCtx = createRoot();
+  const subagents = createSubagents(['codex']);
+  const worktrees = createWorktrees();
+  const git = createFakeGit();
+  const store = createMetaStore();
+  const signal = new AbortController().signal;
+  const controller = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    getStore: () => store,
+    git,
+  });
+  controller.sync();
+  await tools.tools.get(CODING_DELEGATION_TOOL_NAME).execute({ expert: 'codex', task: '修复测试' }, { agent, signal });
+  rootCtx.emit('subagent/end', { id: 'child-1' });
+  const changesTool = tools.tools.get(CODING_CHANGES_TOOL_NAME);
+  const discarded = await changesTool.execute({ action: 'discard' }, { agent, signal });
+  assert.equal(discarded.ok, true);
+  assert.match(discarded.message, /已移除隔离工作树/);
+  assert.equal(git.calls.some((args) => args.includes('remove') && args.includes('--force')), true);
+  assert.equal(git.calls.some((args) => args.includes('branch') && args.includes('-D')), true);
+  assert.equal(tools.tools.has(CODING_CHANGES_TOOL_NAME), false);
+  assert.deepEqual(JSON.parse(store.meta.get('coding.worktrees:agent-1')), []);
 });

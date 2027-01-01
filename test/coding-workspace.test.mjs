@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
   applyWorktreeChanges,
+  discardWorktree,
   inspectGitWorkspace,
   reviewWorktreeChanges,
   runGit,
@@ -78,4 +79,22 @@ test('reviewWorktreeChanges reads tracked and untracked changes and applyWorktre
   const second = await applyWorktreeChanges(record);
   assert.equal(second.ok, false);
   assert.match(second.message, /主工作区有未提交改动/);
+});
+
+test('discardWorktree removes an unapplied worktree and its branch', async (t) => {
+  const repo = await createRepo(t);
+  const pool = path.join(repo, '.agents', 'worktrees');
+  const worktree = path.join(pool, 'discard-me');
+  await mkdir(pool, { recursive: true });
+  await writeFile(path.join(pool, '.gitignore'), '*\n', 'utf8');
+  const added = await runGit(['-C', repo, 'worktree', 'add', '-q', '-b', 'discard-branch', worktree, 'HEAD']);
+  assert.equal(added.ok, true, added.stderr);
+  await writeFile(path.join(worktree, 'a.txt'), 'changed\n', 'utf8');
+
+  const discarded = await discardWorktree({ path: worktree, branch: 'discard-branch', repositoryRoot: repo });
+  assert.equal(discarded.ok, true, discarded.message);
+  assert.match(discarded.message, /已移除隔离工作树/);
+  await assert.rejects(stat(worktree));
+  const branches = await runGit(['-C', repo, 'branch', '--list', 'discard-branch']);
+  assert.equal(branches.stdout.trim(), '');
 });

@@ -562,6 +562,7 @@ export class DshAgentRuntime {
         const context = this.#runContexts.get(agent.id);
         return context?.workspace?.cwd ?? context?.workspace?.mainDirectory ?? '';
       },
+      getStore: () => this.#runContexts.get(agent.id)?.store ?? null,
       restoreCwd: async (target, cwd, signal) => {
         if (!this.workingDirectory || typeof this.workingDirectory.set !== 'function') return;
         await this.workingDirectory.set(target, cwd, signal);

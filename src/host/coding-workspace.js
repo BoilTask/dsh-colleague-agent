@@ -142,3 +142,18 @@ export async function applyWorktreeChanges(record, { git = runGit } = {}) {
     await rm(directory, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+export async function discardWorktree(record, { git = runGit } = {}) {
+  const worktree = typeof record?.path === 'string' ? record.path : '';
+  const repositoryRoot = typeof record?.repositoryRoot === 'string' ? record.repositoryRoot : '';
+  const branch = typeof record?.branch === 'string' ? record.branch : '';
+  if (worktree === '' || repositoryRoot === '') return { ok: false, message: '找不到隔离工作树或主工作区。' };
+  const removed = await git(['-C', repositoryRoot, 'worktree', 'remove', '--force', worktree]);
+  if (!removed.ok) return { ok: false, message: `移除隔离工作树失败：${cleanGitError(removed)}` };
+  let branchNote = '';
+  if (branch !== '') {
+    const deleted = await git(['-C', repositoryRoot, 'branch', '-D', branch]);
+    if (!deleted.ok) branchNote = `；分支 ${branch} 未能删除：${cleanGitError(deleted)}`;
+  }
+  return { ok: true, message: `已移除隔离工作树${branchNote}` };
+}

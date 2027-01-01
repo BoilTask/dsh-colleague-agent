@@ -60,6 +60,9 @@ test('workspace file tools and web_search are allowed, commands and outside path
   const applyChanges = policy(CODING_CHANGES_TOOL_NAME, { action: 'apply' });
   assert.equal(applyChanges.kind, 'ask');
   assert.match(applyChanges.reason, /应用到主工作区/);
+  const discardChanges = policy(CODING_CHANGES_TOOL_NAME, { action: 'discard' });
+  assert.equal(discardChanges.kind, 'ask');
+  assert.match(discardChanges.reason, /移除隔离工作树/);
   for (const name of MEMORY_TOOL_NAMES) {
     assert.deepEqual(policy(name, {}), { kind: 'allow' });
   }
@@ -225,6 +228,7 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall(CODING_DELEGATION_TOOL_NAME, { expert: 'codex', task: '修复测试失败' }), /^委派编码任务：codex · 修复测试失败/);
   assert.equal(summarizeToolCall(CODING_CHANGES_TOOL_NAME, { action: 'review' }), '编码任务改动：查看差异');
   assert.match(summarizeToolCall(CODING_CHANGES_TOOL_NAME, { action: 'apply' }), /^编码任务改动：应用到主工作区/);
+  assert.equal(summarizeToolCall(CODING_CHANGES_TOOL_NAME, { action: 'discard' }), '编码任务改动：丢弃并移除工作树');
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);

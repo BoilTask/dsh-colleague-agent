@@ -162,7 +162,9 @@ export function summarizeToolCall(toolName, args) {
     return `委派编码任务：${truncate(`${expert} · ${task}`, 240)}`;
   }
   if (toolName === CODING_CHANGES_TOOL_NAME) {
-    const action = input.action === 'apply' ? '应用到主工作区' : '查看差异';
+    const action = input.action === 'apply'
+      ? '应用到主工作区'
+      : (input.action === 'discard' ? '丢弃并移除工作树' : '查看差异');
     const workspace = typeof input.workspace === 'string' && input.workspace.trim() !== '' ? ` · ${truncate(input.workspace, 120)}` : '';
     return `编码任务改动：${action}${workspace}`;
   }
@@ -253,11 +255,16 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
     };
   }
   if (name === CODING_CHANGES_TOOL_NAME) {
-    if (args.action === 'apply') {
+    if (args.action === 'apply' || args.action === 'discard') {
+      const isDiscard = args.action === 'discard';
       return {
         kind: 'ask',
-        reason: '将隔离工作树的改动应用到主工作区需要白名单成员批准',
-        displayReason: { en: 'Apply coding changes to the main workspace (approval required)', zh: '将编码改动应用到主工作区需要审批' },
+        reason: isDiscard
+          ? '移除隔离工作树并丢弃未应用改动需要白名单成员批准'
+          : '将隔离工作树的改动应用到主工作区需要白名单成员批准',
+        displayReason: isDiscard
+          ? { en: 'Discard coding worktree changes (approval required)', zh: '丢弃隔离工作树改动需要审批' }
+          : { en: 'Apply coding changes to the main workspace (approval required)', zh: '将编码改动应用到主工作区需要审批' },
       };
     }
     return { kind: 'allow' };
