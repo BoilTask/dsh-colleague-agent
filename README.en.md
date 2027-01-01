@@ -150,7 +150,7 @@ See [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECU
 - **Runtime**: the plugin runs with DSH; the bot is offline when DSH is closed or the machine sleeps. There is no standalone daemon.
 - **Memory boundary**: colleague-wide cross-chat memory is by design, not full isolation; use `local` visibility or team shared knowledge for private content.
 - **Unrestricted mode**: disables plugin-level approvals; enable it only in trusted environments.
-- **Platform**: Feishu / Lark only for now; more integrations are planned with no timeline yet.
+- **Platform**: Feishu / Lark and official QQ bots are supported. The QQ channel does not yet support attachments, message history, reactions, threads, or card interactions; personal WeChat and other platforms are not planned yet.
 
 ## Development and testing
 
