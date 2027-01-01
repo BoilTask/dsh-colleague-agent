@@ -31,6 +31,12 @@ import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 import { describeToolHint } from './tool-title.js';
 import { ACTIVITY_TOOL_NAME } from './tool-names.js';
 import {
+  buildCodingDelegationPrompt,
+  CODING_DELEGATION_SECTION,
+  createCodingDelegationController,
+  getAvailableCodingExperts,
+} from './coding-delegation.js';
+import {
   ModelCatalog,
   lowestReasoningEffort,
   modelSelectionsEqual,
@@ -380,6 +386,7 @@ export class DshAgentRuntime {
   #treeDisposers = [];
   #delegatedContextAgents = new WeakSet();
   #teamModeWarned = false;
+  #codingControllers = new Map();
 
   constructor({
     rootCtx = null,
@@ -395,6 +402,7 @@ export class DshAgentRuntime {
     getSharedKnowledge = null,
     getDefaults = null,
     getActivity = null,
+    getCodingDelegationEnabled = null,
     memory = null,
     llm = null,
     modelCatalog = null,
@@ -419,6 +427,7 @@ export class DshAgentRuntime {
     this.getSharedKnowledge = getSharedKnowledge;
     this.getDefaults = getDefaults;
     this.getActivity = typeof getActivity === 'function' ? getActivity : null;
+    this.getCodingDelegationEnabled = typeof getCodingDelegationEnabled === 'function' ? getCodingDelegationEnabled : null;
     this.memory = memory;
     this.llm = llm;
     this.modelCatalog = modelCatalog
@@ -510,11 +519,85 @@ export class DshAgentRuntime {
     bind('session/event', (session, event) => this.#handleTreeSessionEvent(session, event));
     bind('subagent/start', (info) => this.#handleSubagentStart(info));
     bind('subagent/end', (info) => this.#handleSubagentEnd(info));
+    bind('subagent/provider-added', () => this.#refreshCodingDelegation());
+    bind('subagent/provider-removed', () => this.#refreshCodingDelegation());
   }
 
   #subagentService() {
     const service = this.rootCtx?.get?.('subagents') ?? this.rootCtx?.subagents ?? null;
     return service && typeof service === 'object' ? service : null;
+  }
+
+  #codingDelegationEnabled() {
+    if (!this.getCodingDelegationEnabled) return true;
+    try {
+      return this.getCodingDelegationEnabled() !== false;
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 读取编码专家委派开关失败，按关闭处理：${safeMessage(error)}`);
+      return false;
+    }
+  }
+
+  #ensureCodingDelegation(agent) {
+    const existing = this.#codingControllers.get(agent.id);
+    if (existing && existing.agent === agent) return existing;
+    if (existing) {
+      try {
+        existing.dispose();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 释放旧编码专家委派控制器失败：${safeMessage(error)}`);
+      }
+      this.#codingControllers.delete(agent.id);
+    }
+    const controller = createCodingDelegationController({
+      agent,
+      rootCtx: this.rootCtx,
+      logger: this.logger,
+      getEnabled: () => this.#codingDelegationEnabled(),
+      getSubagents: () => this.#subagentService(),
+    });
+    this.#codingControllers.set(agent.id, controller);
+    return controller;
+  }
+
+  #updateCodingDelegationPrompt(agent, promptState, userText = '') {
+    try {
+      const controller = this.#ensureCodingDelegation(agent);
+      const state = controller.sync({ userText });
+      if (promptState) promptState.codingDelegation = buildCodingDelegationPrompt({ ...state, userText });
+      return state;
+    } catch (error) {
+      this.logger.warn?.(`[colleague-agent] 同步编码专家委派状态失败：${safeMessage(error)}`);
+      if (promptState) {
+        promptState.codingDelegation = buildCodingDelegationPrompt({ enabled: true, experts: [], toolReady: false, userText });
+      }
+      return null;
+    }
+  }
+
+  #refreshCodingDelegation() {
+    for (const controller of this.#codingControllers.values()) {
+      try {
+        const state = controller.sync({ userText: controller.lastUserText });
+        for (const entry of this.#handles.values()) {
+          if (entry.agent?.id !== controller.agent.id) continue;
+          entry.promptState.codingDelegation = buildCodingDelegationPrompt({ ...state, userText: controller.lastUserText });
+        }
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 刷新编码专家委派状态失败：${safeMessage(error)}`);
+      }
+    }
+  }
+
+  refreshCodingDelegation() {
+    this.#refreshCodingDelegation();
+  }
+
+  getCodingDelegationStatus() {
+    return {
+      enabled: this.#codingDelegationEnabled(),
+      experts: getAvailableCodingExperts(this.#subagentService()).map((expert) => ({ id: expert.id, label: expert.label })),
+    };
   }
 
   #teamService() {
@@ -1012,6 +1095,12 @@ export class DshAgentRuntime {
         text: () => promptState.model,
         interpolate: false,
       });
+      agentCtx.systemPrompt.section({
+        name: CODING_DELEGATION_SECTION,
+        order: 186,
+        text: () => promptState.codingDelegation,
+        interpolate: false,
+      });
       if (!this.#isUnrestricted()) {
         if (!agentCtx?.tools || typeof agentCtx.tools.restrict !== 'function') {
           throw new Error('DSH 工具限制服务不可用，拒绝创建未限制工具的 Agent');
@@ -1025,7 +1114,7 @@ export class DshAgentRuntime {
     };
   }
 
-  #prepareAgent(agent) {
+  #prepareAgent(agent, promptState = null) {
     try {
       this.approval?.setPolicy?.(agent, 'ask');
     } catch (error) {
@@ -1041,6 +1130,7 @@ export class DshAgentRuntime {
     this.#registerMidRunTool(agent);
     this.#registerActivityTool(agent);
     this.#bindQuestionAnswerer(agent);
+    this.#updateCodingDelegationPrompt(agent, promptState, '');
   }
 
   #registerMemoryToolSuite(agent) {
@@ -2505,7 +2595,7 @@ export class DshAgentRuntime {
       this.#handles.delete(key);
     }
     if (!workspace.mainDirectory) throw new Error('工作区主目录为空');
-    const promptState = { chat: '', mentions: '', workspace: '', model: '' };
+    const promptState = { chat: '', mentions: '', workspace: '', model: '', codingDelegation: '' };
     const setup = this.#setup(systemPrompt, promptState);
     const storedSessionId = forceNew ? null : (store.getAgentSession?.(key) ?? null);
     if (storedSessionId) {
@@ -2532,7 +2622,7 @@ export class DshAgentRuntime {
       if (handle) {
         const entry = { handle, agent: handle.agent, key, promptState };
         try {
-          this.#prepareAgent(handle.agent);
+          this.#prepareAgent(handle.agent, promptState);
         } catch (error) {
           await handle.dispose().catch((disposeError) => {
             this.logger.warn?.(`[colleague-agent] 释放无法绑定策略的会话失败（${key}）：${safeMessage(disposeError)}`);
@@ -2560,7 +2650,7 @@ export class DshAgentRuntime {
     }
     const entry = { handle, agent: handle.agent, key, promptState };
     try {
-      this.#prepareAgent(handle.agent);
+      this.#prepareAgent(handle.agent, promptState);
     } catch (error) {
       await handle.dispose().catch((disposeError) => {
         this.logger.warn?.(`[colleague-agent] 释放无法绑定策略的会话失败（${key}）：${safeMessage(disposeError)}`);
@@ -2799,6 +2889,15 @@ export class DshAgentRuntime {
   }
 
   async #disposeEntry(entry) {
+    const codingController = this.#codingControllers.get(entry.agent.id);
+    if (codingController) {
+      this.#codingControllers.delete(entry.agent.id);
+      try {
+        codingController.dispose();
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 释放编码专家委派工具失败：${safeMessage(error)}`);
+      }
+    }
     const subagents = this.#subagentService();
     if (subagents && typeof subagents.drainDescendants === 'function') {
       try {
@@ -3162,6 +3261,7 @@ export class DshAgentRuntime {
         promptState.chat = chatContextText;
         promptState.mentions = mentionsContextText;
         promptState.workspace = workspacePrompt;
+        this.#updateCodingDelegationPrompt(agent, promptState, prompt);
         const contextEntries = normalizeInjectedContext(injectedContext);
         const injectedIds = [];
         try {
@@ -3421,6 +3521,14 @@ export class DshAgentRuntime {
     this.#handles.clear();
     this.#provenanceSessions.clear();
     await Promise.allSettled(entries.map((entry) => this.#disposeEntry(entry)));
+    for (const controller of this.#codingControllers.values()) {
+      try {
+        controller.dispose();
+      } catch {
+        // Agent 句柄释放已记录错误，这里只清理剩余控制器。
+      }
+    }
+    this.#codingControllers.clear();
   }
 
   async releaseColleague(colleagueId) {

@@ -339,6 +339,28 @@ test('normalizeConfig accepts explicit unrestrictedAccess and ConfigStore preser
   await assert.rejects(() => store.setUnrestrictedAccess('yes'), /unrestrictedAccess/);
 });
 
+test('normalizeConfig accepts codingDelegation and ConfigStore preserves and toggles it', async (t) => {
+  assert.equal('codingDelegation' in normalizeConfig({ version: 1, colleagues: [] }), false);
+  assert.equal('codingDelegation' in normalizeConfig({ version: 1, colleagues: [], codingDelegation: true }), false);
+  assert.equal(normalizeConfig({ version: 1, colleagues: [], codingDelegation: false }).codingDelegation, false);
+  assert.throws(() => normalizeConfig({ version: 1, colleagues: [], codingDelegation: 'no' }), /codingDelegation/);
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-coding-delegation-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ConfigStore({ dataDir: dir, defaultWorkspace: (id) => path.join(dir, id) });
+  await store.load();
+  assert.equal(store.snapshot().codingDelegation, undefined);
+  assert.equal(await store.setCodingDelegation(false), false);
+  assert.equal(store.snapshot().codingDelegation, false);
+  await store.upsertDefaults({ methodology: '保持委派设置' });
+  await store.upsertColleague(baseColleague({ workspace: path.join(dir, 'xiaotong') }));
+  assert.equal(store.snapshot().codingDelegation, false);
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'config.json'), 'utf8')).codingDelegation, false);
+  assert.equal(await store.setCodingDelegation(true), true);
+  assert.equal('codingDelegation' in store.snapshot(), false);
+  await assert.rejects(() => store.setCodingDelegation('no'), /codingDelegation/);
+});
+
 test('ConfigStore compareAndWriteColleague applies only when the colleague fingerprint matches', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-config-cas-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

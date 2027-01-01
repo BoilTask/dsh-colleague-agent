@@ -58,6 +58,7 @@ function createService() {
     async removeSharedKnowledge(body) { calls.push(['removeSharedKnowledge', body]); return { removed: true, sharedKnowledge: [] }; },
     async saveDefaults(body) { calls.push(['saveDefaults', body]); return this.state; },
     async saveUnrestrictedAccess(body) { calls.push(['saveUnrestrictedAccess', body]); return this.state; },
+    async saveCodingDelegation(body) { calls.push(['saveCodingDelegation', body]); return this.state; },
     async startRegistration(body) {
       calls.push(['startRegistration', body]);
       return { attemptId: 'qr-1', state: 'starting', brand: body?.brand ?? 'feishu', qrSvg: null };
@@ -105,6 +106,7 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/shared-knowledge/remove`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/defaults/save`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/access-mode/save`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/coding-delegation/save`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
@@ -125,6 +127,20 @@ test('POST access-mode/save forwards the unrestricted access flag to the service
   );
   assert.equal(response.status, 200);
   assert.deepEqual(service.calls, [['saveUnrestrictedAccess', { unrestrictedAccess: true }]]);
+});
+
+test('POST coding-delegation/save forwards the delegation flag to the service', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const response = await findRoute(routes, `${ADMIN_API_PREFIX}/coding-delegation/save`).fetch(
+    new Request('http://local/api/colleague-agent/coding-delegation/save', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ codingDelegation: false }),
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(service.calls, [['saveCodingDelegation', { codingDelegation: false }]]);
 });
 
 test('POST defaults/save forwards the default methodology to the service', async () => {

@@ -147,6 +147,18 @@ window.__ModuleLoader__.load({
         disabled: '当前为受控模式。',
         failed: '操作失败：{error}',
       },
+      codingDelegation: {
+        title: '编码专家委派',
+        hint: '允许同事把适合的编码任务交给 DSH 已启用的官方 Codex / Claude Code 子智能体。没有启用官方插件时，不会显示委派工具，也不影响正常回复。',
+        toggle: '允许同事使用外部编码专家',
+        enabledHint: '开启后同事可按任务判断是否委派；受控模式下每次委派仍需审批白名单成员批准。外部专家的模型、思考强度和进度由官方插件配置决定。',
+        disabledHint: '当前已关闭外部编码专家委派；同事仍可使用 DSH 自己的工具和子任务。',
+        detected: '检测到的官方提供方：',
+        noExperts: '未检测到官方 Codex / Claude Code 子智能体，可在 DSH 插件页启用。',
+        save: '保存委派设置',
+        saved: '已保存编码专家委派设置；已有同事会话会同步更新。',
+        failed: '操作失败：{error}',
+      },
       diagHint: '诊断回声开启后，被 @ 的文本消息会收到一条固定回声，不触发正式 AI 回复；关闭后由 AI 判断是否回复。',
       form: {
         newTitle: '添加同事',
@@ -418,6 +430,18 @@ window.__ModuleLoader__.load({
         save: 'Save access mode',
         saved: 'Saved the tool access mode. Switching stops in-flight replies and releases colleague sessions so it takes effect on a new session or next turn.',
         disabled: 'Currently in controlled mode.',
+        failed: 'Operation failed: {error}',
+      },
+      codingDelegation: {
+        title: 'Coding expert delegation',
+        hint: 'Lets colleagues hand suitable coding tasks to the official Codex or Claude Code subagents enabled in DSH. Without those plugins, no delegation tool is shown and normal replies keep working.',
+        toggle: 'Allow colleagues to use external coding experts',
+        enabledHint: 'When enabled, colleagues decide per task whether to delegate. In controlled mode every delegation still needs approval from the whitelist. The external expert’s model, reasoning effort, and progress are controlled by the official plugin configuration.',
+        disabledHint: 'External coding expert delegation is off. Colleagues can still use DSH’s own tools and subagents.',
+        detected: 'Detected official providers: ',
+        noExperts: 'No official Codex or Claude Code subagent detected. Enable them on the DSH Plugins page.',
+        save: 'Save delegation setting',
+        saved: 'Saved coding expert delegation. Existing colleague sessions are updated.',
         failed: 'Operation failed: {error}',
       },
       diagHint: 'With diagnostic echo on, a text message that mentions the bot receives one fixed echo and no AI reply is generated. Turn it off for normal AI judgement and replies.',
@@ -1445,6 +1469,55 @@ window.__ModuleLoader__.load({
             h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t(busy === 'save' ? 'btn.saving' : 'security.save')))));
     }
 
+    function CodingDelegationPanel({ t, value, reload }) {
+      const [enabled, setEnabled] = useState(value?.enabled !== false);
+      const [busy, setBusy] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const experts = Array.isArray(value?.experts) ? value.experts : [];
+
+      useEffect(() => {
+        setEnabled(value?.enabled !== false);
+      }, [value?.enabled]);
+
+      const save = async (event) => {
+        event.preventDefault();
+        setBusy('save');
+        setError('');
+        setNotice('');
+        try {
+          await apiRequest('/coding-delegation/save', { method: 'POST', body: { codingDelegation: enabled } });
+          setNotice(t('codingDelegation.saved'));
+          await reload();
+        } catch (err) {
+          setError(interpolate(t('codingDelegation.failed'), { error: err instanceof Error ? err.message : String(err) }));
+        } finally {
+          setBusy('');
+        }
+      };
+
+      return h('section', { className: 'fcol-card' },
+        h('h3', { className: 'fcol-card-title' }, t('codingDelegation.title')),
+        h('p', { className: 'fcol-hint' }, t('codingDelegation.hint')),
+        error ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, error) : null,
+        notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
+        h('form', { className: 'fcol-field', onSubmit: save },
+          h('label', { className: 'fcol-field-label', htmlFor: 'fcol-coding-delegation' },
+            h('input', {
+              id: 'fcol-coding-delegation',
+              type: 'checkbox',
+              checked: enabled,
+              onChange: (e) => setEnabled(e.target.checked),
+            }),
+            ` ${t('codingDelegation.toggle')}`),
+          h('p', { className: 'fcol-hint' }, enabled ? t('codingDelegation.enabledHint') : t('codingDelegation.disabledHint')),
+          h('p', { className: 'fcol-hint' }, experts.length > 0
+            ? `${t('codingDelegation.detected')}${experts.map((expert) => expert.label ?? expert.id ?? '').filter(Boolean).join('、')}`
+            : t('codingDelegation.noExperts')),
+          h('div', { className: 'fcol-actions' },
+            h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t(busy === 'save' ? 'btn.saving' : 'codingDelegation.save')))));
+    }
+
     function SharedKnowledgePanel({ t, entries, reload }) {
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
@@ -1933,6 +2006,7 @@ window.__ModuleLoader__.load({
         actionError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, actionError) : null,
         notice ? h('div', { className: 'fcol-banner fcol-banner-success', role: 'status' }, notice) : null,
         h(SecurityPanel, { t, value: state?.unrestrictedAccess === true, reload }),
+        h(CodingDelegationPanel, { t, value: state?.codingDelegation, reload }),
         h(DefaultsPanel, { t, value: state?.defaults?.methodology ?? '', reload }),
         h(SharedKnowledgePanel, { t, entries: state?.sharedKnowledge ?? [], reload }),
         state?.loadError ? h('div', { className: 'fcol-banner fcol-banner-warn', role: 'status' },

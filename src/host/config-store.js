@@ -103,7 +103,7 @@ export class ConfigStore {
       const index = colleagues.findIndex((entry) => entry.id === normalized.id);
       if (index === -1) colleagues.push(normalized);
       else colleagues[index] = normalized;
-      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge, defaults: this.#config.defaults, unrestrictedAccess: this.#config.unrestrictedAccess }, {
+      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge, defaults: this.#config.defaults, unrestrictedAccess: this.#config.unrestrictedAccess, codingDelegation: this.#config.codingDelegation }, {
         defaultWorkspace: this.defaultWorkspace,
       });
       await this.#writeConfig(next);
@@ -116,7 +116,7 @@ export class ConfigStore {
     return this.#enqueue(async () => {
       const colleagues = this.#config.colleagues.filter((entry) => entry.id !== id);
       if (colleagues.length === this.#config.colleagues.length) return false;
-      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge, defaults: this.#config.defaults, unrestrictedAccess: this.#config.unrestrictedAccess }, {
+      const next = normalizeConfig({ version: CONFIG_VERSION, colleagues, sharedKnowledge: this.#config.sharedKnowledge, defaults: this.#config.defaults, unrestrictedAccess: this.#config.unrestrictedAccess, codingDelegation: this.#config.codingDelegation }, {
         defaultWorkspace: this.defaultWorkspace,
       });
       await this.#writeConfig(next);
@@ -149,6 +149,7 @@ export class ConfigStore {
         sharedKnowledge: current,
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: this.#config.codingDelegation,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -169,6 +170,7 @@ export class ConfigStore {
         sharedKnowledge: remaining,
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: this.#config.codingDelegation,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -184,6 +186,7 @@ export class ConfigStore {
         sharedKnowledge: this.#config.sharedKnowledge,
         defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: this.#config.codingDelegation,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
@@ -200,10 +203,28 @@ export class ConfigStore {
         sharedKnowledge: this.#config.sharedKnowledge,
         defaults: this.#config.defaults,
         unrestrictedAccess: value,
+        codingDelegation: this.#config.codingDelegation,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;
       return next.unrestrictedAccess === true;
+    });
+  }
+
+  async setCodingDelegation(value) {
+    if (typeof value !== 'boolean') throw new ConfigValidationError('codingDelegation', '应为布尔值');
+    return this.#enqueue(async () => {
+      const next = normalizeConfig({
+        version: CONFIG_VERSION,
+        colleagues: this.#config.colleagues,
+        sharedKnowledge: this.#config.sharedKnowledge,
+        defaults: this.#config.defaults,
+        unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: value,
+      }, { defaultWorkspace: this.defaultWorkspace });
+      await this.#writeConfig(next);
+      this.#config = next;
+      return next.codingDelegation !== false;
     });
   }
 
@@ -239,6 +260,7 @@ export class ConfigStore {
         sharedKnowledge: this.#config.sharedKnowledge,
         defaults: this.#config.defaults,
         unrestrictedAccess: this.#config.unrestrictedAccess,
+        codingDelegation: this.#config.codingDelegation,
       }, { defaultWorkspace: this.defaultWorkspace });
       await this.#writeConfig(next);
       this.#config = next;

@@ -6,6 +6,8 @@ import test from 'node:test';
 import { MEMORY_TOOL_NAMES } from '../src/host/memory-tools.js';
 import { MESSAGE_MEDIA_TOOL_NAME } from '../src/host/message-media-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from '../src/host/outbound-policy.js';
+import { CODING_DELEGATION_TOOL_NAME } from '../src/host/tool-names.js';
+import { COLLEAGUE_DENIED_TOOL_NAMES } from '../src/host/config-tools.js';
 import {
   ALLOWED_TOOL_NAMES,
   ATTACHMENT_TOOL_NAME,
@@ -29,7 +31,9 @@ test('only the curated tool set is exposed to colleagues', () => {
   assert.deepEqual([...PRESET_TOOL_NAMES], ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'web_search', 'ask_user_question', 'skill']);
   assert.deepEqual([...CUA_TOOL_NAMES], ['cua_run_code', 'cua']);
   assert.equal(ATTACHMENT_TOOL_NAME, 'colleague_send_attachment');
-  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, SENSITIVE_SHARE_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
+  assert.deepEqual([...ALLOWED_TOOL_NAMES], [...PRESET_TOOL_NAMES, ...CUA_TOOL_NAMES, ATTACHMENT_TOOL_NAME, SENSITIVE_SHARE_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME, CODING_DELEGATION_TOOL_NAME, ...MEMORY_TOOL_NAMES]);
+  assert.ok(COLLEAGUE_DENIED_TOOL_NAMES.includes('subagent_codex'));
+  assert.ok(COLLEAGUE_DENIED_TOOL_NAMES.includes('subagent_claude_code'));
 });
 
 test('workspace file tools and web_search are allowed, commands and outside paths ask, sensitive paths deny', async (t) => {
@@ -48,6 +52,10 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy(SENSITIVE_SHARE_TOOL_NAME, { category: '内部财务数据', purpose: '核对' }), { kind: 'allow' });
   assert.deepEqual(policy(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1] }), { kind: 'allow' });
   assert.deepEqual(policy('colleague_activity', {}), { kind: 'allow' });
+  const coding = policy(CODING_DELEGATION_TOOL_NAME, { expert: 'codex', task: '检查测试失败原因' });
+  assert.equal(coding.kind, 'ask');
+  assert.match(coding.reason, /委派编码任务/);
+  assert.equal(coding.displayReason.zh, '委派编码任务给外部专家需要审批');
   for (const name of MEMORY_TOOL_NAMES) {
     assert.deepEqual(policy(name, {}), { kind: 'allow' });
   }
@@ -210,6 +218,7 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.equal(summarizeToolCall('colleague_send_attachment', { path: 'out/report.html' }), '发送附件：out/report.html');
   assert.equal(summarizeToolCall(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1, 3] }), '读取消息附件：om_1；序号 1,3');
   assert.equal(summarizeToolCall('colleague_activity', {}), '查看同事插件运行状态');
+  assert.match(summarizeToolCall(CODING_DELEGATION_TOOL_NAME, { expert: 'codex', task: '修复测试失败' }), /^委派编码任务：codex · 修复测试失败/);
   assert.match(summarizeToolCall('grep', { path: 'src', pattern: 'TODO' }), /路径：src；模式：TODO/);
   assert.match(summarizeToolCall('apply_patch', { input: '*** Begin Patch\n*** Update File: a.md\n*** End Patch' }), /修改文件：a\.md/);
   assert.match(summarizeToolCall('web_search', { queries: ['部署', '回滚'] }), /搜索：部署；回滚/);

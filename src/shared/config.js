@@ -374,6 +374,9 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   if (raw.unrestrictedAccess !== undefined && typeof raw.unrestrictedAccess !== 'boolean') {
     throw new ConfigValidationError('unrestrictedAccess', '应为布尔值');
   }
+  if (raw.codingDelegation !== undefined && typeof raw.codingDelegation !== 'boolean') {
+    throw new ConfigValidationError('codingDelegation', '应为布尔值');
+  }
   const colleaguesInput = raw.colleagues === undefined ? [] : raw.colleagues;
   if (!Array.isArray(colleaguesInput)) throw new ConfigValidationError('colleagues', '应为数组');
   if (colleaguesInput.length > MAX_COLLEAGUES) {
@@ -402,5 +405,6 @@ export function normalizeConfig(raw, { defaultWorkspace = '' } = {}) {
   if (defaults.methodology !== '') config.defaults = defaults;
   if (sharedKnowledge.length > 0) config.sharedKnowledge = sharedKnowledge;
   if (raw.unrestrictedAccess === true) config.unrestrictedAccess = true;
+  if (raw.codingDelegation === false) config.codingDelegation = false;
   return config;
 }

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
-import { ACTIVITY_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
+import { ACTIVITY_TOOL_NAME, CODING_DELEGATION_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
@@ -31,6 +31,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   ATTACHMENT_TOOL_NAME,
   SENSITIVE_SHARE_TOOL_NAME,
   MESSAGE_MEDIA_TOOL_NAME,
+  CODING_DELEGATION_TOOL_NAME,
   ...MEMORY_TOOL_NAMES,
 ]);
 
@@ -149,6 +150,11 @@ export function summarizeToolCall(toolName, args) {
   }
   if (toolName === 'colleague_memory_save') return `记录记忆：${truncate(input.content ?? '', 160)}`;
   if (toolName === 'colleague_memory_forget') return `删除记忆：${truncate(input.id ?? '', 80)}`;
+  if (toolName === CODING_DELEGATION_TOOL_NAME) {
+    const expert = typeof input.expert === 'string' && input.expert.trim() !== '' ? input.expert.trim() : '外部编码专家';
+    const task = typeof input.task === 'string' ? input.task : safeJson(input);
+    return `委派编码任务：${truncate(`${expert} · ${task}`, 240)}`;
+  }
   if (toolName === 'subagent' || toolName === 'subagent_fork') {
     const name = typeof input.name === 'string' && input.name.trim() !== '' ? `${input.name.trim()} · ` : '';
     const detail = name + truncate(input.description ?? input.prompt ?? safeJson(input), 200);
@@ -228,6 +234,13 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   if (name === 'web_search') return { kind: 'allow' };
   if (name === 'ask_user_question') return { kind: 'allow' };
   if (name === 'skill') return { kind: 'allow' };
+  if (name === CODING_DELEGATION_TOOL_NAME) {
+    return {
+      kind: 'ask',
+      reason: '委派编码任务给外部专家需要白名单成员批准；外部专家将在当前工作区运行，可能修改文件',
+      displayReason: { en: 'Delegate a coding task to an external expert (approval required)', zh: '委派编码任务给外部专家需要审批' },
+    };
+  }
   if (CUA_TOOL_NAMES.includes(name)) {
     return {
       kind: 'ask',

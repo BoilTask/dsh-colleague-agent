@@ -1149,6 +1149,24 @@ export class FeishuColleagueService {
     return this.getState();
   }
 
+  async saveCodingDelegation(input) {
+    if (!isRecord(input) || typeof input.codingDelegation !== 'boolean') {
+      throw new ConfigValidationError('codingDelegation', '应为布尔值');
+    }
+    const before = this.configStore.snapshot();
+    let saved;
+    try {
+      saved = await this.configStore.setCodingDelegation(input.codingDelegation);
+    } catch (error) {
+      if (error instanceof ConfigStoreError) throw new ApiError(500, error.message);
+      throw error;
+    }
+    const changed = (before.codingDelegation !== false) !== saved;
+    if (changed) this.agentRuntime?.refreshCodingDelegation?.();
+    this.logger.info?.(`[colleague-agent] 保存编码专家委派（${saved ? '开启' : '关闭'}${changed ? '，已切换' : '，未变化'}）`);
+    return this.getState();
+  }
+
   #tryStore(colleagueId) {
     try {
       return this.#store(colleagueId);
@@ -1849,10 +1867,15 @@ export class FeishuColleagueService {
         this.logger.warn?.(`[colleague-agent] 读取模型目录失败：${safeLogMessage(error)}`);
       }
     }
+    const codingStatus = this.agentRuntime?.getCodingDelegationStatus?.() ?? null;
     return {
       version: 1,
       loadError: this.configStore.loadError,
       unrestrictedAccess: config.unrestrictedAccess === true,
+      codingDelegation: {
+        enabled: config.codingDelegation !== false,
+        experts: codingStatus?.experts ?? [],
+      },
       activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],
       defaults: { methodology: config.defaults?.methodology ?? '' },
@@ -3122,6 +3145,7 @@ export function apply(ctx) {
     getDefaults: () => service.configStore.snapshot().defaults ?? {},
     getActivity: () => service.getActivity(),
     getUnrestrictedAccess: () => service.configStore.snapshot().unrestrictedAccess === true,
+    getCodingDelegationEnabled: () => service.configStore.snapshot().codingDelegation !== false,
     llm,
     modelCatalog,
     onSessionChange: () => { sessionRevision += 1; },

@@ -176,6 +176,7 @@ const PLUGIN_TOOL_TITLES = Object.freeze({
   colleague_register_app: '接入飞书应用',
   colleague_send_message: '代发消息',
   colleague_activity: '查看运行状态',
+  colleague_delegate_coding: '委派编码任务',
   // CUA 顶层调用在 DSH 里按“操作电脑”活动行展示，摘要取程序描述。
   cua: '操作电脑',
   cua_run_code: '操作电脑',
@@ -224,6 +225,7 @@ const PLUGIN_TOOL_TITLES_EN = Object.freeze({
   colleague_register_app: 'Connect Feishu app',
   colleague_send_message: 'Send message as colleague',
   colleague_activity: 'View runtime status',
+  colleague_delegate_coding: 'Delegate coding task',
   cua: 'Use computer',
   cua_run_code: 'Use computer',
   deja_blame: 'Trace file changes',
@@ -556,6 +558,16 @@ function specializedSummary(name, args, locale = currentLocale()) {
     const prompt = pickString(args, ['prompt']);
     if (prompt) {
       const text = sanitizeSummary(prompt.value, { locale });
+      if (text !== '') return { target: text, asCode: false };
+    }
+    return null;
+  }
+  if (name === 'colleague_delegate_coding') {
+    const description = descriptionSummary(args, locale);
+    if (description) return description;
+    const task = pickString(args, ['task']);
+    if (task) {
+      const text = sanitizeSummary(task.value, { locale });
       if (text !== '') return { target: text, asCode: false };
     }
     return null;

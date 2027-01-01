@@ -7,6 +7,7 @@ import test from 'node:test';
 import { DshAgentRuntime, buildActionSystemPrompt, buildDelegatedContextText } from '../src/host/agent-runtime.js';
 import { COLLEAGUE_DENIED_TOOL_NAMES } from '../src/host/config-tools.js';
 import { PRESET_TOOL_NAMES } from '../src/host/tool-policy.js';
+import { CODING_DELEGATION_TOOL_NAME } from '../src/host/tool-names.js';
 
 function sectionText(records, name) {
   const section = [...records.sections].reverse().find((entry) => entry.name === name);
@@ -34,6 +35,7 @@ function createHarness({
   agentTeams = null,
   getDefaults = null,
   getActivity = null,
+  getCodingDelegationEnabled = null,
   getColleagues = null,
   llm = null,
   modelCatalog = null,
@@ -239,6 +241,7 @@ function createHarness({
     llm,
     modelCatalog,
     ...(getActivity === null ? {} : { getActivity }),
+    ...(getCodingDelegationEnabled === null ? {} : { getCodingDelegationEnabled }),
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     ...(getUnrestrictedAccess === null ? {} : { getUnrestrictedAccess }),
     logger,
@@ -425,9 +428,11 @@ test('runAction creates one restricted agent per chat, injects persona and extra
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
   assert.equal((await stat(colleague.workspace)).isDirectory(), true);
-  assert.equal(records.sections.length, 6);
+  assert.equal(records.sections.length, 7);
   assert.equal(records.sections[5].name, 'colleague:model');
   assert.equal(records.sections[5].order, 185);
+  assert.equal(records.sections[6].name, 'colleague:coding-delegation');
+  assert.equal(records.sections[6].order, 186);
   assert.deepEqual(records.sections[0], { name: 'deployment:persona-prefix', order: 0, text: '' });
   assert.equal(records.sections[1].name, 'colleague:persona');
   assert.equal(records.sections[1].order, 150);
@@ -524,7 +529,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   assert.equal(agents.resumes.length, 1);
   assert.equal(agents.resumes[0].resumeSessionId, 'session-old');
   assert.equal(typeof agents.resumes[0].setup, 'function');
-  assert.equal(records.sections.length, 6);
+  assert.equal(records.sections.length, 7);
   assert.equal(records.sections[0].name, 'deployment:persona-prefix');
   assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(handles[0].agent.followups.length, 1);
@@ -756,7 +761,12 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
     systemPrompt: { getSectionOrder() { return 100; }, section() { return () => {}; } },
     tools: {
       restrict() { return () => {}; },
-      register(tool) { registeredTools.set(tool.name, tool); },
+      register(tool) {
+        registeredTools.set(tool.name, tool);
+        return () => {
+          if (registeredTools.get(tool.name) === tool) registeredTools.delete(tool.name);
+        };
+      },
     },
   };
   const saved = [];
@@ -2713,4 +2723,69 @@ test('colleague_switch_model sets and resets auxiliary model without touching th
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
+});
+
+test('coding delegation tool follows provider availability and the admin switch', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const registeredTools = new Map();
+  const sections = [];
+  const setupCtx = {
+    systemPrompt: {
+      getSectionOrder() { return 100; },
+      section(section) { sections.push(section); return () => {}; },
+    },
+    tools: {
+      restrict() { return () => {}; },
+      register(tool) {
+        registeredTools.set(tool.name, tool);
+        return () => {
+          if (registeredTools.get(tool.name) === tool) registeredTools.delete(tool.name);
+        };
+      },
+    },
+  };
+  const available = new Set();
+  const subagents = {
+    getProvider(name) { return available.has(name) ? { name } : undefined; },
+    async startActivation() { return { childId: 'child-1', name: 'agent-1' }; },
+    async listDescendants() { return []; },
+    async waitForTreeWork() { return false; },
+  };
+  let enabled = true;
+  const harness = createHarness({
+    setupCtx,
+    subagents,
+    getCodingDelegationEnabled: () => enabled,
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore();
+
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '看看测试' });
+  assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
+  assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前没有可用的外部编码专家/);
+
+  available.add('codex');
+  harness.emitRoot('subagent/provider-added', { name: 'codex' });
+  assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), true);
+  assert.deepEqual(registeredTools.get(CODING_DELEGATION_TOOL_NAME).parameters.properties.expert.enum, ['codex']);
+  assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前可用的外部编码专家：Codex/);
+
+  enabled = false;
+  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '再看一次' });
+  assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
+  assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /管理员已关闭/);
+
+  enabled = true;
+  available.add('claude-code');
+  harness.runtime.refreshCodingDelegation();
+  assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), true);
+  assert.deepEqual(
+    registeredTools.get(CODING_DELEGATION_TOOL_NAME).parameters.properties.expert.enum,
+    ['codex', 'claude-code'],
+  );
+
+  available.clear();
+  harness.emitRoot('subagent/provider-removed', { name: 'codex' });
+  assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
+  assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前没有可用的外部编码专家/);
 });

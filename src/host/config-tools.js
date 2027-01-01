@@ -5,9 +5,14 @@ import { REGISTRATION_QR_PATH } from './admin-api.js';
 const CONFIG_TOOL_NAME = 'colleague_config';
 const REGISTER_TOOL_NAME = 'colleague_register_app';
 export const AGENT_SEND_TOOL_NAME = 'colleague_send_message';
+const RAW_CODING_EXPERT_TOOL_NAMES = ['subagent_codex', 'subagent_claude_code'];
 
 export const CONFIG_TOOL_NAMES = Object.freeze([CONFIG_TOOL_NAME, REGISTER_TOOL_NAME]);
-export const COLLEAGUE_DENIED_TOOL_NAMES = Object.freeze([...CONFIG_TOOL_NAMES, AGENT_SEND_TOOL_NAME]);
+export const COLLEAGUE_DENIED_TOOL_NAMES = Object.freeze([
+  ...CONFIG_TOOL_NAMES,
+  AGENT_SEND_TOOL_NAME,
+  ...RAW_CODING_EXPERT_TOOL_NAMES,
+]);
 
 const QR_READY_WAIT_MS = 12_000;
 const REGISTRATION_POLL_MS = 120;

@@ -3134,6 +3134,33 @@ test('saveUnrestrictedAccess persists the mode and stops in-flight work only whe
   );
 });
 
+test('saveCodingDelegation persists the setting and refreshes tools only when it changes', async () => {
+  const calls = [];
+  const fake = {
+    saved: true,
+    before: { codingDelegation: false, colleagues: [{ id: 'c1' }] },
+    configStore: {
+      snapshot() { return fake.before; },
+      async setCodingDelegation(value) { fake.saved = value; return value; },
+    },
+    agentRuntime: { refreshCodingDelegation() { calls.push('refresh'); } },
+    logger: silentLogger,
+    getState() { return { codingDelegation: { enabled: fake.saved } }; },
+  };
+  const result = await FeishuColleagueService.prototype.saveCodingDelegation.call(fake, { codingDelegation: true });
+  assert.equal(result.codingDelegation.enabled, true);
+  assert.deepEqual(calls, ['refresh']);
+
+  calls.length = 0;
+  fake.before = { codingDelegation: true, colleagues: [{ id: 'c1' }] };
+  await FeishuColleagueService.prototype.saveCodingDelegation.call(fake, { codingDelegation: true });
+  assert.deepEqual(calls, []);
+  await assert.rejects(
+    () => FeishuColleagueService.prototype.saveCodingDelegation.call(fake, { codingDelegation: 'yes' }),
+    /codingDelegation/,
+  );
+});
+
 test('saveColleague validates per-role models against the DSH catalog and state exposes them', async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-models-'));
   const credentials = {
