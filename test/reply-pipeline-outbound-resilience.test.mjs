@@ -63,6 +63,6 @@ test('pipeline falls back to direct gateway calls when reading gateway.outbound 
   await waitFor(() => gateway.reactionsRemoved.length === 1);
 
   assert.ok(gateway.entityUpdates.length >= 1);
-  assert.ok(ctx.logger.warnings.some((line) => line.includes('读取飞书出站接口失败')));
+  assert.ok(ctx.logger.warnings.some((line) => line.includes('读取聊天平台出站接口失败')));
   assert.equal(ctx.store.entries().at(-1).status, 'sent');
 });

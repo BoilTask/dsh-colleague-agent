@@ -516,7 +516,22 @@ class ReactionTracker {
     this.#logger = logger;
   }
 
+  #supportsReactions(colleagueId, fallback = () => typeof this.#gateway.addReaction === 'function') {
+    if (this.#gateway && typeof this.#gateway.supports === 'function') {
+      try {
+        const supported = this.#gateway.supports(colleagueId, 'reactions');
+        if (typeof supported === 'boolean') return supported;
+      } catch (error) {
+        this.#logger.warn?.(`[colleague-agent] 查询聊天平台表情能力失败：${safeMessage(error)}`);
+      }
+    }
+    return fallback();
+  }
+
   #add(colleagueId, messageId, emojiType) {
+    if (!this.#supportsReactions(colleagueId)) {
+      return Promise.resolve(null);
+    }
     try {
       const result = this.#gateway.addReaction(colleagueId, messageId, emojiType);
       return Promise.resolve(result).then(
@@ -534,7 +549,7 @@ class ReactionTracker {
 
   async #remove(colleagueId, messageId, reactionId) {
     if (typeof reactionId !== 'string' || reactionId === '') return true;
-    if (typeof this.#gateway.removeReaction !== 'function') return true;
+    if (!this.#supportsReactions(colleagueId, () => typeof this.#gateway.removeReaction === 'function')) return true;
     try {
       await this.#gateway.removeReaction(colleagueId, messageId, reactionId);
       return true;
@@ -571,7 +586,7 @@ class ReactionTracker {
 
   #enqueue(colleagueId, messageId, target) {
     if (this.#stopped && target !== 'done') return Promise.resolve();
-    if (typeof this.#gateway.addReaction !== 'function') return Promise.resolve();
+    if (!this.#supportsReactions(colleagueId)) return Promise.resolve();
     if (typeof messageId !== 'string' || messageId.trim() === '') return Promise.resolve();
     const key = `${colleagueId}:${messageId}`;
     let state = this.#states.get(key);
@@ -1831,7 +1846,7 @@ export class ReplyPipeline {
 
   #registerBotRecheck(colleague, message, store) {
     if (!store || !this.#isRealStore(store)) return;
-    if (typeof this.gateway?.getMessage !== 'function') return;
+    if (!this.#supportsCapability(colleague.id, 'history', () => typeof this.gateway?.getMessage === 'function')) return;
     if (!['text', 'post', 'interactive'].includes(message?.msgType)) return;
     const stateKey = this.#messageStateKey(colleague.id, message.messageId);
     const existing = this.#botRechecks.get(stateKey);
@@ -3074,8 +3089,25 @@ export class ReplyPipeline {
     }
   }
 
-  #supportsCards() {
-    return typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function';
+  #supportsCapability(colleagueId, capability, fallback = true) {
+    const gateway = this.gateway;
+    if (gateway && typeof gateway.supports === 'function') {
+      try {
+        const supported = gateway.supports(colleagueId, capability);
+        if (typeof supported === 'boolean') return supported;
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 查询聊天平台能力失败（${capability}）：${safeMessage(error)}`);
+      }
+    }
+    return typeof fallback === 'function' ? fallback() : fallback === true;
+  }
+
+  #supportsCards(colleagueId = '') {
+    return this.#supportsCapability(
+      colleagueId,
+      'cards',
+      () => typeof this.gateway.replyCard === 'function' && typeof this.gateway.updateCard === 'function',
+    );
   }
 
   #recallMessages(store, colleagueId, chatId, batch, excludeIds) {
@@ -3453,7 +3485,7 @@ export class ReplyPipeline {
   }) {
     if (this.#lifecycle !== 'running') return { skipped: true };
     if (!store || typeof store.getMessage !== 'function' || !this.#isRealStore(store)) return { skipped: true };
-    if (typeof this.gateway?.getMessage !== 'function') return { skipped: true };
+    if (!this.#supportsCapability(colleagueId, 'history', () => typeof this.gateway?.getMessage === 'function')) return { skipped: true };
     const colleague = this.#activeColleague(colleagueId, chatId, 'group');
     if (!colleague) return { skipped: true };
     let row = null;
@@ -3734,7 +3766,8 @@ export class ReplyPipeline {
   }
 
   async #refreshBotMessages(messages, { colleagueId, chatId, store, signal = null, run = null, batchContext = true, deadline = null } = {}) {
-    if (!store || !this.#isRealStore(store) || typeof this.gateway?.getMessage !== 'function') return;
+    if (!store || !this.#isRealStore(store)) return;
+    if (!this.#supportsCapability(colleagueId, 'history', () => typeof this.gateway?.getMessage === 'function')) return;
     const candidates = (Array.isArray(messages) ? messages : [])
       .filter((message) => isBotSenderType(message?.senderType)
         && ['text', 'post', 'interactive'].includes(message?.msgType)
@@ -3917,12 +3950,16 @@ export class ReplyPipeline {
       .slice(-limit);
   }
 
-  #supportsCardKit() {
-    return typeof this.gateway.createCardEntity === 'function'
-      && typeof this.gateway.replyCardEntity === 'function'
-      && typeof this.gateway.updateCardEntity === 'function'
-      && typeof this.gateway.updateCardElementContent === 'function'
-      && typeof this.gateway.updateCardSettings === 'function';
+  #supportsCardKit(colleagueId = '') {
+    return this.#supportsCapability(
+      colleagueId,
+      'cardKit',
+      () => typeof this.gateway.createCardEntity === 'function'
+        && typeof this.gateway.replyCardEntity === 'function'
+        && typeof this.gateway.updateCardEntity === 'function'
+        && typeof this.gateway.updateCardElementContent === 'function'
+        && typeof this.gateway.updateCardSettings === 'function',
+    );
   }
 
   #loadSpinnerCache() {
@@ -4237,7 +4274,7 @@ export class ReplyPipeline {
   }
 
   #scheduleQueuedProgress(item, options = {}) {
-    if (!this.#supportsCards()) return;
+    if (!this.#supportsCards(item.colleagueId)) return;
     const force = options.force === true;
     if (!force && item.chatType !== 'p2p' && !hasActionableDirectMention(item.messages)) return;
     const task = (async () => {
@@ -4289,13 +4326,13 @@ export class ReplyPipeline {
   }
 
   async #beginProgressReply(colleague, message, store, options = {}) {
-    if (!this.#supportsCards()) return { mode: 'none' };
+    if (!this.#supportsCards(colleague.id)) return { mode: 'none' };
     const version = options.version ?? effectiveMessageVersion(message);
     const answerBaseKey = options.answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, version);
     const queued = typeof options.queuedHint === 'string';
     const spinnerImageKey = queued ? '' : await this.#spinnerImageKey(colleague);
     const beginOptions = { ...options, spinnerImageKey, version, answerBaseKey };
-    if (this.#supportsCardKit() && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
+    if (this.#supportsCardKit(colleague.id) && this.now() >= (this.#cardKitBackoff.get(colleague.id) ?? 0)) {
       const result = await this.#beginCardKitReply(colleague, message, store, beginOptions);
       if (result !== null) return result;
     }
@@ -4429,7 +4466,7 @@ export class ReplyPipeline {
     answerBaseKey = null,
     instance = null,
   } = {}) {
-    if (!this.#supportsCards()) return { mode: 'none' };
+    if (!this.#supportsCards(colleague.id)) return { mode: 'none' };
     const isQueued = typeof queuedHint === 'string';
     const resolvedVersion = version ?? effectiveMessageVersion(message);
     const baseKey = answerBaseKey ?? replyBaseKey(colleague.id, message.chatId, message.messageId, resolvedVersion);
@@ -4572,7 +4609,11 @@ export class ReplyPipeline {
       ? { ...card, config: { ...(card.config ?? {}), update_multi: true, streaming_mode: false } }
       : card;
     await this.gateway.updateCardEntity(colleague.id, cardkit.cardId, payload, this.#nextCardKitSequence(progress));
-    if (closeStreaming && cardkit.streamingClosed !== true && typeof this.gateway.updateCardSettings === 'function') {
+    if (closeStreaming && cardkit.streamingClosed !== true && this.#supportsCapability(
+      colleague.id,
+      'cardKit',
+      () => typeof this.gateway.updateCardSettings === 'function',
+    )) {
       try {
         await this.gateway.updateCardSettings(
           colleague.id,
@@ -5055,7 +5096,7 @@ export class ReplyPipeline {
   }
 
   async #prepareInboundAttachments({ colleague, chatId, store, messages, signal, threadKey = '' }) {
-    if (typeof this.gateway.downloadMessageResource !== 'function') return [];
+    if (!this.#supportsCapability(colleague.id, 'attachments', () => typeof this.gateway.downloadMessageResource === 'function')) return [];
     if (!messages.some((message) => extractMessageAttachments(message).length > 0)) return [];
     let workspace = null;
     if (typeof this.resolveWorkspace === 'function') {
@@ -5110,7 +5151,7 @@ export class ReplyPipeline {
       outbound = this.gateway?.outbound ?? null;
       if (outbound) outboundFn = outbound[op];
     } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 读取飞书出站接口失败，回退直连网关（${op}）：${safeMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 读取聊天平台出站接口失败，回退直连网关（${op}）：${safeMessage(error)}`);
       outboundFn = null;
     }
     if (typeof outboundFn === 'function') {
@@ -5134,7 +5175,7 @@ export class ReplyPipeline {
         reasonKind: 'pre-send-local',
         operation: op,
         value: null,
-        error: new Error(`飞书网关不支持 ${op}`),
+        error: new Error(`当前聊天平台网关不支持 ${op}`),
       };
     }
     try {
@@ -5481,7 +5522,7 @@ export class ReplyPipeline {
       }
       progress = { mode: 'none' };
     }
-    if (!this.#supportsCards()) return { mode: 'none' };
+    if (!this.#supportsCards(colleague.id)) return { mode: 'none' };
     const next = await this.#beginProgressReply(colleague, replyTarget, store, {
       replyInThread,
       ...(typeof queuedHint === 'string' ? { queuedHint, queuedElapsedMs: 0, stopTitleWatcher: false } : {}),
@@ -5649,7 +5690,11 @@ export class ReplyPipeline {
     if (progress.cardkit) {
       const payload = { ...card, config: { ...(card.config ?? {}), update_multi: true, streaming_mode: false } };
       result = await this.#callGateway('updateCardEntity', [colleague.id, progress.cardkit.cardId, payload, this.#nextCardKitSequence(progress)]);
-      if (result.status === 'sent' && progress.cardkit.streamingClosed !== true && typeof this.gateway.updateCardSettings === 'function') {
+    if (result.status === 'sent' && progress.cardkit.streamingClosed !== true && this.#supportsCapability(
+      colleague.id,
+      'cardKit',
+      () => typeof this.gateway.updateCardSettings === 'function',
+    )) {
         await this.#callGateway('updateCardSettings', [
           colleague.id,
           progress.cardkit.cardId,
@@ -6369,6 +6414,9 @@ export class ReplyPipeline {
   }
 
   async #deliverAttachment({ colleagueId, messageId, attachment, replyInThread = false, store = null, answer = null, run = null }) {
+    if (!this.#supportsCapability(colleagueId, 'attachments', true)) {
+      return { status: 'rejected', error: new Error('当前聊天平台不支持发送附件') };
+    }
     const fileType = attachment.kind === 'image' ? 'image' : (attachment.kind === 'video' ? 'mp4' : 'stream');
     const ensureStillAllowed = async () => {
       if (!answer && !run) return true;
@@ -6407,7 +6455,7 @@ export class ReplyPipeline {
     };
     if (attachment.kind === 'image') {
       if (typeof this.gateway.uploadImage !== 'function' || typeof this.gateway.replyMedia !== 'function') {
-        return { status: 'rejected', error: new Error('飞书网关不支持发送图片附件') };
+        return { status: 'rejected', error: new Error('当前聊天平台不支持发送图片附件') };
       }
       const uploadFresh = async () => {
         try {
@@ -6459,7 +6507,7 @@ export class ReplyPipeline {
       return result;
     }
     if (typeof this.gateway.uploadFile !== 'function' || typeof this.gateway.replyMedia !== 'function') {
-      return { status: 'rejected', error: new Error('飞书网关不支持发送文件附件') };
+      return { status: 'rejected', error: new Error('当前聊天平台不支持发送文件附件') };
     }
     const uploadFresh = async () => {
       try {
@@ -6774,7 +6822,7 @@ export class ReplyPipeline {
     const names = new Map();
     for (const id of missing) {
       try {
-        const name = typeof this.gateway?.getUserDisplayName === 'function'
+        const name = this.#supportsCapability(colleagueId, 'userDirectory', () => typeof this.gateway?.getUserDisplayName === 'function')
           ? await this.gateway.getUserDisplayName(colleagueId, id)
           : '';
         if (typeof name === 'string' && name.trim() !== '') names.set(id, name.trim());

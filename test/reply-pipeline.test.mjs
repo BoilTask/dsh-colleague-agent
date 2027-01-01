@@ -5321,3 +5321,33 @@ test('multi-segment action replies are split into the same numbered continuation
   assert.equal(gateway.cardCalls[1].card.header.subtitle.content, '续 2/2');
   assert.equal(gateway.cardCalls[1].card.body.elements[0].content, '第二段答案');
 });
+
+test('pipeline falls back to text and skips reactions when channel capabilities are unavailable', async (t) => {
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '在问同事' });
+  const actions = createActions({ text: '已处理。' });
+  const gateway = createCardGateway();
+  const reactions = [];
+  gateway.addReaction = async (...args) => {
+    reactions.push(args);
+    return { reactionId: 'reaction_should_not_exist' };
+  };
+  gateway.removeReaction = async (...args) => {
+    reactions.push(args);
+    return { removed: true };
+  };
+  gateway.supports = (_colleagueId, capability) => capability !== 'cards' && capability !== 'reactions';
+  const store = new FakeStore();
+  const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
+
+  pipeline.accept(state.colleague, message({
+    messageId: 'om_capability_1',
+    mentionedAccount: true,
+    contentText: '@_user_1 帮我看下部署',
+  }), store);
+  await scheduler.runPending();
+  await waitFor(() => gateway.calls.length === 1);
+
+  assert.equal(gateway.cardCalls.length, 0);
+  assert.equal(gateway.calls[0].text, '已处理。');
+  assert.equal(reactions.length, 0);
+});
