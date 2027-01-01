@@ -1875,6 +1875,7 @@ export class FeishuColleagueService {
       codingDelegation: {
         enabled: config.codingDelegation !== false,
         experts: codingStatus?.experts ?? [],
+        worktrees: codingStatus?.worktrees === true,
       },
       activity: this.getActivity(),
       dshWorkspaces: this.workspaceResolver?.listWorkspaces() ?? [],

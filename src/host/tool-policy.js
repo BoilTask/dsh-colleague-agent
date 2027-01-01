@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { MEMORY_TOOL_NAMES } from './memory-tools.js';
 import { SENSITIVE_SHARE_TOOL_NAME } from './outbound-policy.js';
-import { ACTIVITY_TOOL_NAME, CODING_DELEGATION_TOOL_NAME, MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
+import {
+  ACTIVITY_TOOL_NAME,
+  CODING_CHANGES_TOOL_NAME,
+  CODING_DELEGATION_TOOL_NAME,
+  MESSAGE_MEDIA_TOOL_NAME,
+} from './tool-names.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 
 // standard 预设里向飞书同事开放的继承工具；tools.restrict 只接受继承工具。
@@ -32,6 +37,7 @@ export const ALLOWED_TOOL_NAMES = Object.freeze([
   SENSITIVE_SHARE_TOOL_NAME,
   MESSAGE_MEDIA_TOOL_NAME,
   CODING_DELEGATION_TOOL_NAME,
+  CODING_CHANGES_TOOL_NAME,
   ...MEMORY_TOOL_NAMES,
 ]);
 
@@ -155,6 +161,11 @@ export function summarizeToolCall(toolName, args) {
     const task = typeof input.task === 'string' ? input.task : safeJson(input);
     return `委派编码任务：${truncate(`${expert} · ${task}`, 240)}`;
   }
+  if (toolName === CODING_CHANGES_TOOL_NAME) {
+    const action = input.action === 'apply' ? '应用到主工作区' : '查看差异';
+    const workspace = typeof input.workspace === 'string' && input.workspace.trim() !== '' ? ` · ${truncate(input.workspace, 120)}` : '';
+    return `编码任务改动：${action}${workspace}`;
+  }
   if (toolName === 'subagent' || toolName === 'subagent_fork') {
     const name = typeof input.name === 'string' && input.name.trim() !== '' ? `${input.name.trim()} · ` : '';
     const detail = name + truncate(input.description ?? input.prompt ?? safeJson(input), 200);
@@ -237,9 +248,19 @@ export function evaluateToolPolicy(exec, { workspace, workspaceRoots = null, cwd
   if (name === CODING_DELEGATION_TOOL_NAME) {
     return {
       kind: 'ask',
-      reason: '委派编码任务给外部专家需要白名单成员批准；外部专家将在当前工作区运行，可能修改文件',
+      reason: '委派编码任务给外部专家需要白名单成员批准；外部专家将在隔离 Git 工作树中运行',
       displayReason: { en: 'Delegate a coding task to an external expert (approval required)', zh: '委派编码任务给外部专家需要审批' },
     };
+  }
+  if (name === CODING_CHANGES_TOOL_NAME) {
+    if (args.action === 'apply') {
+      return {
+        kind: 'ask',
+        reason: '将隔离工作树的改动应用到主工作区需要白名单成员批准',
+        displayReason: { en: 'Apply coding changes to the main workspace (approval required)', zh: '将编码改动应用到主工作区需要审批' },
+      };
+    }
+    return { kind: 'allow' };
   }
   if (CUA_TOOL_NAMES.includes(name)) {
     return {

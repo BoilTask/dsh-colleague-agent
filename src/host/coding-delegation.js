@@ -1,6 +1,15 @@
-import { CODING_DELEGATION_TOOL_NAME } from './tool-names.js';
+import {
+  CODING_CHANGES_TOOL_NAME,
+  CODING_DELEGATION_TOOL_NAME,
+} from './tool-names.js';
+import {
+  applyWorktreeChanges,
+  inspectGitWorkspace,
+  reviewWorktreeChanges,
+  runGit,
+} from './coding-workspace.js';
 
-export { CODING_DELEGATION_TOOL_NAME };
+export { CODING_CHANGES_TOOL_NAME, CODING_DELEGATION_TOOL_NAME };
 
 export const CODING_DELEGATION_SECTION = 'colleague:coding-delegation';
 
@@ -73,8 +82,8 @@ export function buildCodingDelegationPrompt({
     `【编码专家委派】当前可用的外部编码专家：${list}。`,
     '你可以在适合时把编码任务交给外部专家，不是必须委派。用户明确点名某个专家时优先按点名处理；点名的专家不在可用列表时，说明它未启用或未注册，并询问是否改用可用专家或由你直接做，不要静默替换。',
     '委派时用 `colleague_delegate_coding`，提供完整、自包含的任务说明：目标、工作目录或仓库、约束、验收标准、不要做什么、输出要求。不要把完整聊天记录或整个记忆库交给它。',
-    '委派后等待完成通知，核对结果和工作区，再向用户汇报；不要冒充专家，不要编造内部步骤、token 用量或文件变更。受控模式下委派需要白名单成员批准；外部专家的模型、思考强度和进度由官方插件配置决定。',
-    '外部专家在同事当前工作区运行，可能修改文件；委派前确认任务范围和可接受的影响，写入型任务应格外谨慎。',
+    '委派后等待完成通知，核对结果和隔离工作树，再向用户汇报；不要冒充专家，不要编造内部步骤、token 用量或文件变更。受控模式下委派需要白名单成员批准；外部专家的模型、思考强度和进度由官方插件配置决定。',
+    '外部专家在独立 Git 工作树中运行，不会直接改同事主工作区；委派要求当前工作区是干净的 Git 仓库，并且 DSH 工作树服务可用。完成后用 `colleague_coding_changes` 的 review 查看差异；把改动应用到主工作区前必须取得用户确认，再调用 apply。',
     '已注册只代表官方提供方存在，启动仍可能因未登录、平台载荷或配置问题失败；失败时说明原因和管理员检查建议，不笼统说「不可用」。',
   ];
   if (!toolReady) {
@@ -97,18 +106,23 @@ export function createCodingDelegationController({
   logger = console,
   getEnabled = () => true,
   getSubagents = () => null,
+  getWorktrees = () => null,
+  getCwd = () => '',
+  restoreCwd = null,
+  git = runGit,
 } = {}) {
   if (!agent || typeof agent !== 'object') throw new TypeError('编码专家委派需要同事 Agent');
   const tools = agent.ctx?.tools;
   const active = new Set();
   const ended = new Set();
   const disposers = [];
-  let registration = null;
-  let signature = '';
+  const registrations = new Map();
+  const warnedNoRegister = new Set();
+  const workspaces = new Map();
+  let latestWorkspacePath = '';
   let disposed = false;
   let starting = false;
   let lastUserText = '';
-  let warnedNoRegister = false;
 
   const bind = (name, handler) => {
     if (!rootCtx || typeof rootCtx.on !== 'function') return;
@@ -143,21 +157,47 @@ export function createCodingDelegationController({
     }
   };
 
-  const disposeRegistration = () => {
-    if (!registration) return;
+  const disposeTool = (name) => {
+    const entry = registrations.get(name);
+    if (!entry) return;
+    registrations.delete(name);
     try {
-      registration();
+      entry.dispose();
     } catch (error) {
-      logger.warn?.(`[colleague-agent] 卸载编码专家委派工具失败：${safeErrorMessage(error)}`);
+      logger.warn?.(`[colleague-agent] 卸载 ${name} 工具失败：${safeErrorMessage(error)}`);
     }
-    registration = null;
-    signature = '';
+  };
+
+  const mountTool = (name, definition, nextSignature) => {
+    const existing = registrations.get(name);
+    if (existing && existing.signature === nextSignature) return true;
+    if (existing) disposeTool(name);
+    if (!tools || typeof tools.register !== 'function') {
+      if (!warnedNoRegister.has(name)) {
+        warnedNoRegister.add(name);
+        logger.warn?.(`[colleague-agent] Agent 缺少工具注册能力，无法提供 ${name}`);
+      }
+      return false;
+    }
+    try {
+      const dispose = tools.register(definition);
+      registrations.set(name, {
+        signature: nextSignature,
+        dispose: typeof dispose === 'function' ? dispose : () => {},
+      });
+      return true;
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 注册 ${name} 工具失败：${safeErrorMessage(error)}`);
+      return false;
+    }
   };
 
   const failure = (expert, message) => ({
     started: false,
     expert: typeof expert === 'string' ? expert : '',
     name: '',
+    workspace: '',
+    branch: '',
     message,
   });
 
@@ -189,27 +229,80 @@ export function createCodingDelegationController({
     const parent = exec?.agent ?? agent;
     const signal = exec?.signal;
     if (signal?.aborted) return failure(expert.id, '本次委派已取消。');
+    const worktrees = typeof getWorktrees === 'function' ? getWorktrees() : null;
+    if (!worktrees || typeof worktrees.create !== 'function' || typeof worktrees.exit !== 'function') {
+      return failure(expert.id, '当前 DSH 未启用工作树服务，无法为外部编码专家创建隔离工作区；请让同事自己处理，或由管理员启用工作树支持。');
+    }
+    const originalCwd = typeof getCwd === 'function' ? getCwd() : '';
+    const gitWorkspace = await inspectGitWorkspace(originalCwd, { git });
+    if (!gitWorkspace.ok) return failure(expert.id, gitWorkspace.message);
     const rawLabel = typeof input.label === 'string' ? input.label.trim() : '';
     const label = (rawLabel || task.split(/\r?\n/, 1)[0] || task).slice(0, 80);
+    const requestSignal = signal ?? new AbortController().signal;
     starting = true;
+    let created = null;
     try {
+      try {
+        created = await worktrees.create(parent, {}, requestSignal);
+      } catch (error) {
+        logger.warn?.(`[colleague-agent] 创建隔离工作树失败：${safeErrorMessage(error)}`);
+        return failure(expert.id, `创建隔离工作树失败：${safeErrorMessage(error)}。请确认当前工作区是干净的 Git 仓库，且 DSH 工作树服务可用；不会自动改用主工作区。`);
+      }
+      let exitError = null;
+      try {
+        await worktrees.exit(parent, requestSignal);
+      } catch (error) {
+        exitError = error;
+      }
+      if (typeof restoreCwd === 'function' && originalCwd !== '') {
+        try {
+          await restoreCwd(parent, originalCwd, requestSignal);
+        } catch (error) {
+          logger.warn?.(`[colleague-agent] 恢复同事原始工作目录失败：${safeErrorMessage(error)}`);
+        }
+      }
+      if (exitError) {
+        logger.warn?.(`[colleague-agent] 退出隔离工作树失败：${safeErrorMessage(exitError)}`);
+        return failure(expert.id, `已创建隔离工作树，但无法恢复同事工作目录：${safeErrorMessage(exitError)}；未启动外部专家。工作树：${typeof created?.path === 'string' ? created.path : '未知'}`);
+      }
+      const worktreePath = typeof created?.path === 'string' ? created.path : '';
+      if (worktreePath === '') {
+        return failure(expert.id, '工作树服务没有返回隔离目录，未启动外部专家。');
+      }
       const started = await subagents.startActivation({
         provider: expert.provider,
         label,
         prompt: [{ type: 'text', text: task }],
         parent,
-        signal: signal ?? new AbortController().signal,
+        signal: requestSignal,
+        cwd: worktreePath,
         delivery: 'parent',
       });
       if (typeof started?.childId === 'string' && started.childId !== '' && !ended.has(started.childId)) {
         active.add(started.childId);
       }
       const name = typeof started?.name === 'string' ? started.name : '';
+      const record = {
+        path: worktreePath,
+        branch: typeof created?.branch === 'string' ? created.branch : '',
+        baseCommit: typeof created?.baseCommit === 'string' ? created.baseCommit : '',
+        repositoryRoot: typeof created?.repositoryRoot === 'string' && created.repositoryRoot !== ''
+          ? created.repositoryRoot
+          : gitWorkspace.repositoryRoot,
+        expert: expert.id,
+        label,
+        createdAt: Date.now(),
+      };
+      workspaces.set(record.path, record);
+      latestWorkspacePath = record.path;
+      sync({ userText: lastUserText });
       return {
         started: true,
         expert: expert.id,
         name,
-        message: `已启动 ${expert.label}${name === '' ? '' : ` 子任务 ${name}`}；完成后会收到通知。`,
+        workspace: record.path,
+        branch: record.branch,
+        message: `已启动 ${expert.label}${name === '' ? '' : ` 子任务 ${name}`}；隔离工作树：${record.path}${record.branch === '' ? '' : `（分支 ${record.branch}）`}。完成后会收到通知。`,
       };
     } catch (error) {
       logger.warn?.(`[colleague-agent] 启动编码专家 ${expert.id} 失败：${safeErrorMessage(error)}`);
@@ -219,11 +312,58 @@ export function createCodingDelegationController({
     }
   };
 
+  const changesFailure = (action, message, record = null) => ({
+    ok: false,
+    action: typeof action === 'string' ? action : '',
+    workspace: typeof record?.path === 'string' ? record.path : '',
+    branch: typeof record?.branch === 'string' ? record.branch : '',
+    changedFiles: [],
+    diffStat: '',
+    diff: '',
+    message,
+  });
+
+  const executeChanges = async (args) => {
+    const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const action = input.action === 'apply' ? 'apply' : 'review';
+    if (disposed) return changesFailure(action, '编码专家委派已停止，无法处理隔离工作树改动。');
+    if (starting || active.size > 0) {
+      return changesFailure(action, '外部编码任务仍在运行，请等待完成后再查看或应用改动。');
+    }
+    const requested = typeof input.workspace === 'string' ? input.workspace.trim() : '';
+    const workspacePath = requested || latestWorkspacePath;
+    const record = workspaces.get(workspacePath);
+    if (!record) {
+      return changesFailure(action, '没有找到对应的隔离编码工作树；请提供本次委派返回的工作树路径，或先完成一次编码专家委派。');
+    }
+    try {
+      const result = action === 'apply'
+        ? await applyWorktreeChanges(record, { git })
+        : await reviewWorktreeChanges(record, { git });
+      if (!result.ok) return changesFailure(action, result.message || '处理隔离工作树改动失败。', record);
+      return {
+        ok: true,
+        action,
+        workspace: record.path,
+        branch: record.branch || '',
+        changedFiles: Array.isArray(result.changedFiles) ? result.changedFiles : [],
+        diffStat: typeof result.diffStat === 'string' ? result.diffStat : '',
+        diff: typeof result.diff === 'string' ? result.diff : '',
+        message: typeof result.message === 'string' && result.message !== ''
+          ? result.message
+          : (action === 'apply' ? '已应用隔离工作树的改动。' : '已读取隔离工作树差异。'),
+      };
+    } catch (error) {
+      logger.warn?.(`[colleague-agent] 处理隔离工作树改动失败：${safeErrorMessage(error)}`);
+      return changesFailure(action, `处理隔离工作树改动失败：${safeErrorMessage(error)}`, record);
+    }
+  };
+
   const buildTool = (experts) => {
     const list = experts.map((expert) => `${expert.label}（${expert.id}）`).join('、');
     return {
       name: CODING_DELEGATION_TOOL_NAME,
-      description: `把聚焦的编码任务交给外部编码专家执行。当前可用：${list}。用户明确点名时按点名专家处理；没有点名时可按任务与可用性自行判断，不要为了委派而委派。专家不可用时说明原因和选项，不静默替换。外部专家在同事当前工作区运行，可能修改文件；task 必须是完整、自包含的任务说明，委派后等待完成通知并核对结果。`,
+      description: `把聚焦的编码任务交给外部编码专家执行。当前可用：${list}。用户明确点名时按点名专家处理；没有点名时可按任务与可用性自行判断，不要为了委派而委派。专家不可用时说明原因和选项，不静默替换。外部专家在独立 Git 工作树中运行，要求当前工作区是干净的 Git 仓库且 DSH 工作树服务可用；task 必须是完整、自包含的任务说明，委派后等待完成通知，并用 colleague_coding_changes 查看差异后再汇报。`,
       parameters: {
         type: 'object',
         properties: {
@@ -251,9 +391,11 @@ export function createCodingDelegationController({
             started: { type: 'boolean' },
             expert: { type: 'string' },
             name: { type: 'string' },
+            workspace: { type: 'string' },
+            branch: { type: 'string' },
             message: { type: 'string' },
           },
-          required: ['started', 'expert', 'name', 'message'],
+          required: ['started', 'expert', 'name', 'workspace', 'branch', 'message'],
           additionalProperties: false,
         },
         render(_args, value) {
@@ -264,49 +406,86 @@ export function createCodingDelegationController({
     };
   };
 
+  const buildChangesTool = () => ({
+    name: CODING_CHANGES_TOOL_NAME,
+    description: '查看或应用隔离工作树中由外部编码专家产生的改动。action=review 查看改动文件、差异统计和补丁；action=apply 把改动应用到同事主工作区，必须先取得用户明确确认，且主工作区需干净。workspace 可省略，默认最近一次编码任务。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['review', 'apply'],
+          description: 'review：只查看差异；apply：把改动应用到主工作区（需用户确认）。',
+        },
+        workspace: {
+          type: 'string',
+          description: '可选，隔离工作树路径；省略时使用最近一次编码任务。',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          workspace: { type: 'string' },
+          branch: { type: 'string' },
+          changedFiles: { type: 'array', items: { type: 'string' } },
+          diffStat: { type: 'string' },
+          diff: { type: 'string' },
+          message: { type: 'string' },
+        },
+        required: ['ok', 'action', 'workspace', 'branch', 'changedFiles', 'diffStat', 'diff', 'message'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: typeof value?.message === 'string' ? value.message : '已处理隔离工作树改动请求' }];
+      },
+    },
+    execute: executeChanges,
+  });
+
   const snapshot = () => ({
     enabled: readEnabled(),
     experts: typeof getSubagents === 'function' ? getAvailableCodingExperts(getSubagents()) : [],
-    toolReady: registration !== null,
+    toolReady: registrations.has(CODING_DELEGATION_TOOL_NAME),
+    changesReady: registrations.has(CODING_CHANGES_TOOL_NAME),
   });
 
   const sync = ({ userText = lastUserText } = {}) => {
     lastUserText = typeof userText === 'string' ? userText : '';
-    if (disposed) return { enabled: false, experts: [], toolReady: false };
+    if (disposed) return { enabled: false, experts: [], toolReady: false, changesReady: false };
     const enabled = readEnabled();
     const subagents = typeof getSubagents === 'function' ? getSubagents() : null;
     const experts = getAvailableCodingExperts(subagents);
-    if (!enabled || experts.length === 0) {
-      disposeRegistration();
-      return { enabled, experts, toolReady: false };
+    let toolReady = false;
+    if (enabled && experts.length > 0) {
+      toolReady = mountTool(
+        CODING_DELEGATION_TOOL_NAME,
+        buildTool(experts),
+        `delegate:${experts.map((expert) => expert.id).join(',')}`,
+      );
+    } else {
+      disposeTool(CODING_DELEGATION_TOOL_NAME);
     }
-    const nextSignature = experts.map((expert) => expert.id).join(',');
-    if (registration && signature === nextSignature) {
-      return { enabled, experts, toolReady: true };
+    let changesReady = false;
+    if (workspaces.size > 0) {
+      changesReady = mountTool(CODING_CHANGES_TOOL_NAME, buildChangesTool(), 'changes');
+    } else {
+      disposeTool(CODING_CHANGES_TOOL_NAME);
     }
-    disposeRegistration();
-    if (!tools || typeof tools.register !== 'function') {
-      if (!warnedNoRegister) {
-        warnedNoRegister = true;
-        logger.warn?.('[colleague-agent] Agent 缺少工具注册能力，无法提供编码专家委派工具');
-      }
-      return { enabled, experts, toolReady: false };
-    }
-    try {
-      const dispose = tools.register(buildTool(experts));
-      registration = typeof dispose === 'function' ? dispose : () => {};
-      signature = nextSignature;
-      return { enabled, experts, toolReady: true };
-    } catch (error) {
-      logger.warn?.(`[colleague-agent] 注册编码专家委派工具失败：${safeErrorMessage(error)}`);
-      return { enabled, experts, toolReady: false };
-    }
+    return { enabled, experts, toolReady, changesReady };
   };
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    disposeRegistration();
+    for (const name of [...registrations.keys()]) disposeTool(name);
+    workspaces.clear();
+    latestWorkspacePath = '';
     active.clear();
     ended.clear();
     for (const disposeListener of disposers.splice(0)) {

@@ -149,12 +149,13 @@ window.__ModuleLoader__.load({
       },
       codingDelegation: {
         title: '编码专家委派',
-        hint: '允许同事把适合的编码任务交给 DSH 已启用的官方 Codex / Claude Code 子智能体。没有启用官方插件时，不会显示委派工具，也不影响正常回复。',
+        hint: '允许同事把适合的编码任务交给 DSH 已启用的官方 Codex / Claude Code 子智能体。委派会在独立 Git 工作树中运行，要求当前工作区干净且 DSH 工作树服务可用。没有启用官方插件时，不会显示委派工具，也不影响正常回复。',
         toggle: '允许同事使用外部编码专家',
         enabledHint: '开启后同事可按任务判断是否委派；受控模式下每次委派仍需审批白名单成员批准。外部专家的模型、思考强度和进度由官方插件配置决定。',
         disabledHint: '当前已关闭外部编码专家委派；同事仍可使用 DSH 自己的工具和子任务。',
         detected: '检测到的官方提供方：',
         noExperts: '未检测到官方 Codex / Claude Code 子智能体，可在 DSH 插件页启用。',
+        noWorktreeService: '未检测到 DSH 工作树服务；外部编码专家委派需要该服务才能创建隔离工作区。',
         save: '保存委派设置',
         saved: '已保存编码专家委派设置；已有同事会话会同步更新。',
         failed: '操作失败：{error}',
@@ -434,12 +435,13 @@ window.__ModuleLoader__.load({
       },
       codingDelegation: {
         title: 'Coding expert delegation',
-        hint: 'Lets colleagues hand suitable coding tasks to the official Codex or Claude Code subagents enabled in DSH. Without those plugins, no delegation tool is shown and normal replies keep working.',
+        hint: 'Lets colleagues hand suitable coding tasks to the official Codex or Claude Code subagents enabled in DSH. Delegation runs in an isolated Git worktree and requires a clean current workspace plus the DSH worktree service. Without those plugins, no delegation tool is shown and normal replies keep working.',
         toggle: 'Allow colleagues to use external coding experts',
         enabledHint: 'When enabled, colleagues decide per task whether to delegate. In controlled mode every delegation still needs approval from the whitelist. The external expert’s model, reasoning effort, and progress are controlled by the official plugin configuration.',
         disabledHint: 'External coding expert delegation is off. Colleagues can still use DSH’s own tools and subagents.',
         detected: 'Detected official providers: ',
         noExperts: 'No official Codex or Claude Code subagent detected. Enable them on the DSH Plugins page.',
+        noWorktreeService: 'The DSH worktree service was not detected; external coding delegation needs it to create an isolated workspace.',
         save: 'Save delegation setting',
         saved: 'Saved coding expert delegation. Existing colleague sessions are updated.',
         failed: 'Operation failed: {error}',
@@ -1514,6 +1516,9 @@ window.__ModuleLoader__.load({
           h('p', { className: 'fcol-hint' }, experts.length > 0
             ? `${t('codingDelegation.detected')}${experts.map((expert) => expert.label ?? expert.id ?? '').filter(Boolean).join('、')}`
             : t('codingDelegation.noExperts')),
+          experts.length > 0 && value?.worktrees === false
+            ? h('p', { className: 'fcol-hint' }, t('codingDelegation.noWorktreeService'))
+            : null,
           h('div', { className: 'fcol-actions' },
             h('button', { type: 'submit', className: 'fcol-btn fcol-btn-primary', disabled: busy !== '' }, t(busy === 'save' ? 'btn.saving' : 'codingDelegation.save')))));
     }

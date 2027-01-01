@@ -21,4 +21,4 @@
 | [feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md](feishu-ai-colleague/design/feishu-ai-colleague-模型与思考等级切换设计.md) | 已实现（2026-12-31，自动化测试通过，真机验收待执行） | 实现、评审或排查同事主/辅助模型、思考等级、同事默认模型与 `chat_model_state` 前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-本地化设计.md](feishu-ai-colleague/design/feishu-ai-colleague-本地化设计.md) | 已实现（2026-12-31，自动化测试通过） | 修改插件语言设置、文案词典、语言检测或本地化测试前读 |
 | [multi-channel/design/multi-channel-讨论稿.md](multi-channel/design/multi-channel-讨论稿.md) | 讨论中（尚未确认方案，未实施） | 继续讨论多平台接入、跨平台记忆、身份关联或 DSH 入口前读 |
-| [feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md](feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md) | 首版已实现（部分；工作区隔离待后续） | 准备让同事调用 Codex / Claude Code、调整权限、隔离工作区或进度展示前读 |
+| [feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md](feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md) | 阶段 1-3 已实现（逐条审批、超时与完整恢复待后续） | 准备让同事调用 Codex / Claude Code、调整权限、隔离工作区或进度展示前读 |

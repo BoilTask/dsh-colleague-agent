@@ -33,6 +33,8 @@ function createHarness({
   getUnrestrictedAccess = null,
   subagents = null,
   agentTeams = null,
+  worktrees = null,
+  codingGit = null,
   getDefaults = null,
   getActivity = null,
   getCodingDelegationEnabled = null,
@@ -50,6 +52,7 @@ function createHarness({
       if (name === 'attachments') return attachments;
       if (name === 'subagents') return subagents;
       if (name === 'agentTeams') return agentTeams;
+      if (name === 'worktrees') return worktrees;
       return undefined;
     },
     on(name, handler, options = {}) {
@@ -242,6 +245,7 @@ function createHarness({
     modelCatalog,
     ...(getActivity === null ? {} : { getActivity }),
     ...(getCodingDelegationEnabled === null ? {} : { getCodingDelegationEnabled }),
+    ...(codingGit === null ? {} : { codingGit }),
     ...(unrestrictedAccess === undefined ? {} : { unrestrictedAccess }),
     ...(getUnrestrictedAccess === null ? {} : { getUnrestrictedAccess }),
     logger,
@@ -2788,4 +2792,81 @@ test('coding delegation tool follows provider availability and the admin switch'
   harness.emitRoot('subagent/provider-removed', { name: 'codex' });
   assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
   assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前没有可用的外部编码专家/);
+});
+
+test('runAction delegates coding work into an isolated worktree and exposes the changes tool', async (t) => {
+  const { colleague } = await withWorkspace(t);
+  const { registeredTools, setupCtx } = createModelTestContext();
+  const worktreeRecord = {
+    path: '/tmp/colleague-worktrees/wt-1',
+    branch: 'colleague-wt-1',
+    baseCommit: 'abc123',
+    repositoryRoot: '/tmp/repo',
+  };
+  const worktreeCalls = [];
+  const worktrees = {
+    async create(agent) {
+      worktreeCalls.push(['create', agent.id]);
+      return { ...worktreeRecord };
+    },
+    async exit(agent) {
+      worktreeCalls.push(['exit', agent.id]);
+      return { ...worktreeRecord };
+    },
+  };
+  const subagentCalls = [];
+  const subagents = {
+    getProvider(name) { return name === 'codex' ? { name } : undefined; },
+    async startActivation(spec) {
+      subagentCalls.push(spec);
+      return { childId: 'child-1', name: 'agent-1' };
+    },
+    async listDescendants() { return []; },
+    async waitForTreeWork() { return false; },
+  };
+  const codingGit = async (args) => {
+    const joined = args.join(' ');
+    if (joined.includes('rev-parse --show-toplevel')) return { ok: true, stdout: '/tmp/repo\n', stderr: '' };
+    if (joined.includes('status --porcelain=v1')) return { ok: true, stdout: '', stderr: '' };
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  let toolResult = null;
+  const harness = createHarness({
+    setupCtx,
+    subagents,
+    worktrees,
+    codingGit,
+    onFollowup: async ({ agent }) => {
+      const tool = registeredTools.get(CODING_DELEGATION_TOOL_NAME);
+      assert.ok(tool);
+      toolResult = await tool.execute(
+        { expert: 'codex', task: '修复测试', label: '修复测试' },
+        { agent, signal: new AbortController().signal },
+      );
+      agent.append('turn/start', { turn: 1 });
+      agent.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '已委派。' }] },
+      });
+      agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    },
+  });
+  t.after(() => harness.runtime.dispose());
+  const store = createStore();
+
+  const result = await harness.runtime.runAction({
+    colleague,
+    chatId: 'oc_g1',
+    store,
+    prompt: '用 Codex 修复测试',
+  });
+  assert.equal(result.text, '已委派。');
+  assert.equal(toolResult.started, true);
+  assert.equal(toolResult.workspace, worktreeRecord.path);
+  assert.deepEqual(worktreeCalls, [['create', 'session-1'], ['exit', 'session-1']]);
+  assert.equal(subagentCalls.length, 1);
+  assert.equal(subagentCalls[0].provider, 'codex');
+  assert.equal(subagentCalls[0].cwd, worktreeRecord.path);
+  assert.equal(registeredTools.has('colleague_coding_changes'), true);
 });

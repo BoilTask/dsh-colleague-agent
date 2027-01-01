@@ -177,6 +177,7 @@ const PLUGIN_TOOL_TITLES = Object.freeze({
   colleague_send_message: '代发消息',
   colleague_activity: '查看运行状态',
   colleague_delegate_coding: '委派编码任务',
+  colleague_coding_changes: '编码任务改动',
   // CUA 顶层调用在 DSH 里按“操作电脑”活动行展示，摘要取程序描述。
   cua: '操作电脑',
   cua_run_code: '操作电脑',
@@ -226,6 +227,7 @@ const PLUGIN_TOOL_TITLES_EN = Object.freeze({
   colleague_send_message: 'Send message as colleague',
   colleague_activity: 'View runtime status',
   colleague_delegate_coding: 'Delegate coding task',
+  colleague_coding_changes: 'Coding task changes',
   cua: 'Use computer',
   cua_run_code: 'Use computer',
   deja_blame: 'Trace file changes',
@@ -571,6 +573,10 @@ function specializedSummary(name, args, locale = currentLocale()) {
       if (text !== '') return { target: text, asCode: false };
     }
     return null;
+  }
+  if (name === 'colleague_coding_changes') {
+    const action = args?.action === 'apply' ? '应用改动' : '查看差异';
+    return { target: action, asCode: false };
   }
   if (name === 'cua' || name === 'cua_run_code') {
     return descriptionSummary(args, locale);

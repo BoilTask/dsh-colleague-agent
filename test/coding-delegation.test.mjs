@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildCodingDelegationPrompt,
+  CODING_CHANGES_TOOL_NAME,
   CODING_DELEGATION_SECTION,
   CODING_DELEGATION_TOOL_NAME,
   createCodingDelegationController,
@@ -71,6 +72,47 @@ function createAgent() {
   const tools = createTools();
   const agent = { id: 'agent-1', ctx: { tools } };
   return { agent, tools };
+}
+
+function createWorktrees() {
+  const calls = [];
+  const record = {
+    path: '/tmp/colleague-worktrees/wt-1',
+    branch: 'colleague-wt-1',
+    baseCommit: 'abc123',
+    repositoryRoot: '/tmp/repo',
+  };
+  return {
+    calls,
+    record,
+    async create(agent) {
+      calls.push(['create', agent.id]);
+      return { ...record };
+    },
+    async exit(agent) {
+      calls.push(['exit', agent.id]);
+      return { ...record };
+    },
+  };
+}
+
+function createFakeGit() {
+  const calls = [];
+  const git = async (args) => {
+    calls.push(args);
+    const joined = args.join(' ');
+    if (joined.includes('rev-parse --show-toplevel')) return { ok: true, stdout: '/tmp/repo\n', stderr: '', error: null };
+    if (joined.includes('status --porcelain=v1')) return { ok: true, stdout: '', stderr: '', error: null };
+    if (joined.includes('add -N')) return { ok: true, stdout: '', stderr: '', error: null };
+    if (joined.includes('status --short')) return { ok: true, stdout: ' M a.txt\n', stderr: '', error: null };
+    if (joined.includes('diff HEAD --stat')) return { ok: true, stdout: ' a.txt | 2 +-\n', stderr: '', error: null };
+    if (joined.includes('diff HEAD --binary')) return { ok: true, stdout: 'diff --git a/a.txt b/a.txt\n+changed\n', stderr: '', error: null };
+    if (joined.includes('apply --check')) return { ok: true, stdout: '', stderr: '', error: null };
+    if (joined.includes('apply --binary')) return { ok: true, stdout: '', stderr: '', error: null };
+    return { ok: true, stdout: '', stderr: '', error: null };
+  };
+  git.calls = calls;
+  return git;
 }
 
 test('coding expert prompt distinguishes disabled, no providers, available and unavailable mentions', () => {
@@ -162,11 +204,18 @@ test('coding delegation tool starts the selected official provider with a self-c
   const { agent, tools } = createAgent();
   const rootCtx = createRoot();
   const subagents = createSubagents(['codex', 'claude-code']);
+  const worktrees = createWorktrees();
+  const git = createFakeGit();
+  const restored = [];
   const controller = createCodingDelegationController({
     agent,
     rootCtx,
     logger: createLogger(),
     getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    restoreCwd: async (_agent, cwd) => { restored.push(cwd); },
+    git,
   });
   controller.sync();
   const tool = tools.tools.get(CODING_DELEGATION_TOOL_NAME);
@@ -177,7 +226,9 @@ test('coding delegation tool starts the selected official provider with a self-c
     started: true,
     expert: 'codex',
     name: 'agent-1',
-    message: '已启动 Codex 子任务 agent-1；完成后会收到通知。',
+    workspace: '/tmp/colleague-worktrees/wt-1',
+    branch: 'colleague-wt-1',
+    message: '已启动 Codex 子任务 agent-1；隔离工作树：/tmp/colleague-worktrees/wt-1（分支 colleague-wt-1）。完成后会收到通知。',
   });
   assert.equal(subagents.calls.length, 1);
   assert.equal(subagents.calls[0].provider, 'codex');
@@ -185,7 +236,12 @@ test('coding delegation tool starts the selected official provider with a self-c
   assert.deepEqual(subagents.calls[0].prompt, [{ type: 'text', text: '检查并修复测试失败，只改必要文件。' }]);
   assert.equal(subagents.calls[0].parent, agent);
   assert.equal(subagents.calls[0].signal, signal);
+  assert.equal(subagents.calls[0].cwd, '/tmp/colleague-worktrees/wt-1');
   assert.equal(subagents.calls[0].delivery, 'parent');
+  assert.deepEqual(worktrees.calls, [['create', 'agent-1'], ['exit', 'agent-1']]);
+  assert.deepEqual(restored, ['/tmp/repo']);
+  assert.equal(tools.tools.has(CODING_CHANGES_TOOL_NAME), true);
+  assert.equal(controller.sync().changesReady, true);
 });
 
 test('coding delegation tool rejects unavailable experts, empty tasks, cancellation and disabled state', async () => {
@@ -230,11 +286,16 @@ test('coding delegation tool serializes external runs and reports provider start
   const { agent, tools } = createAgent();
   const rootCtx = createRoot();
   const subagents = createSubagents(['codex']);
+  const worktrees = createWorktrees();
+  const git = createFakeGit();
   const controller = createCodingDelegationController({
     agent,
     rootCtx,
     logger: createLogger(),
     getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    git,
   });
   controller.sync();
   const tool = tools.tools.get(CODING_DELEGATION_TOOL_NAME);
@@ -251,4 +312,88 @@ test('coding delegation tool serializes external runs and reports provider start
   assert.equal(failed.started, false);
   assert.match(failed.message, /启动 Codex 失败：initialize failed/);
   assert.match(failed.message, /不会自动改用其他专家/);
+});
+
+test('coding delegation requires an isolated clean git worktree and does not start when it is unavailable', async () => {
+  const { agent, tools } = createAgent();
+  const rootCtx = createRoot();
+  const subagents = createSubagents(['codex']);
+  const worktrees = createWorktrees();
+  const signal = new AbortController().signal;
+
+  const noService = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getCwd: () => '/tmp/repo',
+    git: createFakeGit(),
+  });
+  noService.sync();
+  const noServiceResult = await tools.tools.get(CODING_DELEGATION_TOOL_NAME).execute({ expert: 'codex', task: '修复测试' }, { agent, signal });
+  assert.equal(noServiceResult.started, false);
+  assert.match(noServiceResult.message, /未启用工作树服务/);
+  assert.equal(subagents.calls.length, 0);
+
+  const dirtyGit = async (args) => {
+    if (args.join(' ').includes('rev-parse --show-toplevel')) return { ok: true, stdout: '/tmp/repo\n', stderr: '', error: null };
+    if (args.join(' ').includes('status --porcelain=v1')) return { ok: true, stdout: ' M dirty.txt\n', stderr: '', error: null };
+    return { ok: true, stdout: '', stderr: '', error: null };
+  };
+  const dirty = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    git: dirtyGit,
+  });
+  dirty.sync();
+  const dirtyResult = await tools.tools.get(CODING_DELEGATION_TOOL_NAME).execute({ expert: 'codex', task: '修复测试' }, { agent, signal });
+  assert.equal(dirtyResult.started, false);
+  assert.match(dirtyResult.message, /未提交改动/);
+  assert.equal(subagents.calls.length, 0);
+  assert.equal(worktrees.calls.length, 0);
+});
+
+test('coding changes tool reviews and applies changes from the latest isolated worktree', async () => {
+  const { agent, tools } = createAgent();
+  const rootCtx = createRoot();
+  const subagents = createSubagents(['codex']);
+  const worktrees = createWorktrees();
+  const git = createFakeGit();
+  const controller = createCodingDelegationController({
+    agent,
+    rootCtx,
+    logger: createLogger(),
+    getSubagents: () => subagents,
+    getWorktrees: () => worktrees,
+    getCwd: () => '/tmp/repo',
+    git,
+  });
+  controller.sync();
+  const signal = new AbortController().signal;
+  const started = await tools.tools.get(CODING_DELEGATION_TOOL_NAME).execute({ expert: 'codex', task: '修复测试' }, { agent, signal });
+  assert.equal(started.started, true);
+  rootCtx.emit('subagent/end', { id: 'child-1' });
+
+  const changesTool = tools.tools.get(CODING_CHANGES_TOOL_NAME);
+  assert.ok(changesTool);
+  const review = await changesTool.execute({ action: 'review' }, { agent, signal });
+  assert.equal(review.ok, true);
+  assert.equal(review.workspace, '/tmp/colleague-worktrees/wt-1');
+  assert.equal(review.branch, 'colleague-wt-1');
+  assert.deepEqual(review.changedFiles, ['M a.txt']);
+  assert.match(review.diffStat, /a\.txt/);
+  assert.match(review.diff, /changed/);
+
+  const applied = await changesTool.execute({ action: 'apply' }, { agent, signal });
+  assert.equal(applied.ok, true);
+  assert.match(applied.message, /尚未提交/);
+  assert.deepEqual(applied.changedFiles, ['M a.txt']);
+
+  const missing = await changesTool.execute({ action: 'review', workspace: '/tmp/not-found' }, { agent, signal });
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /没有找到对应的隔离编码工作树/);
 });

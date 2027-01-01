@@ -403,6 +403,7 @@ export class DshAgentRuntime {
     getDefaults = null,
     getActivity = null,
     getCodingDelegationEnabled = null,
+    codingGit = null,
     memory = null,
     llm = null,
     modelCatalog = null,
@@ -428,6 +429,7 @@ export class DshAgentRuntime {
     this.getDefaults = getDefaults;
     this.getActivity = typeof getActivity === 'function' ? getActivity : null;
     this.getCodingDelegationEnabled = typeof getCodingDelegationEnabled === 'function' ? getCodingDelegationEnabled : null;
+    this.codingGit = typeof codingGit === 'function' ? codingGit : null;
     this.memory = memory;
     this.llm = llm;
     this.modelCatalog = modelCatalog
@@ -555,6 +557,16 @@ export class DshAgentRuntime {
       logger: this.logger,
       getEnabled: () => this.#codingDelegationEnabled(),
       getSubagents: () => this.#subagentService(),
+      getWorktrees: () => this.rootCtx?.get?.('worktrees') ?? this.rootCtx?.worktrees ?? null,
+      getCwd: () => {
+        const context = this.#runContexts.get(agent.id);
+        return context?.workspace?.cwd ?? context?.workspace?.mainDirectory ?? '';
+      },
+      restoreCwd: async (target, cwd, signal) => {
+        if (!this.workingDirectory || typeof this.workingDirectory.set !== 'function') return;
+        await this.workingDirectory.set(target, cwd, signal);
+      },
+      ...(this.codingGit ? { git: this.codingGit } : {}),
     });
     this.#codingControllers.set(agent.id, controller);
     return controller;
@@ -597,6 +609,7 @@ export class DshAgentRuntime {
     return {
       enabled: this.#codingDelegationEnabled(),
       experts: getAvailableCodingExperts(this.#subagentService()).map((expert) => ({ id: expert.id, label: expert.label })),
+      worktrees: Boolean(this.rootCtx?.get?.('worktrees') ?? this.rootCtx?.worktrees),
     };
   }
 
