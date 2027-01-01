@@ -39,8 +39,8 @@ test('history time bounds accept millisecond timestamps, numeric strings and ISO
 
 test('prompts shown to the model never fall back to bare UTC around midnight', () => {
   const message = {
-    messageId: 'om_early',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_early',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_alice',
     senderName: 'Alice',
     senderType: 'user',
@@ -51,9 +51,9 @@ test('prompts shown to the model never fall back to bare UTC around midnight', (
   };
   const colleague = { id: 'xiaotong', label: '小同' };
   const currentTimePrompts = [
-    buildGateUserPrompt({ colleague, chatId: 'oc_g1', batch: [message], now: EARLY_MORNING_MS }),
-    buildGatePlanUserPrompt({ colleague, chatId: 'oc_g1', batch: [message], now: EARLY_MORNING_MS }),
-    buildActionPrompt({ chatId: 'oc_g1', batch: [message], now: EARLY_MORNING_MS }).injectedContext[0].text,
+    buildGateUserPrompt({ colleague, chatId: 'feishu:oc_g1', batch: [message], now: EARLY_MORNING_MS }),
+    buildGatePlanUserPrompt({ colleague, chatId: 'feishu:oc_g1', batch: [message], now: EARLY_MORNING_MS }),
+    buildActionPrompt({ chatId: 'feishu:oc_g1', batch: [message], now: EARLY_MORNING_MS }).injectedContext[0].text,
   ];
   for (const prompt of currentTimePrompts) {
     assert.equal(prompt.includes(`当前时间：${formatModelTime(EARLY_MORNING_MS)}`), true, prompt.slice(0, 200));

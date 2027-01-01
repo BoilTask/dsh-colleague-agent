@@ -22,7 +22,7 @@ function baseColleague(overrides = {}) {
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_abc123' },
     workspace: 'C:/dsh-colleagues/xiaotong',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
     approvals: { whitelist: ['ou_user1'] },
     ...overrides,
   };
@@ -31,7 +31,7 @@ function baseColleague(overrides = {}) {
 test('normalizeColleague trims values, deduplicates lists and fills defaults', () => {
   const colleague = normalizeColleague(baseColleague({
     label: '  小同  ',
-    groups: { allow: [' oc_group1 ', 'oc_group1', 'oc_group2'] },
+    groups: { allow: [' feishu:oc_group1 ', 'feishu:oc_group1', 'feishu:oc_group2'] },
     replyGuard: { debounceMs: 3000 },
     diagnosticEcho: true,
   }));
@@ -39,7 +39,7 @@ test('normalizeColleague trims values, deduplicates lists and fills defaults', (
   assert.equal(colleague.enabled, true);
   assert.equal(colleague.feishu.brand, 'feishu');
   assert.equal(colleague.feishu.appSecretRef, 'DSH_COLLEAGUE_XIAOTONG_APP_SECRET');
-  assert.deepEqual(colleague.groups.allow, ['oc_group1', 'oc_group2']);
+  assert.deepEqual(colleague.groups.allow, ['feishu:oc_group1', 'feishu:oc_group2']);
   assert.deepEqual(colleague.approvals.whitelist, ['ou_user1']);
   assert.deepEqual(colleague.replyGuard, { debounceMs: 3000, minIntervalMs: 30000 });
   assert.deepEqual(colleague.context, { initialBackfill: 100, historyMode: 'on-demand', originalRetentionDays: 30 });
@@ -62,14 +62,14 @@ test('normalizeColleague accepts and trims methodology, rejects invalid values a
 
 test('normalizeColleague keeps requireAddedByToEnable off and rejects non-boolean values', () => {
   const disabled = normalizeColleague(baseColleague({
-    groups: { allow: ['oc_group1'], requireAddedByToEnable: false },
+    groups: { allow: ['feishu:oc_group1'], requireAddedByToEnable: false },
   }));
   assert.equal(disabled.groups.requireAddedByToEnable, false);
   assert.throws(
-    () => normalizeColleague(baseColleague({ groups: { allow: ['oc_group1'], requireAddedByToEnable: 'no' } })),
+    () => normalizeColleague(baseColleague({ groups: { allow: ['feishu:oc_group1'], requireAddedByToEnable: 'no' } })),
     /groups\.requireAddedByToEnable/,
   );
-  const merged = mergeColleaguePatch(disabled, { groups: { allow: ['oc_group1', 'oc_group2'] } });
+  const merged = mergeColleaguePatch(disabled, { groups: { allow: ['feishu:oc_group1', 'feishu:oc_group2'] } });
   assert.equal(normalizeColleague(merged).groups.requireAddedByToEnable, false);
 });
 
@@ -132,9 +132,9 @@ test('legacy path mode keeps switchable workspaces, and invalid workspace ids ar
 
 test('legacy group workspace overrides are ignored when normalizing', () => {
   const colleague = normalizeColleague(baseColleague({
-    groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'ws-b', oc_stale: 'ws-c' } },
+    groups: { allow: ['feishu:oc_group1'], workspaceOverrides: { 'feishu:oc_group1': 'ws-b', 'feishu:oc_stale': 'ws-c' } },
   }));
-  assert.deepEqual(colleague.groups.allow, ['oc_group1']);
+  assert.deepEqual(colleague.groups.allow, ['feishu:oc_group1']);
   assert.equal(colleague.groups.workspaceOverrides, undefined);
 });
 
@@ -176,7 +176,7 @@ test('mergeColleaguePatch preserves identity and nested settings while allowing 
   assert.deepEqual(next.replyGuard, { debounceMs: 3000, minIntervalMs: 45000 });
   const legacy = normalizeColleague(baseColleague({ replyGuard: { debounceMs: 2000, maxAutoPerHour: 6 } }));
   assert.deepEqual(legacy.replyGuard, { debounceMs: 2000, minIntervalMs: 30000 });
-  assert.deepEqual(next.groups.allow, ['oc_group1']);
+  assert.deepEqual(next.groups.allow, ['feishu:oc_group1']);
 });
 
 test('normalizeConfig rejects duplicate colleague ids and reports the failing entry', () => {

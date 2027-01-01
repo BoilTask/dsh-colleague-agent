@@ -32,11 +32,11 @@ class FakeGateway {
   }
   async replyCard(colleagueId, replyTo, card, options) {
     this.cardSends.push({ colleagueId, replyTo, card, options });
-    return { providerMessageId: `om_card_${this.cardSends.length}` };
+    return { providerMessageId: `feishu:om_card_${this.cardSends.length}` };
   }
   async replyCardEntity(colleagueId, replyTo, cardId, options) {
     this.cardSends.push({ colleagueId, replyTo, cardId, options, mode: 'cardkit' });
-    return { providerMessageId: `om_card_${this.cardSends.length}` };
+    return { providerMessageId: `feishu:om_card_${this.cardSends.length}` };
   }
   async updateCard(colleagueId, messageId, card) {
     this.cardUpdates.push({ colleagueId, messageId, card });
@@ -50,7 +50,7 @@ class FakeGateway {
   }
   async replyText(colleagueId, replyTo, text, options) {
     this.textReplies.push({ colleagueId, replyTo, text, options });
-    return { providerMessageId: `om_text_${this.textReplies.length}` };
+    return { providerMessageId: `feishu:om_text_${this.textReplies.length}` };
   }
   async addReaction() { return { reactionId: 'r' }; }
   async removeReaction() { return { removed: true }; }
@@ -58,7 +58,7 @@ class FakeGateway {
 
 function inbound(messageId, overrides = {}) {
   return {
-    eventId: `evt_${messageId}`, messageId, chatId: 'oc_chat1', chatType: 'group',
+    eventId: `evt_${messageId}`, messageId, chatId: 'feishu:oc_chat1', chatType: 'group',
     senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
     contentText: '帮我整理发布清单', rawContent: JSON.stringify({ text: '帮我整理发布清单' }),
     mentions: [], createdAt: Date.now() - 1000, ...overrides,
@@ -137,11 +137,11 @@ async function simulateReply({ pipeline, gateway, store, colleague, message, act
 
 test('observer records progress/final mapping and injects continuation context into a new card', async (t) => {
   const { store, gateway, pipeline, observer, colleague, actions } = await setup(t);
-  const message1 = inbound('om_1');
+  const message1 = inbound('feishu:om_1');
   store.recordInboundMessage(message1);
   const first = await simulateReply({ pipeline, gateway, store, colleague, message: message1, actions });
   const mapping = observer.mappingFor(store);
-  const run1 = mapping.getRun('reply:col1:om_1');
+  const run1 = mapping.getRun('reply:col1:feishu:om_1');
   assert.ok(run1);
   await waitFor(() => mapping.getRun(run1.id)?.state === 'replied');
   const cards1 = mapping.listCardsForRun(run1.id);
@@ -153,37 +153,37 @@ test('observer records progress/final mapping and injects continuation context i
   assert.match(primary1.answerExcerpt, /这是最终回答/);
 
   // Interrupt a second task before final answer.
-  const message2 = inbound('om_2', { contentText: '帮我整理发布清单第二版' });
+  const message2 = inbound('feishu:om_2', { contentText: '帮我整理发布清单第二版' });
   store.recordInboundMessage(message2);
   pipeline.accept(colleague, message2, store);
-  const progress2 = await pipeline.gateway.replyCard(colleague.id, 'om_2', { elements: [] });
+  const progress2 = await pipeline.gateway.replyCard(colleague.id, 'feishu:om_2', { elements: [] });
   await assert.rejects(
     pipeline.actions.runAction({
       colleague, chatId: message2.chatId, chatType: 'group', store,
       prompt: '帮我整理发布清单第二版', injectedContext: [],
-      approvalContext: { sourceMessageIds: ['om_2'], replyToMessageId: 'om_2' }, threadKey: '',
+      approvalContext: { sourceMessageIds: ['feishu:om_2'], replyToMessageId: 'feishu:om_2' }, threadKey: '',
     }),
     /interrupted/,
   );
   await pipeline.gateway.updateCard(colleague.id, progress2.providerMessageId, {
     elements: [{ tag: 'markdown', content: INTERRUPTED_TEXT }],
   });
-  const run2 = mapping.getRun('reply:col1:om_2');
+  const run2 = mapping.getRun('reply:col1:feishu:om_2');
   assert.equal(run2.state, 'interrupted');
   const primary2 = mapping.listCardsForRun(run2.id).find((card) => card.kind === 'progress');
   assert.equal(primary2.state, 'interrupted');
   assert.ok(primary2.continuedUntil === null || true);
 
   // User says continue in a new message.
-  const message3 = inbound('om_3', { contentText: '继续' });
+  const message3 = inbound('feishu:om_3', { contentText: '继续' });
   store.recordInboundMessage(message3);
   pipeline.accept(colleague, message3, store);
-  assert.equal(observer.probes.has('col1:om_3'), true);
-  const progress3 = await pipeline.gateway.replyCard(colleague.id, 'om_3', { elements: [] });
+  assert.equal(observer.probes.has('col1:feishu:om_3'), true);
+  const progress3 = await pipeline.gateway.replyCard(colleague.id, 'feishu:om_3', { elements: [] });
   const result3 = await pipeline.actions.runAction({
     colleague, chatId: message3.chatId, chatType: 'group', store,
     prompt: '继续', injectedContext: [],
-    approvalContext: { sourceMessageIds: ['om_3'], replyToMessageId: 'om_3' }, threadKey: '',
+    approvalContext: { sourceMessageIds: ['feishu:om_3'], replyToMessageId: 'feishu:om_3' }, threadKey: '',
   });
   assert.match(result3.text, /这是最终回答/);
   const lastInput = actions.inputs[actions.inputs.length - 1];
@@ -192,7 +192,7 @@ test('observer records progress/final mapping and injects continuation context i
   assert.match(injected.text, /原任务摘要/);
   await pipeline.gateway.updateCard(colleague.id, progress3.providerMessageId, { elements: [{ tag: 'markdown', content: result3.text }] });
 
-  const run3 = mapping.getRun('reply:col1:om_3');
+  const run3 = mapping.getRun('reply:col1:feishu:om_3');
   assert.equal(run3.continuedFromRunId, run2.id);
   await waitFor(() => mapping.getRun(run3.id)?.state === 'replied');
   const cards3 = mapping.listCardsForRun(run3.id);
@@ -211,19 +211,19 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
   const { store, gateway, pipeline, observer, colleague, actions, accepted } = await setup(t);
   const mapping = observer.mappingFor(store);
   const oldRun = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
-    triggerMessageId: 'om_old', requestExcerpt: '旧任务', state: 'interrupted', now: Date.now(),
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'feishu:om_old', requestExcerpt: '旧任务', state: 'interrupted', now: Date.now(),
   }).run;
   const oldCard = mapping.createCard({
-    dedupeKey: 'old-card', runId: oldRun.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
-    threadKey: '', triggerMessageId: 'om_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
-    cardMessageId: 'om_old_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
+    dedupeKey: 'old-card', runId: oldRun.id, colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'feishu:om_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
+    cardMessageId: 'feishu:om_old_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
     continuationUntil: Date.now() + 60_000, requestExcerpt: '旧任务', now: Date.now(),
   }).card;
 
   // Unknown run: quoted unknown card + 继续 → notice only
   mapping.updateRun(oldRun.id, { deliveryUnknown: true }, Date.now());
-  const m1 = inbound('om_q1', { contentText: '继续', parentId: 'om_old_card' });
+  const m1 = inbound('feishu:om_q1', { contentText: '继续', parentId: 'feishu:om_old_card' });
   store.recordInboundMessage(m1);
   pipeline.accept(colleague, m1, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -237,7 +237,7 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
   assert.equal(gateway.textReplies.length, 1);
 
   // Another unknown card of same run referenced by a different message → still only one notice
-  const m2 = inbound('om_q2', { contentText: '继续', parentId: 'om_old_card' });
+  const m2 = inbound('feishu:om_q2', { contentText: '继续', parentId: 'feishu:om_old_card' });
   store.recordInboundMessage(m2);
   pipeline.accept(colleague, m2, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -246,22 +246,22 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
 
   // Claimed non-unknown run: duplicate continue gets conflict notice, no agent/card
   const runA = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
-    triggerMessageId: 'om_a_old', requestExcerpt: '另一个旧任务', state: 'interrupted', now: Date.now(),
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'feishu:om_a_old', requestExcerpt: '另一个旧任务', state: 'interrupted', now: Date.now(),
   }).run;
   mapping.createCard({
-    dedupeKey: 'a-card', runId: runA.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
-    threadKey: '', triggerMessageId: 'om_a_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
-    cardMessageId: 'om_a_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
+    dedupeKey: 'a-card', runId: runA.id, colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'feishu:om_a_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
+    cardMessageId: 'feishu:om_a_card', state: 'interrupted', interruptedAt: Date.now() - 1000,
     continuationUntil: Date.now() + 60_000, requestExcerpt: '另一个旧任务', now: Date.now(),
   });
   const runB = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', threadKey: '',
-    triggerMessageId: 'om_b', requestExcerpt: '继续', state: 'preparing', now: Date.now(),
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', threadKey: '',
+    triggerMessageId: 'feishu:om_b', requestExcerpt: '继续', state: 'preparing', now: Date.now(),
   }).run;
   const claim = mapping.claimContinuation(runA.id, runB.id, 'natural', Date.now());
   assert.equal(claim.claimed, true);
-  const m3 = inbound('om_b2', { contentText: '继续', parentId: 'om_a_card' });
+  const m3 = inbound('feishu:om_b2', { contentText: '继续', parentId: 'feishu:om_a_card' });
   store.recordInboundMessage(m3);
   pipeline.accept(colleague, m3, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -272,7 +272,7 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
   assert.match(gateway.textReplies[1].text, /已经在另一条消息里接续/);
 
   // A normal question quoting an unknown card is not blocked as continuation.
-  const m4 = inbound('om_q_plain', { contentText: '引用里的接口返回值单位是什么', parentId: 'om_old_card' });
+  const m4 = inbound('feishu:om_q_plain', { contentText: '引用里的接口返回值单位是什么', parentId: 'feishu:om_old_card' });
   store.recordInboundMessage(m4);
   pipeline.accept(colleague, m4, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -280,11 +280,11 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
   assert.equal(gateway.textReplies.length, 2);
 
   // No-reference continue when the latest task is already claimed is deduped and never reaches Agent.
-  const m5 = inbound('om_no_ref_continue', { contentText: '继续' });
+  const m5 = inbound('feishu:om_no_ref_continue', { contentText: '继续' });
   store.recordInboundMessage(m5);
   pipeline.accept(colleague, m5, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
-  const m6 = inbound('om_no_ref_continue_2', { contentText: '继续' });
+  const m6 = inbound('feishu:om_no_ref_continue_2', { contentText: '继续' });
   store.recordInboundMessage(m6);
   pipeline.accept(colleague, m6, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -295,17 +295,17 @@ test('observer blocks duplicate continue and unknown delivery with one deduped n
 test('observer marks final unknown as delivery_unknown and never falls back to text', async (t) => {
   const { store, gateway, pipeline, observer, colleague, actions } = await setup(t);
   const mapping = observer.mappingFor(store);
-  const message = inbound('om_u1');
+  const message = inbound('feishu:om_u1');
   store.recordInboundMessage(message);
   pipeline.accept(colleague, message, store);
-  const progress = await pipeline.gateway.replyCard(colleague.id, 'om_u1', { elements: [] });
+  const progress = await pipeline.gateway.replyCard(colleague.id, 'feishu:om_u1', { elements: [] });
   await pipeline.actions.runAction({
     colleague, chatId: message.chatId, chatType: 'group', store, prompt: message.contentText, injectedContext: [],
-    approvalContext: { sourceMessageIds: ['om_u1'], replyToMessageId: 'om_u1' }, threadKey: '',
+    approvalContext: { sourceMessageIds: ['feishu:om_u1'], replyToMessageId: 'feishu:om_u1' }, threadKey: '',
   });
   gateway.updateError = new (class extends Error { constructor() { super('timeout'); this.name = 'FeishuGatewayError'; this.outcome = 'unknown'; } })();
   await assert.rejects(pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, { elements: [] }));
-  const run = mapping.getRun('reply:col1:om_u1');
+  const run = mapping.getRun('reply:col1:feishu:om_u1');
   assert.equal(run.deliveryUnknown, true);
   assert.equal(run.state, 'failed');
   const card = mapping.getCardByMessageId(colleague.id, progress.providerMessageId);
@@ -314,7 +314,7 @@ test('observer marks final unknown as delivery_unknown and never falls back to t
   assert.equal(card.finalUnknownSeen, true);
   assert.equal(gateway.textReplies.length, 0);
   // A subsequent 继续 against this run/card should only send one fixed notice.
-  const m2 = inbound('om_u2', { contentText: '继续', parentId: progress.providerMessageId });
+  const m2 = inbound('feishu:om_u2', { contentText: '继续', parentId: progress.providerMessageId });
   store.recordInboundMessage(m2);
   pipeline.accept(colleague, m2, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -326,10 +326,10 @@ test('observer marks final unknown as delivery_unknown and never falls back to t
 test('observer records rejected progress updates in lastError and clears it after a successful retry', async (t) => {
   const { store, gateway, pipeline, observer, colleague } = await setup(t);
   const mapping = observer.mappingFor(store);
-  const message = inbound('om_rejected_progress');
+  const message = inbound('feishu:om_rejected_progress');
   store.recordInboundMessage(message);
   pipeline.accept(colleague, message, store);
-  const progress = await pipeline.gateway.replyCard(colleague.id, 'om_rejected_progress', { elements: [] });
+  const progress = await pipeline.gateway.replyCard(colleague.id, 'feishu:om_rejected_progress', { elements: [] });
   gateway.updateError = new FeishuGatewayError('更新卡片实体失败（code 11311）：markdown content parse error', { outcome: 'failed' });
   await assert.rejects(
     pipeline.gateway.updateCard(colleague.id, progress.providerMessageId, { elements: [] }),
@@ -351,15 +351,15 @@ test('recoverAll closes leftover CardKit streams with the next persisted sequenc
   const mapping = observer.mappingFor(store);
   const now = Date.now();
   const run = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_ck',
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', triggerMessageId: 'feishu:om_ck',
     requestExcerpt: '任务', now,
   });
   const card = mapping.createCard({
-    dedupeKey: 'outbound:ck:1', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
-    triggerMessageId: 'om_ck', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_1',
+    dedupeKey: 'outbound:ck:1', runId: run.run.id, colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group',
+    triggerMessageId: 'feishu:om_ck', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_1',
     messageState: 'sending', state: 'active', now,
   }).card;
-  mapping.markCardSent(card.id, { messageId: 'om_card_ck', now });
+  mapping.markCardSent(card.id, { messageId: 'feishu:om_card_ck', now });
   mapping.updateCard(card.id, { cardkitSequence: 5 }, now);
   const settingsCalls = [];
   gateway.failSettings = true;
@@ -394,10 +394,10 @@ test('duplicate runAction for the same run is rejected while the first claim is 
       return { text: '完成', sessionId: 's1' };
     },
   });
-  const message1 = inbound('om_claim');
+  const message1 = inbound('feishu:om_claim');
   store.recordInboundMessage(message1);
   pipeline.accept(colleague, message1, store);
-  const runId = 'reply:col1:om_claim';
+  const runId = 'reply:col1:feishu:om_claim';
   const request = {
     colleague, chatId: message1.chatId, chatType: 'group', store, prompt: message1.contentText, injectedContext: [],
     approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId }, threadKey: '',
@@ -424,7 +424,7 @@ test('active run claim is renewed by heartbeat while the agent runs', async (t) 
       return { text: '完成', sessionId: 's1' };
     },
   });
-  const message1 = inbound('om_heartbeat');
+  const message1 = inbound('feishu:om_heartbeat');
   store.recordInboundMessage(message1);
   pipeline.accept(colleague, message1, store);
   const request = {
@@ -441,7 +441,7 @@ test('active run claim is renewed by heartbeat while the agent runs', async (t) 
   const first = await firstPromise;
   assert.equal(first.text, '完成');
   const mapping = observer.mappingFor(store);
-  assert.equal(mapping.getRun('reply:col1:om_heartbeat').claimToken, null);
+  assert.equal(mapping.getRun('reply:col1:feishu:om_heartbeat').claimToken, null);
 });
 
 test('user interrupt persists a stop request and marks the run cancelled', async (t) => {
@@ -455,7 +455,7 @@ test('user interrupt persists a stop request and marks the run cancelled', async
       }, { once: true });
     }),
   });
-  const message1 = inbound('om_stop');
+  const message1 = inbound('feishu:om_stop');
   store.recordInboundMessage(message1);
   pipeline.accept(colleague, message1, store);
   const promise = pipeline.actions.runAction({
@@ -463,10 +463,10 @@ test('user interrupt persists a stop request and marks the run cancelled', async
     approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId },
     threadKey: '', signal: controller.signal,
   });
-  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:om_stop')?.state === 'running');
-  controller.abort({ kind: 'user', messageId: 'om_int' });
+  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:feishu:om_stop')?.state === 'running');
+  controller.abort({ kind: 'user', messageId: 'feishu:om_int' });
   await assert.rejects(promise, /aborted/);
-  const run = observer.mappingFor(store).getRun('reply:col1:om_stop');
+  const run = observer.mappingFor(store).getRun('reply:col1:feishu:om_stop');
   assert.equal(run.state, 'cancelled');
   assert.equal(run.interruptReason, 'user_interrupt');
   assert.equal(run.stopReason, 'user_interrupt');
@@ -478,7 +478,7 @@ test('recoverAll marks the message of a stopped run as cancelled', async (t) => 
   const { store, observer, colleague } = await setup(t);
   const mapping = observer.mappingFor(store);
   const now = Date.now();
-  const message = inbound('om_stopped');
+  const message = inbound('feishu:om_stopped');
   store.recordInboundMessage(message);
   store.updateMessageReplyState(message.messageId, { replyState: 'planning', phase: 'planning' });
   const run = mapping.startRun({
@@ -508,11 +508,11 @@ test('card outcome classification matches notice elements exactly instead of ans
 test('messages arriving during event-triggered membership verification are deferred instead of skipped', async (t) => {
   const { store, pipeline, colleague, accepted } = await setup(t);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: 'col1', now: () => Date.now() });
-  chatAuth.setAllowedConfig({ chatId: 'oc_chat1', allowed: true, now: Date.now() });
+  chatAuth.setAllowedConfig({ chatId: 'feishu:oc_chat1', allowed: true, now: Date.now() });
   // 例行审计不撤权；成员事件缺少可信时间时进入待核验，此时到达的消息必须暂存等待重放。
-  chatAuth.applyMemberEvent({ chatId: 'oc_chat1', kind: 'bot_added', eventTime: null, now: Date.now() });
-  assert.equal(chatAuth.getChat('oc_chat1').membershipVerificationPending, true);
-  const message = inbound('om_frozen');
+  chatAuth.applyMemberEvent({ chatId: 'feishu:oc_chat1', kind: 'bot_added', eventTime: null, now: Date.now() });
+  assert.equal(chatAuth.getChat('feishu:oc_chat1').membershipVerificationPending, true);
+  const message = inbound('feishu:om_frozen');
   store.recordInboundMessage(message);
   pipeline.accept(colleague, message, store);
   assert.equal(accepted.length, 0, '冻结期间不进入管道');
@@ -525,15 +525,15 @@ test('stale probe is pruned when its message was gated silent so later continue 
   const mapping = observer.mappingFor(store);
   const now = Date.now();
   const run = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_old_task',
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', triggerMessageId: 'feishu:om_old_task',
     requestExcerpt: '旧任务', state: 'interrupted', now,
   });
   mapping.createCard({
-    dedupeKey: 'outbound:old:card', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
-    triggerMessageId: 'om_old_task', mode: 'patch', kind: 'progress', cardMessageId: 'om_old_card',
+    dedupeKey: 'outbound:old:card', runId: run.run.id, colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group',
+    triggerMessageId: 'feishu:om_old_task', mode: 'patch', kind: 'progress', cardMessageId: 'feishu:om_old_card',
     messageState: 'confirmed', state: 'interrupted', interruptedAt: now - 1000, continuationUntil: now + 86400000, now,
   });
-  const first = inbound('om_first_continue', { contentText: '继续' });
+  const first = inbound('feishu:om_first_continue', { contentText: '继续' });
   store.recordInboundMessage(first);
   pipeline.accept(colleague, first, store);
   assert.equal(observer.probes.size, 1);
@@ -541,12 +541,12 @@ test('stale probe is pruned when its message was gated silent so later continue 
     chatId: first.chatId, messageIds: [first.messageId], reply: false, confidence: 0.9, reason: '无需回复',
     closeBotThread: false, botThreadClosed: false, degraded: false,
   });
-  const second = inbound('om_second_continue', { contentText: '继续' });
+  const second = inbound('feishu:om_second_continue', { contentText: '继续' });
   store.recordInboundMessage(second);
   pipeline.accept(colleague, second, store);
   assert.equal(gateway.textReplies.length, 0, '旧 probe 已清理，不误发冲突说明');
   assert.equal(observer.probes.size, 1);
-  assert.ok(observer.probes.has('col1:om_second_continue'));
+  assert.ok(observer.probes.has('col1:feishu:om_second_continue'));
 });
 
 test('pipeline user interrupt marker on the signal cancels the run', async (t) => {
@@ -560,7 +560,7 @@ test('pipeline user interrupt marker on the signal cancels the run', async (t) =
       }, { once: true });
     }),
   });
-  const message1 = inbound('om_marker_stop');
+  const message1 = inbound('feishu:om_marker_stop');
   store.recordInboundMessage(message1);
   pipeline.accept(colleague, message1, store);
   const promise = pipeline.actions.runAction({
@@ -568,18 +568,18 @@ test('pipeline user interrupt marker on the signal cancels the run', async (t) =
     approvalContext: { sourceMessageIds: [message1.messageId], replyToMessageId: message1.messageId },
     threadKey: '', signal: controller.signal,
   });
-  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:om_marker_stop')?.state === 'running');
+  await waitFor(() => observer.mappingFor(store).getRun('reply:col1:feishu:om_marker_stop')?.state === 'running');
   controller.signal.interruptReason = { kind: 'user' };
   controller.abort();
   await assert.rejects(promise, /aborted/);
-  const run = observer.mappingFor(store).getRun('reply:col1:om_marker_stop');
+  const run = observer.mappingFor(store).getRun('reply:col1:feishu:om_marker_stop');
   assert.equal(run.state, 'cancelled');
   assert.equal(run.interruptReason, 'user_interrupt');
 });
 
 test('observer wraps a frozen gateway.outbound without breaking outbound calls', async (t) => {
   const { store, gateway, pipeline, observer, colleague } = await setup(t, { frozenOutbound: true });
-  const message1 = inbound('om_frozen_outbound');
+  const message1 = inbound('feishu:om_frozen_outbound');
   store.recordInboundMessage(message1);
   const outbound = pipeline.gateway.outbound;
   const sent = await outbound.replyCardEntity(colleague.id, message1.messageId, 'cardkit_frozen_1');
@@ -607,15 +607,15 @@ test('recovery and a late interrupted-card update use distinct CardKit sequences
   const mapping = observer.mappingFor(store);
   const now = Date.now();
   const run = mapping.startRun({
-    colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group', triggerMessageId: 'om_race',
+    colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group', triggerMessageId: 'feishu:om_race',
     requestExcerpt: '任务', now,
   });
   const card = mapping.createCard({
-    dedupeKey: 'outbound:race:1', runId: run.run.id, colleagueId: 'col1', chatId: 'oc_chat1', chatType: 'group',
-    triggerMessageId: 'om_race', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_race',
+    dedupeKey: 'outbound:race:1', runId: run.run.id, colleagueId: 'col1', chatId: 'feishu:oc_chat1', chatType: 'group',
+    triggerMessageId: 'feishu:om_race', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_race',
     messageState: 'sending', state: 'active', now,
   }).card;
-  mapping.markCardSent(card.id, { messageId: 'om_card_race', now });
+  mapping.markCardSent(card.id, { messageId: 'feishu:om_card_race', now });
   mapping.updateCard(card.id, { cardkitSequence: 5 }, now);
   const settingsSequences = [];
   gateway.updateCardSettings = async (colleagueId, cardId, settings, sequence) => {
@@ -636,7 +636,7 @@ test('recovery and a late interrupted-card update use distinct CardKit sequences
 test('outbound terminal CardKit update retries with a fresh sequence after 300317', async (t) => {
   const { store, gateway, pipeline, observer, colleague } = await setup(t, { frozenOutbound: true });
   const mapping = observer.mappingFor(store);
-  await pipeline.gateway.outbound.replyCardEntity(colleague.id, 'om_out_retry', 'cardkit_out_retry');
+  await pipeline.gateway.outbound.replyCardEntity(colleague.id, 'feishu:om_out_retry', 'cardkit_out_retry');
   const card = mapping.getCardByCardkitId(colleague.id, 'cardkit_out_retry');
   let calls = 0;
   gateway.updateCardEntity = async (colleagueId, cardId, cardArg, sequence) => {

@@ -13,15 +13,15 @@ export const baseColleague = {
   persona: '冷静、可靠的工程同事',
   enabled: true,
   diagnosticEcho: false,
-  groups: { allow: ['oc_g1', 'oc_g2'] },
+  groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
   replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 6 },
   workspace: 'C:/colleagues/colleague-1',
 };
 
 export function message(overrides = {}) {
   return {
-    messageId: 'om_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_1',
+    chatId: 'feishu:oc_g1',
     chatType: 'group',
     senderId: 'ou_alice',
     senderType: 'user',
@@ -208,7 +208,7 @@ export function createGateway(handler) {
     async replyText(colleagueId, replyTo, text, options) {
       gateway.calls.push({ colleagueId, replyTo, text, options });
       if (typeof handler === 'function') return handler(colleagueId, replyTo, text, options);
-      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+      return { providerMessageId: `feishu:om_reply_${gateway.calls.length}` };
     },
   };
   return gateway;
@@ -223,12 +223,12 @@ export function createCardGateway({ onReplyCard, onUpdateCard, onAddReaction, on
     reactionsRemoved: [],
     async replyText(colleagueId, replyTo, text, options) {
       gateway.calls.push({ colleagueId, replyTo, text, options });
-      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+      return { providerMessageId: `feishu:om_reply_${gateway.calls.length}` };
     },
     async replyCard(colleagueId, replyTo, card, options) {
       gateway.cardCalls.push({ colleagueId, replyTo, card, options });
       if (onReplyCard) return onReplyCard({ colleagueId, replyTo, card, options });
-      return { providerMessageId: `om_card_${gateway.cardCalls.length}` };
+      return { providerMessageId: `feishu:om_card_${gateway.cardCalls.length}` };
     },
     async updateCard(colleagueId, messageId, card) {
       gateway.updates.push({ colleagueId, messageId, card });
@@ -267,7 +267,7 @@ export function createCardKitGateway({ onCreate, onReply, onUpdateEntity, onUpda
   gateway.replyCardEntity = async (colleagueId, replyTo, cardId, options) => {
     if (onReply) return onReply({ colleagueId, replyTo, cardId, options });
     gateway.entityReplies.push({ colleagueId, replyTo, cardId, options });
-    return { providerMessageId: 'om_card_1' };
+    return { providerMessageId: 'feishu:om_card_1' };
   };
   gateway.updateCardEntity = async (colleagueId, cardId, card, sequence) => {
     gateway.entityUpdates.push({ colleagueId, cardId, card, sequence });

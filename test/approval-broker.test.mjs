@@ -20,13 +20,13 @@ function createGateway() {
     failUpdate: null,
     async replyText(colleagueId, replyTo, text, options) {
       gateway.textReplies.push({ colleagueId, replyTo, text, options });
-      return { providerMessageId: `om_text_${gateway.textReplies.length}` };
+      return { providerMessageId: `feishu:om_text_${gateway.textReplies.length}` };
     },
     async replyCard(colleagueId, replyTo, card, options) {
       if (gateway.failReply) throw gateway.failReply;
       gateway.cardReplies.push({ colleagueId, replyTo, card, options });
       gateway.cardReplyLocales.push(currentLocale());
-      return { providerMessageId: `om_appr_${gateway.cardReplies.length}` };
+      return { providerMessageId: `feishu:om_appr_${gateway.cardReplies.length}` };
     },
     async updateCard(colleagueId, messageId, card) {
       if (gateway.failUpdate) throw gateway.failUpdate;
@@ -82,8 +82,8 @@ async function waitFor(predicate, timeoutMs = 1500) {
 function requestArgs(overrides = {}) {
   return {
     colleague,
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_1',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1',
     replyInThread: false,
     requesterName: 'Alice',
     requesterId: 'ou_alice',
@@ -110,11 +110,11 @@ function cardText(card) {
   return card.body.elements.map((element) => element.content ?? '').join('\n');
 }
 
-function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'oc_g1', envelope = true }) {
+function cardEvent({ operator = 'ou_approver', approvalId, decision, chatId = 'feishu:oc_g1', envelope = true }) {
   const event = {
     operator: { open_id: operator },
     action: { value: { action: decision === 'allow' ? 'approve_tool' : 'deny_tool', approvalId, decision } },
-    context: { open_chat_id: chatId, open_message_id: 'om_appr_1' },
+    context: { open_chat_id: chatId, open_message_id: 'feishu:om_appr_1' },
   };
   return envelope ? { schema: '2.0', event } : event;
 }
@@ -183,7 +183,7 @@ test('request sends an approval card and only a whitelisted card click grants on
   assert.equal(broker.pendingCount(), 1);
   assert.equal(gateway.cardUpdates.length, 0);
 
-  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'allow', chatId: 'oc_other' }));
+  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId, decision: 'allow', chatId: 'feishu:oc_other' }));
   assert.equal(wrongChat.toast.type, 'info');
   assert.equal(broker.pendingCount(), 1);
 
@@ -206,17 +206,17 @@ test('request sends an approval card and only a whitelisted card click grants on
 test('attachment review override lets only admins confirm during review and cancels with the colleague', async (t) => {
   const { broker } = createBroker();
   t.after(() => broker.dispose());
-  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'feishu:oc_g1' } = {}) => ({
     schema: '2.0',
     event: {
       operator: { open_id: operator },
       action: { value: { action: 'approve_attachment_review', reviewId } },
-      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+      context: { open_chat_id: chatId, open_message_id: 'feishu:om_review_1' },
     },
   });
-  const first = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+  const first = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'report.md' });
   assert.ok(first?.id);
-  first.attachMessage('om_review_1');
+  first.attachMessage('feishu:om_review_1');
   const denied = await broker.decideFromCard('colleague-1', reviewEvent({ operator: 'ou_other', reviewId: first.id }));
   assert.equal(denied.toast.type, 'error');
   assert.match(denied.toast.content, /无权限/);
@@ -224,8 +224,8 @@ test('attachment review override lets only admins confirm during review and canc
   assert.equal(first.cancel(), 'cancelled');
   assert.equal(await first.decision, 'cancelled');
 
-  const second = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
-  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id, chatId: 'oc_other' }));
+  const second = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'report.md' });
+  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id, chatId: 'feishu:oc_other' }));
   assert.equal(wrongChat.toast.type, 'info');
   const allowed = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: second.id }));
   assert.equal(allowed.toast.type, 'success');
@@ -236,10 +236,10 @@ test('attachment review override lets only admins confirm during review and canc
   assert.equal(late.toast.type, 'info');
   assert.match(late.toast.content, /已结束|已失效/);
 
-  const third = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'chart.png' });
+  const third = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'chart.png' });
   await broker.cancelColleague('colleague-1');
   assert.equal(await third.decision, 'cancelled');
-  assert.equal(broker.beginReviewOverride({ colleague: { ...colleague, approvals: { whitelist: [] } }, chatId: 'oc_g1' }), null);
+  assert.equal(broker.beginReviewOverride({ colleague: { ...colleague, approvals: { whitelist: [] } }, chatId: 'feishu:oc_g1' }), null);
   assert.equal(broker.beginReviewOverride({ colleague, chatId: '' }), null);
 });
 
@@ -249,22 +249,22 @@ test('text fallback commands approve or reject only from whitelisted members in 
   const first = broker.request(requestArgs());
   await waitFor(() => gateway.cardReplies.length === 1);
   const { code } = approvalInfo(gateway.cardReplies[0].card);
-  assert.equal(await broker.handleTextCommand(colleague, { messageId: 'om_cmd_other', contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_other' }), true);
+  assert.equal(await broker.handleTextCommand(colleague, { messageId: 'feishu:om_cmd_other', contentText: `批准 ${code}`, chatId: 'feishu:oc_g1', senderId: 'ou_other' }), true);
   assert.equal(gateway.textReplies.length, 1);
-  assert.equal(gateway.textReplies[0].replyTo, 'om_cmd_other');
+  assert.equal(gateway.textReplies[0].replyTo, 'feishu:om_cmd_other');
   assert.match(gateway.textReplies[0].text, /无权限/);
   assert.match(gateway.textReplies[0].text, /管理员/);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_other', senderId: 'ou_approver' }), false);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: '批准 FFFFFF', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: '你好', chatId: 'oc_g1', senderId: 'ou_approver' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'feishu:oc_other', senderId: 'ou_approver' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: '批准 FFFFFF', chatId: 'feishu:oc_g1', senderId: 'ou_approver' }), false);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: '你好', chatId: 'feishu:oc_g1', senderId: 'ou_approver' }), false);
   assert.equal(broker.pendingCount(), 1);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: `@_user_1 批准 ${code.toLowerCase()}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `@_user_1 批准 ${code.toLowerCase()}`, chatId: 'feishu:oc_g1', senderId: 'ou_approver' }), true);
   assert.equal(await first, 'allowed-once');
 
   const second = broker.request(requestArgs({ toolName: 'read', argsSummary: '路径：../secret.txt' }));
   await waitFor(() => gateway.cardReplies.length === 2);
   const secondCode = approvalInfo(gateway.cardReplies[1].card).code;
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: `拒绝 ${secondCode}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `拒绝 ${secondCode}`, chatId: 'feishu:oc_g1', senderId: 'ou_approver' }), true);
   assert.equal(await second, 'rejected');
 });
 
@@ -323,8 +323,8 @@ test('recoverStale closes leftover approval cards as expired or cancelled after 
     code: 'AAAAAA',
     colleagueId: 'colleague-1',
     colleagueLabel: '小同',
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_1',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1',
     replyInThread: false,
     requesterName: 'Alice',
     toolName: 'pwsh',
@@ -334,15 +334,15 @@ test('recoverStale closes leftover approval cards as expired or cancelled after 
     authorizedPeople: [{ id: 'ou_approver', name: '管理员' }],
     createdAt: now - 200_000,
     expiresAt: now - 80_000,
-    messageId: 'om_card_expired',
+    messageId: 'feishu:om_card_expired',
   });
   store.savePendingApproval({
     id: 'approval-cancelled',
     code: 'BBBBBB',
     colleagueId: 'colleague-1',
     colleagueLabel: '小同',
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_2',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_2',
     replyInThread: false,
     requesterName: 'Alice',
     toolName: 'pwsh',
@@ -352,7 +352,7 @@ test('recoverStale closes leftover approval cards as expired or cancelled after 
     authorizedPeople: [{ id: 'ou_approver', name: '管理员' }],
     createdAt: now - 10_000,
     expiresAt: now + 110_000,
-    messageId: 'om_card_cancelled',
+    messageId: 'feishu:om_card_cancelled',
   });
   const { broker, gateway } = createBroker({ now: () => now, storeFor: () => store });
   t.after(() => broker.dispose());
@@ -360,12 +360,12 @@ test('recoverStale closes leftover approval cards as expired or cancelled after 
   assert.equal(store.rows.size, 0);
   assert.equal(gateway.cardUpdates.length, 2);
   const byMessage = new Map(gateway.cardUpdates.map((entry) => [entry.messageId, entry.card]));
-  const expiredText = byMessage.get('om_card_expired').body.elements.map((element) => element.content ?? '').join('\n');
-  const cancelledText = byMessage.get('om_card_cancelled').body.elements.map((element) => element.content ?? '').join('\n');
+  const expiredText = byMessage.get('feishu:om_card_expired').body.elements.map((element) => element.content ?? '').join('\n');
+  const cancelledText = byMessage.get('feishu:om_card_cancelled').body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(expiredText, /已过期，未执行/);
   assert.match(cancelledText, /已取消/);
-  assert.equal(byMessage.get('om_card_expired').body.elements.some((element) => element.tag === 'button'), false);
-  assert.equal(byMessage.get('om_card_cancelled').body.elements.some((element) => element.tag === 'button'), false);
+  assert.equal(byMessage.get('feishu:om_card_expired').body.elements.some((element) => element.tag === 'button'), false);
+  assert.equal(byMessage.get('feishu:om_card_cancelled').body.elements.some((element) => element.tag === 'button'), false);
   assert.equal(await broker.recoverStale('colleague-1'), 0);
 });
 
@@ -392,7 +392,7 @@ test('approval times out after two minutes and aborts as cancelled', async (t) =
 test('cancelColleague and dispose cancel pending approvals and update their cards', async (t) => {
   const { broker, gateway } = createBroker();
   const first = broker.request(requestArgs());
-  const second = broker.request(requestArgs({ chatId: 'oc_g2', replyToMessageId: 'om_2' }));
+  const second = broker.request(requestArgs({ chatId: 'feishu:oc_g2', replyToMessageId: 'feishu:om_2' }));
   await waitFor(() => gateway.cardReplies.length === 2);
   assert.equal(broker.pendingCount('colleague-1'), 2);
   await broker.cancelColleague('colleague-1');
@@ -402,7 +402,7 @@ test('cancelColleague and dispose cancel pending approvals and update their card
   assert.equal(gateway.cardUpdates.length, 2);
   assert.match(gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n'), /已取消/);
 
-  const third = broker.request(requestArgs({ chatId: 'oc_g3', replyToMessageId: 'om_3' }));
+  const third = broker.request(requestArgs({ chatId: 'feishu:oc_g3', replyToMessageId: 'feishu:om_3' }));
   await waitFor(() => gateway.cardReplies.length === 3);
   await broker.dispose();
   assert.equal(await third, 'cancelled');
@@ -416,7 +416,7 @@ test('a card update failure still resolves the approval outcome', async (t) => {
   const promise = broker.request(requestArgs());
   await waitFor(() => gateway.cardReplies.length === 1);
   const { code } = approvalInfo(gateway.cardReplies[0].card);
-  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'oc_g1', senderId: 'ou_approver' }), true);
+  assert.equal(await broker.handleTextCommand(colleague, { contentText: `批准 ${code}`, chatId: 'feishu:oc_g1', senderId: 'ou_approver' }), true);
   assert.equal(await promise, 'allowed-once');
   assert.match(logs.warn.join('\n'), /更新审批卡片失败/);
 });
@@ -442,7 +442,7 @@ test('adminsOnly approvals exclude triggerers and only whitelisted admins can ap
 
   assert.equal(await broker.handleTextCommand(colleague, {
     contentText: `批准 ${code}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_trigger',
   }), true);
   assert.match(gateway.textReplies.at(-1).text, /无权限/);
@@ -472,7 +472,7 @@ test('adminsOnly request is rejected without a whitelist admin and shows the str
   const promise = broker.request(requestArgs({ triggerers: [{ id: 'ou_trigger' }], adminsOnly: true }));
   await waitFor(() => gateway.cardReplies.length === 1);
   const { code } = approvalInfo(gateway.cardReplies[0].card);
-  await broker.handleTextCommand(colleague, { contentText: `拒绝 ${code}`, chatId: 'oc_g1', senderId: 'ou_approver' });
+  await broker.handleTextCommand(colleague, { contentText: `拒绝 ${code}`, chatId: 'feishu:oc_g1', senderId: 'ou_approver' });
   assert.equal(await promise, 'rejected');
   const updated = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(updated, /仅管理员可审批/);
@@ -490,7 +490,7 @@ test('failed approval card update keeps the settled record and recovery retries 
   const { code } = approvalInfo(gateway.cardReplies[0].card);
   gateway.failUpdate = new Error('network down');
   const handled = await broker.handleTextCommand(colleague, {
-    chatId: 'oc_g1', senderId: 'ou_approver', contentText: `批准 ${code}`,
+    chatId: 'feishu:oc_g1', senderId: 'ou_approver', contentText: `批准 ${code}`,
   });
   assert.equal(handled, true);
   assert.equal(await promise, 'allowed-once');
@@ -499,12 +499,12 @@ test('failed approval card update keeps the settled record and recovery retries 
   assert.equal(saved.settled, true);
   assert.equal(saved.status, 'approved');
   assert.equal(saved.decidedBy, 'ou_approver');
-  assert.equal(saved.messageId, 'om_appr_1');
+  assert.equal(saved.messageId, 'feishu:om_appr_1');
   gateway.failUpdate = null;
   assert.equal(await broker.recoverStale('colleague-1'), 1);
   assert.equal(store.rows.size, 0);
   assert.equal(gateway.cardUpdates.length, 1);
-  assert.equal(gateway.cardUpdates[0].messageId, 'om_appr_1');
+  assert.equal(gateway.cardUpdates[0].messageId, 'feishu:om_appr_1');
   const text = gateway.cardUpdates[0].card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /批准/);
   assert.equal(gateway.cardUpdates[0].card.body.elements.some((element) => element.tag === 'button'), false);
@@ -515,17 +515,17 @@ test('attachment review overrides persist until settled and stale review cards a
   const gateway = createGateway();
   const { broker } = createBroker({ gateway, storeFor: () => store });
   t.after(() => broker.dispose());
-  const override = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+  const override = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'report.md' });
   assert.ok(override);
   assert.equal(store.reviews.size, 1);
-  override.attachMessage('om_review_1');
-  assert.equal([...store.reviews.values()][0].messageId, 'om_review_1');
-  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+  override.attachMessage('feishu:om_review_1');
+  assert.equal([...store.reviews.values()][0].messageId, 'feishu:om_review_1');
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'feishu:oc_g1' } = {}) => ({
     schema: '2.0',
     event: {
       operator: { open_id: operator },
       action: { value: { action: 'approve_attachment_review', reviewId } },
-      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+      context: { open_chat_id: chatId, open_message_id: 'feishu:om_review_1' },
     },
   });
   const decided = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: override.id }));
@@ -533,15 +533,15 @@ test('attachment review overrides persist until settled and stale review cards a
   assert.equal(await override.decision, 'allowed');
   assert.equal(store.reviews.size, 0, '结算后清理持久记录');
 
-  const stale = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'chart.png' });
-  stale.attachMessage('om_review_2');
+  const stale = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'chart.png' });
+  stale.attachMessage('feishu:om_review_2');
   assert.equal(store.reviews.size, 1);
   const restarted = createBroker({ gateway, storeFor: () => store });
   const recovered = await restarted.broker.recoverStale('colleague-1');
   assert.equal(recovered, 1);
   assert.equal(store.reviews.size, 0);
   const update = gateway.cardUpdates.at(-1);
-  assert.equal(update.messageId, 'om_review_2');
+  assert.equal(update.messageId, 'feishu:om_review_2');
   const text = update.card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(text, /附件未发送/);
   assert.match(text, /chart\.png/);
@@ -577,7 +577,7 @@ test('English approval card toasts inherit entry locale after the request contex
   assert.equal(denied.toast.content, 'Unauthorized: only admin can act on this request');
   assert.equal(broker.pendingCount(), 1);
 
-  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'allow', chatId: 'oc_other' }));
+  const wrongChat = await broker.decideFromCard('colleague-1', cardEvent({ approvalId: first.approvalId, decision: 'allow', chatId: 'feishu:oc_other' }));
   assert.equal(wrongChat.toast.type, 'info');
   assert.equal(wrongChat.toast.content, 'This approval has expired or already been handled');
   assert.equal(broker.pendingCount(), 1);
@@ -624,19 +624,19 @@ test('English attachment review toasts inherit entry locale', async (t) => {
   const store = createApprovalStore();
   const { broker } = createBroker({ storeFor: () => store });
   t.after(() => broker.dispose());
-  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'oc_g1' } = {}) => ({
+  const reviewEvent = ({ operator = 'ou_approver', reviewId, chatId = 'feishu:oc_g1' } = {}) => ({
     schema: '2.0',
     event: {
       operator: { open_id: operator },
       action: { value: { action: 'approve_attachment_review', reviewId } },
-      context: { open_chat_id: chatId, open_message_id: 'om_review_1' },
+      context: { open_chat_id: chatId, open_message_id: 'feishu:om_review_1' },
     },
   });
 
   const first = withLocale('en-US', () => {
-    const override = broker.beginReviewOverride({ colleague, chatId: 'oc_g1', fileName: 'report.md' });
+    const override = broker.beginReviewOverride({ colleague, chatId: 'feishu:oc_g1', fileName: 'report.md' });
     assert.ok(override?.id);
-    override.attachMessage('om_review_1');
+    override.attachMessage('feishu:om_review_1');
     assert.equal(store.reviews.get(override.id).locale, 'en-US');
     return override;
   });
@@ -646,12 +646,12 @@ test('English attachment review toasts inherit entry locale', async (t) => {
   assert.equal(denied.toast.content, 'Unauthorized: admins only');
   assert.equal(broker.pendingCount(), 0);
 
-  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: first.id, chatId: 'oc_other' }));
+  const wrongChat = await broker.decideFromCard('colleague-1', reviewEvent({ reviewId: first.id, chatId: 'feishu:oc_other' }));
   assert.equal(wrongChat.toast.type, 'info');
   assert.equal(wrongChat.toast.content, 'This attachment review has ended or expired');
 
   const malformed = await withLocale('en-US', () => broker.decideFromCard('colleague-1', {
-    event: { action: { value: { action: 'approve_attachment_review', reviewId: first.id } }, context: { open_chat_id: 'oc_g1' } },
+    event: { action: { value: { action: 'approve_attachment_review', reviewId: first.id } }, context: { open_chat_id: 'feishu:oc_g1' } },
   }));
   assert.equal(malformed.toast.type, 'warning');
   assert.equal(malformed.toast.content, 'Unrecognized approval action');
@@ -684,18 +684,18 @@ test('English text commands work for English approvals and localize unauthorized
     triggerers: [{ id: 'ou_alice', name: 'Alice' }, { id: 'ou_approver', name: 'Alice Admin' }],
   });
   assert.equal(await broker.handleTextCommand(colleague, {
-    messageId: 'om_cmd_en_other',
+    messageId: 'feishu:om_cmd_en_other',
     contentText: `approve ${first.code.toLowerCase()}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_other',
   }), true);
   assert.equal(gateway.textReplies.length, 1);
-  assert.equal(gateway.textReplies[0].replyTo, 'om_cmd_en_other');
+  assert.equal(gateway.textReplies[0].replyTo, 'feishu:om_cmd_en_other');
   assert.equal(gateway.textReplies[0].text, 'Unauthorized: only Alice Admin (admin/triggerer), Alice (triggerer) can act on this request.');
   assert.equal(broker.pendingCount(), 1);
   assert.equal(await broker.handleTextCommand(colleague, {
     contentText: `approve ${first.code}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_approver',
   }), true);
   assert.equal(await first.decision, 'allowed-once');
@@ -703,7 +703,7 @@ test('English text commands work for English approvals and localize unauthorized
   const second = await requestIn('en-US');
   assert.equal(await broker.handleTextCommand(colleague, {
     contentText: `reject ${second.code}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_approver',
   }), true);
   assert.equal(await second.decision, 'rejected');
@@ -711,13 +711,13 @@ test('English text commands work for English approvals and localize unauthorized
   const chinese = await requestIn('zh-CN');
   assert.equal(await broker.handleTextCommand(colleague, {
     contentText: `approve ${chinese.code}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_approver',
   }), false);
   assert.equal(broker.pendingCount(), 1);
   assert.equal(await broker.handleTextCommand(colleague, {
     contentText: `批准 ${chinese.code}`,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_approver',
   }), true);
   assert.equal(await chinese.decision, 'allowed-once');
@@ -736,8 +736,8 @@ test('recoverStale restores saved locales and falls back to zh-CN for legacy rec
     code: 'AAAAAA',
     colleagueId: 'colleague-1',
     colleagueLabel: '小同',
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_1',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1',
     replyInThread: false,
     requesterName: 'Alice',
     toolName: 'pwsh',
@@ -753,19 +753,19 @@ test('recoverStale restores saved locales and falls back to zh-CN for legacy rec
   store.savePendingApproval(approvalRow({
     id: 'approval-en',
     locale: 'en-US',
-    messageId: 'om_appr_en',
+    messageId: 'feishu:om_appr_en',
     expiresAt: now - 80_000,
   }));
   store.savePendingApproval(approvalRow({
     id: 'approval-legacy',
-    messageId: 'om_appr_legacy',
+    messageId: 'feishu:om_appr_legacy',
     expiresAt: now + 80_000,
   }));
   const reviewRow = ({ id, locale, messageId, fileName }) => ({
     id,
     colleagueId: 'colleague-1',
     colleagueLabel: '小同',
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     messageId,
     fileName,
     replyInThread: false,
@@ -780,12 +780,12 @@ test('recoverStale restores saved locales and falls back to zh-CN for legacy rec
   store.saveAttachmentReview(reviewRow({
     id: 'review-en',
     locale: 'en-US',
-    messageId: 'om_review_en',
+    messageId: 'feishu:om_review_en',
     fileName: 'report.md',
   }));
   store.saveAttachmentReview(reviewRow({
     id: 'review-legacy',
-    messageId: 'om_review_legacy',
+    messageId: 'feishu:om_review_legacy',
     fileName: 'chart.png',
   }));
 
@@ -794,7 +794,7 @@ test('recoverStale restores saved locales and falls back to zh-CN for legacy rec
   assert.equal(store.reviews.size, 0);
   assert.deepEqual(
     gateway.cardUpdates.map((entry) => entry.messageId),
-    ['om_appr_en', 'om_appr_legacy', 'om_review_en', 'om_review_legacy'],
+    ['feishu:om_appr_en', 'feishu:om_appr_legacy', 'feishu:om_review_en', 'feishu:om_review_legacy'],
   );
   assert.deepEqual(gateway.cardUpdateLocales, ['en-US', 'zh-CN', 'en-US', 'zh-CN']);
   assert.match(cardText(gateway.cardUpdates[0].card), /\*\*Status\*\*: Expired; not executed/);

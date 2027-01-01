@@ -26,7 +26,7 @@ function createNoticeController({ openImpl = null, updateImpl = null, failImpl =
     async open(input) {
       const result = openImpl
         ? await openImpl(input, notice)
-        : { noticeKey: `notice-key-${notice.opens.length + 1}`, providerMessageId: `om_notice_${notice.opens.length + 1}` };
+        : { noticeKey: `notice-key-${notice.opens.length + 1}`, providerMessageId: `feishu:om_notice_${notice.opens.length + 1}` };
       notice.opens.push({ ...input, result });
       return result;
     },
@@ -62,9 +62,9 @@ async function createHarness(t, { reviewer = null, behavior, questionBroker = nu
   };
   const gateway = {
     calls: [],
-    async replyCard(...args) { gateway.calls.push(['replyCard', ...args]); return { providerMessageId: 'om_gateway_card' }; },
-    async updateCard(...args) { gateway.calls.push(['updateCard', ...args]); return { messageId: 'om_gateway_card' }; },
-    async replyText(...args) { gateway.calls.push(['replyText', ...args]); return { providerMessageId: 'om_gateway_text' }; },
+    async replyCard(...args) { gateway.calls.push(['replyCard', ...args]); return { providerMessageId: 'feishu:om_gateway_card' }; },
+    async updateCard(...args) { gateway.calls.push(['updateCard', ...args]); return { messageId: 'feishu:om_gateway_card' }; },
+    async replyText(...args) { gateway.calls.push(['replyText', ...args]); return { providerMessageId: 'feishu:om_gateway_text' }; },
   };
   const broker = {
     requests: [],
@@ -173,16 +173,16 @@ async function createHarness(t, { reviewer = null, behavior, questionBroker = nu
     const selectedNotice = noticeOverride === undefined ? noticeController : noticeOverride;
     return runtime.runAction({
       colleague,
-      chatId: 'oc_g1',
+      chatId: 'feishu:oc_g1',
       store,
       prompt: '请处理',
       approvalContext: {
         approvalBroker: broker,
         gateway,
         colleague,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         chatType: 'group',
-        replyToMessageId: 'om_trigger',
+        replyToMessageId: 'feishu:om_trigger',
         replyInThread: false,
         requesterName,
         triggerers,
@@ -512,7 +512,7 @@ test('attachment review notice passes review id to open and attaches the notice 
   assert.equal(harness.notice.opens[0].reviewId, 'review-report.md');
   assert.match(JSON.stringify(harness.notice.opens[0].card), /review-report\.md/);
   assert.match(JSON.stringify(harness.notice.opens[0].card), /approve_attachment_review/);
-  assert.deepEqual(attached, ['om_notice_1']);
+  assert.deepEqual(attached, ['feishu:om_notice_1']);
   assert.equal(harness.notice.updates[0].status, 'passed');
   assert.equal(harness.gateway.calls.length, 0);
   await cleanupAttachments(result);

@@ -34,7 +34,7 @@ test('CardKit progress stream retries a local pre-send rejection instead of free
     return { text: '完成', sessionId: 'session-retry' };
   });
   ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_retry1' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_retry1' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
 
@@ -58,7 +58,7 @@ test('pipeline falls back to direct gateway calls when reading gateway.outbound 
     return { text: '已处理', sessionId: 'session-fallback' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_fallback1' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_fallback1' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
 

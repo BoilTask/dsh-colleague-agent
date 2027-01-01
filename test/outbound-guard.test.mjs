@@ -53,7 +53,7 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     textReplies: [],
     onCard: null,
     async replyCard(colleagueId, replyTo, card, options) {
-      const messageId = `om_card_${gateway.cardReplies.length + 1}`;
+      const messageId = `feishu:om_card_${gateway.cardReplies.length + 1}`;
       gateway.cardReplies.push({ colleagueId, replyTo, card, options, messageId });
       gateway.onCard?.(card, messageId);
       return { providerMessageId: messageId };
@@ -64,7 +64,7 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     },
     async replyText(colleagueId, replyTo, text, options) {
       gateway.textReplies.push({ colleagueId, replyTo, text, options });
-      return { providerMessageId: `om_text_${gateway.textReplies.length}` };
+      return { providerMessageId: `feishu:om_text_${gateway.textReplies.length}` };
     },
   };
   const broker = new ApprovalBroker({ gateway, logger: quietLogger });
@@ -75,8 +75,8 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
     fails: [],
     closed: new Set(),
     async open({ index, fileName, card }) {
-      const sent = await gateway.replyCard(colleague.id, 'om_trigger', card, { replyInThread: false });
-      const noticeKey = `notice:oc_g1:om_trigger:${index}:${notices.opens.length}`;
+      const sent = await gateway.replyCard(colleague.id, 'feishu:om_trigger', card, { replyInThread: false });
+      const noticeKey = `notice:feishu:oc_g1:feishu:om_trigger:${index}:${notices.opens.length}`;
       notices.opens.push({ noticeKey, index, fileName, messageId: sent.providerMessageId });
       return { noticeKey, providerMessageId: sent.providerMessageId };
     },
@@ -201,16 +201,16 @@ async function createHarness(t, { reviewer, behavior, store: providedStore = nul
   });
   const runAction = (triggerers, requesterName = triggerers[0]?.name ?? '访客', { onProgress = null, authorization = null } = {}) => runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '请发送文件',
     approvalContext: {
       approvalBroker: broker,
       notice: notices,
       colleague,
-      chatId: 'oc_g1',
+      chatId: 'feishu:oc_g1',
       chatType: 'group',
-      replyToMessageId: 'om_trigger',
+      replyToMessageId: 'feishu:om_trigger',
       replyInThread: false,
       requesterName,
       triggerers,
@@ -330,7 +330,7 @@ test('an admin can confirm sending from the review card while non-admins are tol
         event: {
           operator: { open_id: operator },
           action: { value },
-          context: { open_chat_id: 'oc_g1', open_message_id: notice.messageId },
+          context: { open_chat_id: 'feishu:oc_g1', open_message_id: notice.messageId },
         },
       });
       const denied = await click('ou_guest');
@@ -398,12 +398,12 @@ test('auto review asking for approval posts a same-chat admin-only card where on
     setImmediate(async () => {
       await harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_guest',
       });
       await harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -457,7 +457,7 @@ test('a non-text attachment bypasses semantic review and a denial prevents queue
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `拒绝 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -536,7 +536,7 @@ test('an older text attachment needs a higher confidence and otherwise goes to a
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -638,7 +638,7 @@ test('suspicious provenance still goes to admin approval when content review can
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -683,7 +683,7 @@ test('a suspicious-source non-text attachment still goes to admin approval witho
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -896,7 +896,7 @@ test('admin-triggered attachment sends skip review and approval, but mixed guest
     setImmediate(() => {
       void mixed.broker.handleTextCommand(mixed.colleague, {
         contentText: `批准 ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });
@@ -953,7 +953,7 @@ test('the sensitive share tool asks the same-chat admin approval and returns app
     setImmediate(() => {
       void harness.broker.handleTextCommand(harness.colleague, {
         contentText: `${approved ? '批准' : '拒绝'} ${code}`,
-        chatId: 'oc_g1',
+        chatId: 'feishu:oc_g1',
         senderId: 'ou_admin',
       });
     });

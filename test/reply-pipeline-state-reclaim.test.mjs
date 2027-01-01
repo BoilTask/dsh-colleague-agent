@@ -42,7 +42,7 @@ function fetchedTextItem({ messageId, content, updateTime, seq }) {
     colleagueId: 'colleague-1',
     item: {
       message_id: messageId,
-      chat_id: 'oc_g1',
+      chat_id: 'feishu:oc_g1',
       msg_type: 'text',
       body: { content: JSON.stringify({ text: content }) },
       sender: { id: 'cli_other_bot', sender_type: 'app', sender_name: '小蓝' },
@@ -55,7 +55,7 @@ function fetchedTextItem({ messageId, content, updateTime, seq }) {
 
 test('message state is retained while rechecks remain and recycled after the horizon, releasing gateway seq state', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_reclaim' });
+  const first = botMessage({ messageId: 'feishu:om_bot_reclaim' });
   recordRows(store, [first]);
   let fetches = 0;
   const releases = [];
@@ -95,9 +95,9 @@ test('message state is retained while rechecks remain and recycled after the hor
   stats = ctx.pipeline.getStateStats();
   assert.equal(stats.deferredVersions, 0);
   assert.equal(stats.changeGen, 0);
-  assert.equal(releases.some((entry) => entry.messageId === 'om_bot_reclaim'), true);
+  assert.equal(releases.some((entry) => entry.messageId === 'feishu:om_bot_reclaim'), true);
   // 网关状态与 SQLite 已应用序号一并回收：下一次回源 seq 从 1 重新开始时，合法更新仍被接受。
-  const updated = store.updateInboundMessage('om_bot_reclaim', {
+  const updated = store.updateInboundMessage('feishu:om_bot_reclaim', {
     outcome: 'readable',
     contentText: '新的过程播报',
     updateTime: first.updateTime + 5000,
@@ -111,7 +111,7 @@ test('human epoch is kept while a pending/queue reference exists and reclaimed a
   const gate = createGate({ reply: false, confidence: 0.95, reason: '无需回复', closeBotThread: false, waitForMore: false });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const ctx = setup(t, { gate, colleague, store, now: 1_700_000_000_000 });
-  const first = message({ messageId: 'om_epoch_human', contentText: '普通讨论', threadId: null });
+  const first = message({ messageId: 'feishu:om_epoch_human', contentText: '普通讨论', threadId: null });
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   let stats = ctx.pipeline.getStateStats();
   assert.equal(stats.humanEpoch, 1);
@@ -139,7 +139,7 @@ test('human epoch is kept while a pending/queue reference exists and reclaimed a
 
 test('waitForMore entries expire by TTL sweep and only reclaim their own conversation epochs', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_wait_fragment', contentText: '第一段还没说完' });
+  const first = botMessage({ messageId: 'feishu:om_wait_fragment', contentText: '第一段还没说完' });
   recordRows(store, [first]);
   let fetches = 0;
   const gateway = createCardGateway();
@@ -177,7 +177,7 @@ test('waitForMore entries expire by TTL sweep and only reclaim their own convers
 test('processing many conversations leaves no per-message or per-conversation state behind after sweep', async (t) => {
   const store = new FakeStore();
   const total = 30;
-  const allow = Array.from({ length: total }, (_, index) => `oc_perf_${index}`);
+  const allow = Array.from({ length: total }, (_, index) => `feishu:oc_perf_${index}`);
   const colleague = {
     ...baseColleague,
     groups: { ...baseColleague.groups, allow },
@@ -187,8 +187,8 @@ test('processing many conversations leaves no per-message or per-conversation st
   const ctx = setup(t, { gate, colleague, store, now: 1_700_000_000_000 });
   for (let index = 0; index < total; index += 1) {
     ctx.pipeline.accept(ctx.state.colleague, message({
-      messageId: `om_perf_${index}`,
-      chatId: `oc_perf_${index}`,
+      messageId: `feishu:om_perf_${index}`,
+      chatId: `feishu:oc_perf_${index}`,
       contentText: `会话 ${index} 的消息`,
       threadId: null,
     }), store);

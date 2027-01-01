@@ -47,7 +47,7 @@ function fetchedTextItem({ messageId, content, updateTime, seq }) {
     colleagueId: 'colleague-1',
     item: {
       message_id: messageId,
-      chat_id: 'oc_g1',
+      chat_id: 'feishu:oc_g1',
       msg_type: 'text',
       body: { content: JSON.stringify({ text: content }) },
       sender: { id: 'cli_other_bot', sender_type: 'app', sender_name: '小蓝' },
@@ -60,7 +60,7 @@ function fetchedTextItem({ messageId, content, updateTime, seq }) {
 
 test('confirmed-empty then restored readable bot message is judged and answered (stale unjudgeable flag cleared)', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_recover_empty' });
+  const first = botMessage({ messageId: 'feishu:om_recover_empty' });
   recordRows(store, [first]);
   let fetches = 0;
   const gateway = createCardGateway();
@@ -75,7 +75,7 @@ test('confirmed-empty then restored readable bot message is judged and answered 
   ctx.pipeline.admitBotMessage(ctx.state.colleague, first, store);
 
   // 队列/pending 中的消息被确认空：写入不可判断标记并通知管线。
-  const empty = store.updateInboundMessage('om_recover_empty', {
+  const empty = store.updateInboundMessage('feishu:om_recover_empty', {
     outcome: 'confirmed-empty',
     rawContent: JSON.stringify({ title: ' ', elements: [[{ tag: 'text', text: ' ' }]] }),
     mentions: [],
@@ -84,12 +84,12 @@ test('confirmed-empty then restored readable bot message is judged and answered 
     seq: 1,
   });
   assert.equal(empty.updated, true);
-  ctx.pipeline.notifyMessageChanged('colleague-1', 'om_recover_empty', { reason: 'confirmed-empty' });
+  ctx.pipeline.notifyMessageChanged('colleague-1', 'feishu:om_recover_empty', { reason: 'confirmed-empty' });
   await settle();
   await settle();
 
   // 恢复为可读原文：合并新记录时旧的不可判断标记必须被清除，否则后续出站会被误拦。
-  const restored = store.updateInboundMessage('om_recover_empty', {
+  const restored = store.updateInboundMessage('feishu:om_recover_empty', {
     outcome: 'readable',
     contentText: first.contentText,
     rawContent: JSON.stringify({ text: first.contentText }),
@@ -99,7 +99,7 @@ test('confirmed-empty then restored readable bot message is judged and answered 
     seq: 2,
   });
   assert.equal(restored.updated, true);
-  ctx.pipeline.notifyMessageChanged('colleague-1', 'om_recover_empty', { reason: 'readable' });
+  ctx.pipeline.notifyMessageChanged('colleague-1', 'feishu:om_recover_empty', { reason: 'readable' });
   await settle();
   await settle();
 
@@ -131,7 +131,7 @@ test('attachment delivery re-checks follow-up guard after upload and stops when 
   };
   gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
     gateway.mediaReplies.push({ colleagueId, replyTo, payload, options });
-    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+    return { providerMessageId: `feishu:om_media_${gateway.mediaReplies.length}` };
   };
   const actions = createActions({
     text: '报告如下。',
@@ -140,7 +140,7 @@ test('attachment delivery re-checks follow-up guard after upload and stops when 
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确请求', closeBotThread: false, waitForMore: false });
   const ctx = setup(t, { gateway, gate, actions, colleague: colleagueFast(), now: 1_700_000_000_000 });
   const msg = message({
-    messageId: 'om_attach_guard',
+    messageId: 'feishu:om_attach_guard',
     contentText: '@_user_1 发下报告',
     mentionedAccount: true,
     threadId: null,
@@ -152,7 +152,7 @@ test('attachment delivery re-checks follow-up guard after upload and stops when 
   await uploadStarted;
 
   // 附件上传尚未返回时撤回目标消息，使批次与 run 失效。
-  await ctx.pipeline.handleMessageRecalled('colleague-1', 'om_attach_guard');
+  await ctx.pipeline.handleMessageRecalled('colleague-1', 'feishu:om_attach_guard');
   await settle();
   releaseUpload();
   await settle();
@@ -166,7 +166,7 @@ test('replaying the same human message via accept does not duplicate the pending
   const gate = createGate({ reply: false, confidence: 0.95, reason: '无需回复', closeBotThread: false, waitForMore: false });
   const ctx = setup(t, { gate, colleague: colleagueFast(), now: 1_700_000_000_000 });
   const msg = message({
-    messageId: 'om_dup_human',
+    messageId: 'feishu:om_dup_human',
     contentText: '启动恢复窗口内的重复消息',
     threadId: null,
     createdAt: 1_700_000_000_000,
@@ -185,16 +185,16 @@ test('replaying the same human message via accept does not duplicate the pending
 
 test('history normalization marks missing or invalid create_time as untrusted (no Date.now freshness bypass)', () => {
   const base = {
-    message_id: 'om_time_check',
+    message_id: 'feishu:om_time_check',
     msg_type: 'text',
     body: { content: JSON.stringify({ text: '普通消息' }) },
     sender: { id: 'ou_a', sender_type: 'user', sender_name: 'A' },
   };
-  const missing = normalizeHistoryMessage({ ...base }, 'oc_g1');
+  const missing = normalizeHistoryMessage({ ...base }, 'feishu:oc_g1');
   assert.equal(missing.timeTrusted, false);
-  const invalid = normalizeHistoryMessage({ ...base, create_time: 'not-a-time' }, 'oc_g1');
+  const invalid = normalizeHistoryMessage({ ...base, create_time: 'not-a-time' }, 'feishu:oc_g1');
   assert.equal(invalid.timeTrusted, false);
-  const valid = normalizeHistoryMessage({ ...base, create_time: '1700000000000' }, 'oc_g1');
+  const valid = normalizeHistoryMessage({ ...base, create_time: '1700000000000' }, 'feishu:oc_g1');
   assert.equal(valid.timeTrusted, true);
   assert.equal(valid.createdAt, 1_700_000_000_000);
 });

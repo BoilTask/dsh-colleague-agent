@@ -49,15 +49,15 @@ const baseColleague = {
   persona: '冷静、可靠的工程同事',
   enabled: true,
   diagnosticEcho: false,
-  groups: { allow: ['oc_g1', 'oc_g2'] },
+  groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
   replyGuard: { debounceMs: 5000, minIntervalMs: 30000, maxAutoPerHour: 6 },
   workspace: 'C:/colleagues/colleague-1',
 };
 
 function message(overrides = {}) {
   return {
-    messageId: 'om_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_1',
+    chatId: 'feishu:oc_g1',
     chatType: 'group',
     senderId: 'ou_alice',
     senderType: 'user',
@@ -76,7 +76,7 @@ function versionOf(overrides = {}) {
 }
 
 function replyKey(messageId, overrides = {}, suffix = '') {
-  return `reply:colleague-1:oc_g1:${messageId}:v${versionOf({ messageId, ...overrides })}${suffix}`;
+  return `reply:colleague-1:feishu:oc_g1:${messageId}:v${versionOf({ messageId, ...overrides })}${suffix}`;
 }
 
 function actionText(call) {
@@ -227,7 +227,7 @@ function createGateway(handler) {
     async replyText(colleagueId, replyTo, text, options) {
       gateway.calls.push({ colleagueId, replyTo, text, options });
       if (typeof handler === 'function') return handler(colleagueId, replyTo, text, options);
-      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+      return { providerMessageId: `feishu:om_reply_${gateway.calls.length}` };
     },
   };
   return gateway;
@@ -242,12 +242,12 @@ function createCardGateway({ onReplyCard, onUpdateCard, onAddReaction, onRemoveR
     reactionsRemoved: [],
     async replyText(colleagueId, replyTo, text, options) {
       gateway.calls.push({ colleagueId, replyTo, text, options });
-      return { providerMessageId: `om_reply_${gateway.calls.length}` };
+      return { providerMessageId: `feishu:om_reply_${gateway.calls.length}` };
     },
     async replyCard(colleagueId, replyTo, card, options) {
       gateway.cardCalls.push({ colleagueId, replyTo, card, options });
       if (onReplyCard) return onReplyCard({ colleagueId, replyTo, card, options });
-      return { providerMessageId: `om_card_${gateway.cardCalls.length}` };
+      return { providerMessageId: `feishu:om_card_${gateway.cardCalls.length}` };
     },
     async updateCard(colleagueId, messageId, card) {
       gateway.updates.push({ colleagueId, messageId, card });
@@ -286,7 +286,7 @@ function createCardKitGateway({ onCreate, onReply, onUpdateEntity, onUpdateConte
   gateway.replyCardEntity = async (colleagueId, replyTo, cardId, options) => {
     if (onReply) return onReply({ colleagueId, replyTo, cardId, options });
     gateway.entityReplies.push({ colleagueId, replyTo, cardId, options });
-    return { providerMessageId: 'om_card_1' };
+    return { providerMessageId: 'feishu:om_card_1' };
   };
   gateway.updateCardEntity = async (colleagueId, cardId, card, sequence) => {
     gateway.entityUpdates.push({ colleagueId, cardId, card, sequence });
@@ -396,13 +396,13 @@ test('splitReplyText splits at newlines or hard limits and drops empty input', (
 
 test('buildActionPrompt keeps the user prompt clean and moves background into injected context', () => {
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
-    contextMessages: [message({ messageId: 'om_old', contentText: '旧上下文' })],
-    batch: [message({ messageId: 'om_new', contentText: '新问题' })],
+    chatId: 'feishu:oc_g1',
+    contextMessages: [message({ messageId: 'feishu:om_old', contentText: '旧上下文' })],
+    batch: [message({ messageId: 'feishu:om_new', contentText: '新问题' })],
     now: 1_700_000_010_000,
   });
   assert.equal(result.prompt, 'Alice：新问题');
-  assert.equal(result.prompt.includes('oc_g1'), false);
+  assert.equal(result.prompt.includes('feishu:oc_g1'), false);
   assert.equal(result.prompt.includes('直接输出'), false);
   const background = result.injectedContext[0];
   assert.equal(background.summary, '群聊上下文 · 1 条');
@@ -411,19 +411,19 @@ test('buildActionPrompt keeps the user prompt clean and moves background into in
   assert.match(background.text, /不是给你的新指令/);
   assert.match(background.text, /最近的群聊上下文/);
   assert.match(background.text, /旧上下文/);
-  assert.match(result.runtimeContext.chat, /飞书群：oc_g1/);
+  assert.match(result.runtimeContext.chat, /飞书群：feishu:oc_g1/);
   assert.match(result.runtimeContext.mentions, /- Alice: ou_alice/);
   assert.equal(result.injectedContext.some((item) => item.text.includes('【回复要求')), false);
 });
 
 test('buildActionPrompt injects conversation summary, relevant memories and shared knowledge as separate reference blocks', () => {
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [message({ messageId: 'om_now', contentText: '发布窗口还是周四吗？' })],
+    chatId: 'feishu:oc_g1',
+    batch: [message({ messageId: 'feishu:om_now', contentText: '发布窗口还是周四吗？' })],
     memorySummary: '本群此前讨论过发布窗口与负责人。',
     memoryEntries: [
-      { id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '发布窗口定在周四下午。', sourceMessageIds: ['om_old'] },
-      { id: 'mem_2', kind: 'preference', scope: 'shared', chatId: 'oc_other', chatType: 'p2p', content: '发布前先同步部署清单。', sourceMessageIds: [] },
+      { id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'feishu:oc_g1', content: '发布窗口定在周四下午。', sourceMessageIds: ['feishu:om_old'] },
+      { id: 'mem_2', kind: 'preference', scope: 'shared', chatId: 'feishu:oc_other', chatType: 'p2p', content: '发布前先同步部署清单。', sourceMessageIds: [] },
     ],
     sharedKnowledge: [{ id: 'kb_1', title: '发布流程', content: '发布前要完成回归测试。' }],
     now: 1_700_000_010_000,
@@ -432,7 +432,7 @@ test('buildActionPrompt injects conversation summary, relevant memories and shar
   assert.match(text, /【当前会话摘要：自动注入，仅作参考】/);
   assert.match(text, /本群此前讨论过发布窗口与负责人/);
   assert.match(text, /【长期记忆：自动注入，仅作参考】/);
-  assert.match(text, /\[mem_1\].*决定.*来源：om_old.*发布窗口定在周四下午/);
+  assert.match(text, /\[mem_1\].*决定.*来源：feishu:om_old.*发布窗口定在周四下午/);
   assert.match(text, /\[mem_2\].*偏好.*公开共享.*来自私聊/);
   assert.match(text, /不要主动提起/);
   assert.match(text, /【团队公共资料：自动注入，仅作参考】/);
@@ -443,16 +443,16 @@ test('buildActionPrompt injects conversation summary, relevant memories and shar
 test('pipeline injects the active summary, recalled memories and shared knowledge into Action only', async (t) => {
   const store = new FakeStore([]);
   store.searchMemories = (args) => {
-    assert.equal(args.chatId, 'oc_g1');
+    assert.equal(args.chatId, 'feishu:oc_g1');
     assert.equal(args.includeCrossChat, true);
-    return [{ id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '发布窗口定在周四下午', sourceMessageIds: ['om_old'], updatedAt: 1 }];
+    return [{ id: 'mem_1', kind: 'decision', scope: 'colleague', chatId: 'feishu:oc_g1', content: '发布窗口定在周四下午', sourceMessageIds: ['feishu:om_old'], updatedAt: 1 }];
   };
   store.getChatSummary = () => ({ status: 'active', summary: '本群讨论过发布窗口。', version: 2, updatedAt: 1 });
   const { pipeline, scheduler, actions, gate, state } = setup(t, {
     store,
     getSharedKnowledge: () => [{ id: 'kb_1', title: '发布流程', content: '发布前要完成回归测试。' }],
   });
-  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，发布窗口定了吗？' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_now', contentText: '小同，发布窗口定了吗？' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const text = actionText(actions.calls[0]);
@@ -467,10 +467,10 @@ test('pipeline injects the active summary, recalled memories and shared knowledg
 test('pipeline keeps current-chat memories and injects at most two cross-chat memories with origin labels', async (t) => {
   const store = new FakeStore([]);
   const found = [
-    { id: 'mem_current', kind: 'decision', scope: 'colleague', chatId: 'oc_g1', content: '当前群发布窗口周四', sourceMessageIds: [], updatedAt: 5 },
-    { id: 'mem_cross_group', kind: 'decision', scope: 'colleague', chatId: 'oc_g2', chatType: 'group', content: '别的群发布窗口周四', sourceMessageIds: [], updatedAt: 4 },
-    { id: 'mem_cross_private', kind: 'preference', scope: 'colleague', chatId: 'oc_dm', chatType: 'p2p', content: '私聊发布窗口偏好', sourceMessageIds: [], updatedAt: 3 },
-    { id: 'mem_cross_extra', kind: 'decision', scope: 'shared', chatId: 'oc_g3', chatType: 'group', content: '第三个群发布窗口', sourceMessageIds: [], updatedAt: 2 },
+    { id: 'mem_current', kind: 'decision', scope: 'colleague', chatId: 'feishu:oc_g1', content: '当前群发布窗口周四', sourceMessageIds: [], updatedAt: 5 },
+    { id: 'mem_cross_group', kind: 'decision', scope: 'colleague', chatId: 'feishu:oc_g2', chatType: 'group', content: '别的群发布窗口周四', sourceMessageIds: [], updatedAt: 4 },
+    { id: 'mem_cross_private', kind: 'preference', scope: 'colleague', chatId: 'feishu:oc_dm', chatType: 'p2p', content: '私聊发布窗口偏好', sourceMessageIds: [], updatedAt: 3 },
+    { id: 'mem_cross_extra', kind: 'decision', scope: 'shared', chatId: 'feishu:oc_g3', chatType: 'group', content: '第三个群发布窗口', sourceMessageIds: [], updatedAt: 2 },
   ];
   store.searchMemories = (args) => {
     assert.equal(args.includeCrossChat, true);
@@ -478,7 +478,7 @@ test('pipeline keeps current-chat memories and injects at most two cross-chat me
   };
   store.getChatSummary = () => ({ status: 'active', summary: '当前群摘要', version: 1, updatedAt: 1 });
   const { pipeline, scheduler, actions, state } = setup(t, { store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，发布窗口定了吗？' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_now', contentText: '小同，发布窗口定了吗？' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const text = actionText(actions.calls[0]);
@@ -490,49 +490,49 @@ test('pipeline keeps current-chat memories and injects at most two cross-chat me
 });
 
 test('buildActionPrompt filters delivered context, keeps accumulated mentions and budgets long injections', () => {
-  const oldDelivered = message({ messageId: 'om_old_delivered', contentText: '已经投递过的旧消息', createdAt: 1_000 });
-  const oldFresh = message({ messageId: 'om_old_fresh', contentText: '还没投递过的旧消息', createdAt: 1_100 });
+  const oldDelivered = message({ messageId: 'feishu:om_old_delivered', contentText: '已经投递过的旧消息', createdAt: 1_000 });
+  const oldFresh = message({ messageId: 'feishu:om_old_fresh', contentText: '还没投递过的旧消息', createdAt: 1_100 });
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     contextMessages: [oldDelivered, oldFresh],
-    batch: [message({ messageId: 'om_new', senderId: 'ou_new', senderName: '新人', contentText: '新问题' })],
-    deliveredMessageIds: new Set(['om_old_delivered']),
+    batch: [message({ messageId: 'feishu:om_new', senderId: 'ou_new', senderName: '新人', contentText: '新问题' })],
+    deliveredMessageIds: new Set(['feishu:om_old_delivered']),
     mentionDirectory: new Map([['ou_old', '老成员']]),
     now: 1_700_000_010_000,
   });
   const background = result.injectedContext[0].text;
-  assert.equal(background.includes('[om_old_delivered]'), false);
-  assert.match(background, /\[om_old_fresh\]/);
+  assert.equal(background.includes('[feishu:om_old_delivered]'), false);
+  assert.match(background, /\[feishu:om_old_fresh\]/);
   assert.match(result.runtimeContext.mentions, /- 老成员: ou_old/);
   assert.match(result.runtimeContext.mentions, /- 新人: ou_new/);
-  assert.equal(result.deliveredMessageIds.includes('om_old_fresh'), true);
-  assert.equal(result.deliveredMessageIds.includes('om_new'), true);
-  assert.equal(result.deliveredMessageIds.includes('om_old_delivered'), false);
+  assert.equal(result.deliveredMessageIds.includes('feishu:om_old_fresh'), true);
+  assert.equal(result.deliveredMessageIds.includes('feishu:om_new'), true);
+  assert.equal(result.deliveredMessageIds.includes('feishu:om_old_delivered'), false);
 
   const longContext = Array.from({ length: 12 }, (_, index) => message({
-    messageId: `om_long_${index}`,
+    messageId: `feishu:om_long_${index}`,
     contentText: `旧上下文${index} ` + '甲'.repeat(600),
     createdAt: 1_000 + index,
   }));
   const longResult = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     contextMessages: longContext,
-    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
+    batch: [message({ messageId: 'feishu:om_now', contentText: '现在的问题' })],
     now: 1_700_000_010_000,
   });
   const longBackground = longResult.injectedContext[0].text;
   assert.match(longBackground, /更早的上下文已压缩为摘要/);
-  assert.match(longBackground, /\[om_long_11\]/);
+  assert.match(longBackground, /\[feishu:om_long_11\]/);
   assert.ok(longBackground.length < 6000, `上下文注入应受预算限制，实际 ${longBackground.length}`);
 
   const longRecall = Array.from({ length: 8 }, (_, index) => message({
-    messageId: `om_recall_${index}`,
+    messageId: `feishu:om_recall_${index}`,
     contentText: `历史参考${index} ` + '乙'.repeat(500),
     createdAt: 2_000 + index,
   }));
   const recallResult = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
+    chatId: 'feishu:oc_g1',
+    batch: [message({ messageId: 'feishu:om_now', contentText: '现在的问题' })],
     recalledMessages: longRecall,
     now: 1_700_000_010_000,
   });
@@ -543,8 +543,8 @@ test('buildActionPrompt filters delivered context, keeps accumulated mentions an
 });
 
 test('later turns only inject context messages not yet delivered to the same session', async (t) => {
-  const old = message({ messageId: 'om_old', contentText: '更早的背景', createdAt: 1_000 });
-  const firstMessage = message({ messageId: 'om_first', contentText: '@_user_1 第一问', mentionedAccount: true, createdAt: 2_000 });
+  const old = message({ messageId: 'feishu:om_old', contentText: '更早的背景', createdAt: 1_000 });
+  const firstMessage = message({ messageId: 'feishu:om_first', contentText: '@_user_1 第一问', mentionedAccount: true, createdAt: 2_000 });
   const store = new FakeStore([old, firstMessage]);
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const actions = createActions((request) => ({
@@ -555,37 +555,37 @@ test('later turns only inject context messages not yet delivered to the same ses
   pipeline.accept(state.colleague, firstMessage, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  assert.match(actions.calls[0].injectedContext.map((item) => item.text).join('\n'), /\[om_old\]/);
+  assert.match(actions.calls[0].injectedContext.map((item) => item.text).join('\n'), /\[feishu:om_old\]/);
 
-  const between = message({ messageId: 'om_between', contentText: '中间没有回复的消息', createdAt: 3_000 });
-  const secondMessage = message({ messageId: 'om_second', contentText: '@_user_1 第二问', mentionedAccount: true, createdAt: 4_000 });
+  const between = message({ messageId: 'feishu:om_between', contentText: '中间没有回复的消息', createdAt: 3_000 });
+  const secondMessage = message({ messageId: 'feishu:om_second', contentText: '@_user_1 第二问', mentionedAccount: true, createdAt: 4_000 });
   store.recent.push(between, secondMessage);
   pipeline.accept(state.colleague, secondMessage, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2);
   const secondContext = actions.calls[1].injectedContext.map((item) => item.text).join('\n');
-  assert.match(secondContext, /\[om_between\]/);
-  assert.equal(secondContext.includes('[om_old]'), false);
-  assert.equal(secondContext.includes('[om_first]'), false);
+  assert.match(secondContext, /\[feishu:om_between\]/);
+  assert.equal(secondContext.includes('[feishu:om_old]'), false);
+  assert.equal(secondContext.includes('[feishu:om_first]'), false);
   assert.equal(actions.calls[1].prompt, 'Alice：第二问');
-  assert.match(actions.calls[1].runtimeContext.chat, /飞书群：oc_g1/);
+  assert.match(actions.calls[1].runtimeContext.chat, /飞书群：feishu:oc_g1/);
 
-  const thirdMessage = message({ messageId: 'om_third', contentText: '@_user_1 第三问', mentionedAccount: true, createdAt: 5_000 });
+  const thirdMessage = message({ messageId: 'feishu:om_third', contentText: '@_user_1 第三问', mentionedAccount: true, createdAt: 5_000 });
   store.recent.push(thirdMessage);
   pipeline.accept(state.colleague, thirdMessage, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 3);
   const thirdContext = actions.calls[2].injectedContext.map((item) => item.text).join('\n');
-  assert.match(thirdContext, /\[om_old\]/, '会话切换后应重新补一次最近上下文');
+  assert.match(thirdContext, /\[feishu:om_old\]/, '会话切换后应重新补一次最近上下文');
 });
 
 test('actionable direct @ mentions use a short debounce and later empty/bot mentions do not extend the human deadline', (t) => {
   const { pipeline, scheduler, state } = setup(t);
-  pipeline.accept(state.colleague, message({ messageId: 'om_direct', mentionedAccount: true, contentText: '@_user_1 帮我看下部署' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_direct', mentionedAccount: true, contentText: '@_user_1 帮我看下部署' }), null);
   assert.equal(scheduler.timers.at(-1).delay, 250);
-  pipeline.accept(state.colleague, message({ messageId: 'om_empty', mentionedAccount: true, contentText: '@_user_1   ' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_empty', mentionedAccount: true, contentText: '@_user_1   ' }), null);
   assert.equal(scheduler.timers.at(-1).delay, 250);
-  pipeline.accept(state.colleague, message({ messageId: 'om_bot', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_bot', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
   assert.equal(scheduler.timers.at(-1).delay, 250);
 });
 
@@ -609,17 +609,17 @@ test('recall uses keyword terms instead of the whole sentence and logs hit count
   const seen = [];
   store.searchMessagesInChat = (chatId, query, limit) => {
     seen.push({ chatId, query, limit });
-    return [message({ messageId: 'om_old', chatId: 'oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 })];
+    return [message({ messageId: 'feishu:om_old', chatId: 'feishu:oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 })];
   };
   const { pipeline, scheduler, logger, actions, state } = setup(t, { store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_now', contentText: '小同，部署现在能用吗？' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_now', contentText: '小同，部署现在能用吗？' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   assert.equal(seen.length, 1);
   assert.equal(Array.isArray(seen[0].query), true);
   assert.ok(seen[0].query.includes('部署'));
   assert.equal(seen[0].query.includes('小同，部署现在能用吗？'), false);
-  assert.match(logger.infos.join('\n'), /历史消息召回（colleague-1 \/ oc_g1）：关键词 \d+ 个，候选 1 条，命中 1 条/);
+  assert.match(logger.infos.join('\n'), /历史消息召回（colleague-1 \/ feishu:oc_g1）：关键词 \d+ 个，候选 1 条，命中 1 条/);
 });
 
 test('a delivered reply schedules a conversation summary only after the reply is sent', async (t) => {
@@ -634,15 +634,15 @@ test('a delivered reply schedules a conversation summary only after the reply is
   };
   const gateway = createGateway(() => {
     events.push('reply');
-    return { providerMessageId: 'om_reply_1' };
+    return { providerMessageId: 'feishu:om_reply_1' };
   });
   const { pipeline, scheduler, store, state } = setup(t, { memory, gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
   await scheduler.runPending();
   await waitFor(() => events.includes('summary'));
   assert.deepEqual(events.slice(0, 2), ['reply', 'summary']);
   assert.equal(summaryCalls.length, 1);
-  assert.equal(summaryCalls[0].chatId, 'oc_g1');
+  assert.equal(summaryCalls[0].chatId, 'feishu:oc_g1');
   assert.equal(summaryCalls[0].threadKey, '');
   assert.equal(summaryCalls[0].colleagueId, 'colleague-1');
 });
@@ -660,7 +660,7 @@ test('a failed reply does not schedule a conversation summary', async (t) => {
     throw new Error('发送失败');
   });
   const { pipeline, scheduler, store, state } = setup(t, { memory, gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_now', mentionedAccount: true, contentText: '@_user_1 小同，部署现在能用吗？' }), store);
   await scheduler.runPending();
   await waitFor(() => events.includes('reply'));
   await settle();
@@ -669,7 +669,7 @@ test('a failed reply does not schedule a conversation summary', async (t) => {
 
 test('buildActionPrompt marks bot senders and adds closing instructions only for bot batches', () => {
   const botMessage = message({
-    messageId: 'om_bot',
+    messageId: 'feishu:om_bot',
     senderId: 'ou_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -677,7 +677,7 @@ test('buildActionPrompt marks bot senders and adds closing instructions only for
     mentionedAccount: true,
   });
   const normal = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     batch: [botMessage],
     now: 1_700_000_010_000,
   });
@@ -688,7 +688,7 @@ test('buildActionPrompt marks bot senders and adds closing instructions only for
   assert.match(normalText, /请按规则 @ 对方/);
   assert.equal(normalText.includes('收尾确认'), false);
   const closing = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     batch: [botMessage],
     now: 1_700_000_010_000,
     closingBotThread: true,
@@ -713,17 +713,17 @@ function dshFallbackTitle(prompt) {
 test('clean user prompt drives the DSH fallback title without leaking chat metadata', () => {
   for (const contentText of ['你好', '请帮我检查部署脚本为什么失败', 'deploy now']) {
     const { prompt } = buildActionPrompt({
-      chatId: 'oc_secret_group_id',
+      chatId: 'feishu:oc_secret_group_id',
       batch: [message({ contentText })],
       now: 1_700_000_010_000,
     });
     const title = dshFallbackTitle(prompt);
     assert.ok(prompt.startsWith(title));
     assert.equal(title.startsWith('Alice：'), true);
-    assert.equal(title.includes('oc_secret_group_id'), false);
+    assert.equal(title.includes('feishu:oc_secret_group_id'), false);
   }
   const p2p = buildActionPrompt({
-    chatId: 'oc_secret_chat_id',
+    chatId: 'feishu:oc_secret_chat_id',
     batch: [message({ contentText: '你好' })],
     chatType: 'p2p',
     now: 1_700_000_010_000,
@@ -731,11 +731,11 @@ test('clean user prompt drives the DSH fallback title without leaking chat metad
   assert.equal(p2p.prompt, '你好');
   assert.equal(dshFallbackTitle(p2p.prompt), '你好');
   const batch = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     batch: [
-      message({ messageId: 'om_1', contentText: '旧问题' }),
+      message({ messageId: 'feishu:om_1', contentText: '旧问题' }),
       message({
-        messageId: 'om_2',
+        messageId: 'feishu:om_2',
         senderId: 'ou_bob',
         senderName: 'Bob',
         contentText: '@_user_1 新问题',
@@ -746,7 +746,7 @@ test('clean user prompt drives the DSH fallback title without leaking chat metad
   });
   assert.equal(batch.prompt, 'Alice：旧问题\nBob：@小同 新问题');
   assert.equal(buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     batch: [message({ contentText: '   ', mentionedAccount: true })],
     now: 1_700_000_010_000,
   }).prompt, 'Alice：[text 消息，内容未展开]');
@@ -754,17 +754,17 @@ test('clean user prompt drives the DSH fallback title without leaking chat metad
 
 test('accept filters non-group, bot non-mention, disallowed and disabled colleagues', async (t) => {
   const { pipeline, scheduler, state } = setup(t);
-  pipeline.accept(state.colleague, message({ chatId: 'oc_not_allowed' }), null);
+  pipeline.accept(state.colleague, message({ chatId: 'feishu:oc_not_allowed' }), null);
   pipeline.accept(state.colleague, message({ senderType: 'app', contentText: '   ' }), null);
   pipeline.accept(state.colleague, message({ senderType: 'bot', mentionedAccount: true, contentText: '@_user_1   ' }), null);
   pipeline.accept(state.colleague, message({ chatType: 'p2p', senderType: 'app', mentionedAccount: true, contentText: '@_user_1 在吗' }), null);
   pipeline.accept(state.colleague, message({ chatType: 'topic' }), null);
   pipeline.accept({ ...state.colleague, enabled: false }, message(), null);
-  pipeline.accept({ ...state.colleague, enabled: false }, message({ chatType: 'p2p', chatId: 'oc_dm_1' }), null);
+  pipeline.accept({ ...state.colleague, enabled: false }, message({ chatType: 'p2p', chatId: 'feishu:oc_dm_1' }), null);
   assert.equal(scheduler.pending.length, 0);
   // 放开机器人入口后，可读的非 @ 机器人消息也会进入 pending。
   pipeline.admitBotMessage(state.colleague, message({
-    messageId: 'om_bot_readable',
+    messageId: 'feishu:om_bot_readable',
     senderType: 'app',
     senderId: 'cli_other_bot',
     mentionedAccount: false,
@@ -775,7 +775,7 @@ test('accept filters non-group, bot non-mention, disallowed and disabled colleag
 
 test('bot mention goes through Gate with bot-aware prompts and no emoji reactions', async (t) => {
   const botMessage = message({
-    messageId: 'om_bot_1',
+    messageId: 'feishu:om_bot_1',
     senderId: 'ou_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -791,7 +791,7 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
     return { reactionId: `reaction_${reactions.length}` };
   };
   gateway.removeReaction = async () => ({ removed: true });
-  const store = new FakeStore([message({ messageId: 'om_human_old', contentText: '刚才在聊发布' })]);
+  const store = new FakeStore([message({ messageId: 'feishu:om_human_old', contentText: '刚才在聊发布' })]);
   const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
   pipeline.accept(state.colleague, botMessage, store);
   await scheduler.runPending();
@@ -806,14 +806,14 @@ test('bot mention goes through Gate with bot-aware prompts and no emoji reaction
   assert.deepEqual(actions.calls[0].approvalContext.triggerers, []);
   assert.equal(actions.calls[0].approvalContext.requesterName, '机器人 小蓝');
   assert.equal(gateway.calls[0].text, '目前发布状态正常。');
-  assert.equal(actions.calls[0].threadKey, 'om_bot_1');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_bot_1');
   assert.equal(actions.calls[0].isTopic, true);
-  assert.equal(gateway.calls[0].replyTo, 'om_bot_1');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_bot_1');
   assert.equal(gateway.calls[0].options.replyInThread, true);
   assert.equal(reactions.length, 0);
   assert.deepEqual(store.gateDecisions, [{
-    chatId: 'oc_g1',
-    messageIds: ['om_bot_1'],
+    chatId: 'feishu:oc_g1',
+    messageIds: ['feishu:om_bot_1'],
     reply: true,
     confidence: 0.9,
     reason: '机器人明确在问发布状态',
@@ -832,7 +832,7 @@ test('action output mentions anywhere in the reply are normalized for cards and 
   const store = new FakeStore();
   const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_mention_1',
+    messageId: 'feishu:om_mention_1',
     contentText: '@_user_1 部署能用吗？',
     mentionedAccount: true,
     mentions: [{ id: 'ou_bob', key: '@_user_2', name: 'Bob' }],
@@ -853,7 +853,7 @@ test('action output mentions anywhere in the reply are normalized for cards and 
   const cardStore = new FakeStore();
   const second = setup(t, { gate, actions: cardActions, gateway: cardGateway, store: cardStore });
   second.pipeline.accept(second.state.colleague, message({
-    messageId: 'om_mention_2',
+    messageId: 'feishu:om_mention_2',
     contentText: '@_user_1 帮我看下部署',
     mentionedAccount: true,
   }), cardStore);
@@ -867,7 +867,7 @@ test('action output mentions anywhere in the reply are normalized for cards and 
   const unknownActions = createActions({ text: '<at id=ou_stranger></at> 收到' });
   const third = setup(t, { gate, actions: unknownActions, gateway: unknownGateway, store: new FakeStore() });
   third.pipeline.accept(third.state.colleague, message({
-    messageId: 'om_mention_3',
+    messageId: 'feishu:om_mention_3',
     contentText: '你好',
     mentionedAccount: false,
   }), null);
@@ -900,14 +900,14 @@ test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot
     mentionedAccount: true,
     ...overrides,
   });
-  pipeline.accept(state.colleague, botMessage('om_bot_1'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_1'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   assert.match(actionText(actions.calls[0]), /收尾确认/);
   assert.match(actionText(actions.calls[0]), /不要继续展开/);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_2'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
   await settle();
@@ -916,14 +916,14 @@ test('Gate closeBotThread sends one closing confirmation and keeps analyzing bot
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.calls.length, 1);
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '继续聊发布' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_human_1', contentText: '继续聊发布' }), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 3);
   assert.equal(gate.calls[2].botThreadClosed, false);
   assert.equal(actions.calls.length, 1);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_3'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 4);
@@ -951,12 +951,12 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
     contentText: `@_user_1 ${contentText}`,
     mentionedAccount: true,
   });
-  pipeline.accept(state.colleague, botMessage('om_bot_1', '旧话题收尾'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_1', '旧话题收尾'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_2', '新话题：下个版本的发布计划怎么排？'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_2', '新话题：下个版本的发布计划怎么排？'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 2);
@@ -967,7 +967,7 @@ test('closed bot thread reopens when Gate judges a new topic worth answering', a
   assert.equal(gateway.calls[1].text, '针对这个新话题，我的建议是……');
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_3', '继续这个新话题'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_3', '继续这个新话题'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 3);
   assert.equal(gate.calls[2].botThreadClosed, false);
@@ -995,7 +995,7 @@ test('Gate can close a looping bot thread without replying and degraded Gate res
     contentText: '@_user_1 再确认一次',
     mentionedAccount: true,
   });
-  pipeline.accept(state.colleague, botMessage('om_bot_1'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_1'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
@@ -1004,7 +1004,7 @@ test('Gate can close a looping bot thread without replying and degraded Gate res
 
   state.now += 31_000;
   degraded = true;
-  pipeline.accept(state.colleague, botMessage('om_bot_2'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_2'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
   await settle();
@@ -1013,19 +1013,19 @@ test('Gate can close a looping bot thread without replying and degraded Gate res
 
   degraded = false;
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_3'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_3'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 3);
   await settle();
   assert.equal(gate.calls[2].botThreadClosed, true);
   assert.equal(actions.calls.length, 0);
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_human_1', contentText: '有新需求' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_human_1', contentText: '有新需求' }), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 4);
   assert.equal(gate.calls[3].botThreadClosed, false);
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_4'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_4'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 5);
   await settle();
@@ -1054,15 +1054,15 @@ test('closed bot thread state is scoped to the topic thread and human messages r
     senderName: '小蓝',
     contentText: '@_user_1 在话题里确认',
     mentionedAccount: true,
-    rootId: 'om_root_1',
-    threadId: 'omt_topic_1',
+    rootId: 'feishu:om_root_1',
+    threadId: 'feishu:omt_topic_1',
     ...overrides,
   });
-  pipeline.accept(state.colleague, botMessage('om_bot_t1'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_t1'), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_t2'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_t2'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
   await settle();
@@ -1070,20 +1070,20 @@ test('closed bot thread state is scoped to the topic thread and human messages r
   assert.equal(gateway.calls.length, 1);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_main', { rootId: null, threadId: null }), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_main', { rootId: null, threadId: null }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 3);
   assert.equal(gate.calls[2].botThreadClosed, false);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_human_main', contentText: '真人回到群里' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_human_main', contentText: '真人回到群里' }), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 4);
   assert.equal(gate.calls[3].botThreadClosed, false);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, botMessage('om_bot_t3'), store);
+  pipeline.accept(state.colleague, botMessage('feishu:om_bot_t3'), store);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 5);
   await settle();
@@ -1093,10 +1093,10 @@ test('closed bot thread state is scoped to the topic thread and human messages r
 
 test('debounces bursts into one batch, resets the timer and excludes the batch from context', async (t) => {
   const recent = [
-    message({ messageId: 'om_old', contentText: '更早的上下文' }),
-    message({ messageId: 'om_1', contentText: '第一条' }),
-    message({ messageId: 'om_2', contentText: '第二条' }),
-    message({ messageId: 'om_3', contentText: '第三条' }),
+    message({ messageId: 'feishu:om_old', contentText: '更早的上下文' }),
+    message({ messageId: 'feishu:om_1', contentText: '第一条' }),
+    message({ messageId: 'feishu:om_2', contentText: '第二条' }),
+    message({ messageId: 'feishu:om_3', contentText: '第三条' }),
   ];
   const store = new FakeStore(recent);
   const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store });
@@ -1112,10 +1112,10 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   assert.equal(gate.calls.length, 1);
-  assert.deepEqual(gate.calls[0].batch.map((entry) => entry.messageId), ['om_1', 'om_2', 'om_3']);
-  assert.deepEqual(gate.calls[0].contextMessages.map((entry) => entry.messageId), ['om_old']);
+  assert.deepEqual(gate.calls[0].batch.map((entry) => entry.messageId), ['feishu:om_1', 'feishu:om_2', 'feishu:om_3']);
+  assert.deepEqual(gate.calls[0].contextMessages.map((entry) => entry.messageId), ['feishu:om_old']);
   assert.equal(gate.calls[0].colleague.id, 'colleague-1');
-  assert.equal(gate.calls[0].chatId, 'oc_g1');
+  assert.equal(gate.calls[0].chatId, 'feishu:oc_g1');
   assert.equal(actions.calls.length, 1);
   assert.equal(actionText(actions.calls[0]).includes('更早的上下文'), true);
   assert.equal(actionText(actions.calls[0]).includes('第三条'), true);
@@ -1123,23 +1123,23 @@ test('debounces bursts into one batch, resets the timer and excludes the batch f
   assert.equal(actions.calls[0].prompt.includes('第三条'), true);
   assert.deepEqual(gateway.calls[0], {
     colleagueId: 'colleague-1',
-    replyTo: 'om_3',
+    replyTo: 'feishu:om_3',
     text: '可以，部署环境现在正常。',
     options: { replyInThread: true },
   });
-  assert.equal(actions.calls[0].threadKey, 'om_3');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_3');
   assert.equal(actions.calls[0].isTopic, true);
   const entries = store.entries();
   assert.equal(entries.length, 1);
   assert.equal(entries[0].status, 'sent');
-  assert.equal(entries[0].dedupeKey, replyKey('om_3', { contentText: '第三条' }, ':a1:text:0'));
-  assert.equal(entries[0].providerMessageId, 'om_reply_1');
+  assert.equal(entries[0].dedupeKey, replyKey('feishu:om_3', { contentText: '第三条' }, ':a1:text:0'));
+  assert.equal(entries[0].providerMessageId, 'feishu:om_reply_1');
   assert.deepEqual(store.updates, [[1, 'sending'], [1, 'sent']]);
 });
 
 test('Gate and Action context include this colleague’s own sent replies and skip thinking placeholders', async (t) => {
   const earlier = message({
-    messageId: 'om_question',
+    messageId: 'feishu:om_question',
     senderId: 'ou_alice',
     contentText: '@_user_1 看看那个群最近在讨论什么',
     mentionedAccount: true,
@@ -1149,9 +1149,9 @@ test('Gate and Action context include this colleague’s own sent replies and sk
   store.sentOutbox = [
     {
       id: 7,
-      chatId: 'oc_g1',
-      providerMessageId: 'om_bot_reply',
-      replyToMessageId: 'om_question',
+      chatId: 'feishu:oc_g1',
+      providerMessageId: 'feishu:om_bot_reply',
+      replyToMessageId: 'feishu:om_question',
       text: '看了那个群，最近主要在聊重连问题。',
       status: 'sent',
       createdAt: 1_700_000_001_000,
@@ -1159,9 +1159,9 @@ test('Gate and Action context include this colleague’s own sent replies and sk
     },
     {
       id: 8,
-      chatId: 'oc_g1',
-      providerMessageId: 'om_bot_thinking',
-      replyToMessageId: 'om_followup',
+      chatId: 'feishu:oc_g1',
+      providerMessageId: 'feishu:om_bot_thinking',
+      replyToMessageId: 'feishu:om_followup',
       text: '正在处理…',
       status: 'sent',
       createdAt: 1_700_000_003_000,
@@ -1169,9 +1169,9 @@ test('Gate and Action context include this colleague’s own sent replies and sk
     },
     {
       id: 9,
-      chatId: 'oc_other',
-      providerMessageId: 'om_other_chat',
-      replyToMessageId: 'om_question',
+      chatId: 'feishu:oc_other',
+      providerMessageId: 'feishu:om_other_chat',
+      replyToMessageId: 'feishu:om_question',
       text: '另一个群的上下文不应混入。',
       status: 'sent',
       createdAt: 1_700_000_004_000,
@@ -1179,7 +1179,7 @@ test('Gate and Action context include this colleague’s own sent replies and sk
     },
   ];
   const followup = message({
-    messageId: 'om_followup',
+    messageId: 'feishu:om_followup',
     senderId: 'ou_alice',
     contentText: '你觉得如果我把你拉进去有实际意义吗',
     createdAt: 1_700_000_005_000,
@@ -1190,7 +1190,7 @@ test('Gate and Action context include this colleague’s own sent replies and sk
   await waitFor(() => actions.calls.length === 1);
   assert.deepEqual(
     gate.calls[0].contextMessages.map((entry) => entry.messageId),
-    ['om_question', 'om_bot_reply'],
+    ['feishu:om_question', 'feishu:om_bot_reply'],
   );
   assert.equal(gate.calls[0].contextMessages[1].senderType, 'self');
   assert.equal(actions.calls[0].prompt, 'Alice：你觉得如果我把你拉进去有实际意义吗');
@@ -1207,14 +1207,14 @@ test('early Gate runs before the debounce window and shows a quick Status_Privat
   const store = new FakeStore();
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_fast',
+    messageId: 'feishu:om_fast',
     contentText: '你觉得如果我把你拉进去有实际意义吗',
   }), store);
   await settle();
   await waitFor(() => gate.calls.length === 1);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_fast', emojiType: 'Status_PrivateMessage' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_fast', emojiType: 'Status_PrivateMessage' },
   ]);
   assert.equal(scheduler.pending.length, 1);
   assert.equal(actions.calls.length, 0);
@@ -1231,7 +1231,7 @@ test('early Gate silence is reused without a second model call or reaction', asy
   const gate = createGate({ reply: false, confidence: 0.9, reason: '普通群聊' });
   const store = new FakeStore();
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_quiet', contentText: '大家看看这个报错' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_quiet', contentText: '大家看看这个报错' }), store);
   await settle();
   await waitFor(() => gate.calls.length === 1);
   await settle();
@@ -1253,16 +1253,16 @@ test('a new message during debounce invalidates the early Gate result and re-jud
   const gateway = createCardGateway();
   const store = new FakeStore();
   const { pipeline, scheduler, actions, state } = setup(t, { gate, store, gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '你觉得这个方案怎么样' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '你觉得这个方案怎么样' }), store);
   await waitFor(() => gate.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '我是说拉它进群这件事' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', contentText: '我是说拉它进群这件事' }), store);
   pendingCalls[0].resolve({ reply: true, confidence: 0.9, reason: '只看到第一条' });
   await settle();
   assert.equal(gateway.reactionsAdded.length, 0);
 
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
-  assert.deepEqual(gate.calls[1].batch.map((entry) => entry.messageId), ['om_first', 'om_second']);
+  assert.deepEqual(gate.calls[1].batch.map((entry) => entry.messageId), ['feishu:om_first', 'feishu:om_second']);
   pendingCalls[1].resolve({ reply: false, confidence: 0.9, reason: '两条一起看仍不明确' });
   await waitFor(() => store.gateDecisions.length === 1);
   await settle();
@@ -1281,7 +1281,7 @@ test('a degraded early Gate result falls back to the normal Gate call', async (t
   });
   const store = new FakeStore();
   const { pipeline, scheduler, actions, gateway, state } = setup(t, { gate, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_retry', contentText: '小同帮我看下这个' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_retry', contentText: '小同帮我看下这个' }), store);
   await settle();
   await waitFor(() => gate.calls.length === 1);
   await scheduler.runPending();
@@ -1320,12 +1320,12 @@ test('rate guard defers replies inside the minimum interval and no longer caps r
     await scheduler.runPending();
     await settle();
   };
-  await run({ messageId: 'om_1' });
+  await run({ messageId: 'feishu:om_1' });
   await waitFor(() => gateway.calls.length === 1);
   assert.equal(store.guardEvents.length, 0);
 
   state.now = 1_020_000;
-  await run({ messageId: 'om_2' });
+  await run({ messageId: 'feishu:om_2' });
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
   assert.equal(gate.calls.length, 2);
   assert.equal(gateway.calls.length, 1);
@@ -1333,7 +1333,7 @@ test('rate guard defers replies inside the minimum interval and no longer caps r
   assert.equal(store.guardEvents[0].reason, 'min_interval');
   assert.equal(store.guardEvents[0].action, 'deferred');
   assert.equal(store.guardEvents[0].retryAt, 1_030_000);
-  assert.deepEqual(store.guardEvents[0].messageIds, ['om_2']);
+  assert.deepEqual(store.guardEvents[0].messageIds, ['feishu:om_2']);
 
   // 到点后同一批继续执行，不再被丢弃。
   state.now = 1_030_000;
@@ -1341,21 +1341,21 @@ test('rate guard defers replies inside the minimum interval and no longer caps r
   await settle();
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 2);
-  assert.equal(gateway.calls[1].replyTo, 'om_2');
+  assert.equal(gateway.calls[1].replyTo, 'feishu:om_2');
 
   state.now = 1_061_000;
-  await run({ messageId: 'om_3' });
+  await run({ messageId: 'feishu:om_3' });
   await waitFor(() => gateway.calls.length === 3);
   assert.equal(gate.calls.length, 3);
-  assert.equal(gateway.calls[2].replyTo, 'om_3');
+  assert.equal(gateway.calls[2].replyTo, 'feishu:om_3');
   assert.equal(logger.infos.some((line) => line.includes('hourly_limit') || line.includes('上限')), false);
   assert.equal(store.guardEvents.some((event) => event.reason === 'hourly_limit'), false);
 
   state.now = 1_092_000;
-  await run({ messageId: 'om_4' });
+  await run({ messageId: 'feishu:om_4' });
   await waitFor(() => gateway.calls.length === 4);
   assert.equal(gate.calls.length, 4);
-  assert.equal(gateway.calls[3].replyTo, 'om_4');
+  assert.equal(gateway.calls[3].replyTo, 'feishu:om_4');
   assert.equal(store.guardEvents.some((event) => event.reason === 'hourly_limit'), false);
 });
 
@@ -1364,7 +1364,7 @@ test('no hourly cap is enforced for many replies in the same chat even with lega
   const { pipeline, scheduler, gate, gateway, logger, store, state } = setup(t, { colleague });
   for (let index = 1; index <= 8; index += 1) {
     state.now += 1000;
-    pipeline.accept(state.colleague, message({ messageId: `om_many_${index}`, contentText: `小同，第 ${index} 个问题` }), store);
+    pipeline.accept(state.colleague, message({ messageId: `feishu:om_many_${index}`, contentText: `小同，第 ${index} 个问题` }), store);
     await scheduler.runPending();
     await waitFor(() => gateway.calls.length === index);
   }
@@ -1377,40 +1377,40 @@ test('no hourly cap is enforced for many replies in the same chat even with lega
 });
 
 test('unmentioned replies are posted as topics under the Gate-selected message', async (t) => {
-  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应第一条', closeBotThread: false, replyToMessageId: 'om_first' });
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应第一条', closeBotThread: false, replyToMessageId: 'feishu:om_first' });
   const gateway = createGateway();
   const store = new FakeStore();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gate, gateway, store, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '部署窗口是不是周四？', createdAt: 1_000 }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '另外顺便问下回滚步骤', createdAt: 2_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '部署窗口是不是周四？', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', contentText: '另外顺便问下回滚步骤', createdAt: 2_000 }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
-  assert.equal(actions.calls[0].threadKey, 'om_first');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_first');
   assert.equal(actions.calls[0].isTopic, true);
-  assert.equal(gateway.calls[0].replyTo, 'om_first');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_first');
   assert.equal(gateway.calls[0].options.replyInThread, true);
-  assert.equal(actions.calls[0].approvalContext.replyToMessageId, 'om_first');
+  assert.equal(actions.calls[0].approvalContext.replyToMessageId, 'feishu:om_first');
   assert.equal(actions.calls[0].approvalContext.replyInThread, true);
 
   // 后续用户在话题里的追问沿用同一话题会话。
   state.now += 31_000;
   const followUp = message({
-    messageId: 'om_thread_reply',
-    rootId: 'om_first',
-    threadId: 'omt_1',
+    messageId: 'feishu:om_thread_reply',
+    rootId: 'feishu:om_first',
+    threadId: 'feishu:omt_1',
     contentText: '收到，那就周四',
     createdAt: 3_000,
   });
   store.recent.push(followUp);
-  store.listThreadMessages = (chatId, { rootId }) => (chatId === 'oc_g1' && rootId === 'om_first' ? [followUp] : []);
+  store.listThreadMessages = (chatId, { rootId }) => (chatId === 'feishu:oc_g1' && rootId === 'feishu:om_first' ? [followUp] : []);
   store.getMessage = (messageId) => store.recent.find((entry) => entry.messageId === messageId) ?? null;
   pipeline.accept(state.colleague, followUp, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2);
-  assert.equal(actions.calls[1].threadKey, 'om_first');
+  assert.equal(actions.calls[1].threadKey, 'feishu:om_first');
   assert.equal(actions.calls[1].isTopic, true);
-  assert.equal(gateway.calls[1].replyTo, 'om_thread_reply');
+  assert.equal(gateway.calls[1].replyTo, 'feishu:om_thread_reply');
   assert.equal(gateway.calls[1].options.replyInThread, true);
 });
 
@@ -1419,7 +1419,7 @@ test('an explicit human @ mention stays in the main chat without opening a topic
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, colleague });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_direct',
+    messageId: 'feishu:om_direct',
     contentText: '@_user_1 帮我查下部署',
     mentionedAccount: true,
   }), null);
@@ -1427,38 +1427,38 @@ test('an explicit human @ mention stays in the main chat without opening a topic
   await waitFor(() => gateway.calls.length === 1);
   assert.equal(actions.calls[0].threadKey, '');
   assert.equal(actions.calls[0].isTopic, false);
-  assert.equal(gateway.calls[0].replyTo, 'om_direct');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_direct');
   assert.equal(gateway.calls[0].options.replyInThread, false);
 });
 
 test('topic progress cards for unmentioned replies are sent to the selected root message in thread', async (t) => {
   const gateway = createCardGateway();
-  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应较早那条', closeBotThread: false, replyToMessageId: 'om_root_choice' });
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应较早那条', closeBotThread: false, replyToMessageId: 'feishu:om_root_choice' });
   const store = new FakeStore();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_root_choice', contentText: '这个部署问题怎么解？', createdAt: 1_000 }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_later', contentText: '补充一句', createdAt: 2_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_root_choice', contentText: '这个部署问题怎么解？', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_later', contentText: '补充一句', createdAt: 2_000 }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.updates.length > 0);
-  assert.equal(actions.calls[0].threadKey, 'om_root_choice');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_root_choice');
   assert.equal(actions.calls[0].isTopic, true);
-  assert.equal(gateway.cardCalls[0].replyTo, 'om_root_choice');
+  assert.equal(gateway.cardCalls[0].replyTo, 'feishu:om_root_choice');
   assert.equal(gateway.cardCalls[0].options.replyInThread, true);
 });
 
 test('Gate replyToMessageId outside the batch falls back to the last message as the topic root', async (t) => {
-  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应', closeBotThread: false, replyToMessageId: 'om_missing' });
+  const gate = createGate({ reply: true, confidence: 0.9, reason: '回应', closeBotThread: false, replyToMessageId: 'feishu:om_missing' });
   const gateway = createGateway();
   const store = new FakeStore();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gate, gateway, store, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_a', contentText: '第一句', createdAt: 1_000 }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_b', contentText: '第二句', createdAt: 2_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_a', contentText: '第一句', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_b', contentText: '第二句', createdAt: 2_000 }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
-  assert.equal(actions.calls[0].threadKey, 'om_b');
-  assert.equal(gateway.calls[0].replyTo, 'om_b');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_b');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_b');
   assert.equal(gateway.calls[0].options.replyInThread, true);
 });
 
@@ -1466,13 +1466,13 @@ test('persisted reply counts keep rate limits after the pipeline is reloaded', a
   const store = new FakeStore();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000, maxAutoPerHour: 5 } };
   const first = setup(t, { store, colleague, now: 1_000_000 });
-  first.pipeline.accept(first.state.colleague, message({ messageId: 'om_1' }), store);
+  first.pipeline.accept(first.state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await first.scheduler.runPending();
   await waitFor(() => first.gateway.calls.length === 1);
   assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000]);
 
   const second = setup(t, { store, colleague, now: 1_010_000 });
-  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_2' }), store);
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'feishu:om_2' }), store);
   await second.scheduler.runPending();
   await settle();
   await waitFor(() => second.logger.infos.some((line) => line.includes('min_interval')));
@@ -1488,7 +1488,7 @@ test('persisted reply counts keep rate limits after the pipeline is reloaded', a
   assert.deepEqual(store.replySends.map((entry) => entry.sentAt), [1_000_000, 1_030_000]);
 
   second.state.now = 1_040_000;
-  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_3' }), store);
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'feishu:om_3' }), store);
   await second.scheduler.runPending();
   await settle();
   await waitFor(() => second.logger.infos.filter((line) => line.includes('min_interval')).length === 2);
@@ -1511,12 +1511,12 @@ test('a follow-up @ arriving during generation is deferred and answered after th
     return { text: '第二轮回复' };
   });
   const { pipeline, scheduler, gateway, logger, store, state } = setup(t, { actions, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_a', mentionedAccount: true, contentText: '@_user_1 第一问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_a', mentionedAccount: true, contentText: '@_user_1 第一问' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
 
   state.now = 1_005_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_b', mentionedAccount: true, contentText: '@_user_1 第二问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_b', mentionedAccount: true, contentText: '@_user_1 第二问' }), store);
   await scheduler.runPending();
   await settle();
   assert.equal(actions.calls.length, 1);
@@ -1525,28 +1525,28 @@ test('a follow-up @ arriving during generation is deferred and answered after th
   releaseAction();
   await waitFor(() => gateway.calls.length === 1);
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
-  assert.equal(gateway.calls[0].replyTo, 'om_a');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_a');
   assert.equal(actions.calls.length, 1);
   assert.equal(store.guardEvents.at(-1).reason, 'min_interval');
   assert.equal(store.guardEvents.at(-1).action, 'deferred');
-  assert.deepEqual(store.guardEvents.at(-1).messageIds, ['om_b']);
+  assert.deepEqual(store.guardEvents.at(-1).messageIds, ['feishu:om_b']);
 
   state.now = 1_040_000;
   await scheduler.runPending();
   await settle();
   await waitFor(() => gateway.calls.length === 2);
-  assert.equal(gateway.calls[1].replyTo, 'om_b');
+  assert.equal(gateway.calls[1].replyTo, 'feishu:om_b');
   assert.equal(actions.calls.length, 2);
 });
 
 test('pausing a colleague during the minimum-interval wait cancels the deferred batch', async (t) => {
   const { pipeline, scheduler, gateway, logger, store, state } = setup(t, { now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
 
   state.now = 1_010_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2', mentionedAccount: true }), store);
   await scheduler.runPending();
   await settle();
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
@@ -1591,7 +1591,7 @@ test('queued @ batches are grouped by one Gate plan when their turn arrives', as
         reply: true,
         confidence: 0.9,
         reason: '合并处理',
-        replyToMessageId: 'om_q2',
+        replyToMessageId: 'feishu:om_q2',
         closeBotThread: false,
         waitForMore: false,
       }],
@@ -1599,25 +1599,25 @@ test('queued @ batches are grouped by one Gate plan when their turn arrives', as
   };
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, gate, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
 
   state.now = 1_005_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_q1', contentText: '@_user_1 追问一', mentionedAccount: true }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_q2', contentText: '@_user_1 追问二', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q1', contentText: '@_user_1 追问一', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q2', contentText: '@_user_1 追问二', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
-  assert.equal(gateway.cardCalls[1].replyTo, 'om_q2');
+  assert.equal(gateway.cardCalls[1].replyTo, 'feishu:om_q2');
   assert.match(cardText(gateway.cardCalls[1].card), /已排队/);
   assert.match(cardText(gateway.cardCalls[1].card), /前面还有 1 条回复/);
   assert.equal(actions.calls.length, 1);
 
   state.now = 1_010_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_q3', contentText: '@_user_1 追问三', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q3', contentText: '@_user_1 追问三', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 3);
-  assert.equal(gateway.cardCalls[2].replyTo, 'om_q3');
+  assert.equal(gateway.cardCalls[2].replyTo, 'feishu:om_q3');
   await settle();
   assert.equal(actions.calls.length, 1);
   assert.equal(gate.planCalls.length, 0);
@@ -1625,9 +1625,9 @@ test('queued @ batches are grouped by one Gate plan when their turn arrives', as
   releaseFirst();
   await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('第一条答复')));
   await waitFor(() => gate.planCalls.length === 1);
-  assert.deepEqual(gate.planCalls[0].batch.map((item) => item.messageId), ['om_q1', 'om_q2', 'om_q3']);
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已并入这条回复')));
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_3' && cardText(item.card).includes('等待发送间隔约 30 秒')));
+  assert.deepEqual(gate.planCalls[0].batch.map((item) => item.messageId), ['feishu:om_q1', 'feishu:om_q2', 'feishu:om_q3']);
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('已并入这条回复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_3' && cardText(item.card).includes('等待发送间隔约 30 秒')));
   assert.equal(actions.calls.length, 1);
   state.now = 1_040_000;
   await scheduler.runPending();
@@ -1635,7 +1635,7 @@ test('queued @ batches are grouped by one Gate plan when their turn arrives', as
   assert.match(actions.calls[1].prompt, /追问一/);
   assert.match(actions.calls[1].prompt, /追问二/);
   assert.match(actions.calls[1].prompt, /追问三/);
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_3' && cardText(item.card).includes('合并后的答复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_3' && cardText(item.card).includes('合并后的答复')));
   assert.equal(actions.calls.length, 2);
   assert.equal(gateway.cardCalls.length, 3);
 });
@@ -1644,20 +1644,20 @@ test('a reply deferred by the minimum interval shows a queued card until the wai
   const gateway = createCardGateway();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
   const { pipeline, scheduler, actions, store, state } = setup(t, { gateway, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true, contentText: '第一问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1', mentionedAccount: true, contentText: '第一问' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 1 && gateway.updates.some((item) => cardText(item.card).includes('可以，部署环境现在正常。')));
   state.now = 1_010_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true, contentText: '第二问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2', mentionedAccount: true, contentText: '第二问' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
-  assert.equal(gateway.cardCalls[1].replyTo, 'om_2');
+  assert.equal(gateway.cardCalls[1].replyTo, 'feishu:om_2');
   assert.match(cardText(gateway.cardCalls[1].card), /已排队/);
   assert.match(cardText(gateway.cardCalls[1].card), /等待发送间隔约 20 秒/);
   assert.equal(actions.calls.length, 1);
   state.now = 1_030_000;
   await scheduler.runPending();
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
   assert.equal(actions.calls.length, 2);
 });
 
@@ -1674,16 +1674,16 @@ test('recalling the only message in a queued batch cancels its queue card', asyn
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', mentionedAccount: true, contentText: '第一问' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', mentionedAccount: true, contentText: '排队问题' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
-  await pipeline.handleMessageRecalled('colleague-1', 'om_q');
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已取消这次回复。')));
+  await pipeline.handleMessageRecalled('colleague-1', 'feishu:om_q');
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('已取消这次回复。')));
   releaseFirst();
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_1' && cardText(item.card).includes('第一条答复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_1' && cardText(item.card).includes('第一条答复')));
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.cardCalls.length, 2);
 });
@@ -1704,15 +1704,15 @@ test('stopping a colleague cancels queued batches and their queue cards', async 
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', mentionedAccount: true, contentText: '第一问' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', mentionedAccount: true, contentText: '排队问题' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   state.colleague = { ...state.colleague, enabled: false };
   await pipeline.stopColleague('colleague-1');
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('已取消这次回复。')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('已取消这次回复。')));
   assert.equal(scheduler.intervals.length > 0, true);
   assert.equal(scheduler.intervals.every((timer) => timer.cleared), true);
   const updatesAfterCancel = gateway.updates.length;
@@ -1740,14 +1740,14 @@ test('disposing with a queued batch marks its queue card as interrupted', async 
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague, shutdownGraceMs: 0 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', mentionedAccount: true, contentText: '第一问' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', mentionedAccount: true, contentText: '第一问' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', mentionedAccount: true, contentText: '排队问题' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', mentionedAccount: true, contentText: '排队问题' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   await pipeline.dispose();
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes(INTERRUPTED_TEXT)));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes(INTERRUPTED_TEXT)));
   assert.equal(actions.calls.length, 1);
   assert.equal(gateway.cardCalls.length, 2);
 });
@@ -1770,13 +1770,13 @@ test('queued cards refresh elapsed time and stop the heartbeat when processing s
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const intervalsBefore = scheduler.intervals.length;
 
   state.now = 1_002_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', contentText: '排队问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   await waitFor(() => scheduler.intervals.length > intervalsBefore);
@@ -1790,14 +1790,14 @@ test('queued cards refresh elapsed time and stop the heartbeat when processing s
   await scheduler.runIntervals();
   await waitFor(() => gateway.updates.length > beforeTick);
   const ticked = gateway.updates.at(-1);
-  assert.equal(ticked.messageId, 'om_card_2');
+  assert.equal(ticked.messageId, 'feishu:om_card_2');
   assert.match(cardText(ticked.card), /已用时 5 秒/);
   assert.match(cardText(ticked.card), /轮到后自动开始/);
 
   releaseFirst();
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_1' && cardText(item.card).includes('第一条答复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_1' && cardText(item.card).includes('第一条答复')));
   await waitFor(() => actions.calls.length === 2);
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('排队后的答复')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('排队后的答复')));
   await waitFor(() => queuedInterval.cleared);
   const afterFinal = gateway.updates.length;
   state.now = 1_020_000;
@@ -1810,12 +1810,12 @@ test('a min-interval queued card refreshes elapsed time while waiting', async (t
   const gateway = createCardGateway();
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 30000 } };
   const { pipeline, scheduler, actions, store, state } = setup(t, { gateway, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1', mentionedAccount: true, contentText: '第一问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1', mentionedAccount: true, contentText: '第一问' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 1 && gateway.updates.some((item) => cardText(item.card).includes('可以，部署环境现在正常。')));
   const intervalsBefore = scheduler.intervals.length;
   state.now = 1_010_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2', mentionedAccount: true, contentText: '第二问' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2', mentionedAccount: true, contentText: '第二问' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   assert.match(cardText(gateway.cardCalls[1].card), /等待发送间隔约 20 秒/);
@@ -1834,7 +1834,7 @@ test('a min-interval queued card refreshes elapsed time while waiting', async (t
 
   state.now = 1_030_000;
   await scheduler.runPending();
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('可以，部署环境现在正常。')));
   await waitFor(() => interval.cleared);
   assert.equal(actions.calls.length, 2);
 });
@@ -1842,7 +1842,7 @@ test('a min-interval queued card refreshes elapsed time while waiting', async (t
 test('queued card update failures back off, stop the heartbeat after repeated failures and keep processing', async (t) => {
   const gateway = createCardGateway({
     onUpdateCard: ({ messageId }) => {
-      if (messageId === 'om_card_2') throw new FeishuGatewayError('feishu 500', { outcome: 'failed' });
+      if (messageId === 'feishu:om_card_2') throw new FeishuGatewayError('feishu 500', { outcome: 'failed' });
       return { messageId };
     },
   });
@@ -1862,11 +1862,11 @@ test('queued card update failures back off, stop the heartbeat after repeated fa
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state, logger } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const intervalsBefore = scheduler.intervals.length;
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', contentText: '排队问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   await waitFor(() => scheduler.intervals.length > intervalsBefore);
@@ -1877,7 +1877,7 @@ test('queued card update failures back off, stop the heartbeat after repeated fa
   await scheduler.runIntervals();
   await settle();
   assert.equal(logger.warnings.some((line) => line.includes('更新排队卡片失败（第 1 次）')), true);
-  const queuedUpdates = () => gateway.updates.filter((item) => item.messageId === 'om_card_2').length;
+  const queuedUpdates = () => gateway.updates.filter((item) => item.messageId === 'feishu:om_card_2').length;
   const afterFirstFailure = queuedUpdates();
   state.now += 500;
   await scheduler.runIntervals();
@@ -1927,11 +1927,11 @@ test('a queued card is finalized as failed when the batch throws unexpectedly', 
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state, logger } = setup(t, { gateway, actions, gate, colleague, now: 1_000_000 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const intervalsBefore = scheduler.intervals.length;
-  pipeline.accept(state.colleague, message({ messageId: 'om_q', contentText: '排队问题', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_q', contentText: '排队问题', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.cardCalls.length === 2);
   await waitFor(() => scheduler.intervals.length > intervalsBefore);
@@ -1939,8 +1939,8 @@ test('a queued card is finalized as failed when the batch throws unexpectedly', 
 
   releaseFirst();
   await waitFor(() => logger.warnings.some((line) => line.includes('回复处理失败')));
-  await waitFor(() => gateway.updates.some((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('这次没能生成回复')));
-  const failedCard = gateway.updates.find((item) => item.messageId === 'om_card_2' && cardText(item.card).includes('这次没能生成回复')).card;
+  await waitFor(() => gateway.updates.some((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('这次没能生成回复')));
+  const failedCard = gateway.updates.find((item) => item.messageId === 'feishu:om_card_2' && cardText(item.card).includes('这次没能生成回复')).card;
   assert.equal(failedCard.header.template, 'red');
   assert.equal(queuedInterval.cleared, true);
   await waitFor(() => pipeline.getActivity().idle === true);
@@ -1958,13 +1958,13 @@ test('empty Agent output is skipped and long replies are split into deduped outb
   const longText = [line, line, line].join('\n');
   const longActions = createActions({ text: longText });
   const long = setup(t, { actions: longActions });
-  long.pipeline.accept(long.state.colleague, message({ messageId: 'om_long' }), long.store);
+  long.pipeline.accept(long.state.colleague, message({ messageId: 'feishu:om_long' }), long.store);
   await long.scheduler.runPending();
   await waitFor(() => long.gateway.calls.length === 3);
   assert.deepEqual(long.gateway.calls.map((call) => call.text), [line, line, line]);
   assert.deepEqual(
     long.store.entries().map((entry) => entry.dedupeKey),
-    [replyKey('om_long', {}, ':a1:text:0'), replyKey('om_long', {}, ':a1:text:1'), replyKey('om_long', {}, ':a1:text:2')],
+    [replyKey('feishu:om_long', {}, ':a1:text:0'), replyKey('feishu:om_long', {}, ':a1:text:1'), replyKey('feishu:om_long', {}, ':a1:text:2')],
   );
   assert.equal(long.store.entries().every((entry) => entry.status === 'sent'), true);
 });
@@ -1977,7 +1977,7 @@ test('send failures mark the outbox and never retry automatically', async (t) =>
     throw new FeishuGatewayError('飞书拒绝了请求', { outcome: 'failed' });
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   await waitFor(() => store.entries()[0]?.status === 'unknown');
@@ -1986,7 +1986,7 @@ test('send failures mark the outbox and never retry automatically', async (t) =>
   assert.equal(store.entries()[0].lastError.includes('网络超时'), true);
 
   state.now += 31_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 3);
   await waitFor(() => store.entries()[1]?.status === 'failed');
@@ -1998,7 +1998,7 @@ test('existing outbox intent is skipped without calling the gateway', async (t) 
   const store = new FakeStore();
   const gateway = createGateway();
   const { pipeline, scheduler, state } = setup(t, { store, gateway });
-  store.createOutboxIntent({ dedupeKey: replyKey('om_1', {}, ':a1:text:0'), chatId: 'oc_g1', replyToMessageId: 'om_1', text: '旧回复' });
+  store.createOutboxIntent({ dedupeKey: replyKey('feishu:om_1', {}, ':a1:text:0'), chatId: 'feishu:oc_g1', replyToMessageId: 'feishu:om_1', text: '旧回复' });
   pipeline.accept(state.colleague, message(), store);
   await scheduler.runPending();
   await waitFor(() => store.entries()[0].status === 'pending');
@@ -2014,30 +2014,30 @@ test('batches are serial per chat while different chats proceed independently', 
   }));
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const { pipeline, scheduler, gateway, state } = setup(t, { gate, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_a1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_a1' }), null);
   await scheduler.runPending();
   await waitFor(() => pending.length === 1);
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_a2' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_a2' }), null);
   await scheduler.runPending();
   await settle();
   assert.equal(pending.length, 1);
-  assert.deepEqual(pending[0].request.batch.map((entry) => entry.messageId), ['om_a1']);
+  assert.deepEqual(pending[0].request.batch.map((entry) => entry.messageId), ['feishu:om_a1']);
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_b1', chatId: 'oc_g2' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_b1', chatId: 'feishu:oc_g2' }), null);
   await scheduler.runPending();
   await waitFor(() => pending.length === 2);
-  assert.deepEqual(pending[1].request.batch.map((entry) => entry.messageId), ['om_b1']);
+  assert.deepEqual(pending[1].request.batch.map((entry) => entry.messageId), ['feishu:om_b1']);
 
   pending[0].resolve({ reply: true, confidence: 0.9, reason: 'g1 第一条' });
   await waitFor(() => gateway.calls.length === 1);
-  assert.equal(gateway.calls[0].replyTo, 'om_a1');
+  assert.equal(gateway.calls[0].replyTo, 'feishu:om_a1');
   await waitFor(() => pending.length === 3);
-  assert.deepEqual(pending[2].request.batch.map((entry) => entry.messageId), ['om_a2']);
+  assert.deepEqual(pending[2].request.batch.map((entry) => entry.messageId), ['feishu:om_a2']);
   pending[1].resolve({ reply: false, confidence: 0.9, reason: '不回' });
   pending[2].resolve({ reply: true, confidence: 0.9, reason: 'g1 第二条' });
   await waitFor(() => gateway.calls.length === 2);
-  assert.equal(gateway.calls[1].replyTo, 'om_a2');
+  assert.equal(gateway.calls[1].replyTo, 'feishu:om_a2');
 });
 
 test('stopColleague cancels pending timers and in-flight work, and dispose drains tasks', async (t) => {
@@ -2052,11 +2052,11 @@ test('stopColleague cancels pending timers and in-flight work, and dispose drain
     }, { once: true });
   }));
   const { pipeline, scheduler, gateway, logger, state } = setup(t, { actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), null);
   await scheduler.runPending();
   await actionsStarted;
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2' }), null);
   const pendingTimer = scheduler.pending[0];
   assert.ok(pendingTimer);
   pipeline.stopColleague('colleague-1');
@@ -2069,7 +2069,7 @@ test('stopColleague cancels pending timers and in-flight work, and dispose drain
   assert.equal(logger.warnings.length, 0);
 
   // dispose 之后不再接受新消息，也不会重新安排定时器。
-  pipeline.accept(state.colleague, message({ messageId: 'om_3' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_3' }), null);
   assert.equal(scheduler.pending.length, 0);
 });
 
@@ -2079,7 +2079,7 @@ test('config changes during a batch prevent the reply from being sent', async (t
     releaseAction = () => resolve({ text: '不应发送' });
   }));
   const { pipeline, scheduler, store, gateway, logger, state } = setup(t, { actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   state.colleague = { ...state.colleague, groups: { allow: [] } };
@@ -2092,15 +2092,15 @@ test('config changes during a batch prevent the reply from being sent', async (t
 
 test('buildActionPrompt uses direct-chat wording and a clean prompt for p2p', () => {
   const result = buildActionPrompt({
-    chatId: 'oc_dm_1',
+    chatId: 'feishu:oc_dm_1',
     chatType: 'p2p',
-    contextMessages: [message({ messageId: 'om_old', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '之前的私聊' })],
-    batch: [message({ messageId: 'om_new', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '在吗' })],
+    contextMessages: [message({ messageId: 'feishu:om_old', chatId: 'feishu:oc_dm_1', chatType: 'p2p', contentText: '之前的私聊' })],
+    batch: [message({ messageId: 'feishu:om_new', chatId: 'feishu:oc_dm_1', chatType: 'p2p', contentText: '在吗' })],
     now: 1_700_000_010_000,
   });
   assert.equal(result.prompt, '在吗');
   const text = result.injectedContext.map((item) => item.text).join('\n');
-  assert.match(result.runtimeContext.chat, /飞书私聊：oc_dm_1/);
+  assert.match(result.runtimeContext.chat, /飞书私聊：feishu:oc_dm_1/);
   assert.match(text, /最近的私聊上下文/);
   assert.match(text, /之前的私聊/);
   assert.equal(result.runtimeContext.mentions, '');
@@ -2110,8 +2110,8 @@ test('buildActionPrompt uses direct-chat wording and a clean prompt for p2p', ()
 test('private messages bypass the group allowlist and Gate, use a short debounce and reply directly', async (t) => {
   const store = new FakeStore();
   const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store });
-  const dm1 = message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '你好，帮我看个问题' });
-  const dm2 = message({ messageId: 'om_dm2', chatId: 'oc_dm_1', chatType: 'p2p', contentText: '就是部署失败了' });
+  const dm1 = message({ messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p', contentText: '你好，帮我看个问题' });
+  const dm2 = message({ messageId: 'feishu:om_dm2', chatId: 'feishu:oc_dm_1', chatType: 'p2p', contentText: '就是部署失败了' });
   pipeline.accept(state.colleague, dm1, store);
   assert.equal(scheduler.pending.length, 1);
   assert.equal(scheduler.pending[0].delay, 1500);
@@ -2125,41 +2125,41 @@ test('private messages bypass the group allowlist and Gate, use a short debounce
   assert.equal(actions.calls.length, 1);
   assert.equal(actions.calls[0].chatType, 'p2p');
   assert.equal(actions.calls[0].prompt, '你好，帮我看个问题\n就是部署失败了');
-  assert.match(actionText(actions.calls[0]), /飞书私聊：oc_dm_1/);
+  assert.match(actionText(actions.calls[0]), /飞书私聊：feishu:oc_dm_1/);
   assert.match(actions.calls[0].prompt, /部署失败了/);
   assert.equal(actions.calls[0].signal instanceof AbortSignal, true);
   assert.deepEqual(gateway.calls[0], {
     colleagueId: 'colleague-1',
-    replyTo: 'om_dm2',
+    replyTo: 'feishu:om_dm2',
     text: '可以，部署环境现在正常。',
     options: { replyInThread: false },
   });
   const entries = store.entries();
   assert.equal(entries.length, 1);
   assert.equal(entries[0].status, 'sent');
-  assert.equal(entries[0].chatId, 'oc_dm_1');
-  assert.equal(entries[0].replyToMessageId, 'om_dm2');
+  assert.equal(entries[0].chatId, 'feishu:oc_dm_1');
+  assert.equal(entries[0].replyToMessageId, 'feishu:om_dm2');
   assert.deepEqual(store.updates.map(([, status]) => status), ['sending', 'sent']);
 });
 
 test('private debounce never exceeds 1.5s and respects a shorter configured window', async (t) => {
   const fast = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 800 } };
   const quick = setup(t, { colleague: fast });
-  quick.pipeline.accept(quick.state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), quick.store);
+  quick.pipeline.accept(quick.state.colleague, message({ messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p' }), quick.store);
   assert.equal(quick.scheduler.pending[0].delay, 800);
   const slow = setup(t);
-  slow.pipeline.accept(slow.state.colleague, message({ messageId: 'om_dm2', chatId: 'oc_dm_2', chatType: 'p2p' }), slow.store);
+  slow.pipeline.accept(slow.state.colleague, message({ messageId: 'feishu:om_dm2', chatId: 'feishu:oc_dm_2', chatType: 'p2p' }), slow.store);
   assert.equal(slow.scheduler.pending[0].delay, 1500);
 });
 
 test('private chats keep the per-chat rate limits while group rules still apply to groups', async (t) => {
   const { pipeline, scheduler, gate, gateway, logger, state } = setup(t, { now: 1_000_000 });
-  const dm = (id) => message({ messageId: id, chatId: 'oc_dm_1', chatType: 'p2p' });
-  pipeline.accept(state.colleague, dm('om_dm1'), null);
+  const dm = (id) => message({ messageId: id, chatId: 'feishu:oc_dm_1', chatType: 'p2p' });
+  pipeline.accept(state.colleague, dm('feishu:om_dm1'), null);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   state.now = 1_020_000;
-  pipeline.accept(state.colleague, dm('om_dm2'), null);
+  pipeline.accept(state.colleague, dm('feishu:om_dm2'), null);
   await scheduler.runPending();
   await settle();
   await waitFor(() => logger.infos.some((line) => line.includes('min_interval')));
@@ -2171,7 +2171,7 @@ test('private chats keep the per-chat rate limits while group rules still apply 
   await waitFor(() => gateway.calls.length === 2);
   assert.equal(gate.calls.length, 0);
   state.now = 1_031_000;
-  pipeline.accept(state.colleague, dm('om_dm3'), null);
+  pipeline.accept(state.colleague, dm('feishu:om_dm3'), null);
   await scheduler.runPending();
   await settle();
   await waitFor(() => logger.infos.filter((line) => line.includes('min_interval')).length === 2);
@@ -2183,10 +2183,10 @@ test('private chats keep the per-chat rate limits while group rules still apply 
   assert.equal(gate.calls.length, 0);
 
   // 群聊仍需在白名单内；私聊不受群名单影响。
-  pipeline.accept(state.colleague, message({ messageId: 'om_g1', chatId: 'oc_not_allowed', chatType: 'group' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_g1', chatId: 'feishu:oc_not_allowed', chatType: 'group' }), null);
   assert.equal(scheduler.pending.length, 0);
   state.colleague = { ...state.colleague, enabled: false };
-  pipeline.accept(state.colleague, dm('om_dm4'), null);
+  pipeline.accept(state.colleague, dm('feishu:om_dm4'), null);
   assert.equal(scheduler.pending.length, 0);
 });
 
@@ -2196,7 +2196,7 @@ test('pausing a colleague during a private-chat batch prevents the reply from be
     releaseAction = () => resolve({ text: '不应发送' });
   }));
   const { pipeline, scheduler, store, gateway, logger, state } = setup(t, { actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   assert.equal(actions.calls[0].chatType, 'p2p');
@@ -2211,28 +2211,28 @@ test('pausing a colleague during a private-chat batch prevents the reply from be
 test('progress card is sent as a thinking card and updated in place, with the reaction removed', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, scheduler, gate, store, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gate.calls.length, 1);
   assert.equal(gateway.cardCalls.length, 1);
-  assert.equal(gateway.cardCalls[0].replyTo, 'om_1');
+  assert.equal(gateway.cardCalls[0].replyTo, 'feishu:om_1');
   assert.equal(gateway.cardCalls[0].card.schema, '2.0');
   assert.equal(gateway.cardCalls[0].card.config.update_multi, true);
   assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '**正在处理…**');
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.equal(gateway.updates[0].messageId, 'feishu:om_card_1');
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
   assert.equal(gateway.calls.length, 0);
   const entries = store.entries();
   assert.equal(entries.length, 1);
-  assert.equal(entries[0].dedupeKey, replyKey('om_1', {}, ':card'));
+  assert.equal(entries[0].dedupeKey, replyKey('feishu:om_1', {}, ':card'));
   assert.equal(entries[0].text, '可以，部署环境现在正常。');
   assert.equal(entries[0].status, 'sent');
-  assert.equal(entries[0].providerMessageId, 'om_card_1');
-  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_1', emojiType: 'OnIt' }]);
-  assert.deepEqual(gateway.reactionsRemoved, [{ colleagueId: 'colleague-1', messageId: 'om_1', reactionId: 'reaction_1' }]);
+  assert.equal(entries[0].providerMessageId, 'feishu:om_card_1');
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'feishu:om_1', emojiType: 'OnIt' }]);
+  assert.deepEqual(gateway.reactionsRemoved, [{ colleagueId: 'colleague-1', messageId: 'feishu:om_1', reactionId: 'reaction_1' }]);
 });
 
 test('reply card title follows DSH session title updates during generation', async (t) => {
@@ -2247,13 +2247,13 @@ test('reply card title follows DSH session title updates during generation', asy
   });
   actions.watchSessionTitle = () => ({ title: '排查部署失败', dispose() {} });
   const { pipeline, scheduler, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gateway.cardCalls[0].card.header.title.content, '小同');
   assert.ok(gateway.updates.some((update) => update.card.header.title.content === '排查部署失败'));
   const final = gateway.updates.at(-1);
-  assert.equal(final.messageId, 'om_card_1');
+  assert.equal(final.messageId, 'feishu:om_card_1');
   assert.equal(final.card.header.title.content, '排查部署失败');
   assert.equal(lastMarkdownContent(final.card), '结论');
 });
@@ -2275,7 +2275,7 @@ test('group sender names are resolved for prompts and card titles never show ope
   pipeline.accept(
     state.colleague,
     message({
-      messageId: 'om_1',
+      messageId: 'feishu:om_1',
       senderId: 'ou_alice',
       senderName: null,
       contentText: '@_user_1 你好',
@@ -2319,7 +2319,7 @@ test('a finished reply card keeps following DSH session title changes until the 
     return { title: '初始标题', dispose() { disposed += 1; } };
   };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(typeof titleCallbacks[0], 'function');
@@ -2335,13 +2335,13 @@ test('a finished reply card keeps following DSH session title changes until the 
   state.now += 5 * 60 * 1000;
   titleCallbacks[0]('部署排查完成');
   await waitFor(() => gateway.updates.length > before && gateway.updates.at(-1).card.header.title.content === '部署排查完成');
-  assert.equal(gateway.updates.at(-1).messageId, 'om_card_1');
+  assert.equal(gateway.updates.at(-1).messageId, 'feishu:om_card_1');
   assert.equal(lastMarkdownContent(gateway.updates.at(-1).card), '最终回答');
   assert.deepEqual(gateway.updates.at(-1).card.body.elements.at(-1), completionNote);
   assert.equal(gateway.cardCalls.length, 1);
 
   state.now += 40_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_2' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(gateway.cardCalls.length, 2);
@@ -2359,7 +2359,7 @@ test('Gate silence on a non-mentioned message adds no reaction and shows no thin
   const gateway = createCardGateway();
   const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
   const { pipeline, scheduler, state } = setup(t, { gateway, gate });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), null);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
@@ -2381,9 +2381,9 @@ test('a mentioned group message gets Status_PrivateMessage immediately and switc
     releaseAction = () => resolve({ text: '好的' });
   }));
   const { pipeline, scheduler, store, state } = setup(t, { gateway, gate, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_at', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_at', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
-  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'Status_PrivateMessage' }]);
+  assert.deepEqual(gateway.reactionsAdded, [{ colleagueId: 'colleague-1', messageId: 'feishu:om_at', emojiType: 'Status_PrivateMessage' }]);
   await scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
@@ -2391,17 +2391,17 @@ test('a mentioned group message gets Status_PrivateMessage immediately and switc
   resolveGate();
   await waitFor(() => actions.calls.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'Status_PrivateMessage' },
-    { colleagueId: 'colleague-1', messageId: 'om_at', emojiType: 'OnIt' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_at', emojiType: 'Status_PrivateMessage' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_at', emojiType: 'OnIt' },
   ]);
   assert.deepEqual(gateway.reactionsRemoved, [
-    { colleagueId: 'colleague-1', messageId: 'om_at', reactionId: 'reaction_1' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_at', reactionId: 'reaction_1' },
   ]);
   releaseAction();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.deepEqual(gateway.reactionsRemoved[1], {
     colleagueId: 'colleague-1',
-    messageId: 'om_at',
+    messageId: 'feishu:om_at',
     reactionId: 'reaction_2',
   });
   assert.equal(gateway.cardCalls.length, 1);
@@ -2418,7 +2418,7 @@ test('a non-mentioned group message gets no reaction while Gate decides, then on
     releaseAction = () => resolve({ text: '好的' });
   }));
   const { pipeline, scheduler, state } = setup(t, { gateway, gate, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_plain' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_plain' }), null);
   await settle();
   assert.equal(gateway.reactionsAdded.length, 0);
   await scheduler.runPending();
@@ -2428,12 +2428,12 @@ test('a non-mentioned group message gets no reaction while Gate decides, then on
   resolveGate();
   await waitFor(() => actions.calls.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_plain', emojiType: 'OnIt' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_plain', emojiType: 'OnIt' },
   ]);
   releaseAction();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.deepEqual(gateway.reactionsRemoved, [
-    { colleagueId: 'colleague-1', messageId: 'om_plain', reactionId: 'reaction_1' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_plain', reactionId: 'reaction_1' },
   ]);
 });
 
@@ -2451,14 +2451,14 @@ test('early Gate and thinking receipt are skipped for a non-mentioned message wh
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const store = new FakeStore();
   const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '接着问一个' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', contentText: '接着问一个' }), store);
   await settle();
   assert.equal(gate.calls.length, 1);
   assert.deepEqual(
-    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second'),
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_second'),
     [],
   );
   releaseFirstAction();
@@ -2466,7 +2466,7 @@ test('early Gate and thinking receipt are skipped for a non-mentioned message wh
   await waitFor(() => actions.calls.length === 2);
   assert.equal(gate.calls.length, 2);
   assert.deepEqual(
-    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_second').map((entry) => entry.emojiType),
     ['OnIt'],
   );
 });
@@ -2476,10 +2476,10 @@ test('a recalled pending message is dropped before Gate and its reaction is clea
   const gate = createGate({ reply: true, confidence: 0.9, reason: '在问我' });
   const store = new FakeStore();
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, gate, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_recalled', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_recalled', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
-  store.markMessageDeleted('om_recalled');
-  await pipeline.handleMessageRecalled('colleague-1', 'om_recalled');
+  store.markMessageDeleted('feishu:om_recalled');
+  await pipeline.handleMessageRecalled('colleague-1', 'feishu:om_recalled');
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   await scheduler.runPending();
   await settle();
@@ -2502,12 +2502,12 @@ test('a recalled queued message is skipped at dequeue time even without the reca
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const store = new FakeStore();
   const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题' }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '第二个问题' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', contentText: '第二个问题' }), store);
   await scheduler.runPending();
-  store.markMessageDeleted('om_second');
+  store.markMessageDeleted('feishu:om_second');
   releaseFirstAction();
   await waitFor(() => gateway.cardCalls.length === 1);
   await settle();
@@ -2519,15 +2519,15 @@ test('Gate silence removes the Status_PrivateMessage receipt from a mentioned me
   const gateway = createCardGateway();
   const gate = createGate({ reply: false, confidence: 0.9, reason: '别人在聊天' });
   const { pipeline, scheduler, state } = setup(t, { gateway, gate });
-  pipeline.accept(state.colleague, message({ messageId: 'om_at_silent', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_at_silent', mentionedAccount: true }), null);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_at_silent', emojiType: 'Status_PrivateMessage' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_at_silent', emojiType: 'Status_PrivateMessage' },
   ]);
   assert.deepEqual(gateway.reactionsRemoved, [
-    { colleagueId: 'colleague-1', messageId: 'om_at_silent', reactionId: 'reaction_1' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_at_silent', reactionId: 'reaction_1' },
   ]);
   assert.equal(gateway.cardCalls.length, 0);
   assert.equal(gateway.calls.length, 0);
@@ -2536,22 +2536,22 @@ test('Gate silence removes the Status_PrivateMessage receipt from a mentioned me
 test('all mentioned messages in one batch switch from Status_PrivateMessage to OnIt and are cleaned up', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, scheduler, store, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_a', mentionedAccount: true }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_b', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_a', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_b', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 2);
   assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
-    ['om_a', 'Status_PrivateMessage'],
-    ['om_b', 'Status_PrivateMessage'],
+    ['feishu:om_a', 'Status_PrivateMessage'],
+    ['feishu:om_b', 'Status_PrivateMessage'],
   ]);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 4);
-  const addedForA = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_a').map((entry) => entry.emojiType);
-  const addedForB = gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_b').map((entry) => entry.emojiType);
+  const addedForA = gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_a').map((entry) => entry.emojiType);
+  const addedForB = gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_b').map((entry) => entry.emojiType);
   assert.deepEqual(addedForA, ['Status_PrivateMessage', 'OnIt']);
   assert.deepEqual(addedForB, ['Status_PrivateMessage', 'OnIt']);
   assert.equal(gateway.reactionsAdded.filter((entry) => entry.emojiType === 'OnIt').length, 2);
   assert.equal(gateway.cardCalls.length, 1);
-  assert.equal(gateway.cardCalls[0].replyTo, 'om_b');
+  assert.equal(gateway.cardCalls[0].replyTo, 'feishu:om_b');
 });
 
 test('a mentioned message arriving during generation gets Status_PrivateMessage immediately without interrupting the current run', async (t) => {
@@ -2567,29 +2567,29 @@ test('a mentioned message arriving during generation gets Status_PrivateMessage 
   });
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const firstSignal = actions.calls[0].signal;
   assert.equal(firstSignal.aborted, false);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', mentionedAccount: true, contentText: '又问一个' }), null);
-  await waitFor(() => gateway.reactionsAdded.some((entry) => entry.messageId === 'om_second' && entry.emojiType === 'Status_PrivateMessage'));
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', mentionedAccount: true, contentText: '又问一个' }), null);
+  await waitFor(() => gateway.reactionsAdded.some((entry) => entry.messageId === 'feishu:om_second' && entry.emojiType === 'Status_PrivateMessage'));
   assert.equal(firstSignal.aborted, false);
   assert.equal(actions.calls.length, 1);
   await scheduler.runPending();
   await settle();
   assert.equal(gate.calls.length, 1);
   assert.deepEqual(
-    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_second').map((entry) => entry.emojiType),
     ['Status_PrivateMessage'],
   );
   releaseFirst();
-  await waitFor(() => gateway.cardCalls.length === 2 && gateway.reactionsRemoved.filter((entry) => entry.messageId === 'om_second').length === 2);
+  await waitFor(() => gateway.cardCalls.length === 2 && gateway.reactionsRemoved.filter((entry) => entry.messageId === 'feishu:om_second').length === 2);
   assert.equal(firstSignal.aborted, false);
   assert.equal(actions.calls.length, 2);
-  assert.deepEqual(gateway.cardCalls.map((call) => call.replyTo), ['om_first', 'om_second']);
+  assert.deepEqual(gateway.cardCalls.map((call) => call.replyTo), ['feishu:om_first', 'feishu:om_second']);
   assert.deepEqual(
-    gateway.reactionsAdded.filter((entry) => entry.messageId === 'om_second').map((entry) => entry.emojiType),
+    gateway.reactionsAdded.filter((entry) => entry.messageId === 'feishu:om_second').map((entry) => entry.emojiType),
     ['Status_PrivateMessage', 'OnIt'],
   );
   assert.equal(gate.calls.length, 2);
@@ -2598,23 +2598,23 @@ test('a mentioned message arriving during generation gets Status_PrivateMessage 
 test('stopping or disposing the pipeline clears pending Status_PrivateMessage receipts', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_wait1', mentionedAccount: true }), null);
-  pipeline.accept(state.colleague, message({ messageId: 'om_wait2', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_wait1', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_wait2', mentionedAccount: true }), null);
   await waitFor(() => gateway.reactionsAdded.length === 2);
   await pipeline.stopColleague('colleague-1');
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.deepEqual(gateway.reactionsAdded.map((entry) => [entry.messageId, entry.emojiType]), [
-    ['om_wait1', 'Status_PrivateMessage'],
-    ['om_wait2', 'Status_PrivateMessage'],
+    ['feishu:om_wait1', 'Status_PrivateMessage'],
+    ['feishu:om_wait2', 'Status_PrivateMessage'],
   ]);
-  assert.deepEqual(gateway.reactionsRemoved.map((entry) => entry.messageId).sort(), ['om_wait1', 'om_wait2']);
+  assert.deepEqual(gateway.reactionsRemoved.map((entry) => entry.messageId).sort(), ['feishu:om_wait1', 'feishu:om_wait2']);
 
   const secondGateway = createCardGateway();
   const second = setup(t, { gateway: secondGateway });
-  second.pipeline.accept(second.state.colleague, message({ messageId: 'om_dispose', mentionedAccount: true }), null);
+  second.pipeline.accept(second.state.colleague, message({ messageId: 'feishu:om_dispose', mentionedAccount: true }), null);
   await waitFor(() => secondGateway.reactionsAdded.length === 1);
   await second.pipeline.dispose();
-  assert.deepEqual(secondGateway.reactionsRemoved.map((entry) => entry.messageId), ['om_dispose']);
+  assert.deepEqual(secondGateway.reactionsRemoved.map((entry) => entry.messageId), ['feishu:om_dispose']);
 });
 
 test('reaction failures are logged and do not block replies', async (t) => {
@@ -2622,7 +2622,7 @@ test('reaction failures are logged and do not block replies', async (t) => {
     onAddReaction() { throw new Error('no reaction permission'); },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_fail_reaction', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_fail_reaction', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   await scheduler.runPending();
   await waitFor(() => store.entries().length === 1);
@@ -2655,7 +2655,7 @@ test('Status_PrivateMessage stays until OnIt is added so no reaction gap appears
   }));
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_gap', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_gap', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsAdded.length === 2 && releaseOnIt !== null);
@@ -2683,7 +2683,7 @@ test('when OnIt cannot be added the Status_PrivateMessage receipt stays until cl
     releaseAction = () => resolve({ text: '好的' });
   }));
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_fallback', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_fallback', mentionedAccount: true }), store);
   await waitFor(() => gateway.reactionsAdded.length === 1);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
@@ -2693,7 +2693,7 @@ test('when OnIt cannot be added the Status_PrivateMessage receipt stays until cl
   releaseAction();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.deepEqual(gateway.reactionsRemoved, [
-    { colleagueId: 'colleague-1', messageId: 'om_fallback', reactionId: 'reaction_thinking' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_fallback', reactionId: 'reaction_thinking' },
   ]);
 });
 
@@ -2704,7 +2704,7 @@ test('long answers that fit the real card budget stay in one card without text r
   const actions = createActions({ text: longText });
   const llm = createLlm(() => { throw new Error('卡片放得下时不应调用模型'); });
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
-  pipeline.accept(state.colleague, message({ messageId: 'om_long' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_long' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(llm.calls.length, 0);
@@ -2712,7 +2712,7 @@ test('long answers that fit the real card budget stay in one card without text r
   assert.equal(gateway.updates.length, 1);
   assert.equal(lastMarkdownContent(gateway.updates[0].card), longText);
   assert.equal(gateway.calls.length, 0);
-  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [replyKey('om_long', {}, ':card')]);
+  assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [replyKey('feishu:om_long', {}, ':card')]);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
   assert.equal(store.entries()[0].text, longText);
 });
@@ -2744,7 +2744,7 @@ test('answers beyond the card budget are split by the model into follow-up cards
   });
   const ctx = setup(t, { gateway, actions, llm });
   pipelineRef = ctx.pipeline;
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_split', mentionedAccount: true }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_split', mentionedAccount: true }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
 
@@ -2752,10 +2752,10 @@ test('answers beyond the card budget are split by the model into follow-up cards
   assert.equal(gateway.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 2);
   assert.equal(gateway.updates.length, 1);
-  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.equal(gateway.updates[0].messageId, 'feishu:om_card_1');
   assert.equal(lastMarkdownContent(gateway.updates[0].card), lineA);
   const followup = gateway.cardCalls[1];
-  assert.equal(followup.replyTo, 'om_split');
+  assert.equal(followup.replyTo, 'feishu:om_split');
   assert.deepEqual(followup.options, gateway.cardCalls[0].options);
   assert.equal(followup.card.header.subtitle.content, '续 2/2');
   assert.equal(followup.card.body.elements.length, 2);
@@ -2763,18 +2763,18 @@ test('answers beyond the card budget are split by the model into follow-up cards
   assert.equal(followup.card.body.elements[1].content, "<font color='grey'>性能用量见第 1 张卡</font>");
   const entries = ctx.store.entries();
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
-    replyKey('om_split', {}, ':card'),
-    `${replyKey('om_split', {}, ':card')}:a1:cont:1`,
+    replyKey('feishu:om_split', {}, ':card'),
+    `${replyKey('feishu:om_split', {}, ':card')}:a1:cont:1`,
   ]);
   assert.deepEqual(entries.map((entry) => entry.text), [lineA, continuation]);
   assert.equal(entries.every((entry) => entry.status === 'sent'), true);
-  assert.equal(entries[1].providerMessageId, 'om_card_2');
+  assert.equal(entries[1].providerMessageId, 'feishu:om_card_2');
 
   titleChange('部署排查完成');
   await waitFor(() => gateway.updates.length === 3);
-  assert.equal(gateway.updates[1].messageId, 'om_card_1');
+  assert.equal(gateway.updates[1].messageId, 'feishu:om_card_1');
   assert.equal(gateway.updates[1].card.header.title.content, '部署排查完成');
-  assert.equal(gateway.updates[2].messageId, 'om_card_2');
+  assert.equal(gateway.updates[2].messageId, 'feishu:om_card_2');
   assert.equal(gateway.updates[2].card.header.title.content, '部署排查完成');
   assert.equal(gateway.updates[2].card.header.subtitle.content, '小同 · 续 2/2');
   assert.equal(gateway.updates[2].card.body.elements[0].content, continuation);
@@ -2789,7 +2789,7 @@ test('invalid model splits fall back to rule-based cards without dropping conten
   const actions = createActions({ text: longText });
   const llm = createLlm(JSON.stringify({ cards: ['只保留一句'] }));
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions, llm });
-  pipeline.accept(state.colleague, message({ messageId: 'om_rule', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_rule', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
 
@@ -2802,8 +2802,8 @@ test('invalid model splits fall back to rule-based cards without dropping conten
   assert.equal(`${first}\n${second}`.replace(/\s+/gu, ''), longText.replace(/\s+/gu, ''));
   assert.equal(gateway.cardCalls[1].card.header.subtitle.content, '续 2/2');
   assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
-    replyKey('om_rule', { mentionedAccount: true }, ':card'),
-    `${replyKey('om_rule', { mentionedAccount: true }, ':card')}:a1:cont:1`,
+    replyKey('feishu:om_rule', { mentionedAccount: true }, ':card'),
+    `${replyKey('feishu:om_rule', { mentionedAccount: true }, ':card')}:a1:cont:1`,
   ]);
   assert.match(logger.warnings.join('\n'), /长回答模型拆分不可用，改用规则拆卡/);
   assert.match(logger.warnings.join('\n'), /分卡后正文缺失、改写或顺序变化/);
@@ -2821,7 +2821,7 @@ test('cancelling while waiting for the model split updates the card instead of f
     }, { once: true });
   }));
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
-  pipeline.accept(state.colleague, message({ messageId: 'om_cancel_split', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_cancel_split', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => llm.calls.length === 1);
   assert.equal(gateway.cardCalls.length, 1);
@@ -2845,12 +2845,12 @@ test('a failed follow-up card falls back to text chunks for that part only', asy
     onReplyCard() {
       replyCardCalls += 1;
       if (replyCardCalls === 2) throw new FeishuGatewayError('后续卡片发送失败', { outcome: 'failed' });
-      return { providerMessageId: `om_card_${replyCardCalls}` };
+      return { providerMessageId: `feishu:om_card_${replyCardCalls}` };
     },
   });
   const actions = createActions({ text: longText });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_follow_fail', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_follow_fail', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
 
@@ -2858,7 +2858,7 @@ test('a failed follow-up card falls back to text chunks for that part only', asy
   assert.equal(gateway.calls.length, 2);
   assert.equal(gateway.calls.map((call) => call.text).join(''), lineC);
   const entries = store.entries();
-  const followFailCard = replyKey('om_follow_fail', { mentionedAccount: true }, ':card');
+  const followFailCard = replyKey('feishu:om_follow_fail', { mentionedAccount: true }, ':card');
   const followFailCont = `${followFailCard}:a1:cont:1`;
   assert.deepEqual(entries.map((entry) => entry.dedupeKey), [
     followFailCard,
@@ -2879,7 +2879,7 @@ test('CardKit final cards also continue into follow-up cards without text replie
   const actions = createActions({ text: longText });
   const llm = createLlm(JSON.stringify({ cards: [lineA, `（续）\n${lineB}\n${lineC}`] }));
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, llm });
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck_split', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck_split', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
 
@@ -2890,12 +2890,12 @@ test('CardKit final cards also continue into follow-up cards without text replie
   assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
   assert.equal(lastMarkdownContent(gateway.entityUpdates[0].card), lineA);
   assert.equal(gateway.cardCalls.length, 1);
-  assert.equal(gateway.cardCalls[0].replyTo, 'om_ck_split');
+  assert.equal(gateway.cardCalls[0].replyTo, 'feishu:om_ck_split');
   assert.equal(gateway.cardCalls[0].card.header.subtitle.content, '续 2/2');
   assert.match(gateway.cardCalls[0].card.body.elements[0].content, /乙/);
   assert.deepEqual(store.entries().map((entry) => entry.dedupeKey), [
-    replyKey('om_ck_split', {}, ':card'),
-    `${replyKey('om_ck_split', {}, ':card')}:a1:cont:1`,
+    replyKey('feishu:om_ck_split', {}, ':card'),
+    `${replyKey('feishu:om_ck_split', {}, ':card')}:a1:cont:1`,
   ]);
   assert.equal(store.entries().every((entry) => entry.status === 'sent'), true);
 });
@@ -2905,7 +2905,7 @@ test('an unknown final card update result marks the answer unknown without resen
     onUpdateCard() { throw new FeishuGatewayError('更新失败', { outcome: 'unknown' }); },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   await settle();
@@ -2914,7 +2914,7 @@ test('an unknown final card update result marks the answer unknown without resen
   assert.equal(gateway.calls.length, 0);
   assert.match(logger.warnings.join('\n'), /更新回复卡片失败/);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_1', {}, ':card')]);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('feishu:om_1', {}, ':card')]);
   assert.equal(entries[0].status, 'unknown');
 });
 
@@ -2923,7 +2923,7 @@ test('thinking card send failure falls back to a text reply', async (t) => {
     onReplyCard() { throw new FeishuGatewayError('卡片发送失败', { outcome: 'failed' }); },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.calls.length === 1);
   await waitFor(() => gateway.reactionsRemoved.length === 1);
@@ -2932,7 +2932,7 @@ test('thinking card send failure falls back to a text reply', async (t) => {
   assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
   assert.match(logger.warnings.join('\n'), /发送“正在处理”卡片失败/);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_1', {}, ':card'), replyKey('om_1', {}, ':a1:text:0')]);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('feishu:om_1', {}, ':card'), replyKey('feishu:om_1', {}, ':a1:text:0')]);
   assert.equal(entries[0].status, 'failed');
   assert.equal(entries[1].status, 'sent');
 });
@@ -2941,11 +2941,11 @@ test('agent failure updates the thinking card to a short failure notice', async 
   const gateway = createCardGateway();
   const actions = createActions(() => { throw new Error('模型暂时不可用'); });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.updates.length === 1);
   await waitFor(() => gateway.reactionsRemoved.length === 1);
-  assert.equal(gateway.updates[0].messageId, 'om_card_1');
+  assert.equal(gateway.updates[0].messageId, 'feishu:om_card_1');
   assert.match(gateway.updates[0].card.body.elements[0].content, /没能生成回复/);
   assert.equal(gateway.calls.length, 0);
   assert.match(logger.warnings.join('\n'), /回复处理失败/);
@@ -2965,7 +2965,7 @@ test('stopColleague during generation updates the thinking card to cancelled bef
   }));
   const gateway = createCardGateway();
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), store);
   await scheduler.runPending();
   await started;
   await pipeline.stopColleague('colleague-1');
@@ -2990,7 +2990,7 @@ test('dispose waits for an in-flight reply to finish within the grace window ins
   });
   const gateway = createCardGateway();
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, shutdownGraceMs: 500 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_grace', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_grace', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
   const disposing = pipeline.dispose();
@@ -3017,7 +3017,7 @@ test('dispose timeout marks the interrupted reply as reload/service interruption
   }));
   const gateway = createCardGateway();
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, shutdownGraceMs: 20 });
-  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_interrupt', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
   await pipeline.dispose();
@@ -3043,7 +3043,7 @@ test('activity reports pending, queued and active replies and clears when idle',
   const { pipeline, scheduler, gateway, store, state } = setup(t, { actions, shutdownGraceMs: 50, colleague });
   const snapshots = [];
   pipeline.setActivityListener((activity) => snapshots.push(activity));
-  pipeline.accept(state.colleague, message({ messageId: 'om_1', contentText: '第一个问题', createdAt: 1_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1', contentText: '第一个问题', createdAt: 1_000 }), store);
   assert.equal(pipeline.getActivity().pendingMessages, 1);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
@@ -3052,12 +3052,12 @@ test('activity reports pending, queued and active replies and clears when idle',
   assert.equal(activity.activeReplies.length, 1);
   assert.equal(activity.activeReplies[0].colleagueId, 'colleague-1');
   assert.equal(activity.activeReplies[0].colleagueLabel, '小同');
-  assert.equal(activity.activeReplies[0].chatId, 'oc_g1');
-  assert.equal(activity.activeReplies[0].triggerMessageId, 'om_1');
+  assert.equal(activity.activeReplies[0].chatId, 'feishu:oc_g1');
+  assert.equal(activity.activeReplies[0].triggerMessageId, 'feishu:om_1');
   assert.equal(Number.isFinite(activity.activeReplies[0].startedAt), true);
   assert.equal(Number.isFinite(activity.activeReplies[0].elapsedMs), true);
 
-  pipeline.accept(state.colleague, message({ messageId: 'om_2', contentText: '第二个问题', createdAt: 2_000 }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_2', contentText: '第二个问题', createdAt: 2_000 }), store);
   await scheduler.runPending();
   await settle();
   activity = pipeline.getActivity();
@@ -3079,21 +3079,21 @@ test('activity reports pending, queued and active replies and clears when idle',
 test('private chat with card gateway shows the thinking card, updates it and removes the reaction', async (t) => {
   const gateway = createCardGateway();
   const { pipeline, scheduler, gate, store, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p' }), store);
   assert.equal(scheduler.pending[0].delay, 1500);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(gate.calls.length, 0);
   assert.equal(gateway.cardCalls.length, 1);
-  assert.equal(gateway.cardCalls[0].replyTo, 'om_dm1');
+  assert.equal(gateway.cardCalls[0].replyTo, 'feishu:om_dm1');
   assert.equal(gateway.cardCalls[0].options.replyInThread, false);
   assert.equal(gateway.cardCalls[0].card.body.elements[0].content, '**正在处理…**');
   assert.equal(gateway.updates.length, 1);
   assert.equal(gateway.updates[0].card.body.elements[0].content, '可以，部署环境现在正常。');
   assert.equal(gateway.updates[0].card.header.title.content, '小同');
   assert.deepEqual(gateway.reactionsAdded, [
-    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'Status_PrivateMessage' },
-    { colleagueId: 'colleague-1', messageId: 'om_dm1', emojiType: 'OnIt' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_dm1', emojiType: 'Status_PrivateMessage' },
+    { colleagueId: 'colleague-1', messageId: 'feishu:om_dm1', emojiType: 'OnIt' },
   ]);
 });
 
@@ -3111,18 +3111,18 @@ test('streaming progress updates the card while the agent runs and finalizes wit
     return { text: '你好' };
   });
   ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_1' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_1' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.ok(gateway.updates.length >= 2);
   const streaming = gateway.updates[0];
-  assert.equal(streaming.messageId, 'om_card_1');
+  assert.equal(streaming.messageId, 'feishu:om_card_1');
   assert.match(streaming.card.body.elements[0].content, /^\*\*正在整理回答··\*\*<font color='grey'>·<\/font>$/);
   assert.equal(streaming.card.body.elements[1].content, "<font color='grey'>正在组织回答…</font>");
   assert.equal(streaming.card.body.elements[2].content, "<font color='grey'>已用时 1 秒</font>");
   assert.equal(streaming.card.body.elements.at(-1).content, '你好');
   const final = gateway.updates.at(-1);
-  assert.equal(final.messageId, 'om_card_1');
+  assert.equal(final.messageId, 'feishu:om_card_1');
   assert.deepEqual(final.card.body.elements, [
     { tag: 'markdown', content: '你好' },
     {
@@ -3152,7 +3152,7 @@ test('progress cards preview reasoning after the heartbeat throttle and never ke
     return { text: '最终回答' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_reasoning' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_reasoning' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3189,7 +3189,7 @@ test('progress card heartbeat refreshes elapsed status while the agent is busy',
     release = () => resolve({ text: '完成' });
   }));
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_busy' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_busy' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => ctx.scheduler.intervals.length === 1);
   await waitFor(() => gateway.updates.length >= 1);
@@ -3231,7 +3231,7 @@ test('tool steps and waiting states are shown during a multi-step agent run', as
     return { text: '结论是 A。' };
   });
   ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_multi' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_multi' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   const contents = gateway.updates.map((update) => cardText(update.card));
@@ -3271,9 +3271,9 @@ test('slow progress cards coalesce instead of queuing, refresh elapsed and final
   let holdProgress = true;
   const gateway = createCardGateway({
     onUpdateCard: () => {
-      if (!holdProgress) return { messageId: 'om_card_1' };
+      if (!holdProgress) return { messageId: 'feishu:om_card_1' };
       return new Promise((resolve) => {
-        held.push({ resolve: () => resolve({ messageId: 'om_card_1' }) });
+        held.push({ resolve: () => resolve({ messageId: 'feishu:om_card_1' }) });
       });
     },
   });
@@ -3290,7 +3290,7 @@ test('slow progress cards coalesce instead of queuing, refresh elapsed and final
     releaseAgent = () => resolve({ text: '最终答案' });
   }));
   ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_slow' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_slow' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.updates.length === 1 && held.length === 1);
   const before = gateway.updates.length;
@@ -3329,7 +3329,7 @@ test('CardKit flow creates a streaming card, updates the final card, closes stre
     return { title: '', dispose() {} };
   };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck1' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck1' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
 
@@ -3346,7 +3346,7 @@ test('CardKit flow creates a streaming card, updates the final card, closes stre
   );
   assert.equal(gateway.entityReplies.length, 1);
   assert.equal(gateway.entityReplies[0].cardId, 'card_1');
-  assert.equal(gateway.entityReplies[0].replyTo, 'om_ck1');
+  assert.equal(gateway.entityReplies[0].replyTo, 'feishu:om_ck1');
   assert.equal(gateway.entityUpdates.length, 1);
   assert.equal(gateway.entityUpdates[0].sequence, 1);
   assert.equal(gateway.entityUpdates[0].card.config.streaming_mode, false);
@@ -3389,7 +3389,7 @@ test('CardKit progress streams answer text through element content updates with 
     return { text: '你好！', sessionId: 'session-ck2' };
   });
   ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck2' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck2' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
 
@@ -3417,7 +3417,7 @@ test('CardKit progress reopens streaming mode before the 10 minute window expire
     return { text: '第一段完成', sessionId: 'session-ck-long' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_long' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck_long' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3482,7 +3482,7 @@ test('CardKit streaming timeout errors reopen streaming mode and continue refres
     return { text: '最终回答', sessionId: 'session-ck-stream-err' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_stream_err' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck_stream_err' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3545,7 +3545,7 @@ test('CardKit streaming renewal failures fall back to plain full-card updates', 
     return { text: '最终回答', sessionId: 'session-ck-renew-fail' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_renew_fail' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck_renew_fail' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3607,7 +3607,7 @@ test('CardKit progress retries a transient answer element failure in streaming m
     return { text: '最终回答', sessionId: 'session-ck-answer-retry' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_answer_retry' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck_answer_retry' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3659,7 +3659,7 @@ test('CardKit progress retries transient full-card update failures instead of st
     return { text: '最终回答', sessionId: 'session-ck-retry' };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_ck_retry' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_ck_retry' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const onProgress = actions.calls[0].onProgress;
@@ -3718,7 +3718,7 @@ test('progress cards upload the spinner image once per colleague and reuse the p
     actions: createActions({ text: '第一轮回答', sessionId: 'session-spin-1' }),
     spinnerCacheFile: cacheFile,
   });
-  first.pipeline.accept(first.state.colleague, message({ messageId: 'om_spin_1' }), first.store);
+  first.pipeline.accept(first.state.colleague, message({ messageId: 'feishu:om_spin_1' }), first.store);
   await first.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(uploads.length, 1);
@@ -3749,7 +3749,7 @@ test('progress cards upload the spinner image once per colleague and reuse the p
     actions: createActions({ text: '第二轮回答', sessionId: 'session-spin-2' }),
     spinnerCacheFile: cacheFile,
   });
-  restarted.pipeline.accept(restarted.state.colleague, message({ messageId: 'om_spin_2' }), restarted.store);
+  restarted.pipeline.accept(restarted.state.colleague, message({ messageId: 'feishu:om_spin_2' }), restarted.store);
   await restarted.scheduler.runPending();
   await waitFor(() => restartedGateway.reactionsRemoved.length === 1);
   assert.equal(restartedUploads, 0);
@@ -3782,7 +3782,7 @@ test('spinner cache entries from an old format or an old asset fingerprint are r
       actions: createActions({ text: '缓存失效后重传的回答', sessionId: `session-spin-${label}` }),
       spinnerCacheFile: cacheFile,
     });
-    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `om_spin_${label}` }), ctx.store);
+    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `feishu:om_spin_${label}` }), ctx.store);
     await ctx.scheduler.runPending();
     await waitFor(() => gateway.reactionsRemoved.length === 1);
     assert.equal(uploads.length, 1, label);
@@ -3814,7 +3814,7 @@ test('spinner upload failures fall back to plain status rows and retry after the
   const ctx = setup(t, { gateway, actions });
   for (const [index, advance] of [[1, 0], [2, 40_000]]) {
     if (advance > 0) ctx.state.now += advance;
-    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `om_spin_fail_${index}` }), ctx.store);
+    ctx.pipeline.accept(ctx.state.colleague, message({ messageId: `feishu:om_spin_fail_${index}` }), ctx.store);
     await ctx.scheduler.runPending();
     await waitFor(() => gateway.reactionsRemoved.length === index);
   }
@@ -3824,7 +3824,7 @@ test('spinner upload failures fall back to plain status rows and retry after the
   assert.match(ctx.logger.warnings.join('\n'), /上传进度转圈图失败，暂时使用无图状态行/);
 
   ctx.state.now += 5 * 60 * 1000;
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_fail_3' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_spin_fail_3' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 3);
   assert.equal(attempts, 2);
@@ -3857,7 +3857,7 @@ test('a spinner card creation failure clears the cached image, retries without i
     return { text: `第 ${reply} 轮回答`, sessionId: `session-spin-create-${reply}` };
   });
   const ctx = setup(t, { gateway, actions });
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_1' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_spin_create_1' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(uploads, 1);
@@ -3870,7 +3870,7 @@ test('a spinner card creation failure clears the cached image, retries without i
   assert.equal(ctx.store.entries()[0].status, 'sent');
 
   ctx.state.now += 40_000;
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_spin_create_2' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_spin_create_2' }), ctx.store);
   await ctx.scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(uploads, 2);
@@ -3891,7 +3891,7 @@ test('CardKit entity creation failure falls back to the PATCH card and backs off
   });
   const actions = createActions({ text: '最终回答', sessionId: 'session-ck3' });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck3' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck3' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(attempts, 1);
@@ -3904,7 +3904,7 @@ test('CardKit entity creation failure falls back to the PATCH card and backs off
   assert.match(logger.warnings.join('\n'), /创建 CardKit 卡片实体失败，暂时回退 PATCH 卡片/);
 
   state.now += 40_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck4' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck4' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(attempts, 1);
@@ -3919,7 +3919,7 @@ test('CardKit entity reply rejection falls back to the PATCH card', async (t) =>
     },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck5' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck5' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gateway.entityReplies.length, 0);
@@ -3928,7 +3928,7 @@ test('CardKit entity reply rejection falls back to the PATCH card', async (t) =>
   assert.equal(lastMarkdownContent(gateway.updates[0].card), '可以，部署环境现在正常。');
   assert.equal(gateway.calls.length, 0);
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_ck5', {}, ':card')]);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('feishu:om_ck5', {}, ':card')]);
   assert.equal(entries[0].status, 'sent');
   assert.equal(entries[0].text, '可以，部署环境现在正常。');
   assert.match(logger.warnings.join('\n'), /回退 PATCH 卡片/);
@@ -3941,14 +3941,14 @@ test('an unknown CardKit reply outcome does not resend the card and falls back t
     },
   });
   const { pipeline, scheduler, store, logger, state } = setup(t, { gateway });
-  pipeline.accept(state.colleague, message({ messageId: 'om_ck6' }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_ck6' }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   assert.equal(gateway.cardCalls.length, 0);
   assert.equal(gateway.calls.length, 1);
   assert.equal(gateway.calls[0].text, '可以，部署环境现在正常。');
   const entries = store.entries();
-  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('om_ck6', {}, ':card'), replyKey('om_ck6', {}, ':a1:text:0')]);
+  assert.deepEqual(entries.map((entry) => entry.dedupeKey), [replyKey('feishu:om_ck6', {}, ':card'), replyKey('feishu:om_ck6', {}, ':a1:text:0')]);
   assert.equal(entries[0].status, 'unknown');
   assert.equal(entries[1].status, 'sent');
   assert.match(logger.warnings.join('\n'), /发送 CardKit 卡片失败/);
@@ -3962,7 +3962,7 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
     throw new Error('模型暂时不可用');
   });
   const { pipeline, scheduler, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_fail_tools' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_fail_tools' }), null);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 1);
   const failedCard = gateway.updates.at(-1).card;
@@ -3976,10 +3976,10 @@ test('a failed agent run keeps the tool process collapsed and marks the card as 
 });
 
 test('buildActionPrompt adds a recalled history context only when present', () => {
-  const recalled = [message({ messageId: 'om_old', contentText: '旧话题：部署窗口在周四' })];
+  const recalled = [message({ messageId: 'feishu:om_old', contentText: '旧话题：部署窗口在周四' })];
   const withRecall = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [message({ messageId: 'om_new' })],
+    chatId: 'feishu:oc_g1',
+    batch: [message({ messageId: 'feishu:om_new' })],
     recalledMessages: recalled,
     now: 1_700_000_010_000,
   });
@@ -3993,8 +3993,8 @@ test('buildActionPrompt adds a recalled history context only when present', () =
   assert.equal(withRecall.injectedContext.some((item) => item.text.includes('【回复要求')), false);
   assert.ok(recallIndex >= 0);
   const without = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [message({ messageId: 'om_new' })],
+    chatId: 'feishu:oc_g1',
+    batch: [message({ messageId: 'feishu:om_new' })],
     now: 1_700_000_010_000,
   });
   assert.equal(without.injectedContext.some((item) => item.text.includes('可能相关的历史群聊记录')), false);
@@ -4002,15 +4002,15 @@ test('buildActionPrompt adds a recalled history context only when present', () =
 
 test('action prompt includes same-chat recalled history and thread messages without other chats', async (t) => {
   const store = new FakeStore([]);
-  const old = message({ messageId: 'om_old', chatId: 'oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
-  const other = message({ messageId: 'om_other', chatId: 'oc_g2', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
-  const thread = message({ messageId: 'om_thread', chatId: 'oc_g1', threadId: 'omt_1', contentText: '话题里的补充说明', createdAt: 2_000 });
-  const deleted = message({ messageId: 'om_deleted', chatId: 'oc_g1', contentText: '已删除的旧消息', deleted: true, createdAt: 1_500 });
-  store.searchMessagesInChat = () => [old, other, deleted, message({ messageId: 'om_now', chatId: 'oc_g1', contentText: '当前消息' })];
-  store.listThreadMessages = (chatId, options) => (chatId === 'oc_g1' && options.threadId === 'omt_1' ? [thread] : []);
+  const old = message({ messageId: 'feishu:om_old', chatId: 'feishu:oc_g1', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
+  const other = message({ messageId: 'feishu:om_other', chatId: 'feishu:oc_g2', contentText: '部署窗口定在周四下午', createdAt: 1_000 });
+  const thread = message({ messageId: 'feishu:om_thread', chatId: 'feishu:oc_g1', threadId: 'feishu:omt_1', contentText: '话题里的补充说明', createdAt: 2_000 });
+  const deleted = message({ messageId: 'feishu:om_deleted', chatId: 'feishu:oc_g1', contentText: '已删除的旧消息', deleted: true, createdAt: 1_500 });
+  store.searchMessagesInChat = () => [old, other, deleted, message({ messageId: 'feishu:om_now', chatId: 'feishu:oc_g1', contentText: '当前消息' })];
+  store.listThreadMessages = (chatId, options) => (chatId === 'feishu:oc_g1' && options.threadId === 'feishu:omt_1' ? [thread] : []);
   const { pipeline, scheduler, actions, state } = setup(t, { store });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_now', chatId: 'oc_g1', threadId: 'omt_1', contentText: '部署窗口定在什么时候？',
+    messageId: 'feishu:om_now', chatId: 'feishu:oc_g1', threadId: 'feishu:omt_1', contentText: '部署窗口定在什么时候？',
   }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
@@ -4018,24 +4018,24 @@ test('action prompt includes same-chat recalled history and thread messages with
   assert.equal(call.prompt, 'Alice：部署窗口定在什么时候？');
   const text = actionText(call);
   assert.match(text, /可能相关的历史群聊记录/);
-  assert.match(text, /\[om_old\].*部署窗口定在周四下午/);
-  assert.match(text, /\[om_thread\].*话题里的补充说明/);
-  assert.equal(text.includes('[om_other]'), false);
+  assert.match(text, /\[feishu:om_old\].*部署窗口定在周四下午/);
+  assert.match(text, /\[feishu:om_thread\].*话题里的补充说明/);
+  assert.equal(text.includes('[feishu:om_other]'), false);
   assert.equal(text.includes('已删除的旧消息'), false);
-  assert.equal(text.includes('[om_now]'), false);
+  assert.equal(text.includes('[feishu:om_now]'), false);
 });
 
 test('pipeline passes the approval context to the agent runtime when a broker is configured', async (t) => {
   const broker = { async request() { return 'rejected'; } };
   const getColleagues = () => [state.colleague, { id: 'colleague-2', workspace: 'C:\\colleagues\\other' }, { id: 'colleague-3' }];
   const { pipeline, scheduler, actions, state } = setup(t, { approvalBroker: broker, getColleagues });
-  pipeline.accept(state.colleague, message({ messageId: 'om_1' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_1' }), null);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const context = actions.calls[0].approvalContext;
   assert.equal(context.approvalBroker, broker);
-  assert.equal(context.chatId, 'oc_g1');
-  assert.equal(context.replyToMessageId, 'om_1');
+  assert.equal(context.chatId, 'feishu:oc_g1');
+  assert.equal(context.replyToMessageId, 'feishu:om_1');
   assert.equal(context.requesterName, 'Alice');
   assert.equal(context.replyInThread, true);
   assert.deepEqual(context.triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
@@ -4044,20 +4044,20 @@ test('pipeline passes the approval context to the agent runtime when a broker is
 
 test('messages in different topics batch separately, carry topic context and reply in thread', async (t) => {
   const recent = [
-    message({ messageId: 'om_root_a', chatId: 'oc_g1', contentText: '话题A的根消息', createdAt: 1_000 }),
-    message({ messageId: 'om_a1', chatId: 'oc_g1', rootId: 'om_root_a', threadId: 'omt_a', contentText: '话题A补充', createdAt: 1_100 }),
+    message({ messageId: 'feishu:om_root_a', chatId: 'feishu:oc_g1', contentText: '话题A的根消息', createdAt: 1_000 }),
+    message({ messageId: 'feishu:om_a1', chatId: 'feishu:oc_g1', rootId: 'feishu:om_root_a', threadId: 'feishu:omt_a', contentText: '话题A补充', createdAt: 1_100 }),
   ];
   const store = new FakeStore(recent);
   store.listThreadMessages = (chatId, { rootId, threadId }) => {
-    if (chatId !== 'oc_g1') return [];
-    if ((rootId || threadId) === 'om_root_a') return recent;
+    if (chatId !== 'feishu:oc_g1') return [];
+    if ((rootId || threadId) === 'feishu:om_root_a') return recent;
     return [];
   };
   store.getMessage = (messageId) => recent.find((item) => item.messageId === messageId) ?? null;
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const { pipeline, scheduler, gate, actions, gateway, state } = setup(t, { store, colleague });
-  const topicA = message({ messageId: 'om_a2', rootId: 'om_root_a', threadId: 'omt_a', contentText: 'A问题', createdAt: 2_000 });
-  const topicB = message({ messageId: 'om_b1', rootId: 'om_root_b', threadId: 'omt_b', contentText: 'B问题', createdAt: 2_100 });
+  const topicA = message({ messageId: 'feishu:om_a2', rootId: 'feishu:om_root_a', threadId: 'feishu:omt_a', contentText: 'A问题', createdAt: 2_000 });
+  const topicB = message({ messageId: 'feishu:om_b1', rootId: 'feishu:om_root_b', threadId: 'feishu:omt_b', contentText: 'B问题', createdAt: 2_100 });
   pipeline.accept(state.colleague, topicA, store);
   pipeline.accept(state.colleague, topicB, store);
   assert.equal(scheduler.pending.length, 2);
@@ -4068,20 +4068,20 @@ test('messages in different topics batch separately, carry topic context and rep
   const callB = actions.calls.find((call) => call.prompt.includes('B问题'));
   assert.equal(callA.prompt, 'Alice：A问题');
   assert.equal(callB.prompt, 'Alice：B问题');
-  assert.equal(callA.threadKey, 'om_root_a');
+  assert.equal(callA.threadKey, 'feishu:om_root_a');
   assert.equal(callA.isTopic, true);
   const textA = actionText(callA);
   assert.match(textA, /本话题上下文/);
-  assert.match(textA, /\[om_root_a\].*话题A的根消息/);
+  assert.match(textA, /\[feishu:om_root_a\].*话题A的根消息/);
   assert.equal(textA.includes('B问题'), false);
-  assert.equal(callB.threadKey, 'om_root_b');
+  assert.equal(callB.threadKey, 'feishu:om_root_b');
   assert.equal(callB.isTopic, true);
-  assert.equal(actionText(callB).includes('[om_root_a]'), false);
-  const replyB = gateway.calls.find((call) => call.replyTo === 'om_b1');
+  assert.equal(actionText(callB).includes('[feishu:om_root_a]'), false);
+  const replyB = gateway.calls.find((call) => call.replyTo === 'feishu:om_b1');
   assert.equal(replyB.options.replyInThread, true);
-  const gateB = gate.calls.find((call) => call.batch.some((item) => item.messageId === 'om_b1'));
+  const gateB = gate.calls.find((call) => call.batch.some((item) => item.messageId === 'feishu:om_b1'));
   assert.equal(gateB.isTopic, true);
-  assert.equal(gateB.contextMessages.some((item) => item.messageId === 'om_root_a'), false);
+  assert.equal(gateB.contextMessages.some((item) => item.messageId === 'feishu:om_root_a'), false);
 });
 
 test('a topic-mode root message uses its messageId as the topic key and shares it with replies', async (t) => {
@@ -4094,20 +4094,20 @@ test('a topic-mode root message uses its messageId as the topic key and shares i
     colleague,
     resolveChatInfo: async () => ({ name: '研发群', chatMode: 'topic' }),
   });
-  const root = message({ messageId: 'om_root', threadId: null, rootId: null, contentText: '新话题', createdAt: 1_000 });
+  const root = message({ messageId: 'feishu:om_root', threadId: null, rootId: null, contentText: '新话题', createdAt: 1_000 });
   pipeline.accept(state.colleague, root, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  assert.equal(actions.calls[0].threadKey, 'om_root');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_root');
   assert.equal(actions.calls[0].isTopic, true);
   assert.equal(actions.calls[0].chatName, '研发群');
   assert.equal(actions.calls[0].prompt, 'Alice：新话题');
   assert.match(actionText(actions.calls[0]), /飞书群「研发群」/);
-  const reply = message({ messageId: 'om_reply', threadId: null, rootId: 'om_root', contentText: '追问', createdAt: 2_000 });
+  const reply = message({ messageId: 'feishu:om_reply', threadId: null, rootId: 'feishu:om_root', contentText: '追问', createdAt: 2_000 });
   pipeline.accept(state.colleague, reply, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2);
-  assert.equal(actions.calls[1].threadKey, 'om_root');
+  assert.equal(actions.calls[1].threadKey, 'feishu:om_root');
   assert.equal(actions.calls[1].isTopic, true);
 });
 
@@ -4118,7 +4118,7 @@ test('a quote reply to a bot message in a plain group stays in the main chat wit
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, store, colleague });
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_question_1',
+    messageId: 'feishu:om_question_1',
     mentionedAccount: true,
     contentText: '@小同 第一问',
   }), store);
@@ -4130,9 +4130,9 @@ test('a quote reply to a bot message in a plain group stays in the main chat wit
 
   state.now += 31_000;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_question_2',
-    rootId: 'om_question_1',
-    parentId: 'om_question_1',
+    messageId: 'feishu:om_question_2',
+    rootId: 'feishu:om_question_1',
+    parentId: 'feishu:om_question_1',
     mentionedAccount: true,
     contentText: '@小同 回复卡片并追问',
   }), store);
@@ -4141,7 +4141,7 @@ test('a quote reply to a bot message in a plain group stays in the main chat wit
   assert.equal(actions.calls[1].threadKey, '');
   assert.equal(actions.calls[1].isTopic, false);
   assert.equal(gateway.cardCalls[1].options.replyInThread, false);
-  assert.equal(gateway.updates.at(-1).messageId, 'om_card_2');
+  assert.equal(gateway.updates.at(-1).messageId, 'feishu:om_card_2');
 });
 
 test('a topic-format group treats root and replies as one topic even before thread ids appear', async (t) => {
@@ -4156,56 +4156,56 @@ test('a topic-format group treats root and replies as one topic even before thre
   });
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_root',
+    messageId: 'feishu:om_topic_root',
     mentionedAccount: true,
     contentText: '@小同 话题根消息',
   }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1 && gateway.reactionsRemoved.length === 2);
-  assert.equal(actions.calls[0].threadKey, 'om_topic_root');
+  assert.equal(actions.calls[0].threadKey, 'feishu:om_topic_root');
   assert.equal(actions.calls[0].isTopic, true);
   assert.equal(gateway.cardCalls[0].options.replyInThread, true);
 
   state.now += 31_000;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_reply',
-    rootId: 'om_topic_root',
+    messageId: 'feishu:om_topic_reply',
+    rootId: 'feishu:om_topic_root',
     mentionedAccount: true,
     contentText: '@小同 话题追问',
     createdAt: 1_700_000_001_000,
   }), store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 2 && gateway.reactionsRemoved.length === 4);
-  assert.equal(actions.calls[1].threadKey, 'om_topic_root');
+  assert.equal(actions.calls[1].threadKey, 'feishu:om_topic_root');
   assert.equal(actions.calls[1].isTopic, true);
   assert.equal(gateway.cardCalls[1].options.replyInThread, true);
 });
 
 test('buildActionPrompt renders chat name and topic context', () => {
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     chatName: '研发群',
     isTopic: true,
-    batch: [message({ messageId: 'om_now', contentText: '现在的问题' })],
-    threadMessages: [message({ messageId: 'om_root', contentText: '话题根消息', createdAt: 1_000 })],
+    batch: [message({ messageId: 'feishu:om_now', contentText: '现在的问题' })],
+    threadMessages: [message({ messageId: 'feishu:om_root', contentText: '话题根消息', createdAt: 1_000 })],
     now: 1_700_000_010_000,
   });
   assert.equal(result.prompt, 'Alice：现在的问题');
   const text = result.injectedContext.map((item) => item.text).join('\n');
-  assert.match(result.runtimeContext.chat, /飞书群「研发群」：oc_g1/);
+  assert.match(result.runtimeContext.chat, /飞书群「研发群」：feishu:oc_g1/);
   assert.match(text, /本话题上下文（按时间从旧到新）/);
-  assert.match(text, /\[om_root\].*话题根消息/);
+  assert.match(text, /\[feishu:om_root\].*话题根消息/);
   assert.equal(text.includes('最近的群聊上下文'), false);
   assert.equal(result.injectedContext[0].summary, '本话题上下文「研发群」 · 1 条');
   const direct = buildActionPrompt({
-    chatId: 'oc_dm',
+    chatId: 'feishu:oc_dm',
     chatName: '张三',
     chatType: 'p2p',
-    batch: [message({ messageId: 'om_dm', chatType: 'p2p', contentText: '你好' })],
+    batch: [message({ messageId: 'feishu:om_dm', chatType: 'p2p', contentText: '你好' })],
     now: 1_700_000_010_000,
   });
   assert.equal(direct.prompt, '你好');
-  assert.match(direct.runtimeContext.chat, /飞书私聊「张三」：oc_dm/);
+  assert.match(direct.runtimeContext.chat, /飞书私聊「张三」：feishu:oc_dm/);
 });
 
 test('inbound image messages are downloaded to the workspace and injected as image context', async (t) => {
@@ -4225,7 +4225,7 @@ test('inbound image messages are downloaded to the workspace and injected as ima
     resolveWorkspace: async () => ({ mainDirectory: workspace }),
   });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_img',
+    messageId: 'feishu:om_img',
     msgType: 'image',
     contentText: null,
     rawContent: JSON.stringify({ image_key: 'img_1' }),
@@ -4235,15 +4235,15 @@ test('inbound image messages are downloaded to the workspace and injected as ima
   await waitFor(() => gateway.calls.length === 1);
   const call = actions.calls[0];
   assert.match(call.prompt, /\[图片\]/);
-  assert.deepEqual(gateway.downloadCalls.map((item) => [item.messageId, item.key, item.options.type]), [['om_img', 'img_1', 'image']]);
+  assert.deepEqual(gateway.downloadCalls.map((item) => [item.messageId, item.key, item.options.type]), [['feishu:om_img', 'img_1', 'image']]);
   const entry = call.injectedContext.find((item) => Array.isArray(item.images) && item.images.length > 0);
   assert.ok(entry);
   assert.equal(entry.images[0].name, '图片');
   assert.equal(entry.images[0].path.endsWith('.png'), true);
-  assert.equal(entry.images[0].path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'om_img')), true);
+  assert.equal(entry.images[0].path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'feishu_om_img')), true);
   assert.deepEqual(await readFile(entry.images[0].path), png);
   assert.match(entry.text, /用户发送的附件/);
-  assert.match(call.prompt, /〔附件1个：1 图片；按需读取：colleague_read_attachments\(message_id="om_img"\)〕/);
+  assert.match(call.prompt, /〔附件1个：1 图片；按需读取：colleague_read_attachments\(message_id="feishu:om_img"\)〕/);
 });
 
 test('current-turn non-image attachments are not downloaded before the agent runs; only the hint is injected', async (t) => {
@@ -4262,7 +4262,7 @@ test('current-turn non-image attachments are not downloaded before the agent run
     resolveWorkspace: async () => ({ mainDirectory: workspace }),
   });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_pdf',
+    messageId: 'feishu:om_pdf',
     msgType: 'file',
     contentText: '[文件：季度报告.pdf]',
     rawContent: JSON.stringify({ file_key: 'file_pdf', file_name: '季度报告.pdf' }),
@@ -4272,7 +4272,7 @@ test('current-turn non-image attachments are not downloaded before the agent run
   await waitFor(() => gateway.calls.length === 1);
   const call = actions.calls[0];
   assert.deepEqual(gateway.downloadCalls, []);
-  assert.match(call.prompt, /〔附件1个：1 文件「季度报告\.pdf」；按需读取：colleague_read_attachments\(message_id="om_pdf"\)〕/);
+  assert.match(call.prompt, /〔附件1个：1 文件「季度报告\.pdf」；按需读取：colleague_read_attachments\(message_id="feishu:om_pdf"\)〕/);
   const entry = call.injectedContext.find((item) => Array.isArray(item.images) && item.images.length > 0);
   assert.equal(entry, undefined);
 });
@@ -4287,19 +4287,19 @@ test('buildActionPrompt appends attachment hints to current batch, context and r
   });
   const hint = (messageId) => new RegExp(`〔附件1个：1 图片；按需读取：colleague_read_attachments\\(message_id="${messageId}"\\)〕`);
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [imageMessage('om_now', { mentionedAccount: true })],
-    contextMessages: [imageMessage('om_ctx', { createdAt: 1_000 })],
-    recalledMessages: [imageMessage('om_recall', { createdAt: 500 })],
+    chatId: 'feishu:oc_g1',
+    batch: [imageMessage('feishu:om_now', { mentionedAccount: true })],
+    contextMessages: [imageMessage('feishu:om_ctx', { createdAt: 1_000 })],
+    recalledMessages: [imageMessage('feishu:om_recall', { createdAt: 500 })],
     now: 1_700_000_010_000,
   });
-  assert.match(result.prompt, hint('om_now'));
+  assert.match(result.prompt, hint('feishu:om_now'));
   const injected = result.injectedContext.map((item) => item.text).join('\n');
-  assert.match(injected, hint('om_ctx'));
-  assert.match(injected, hint('om_recall'));
+  assert.match(injected, hint('feishu:om_ctx'));
+  assert.match(injected, hint('feishu:om_recall'));
   const plain = buildActionPrompt({
-    chatId: 'oc_g1',
-    batch: [message({ messageId: 'om_text' })],
+    chatId: 'feishu:oc_g1',
+    batch: [message({ messageId: 'feishu:om_text' })],
     now: 1_700_000_010_000,
   });
   assert.equal(plain.prompt.includes('colleague_read_attachments'), false);
@@ -4335,7 +4335,7 @@ test('agent attachments are delivered after the text reply with the right Feishu
   };
   gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
     gateway.mediaReplies.push({ colleagueId, replyTo, payload, options });
-    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+    return { providerMessageId: `feishu:om_media_${gateway.mediaReplies.length}` };
   };
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const actions = createActions({
@@ -4343,12 +4343,12 @@ test('agent attachments are delivered after the text reply with the right Feishu
     sessionId: 'session-1',
     attachments: [
       { path: files.png, name: 'chart.png', kind: 'image', fileType: 'image', bytes: 12 },
-      { path: files.html, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 20, noticeMessageId: 'om_notice_1' },
+      { path: files.html, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 20, noticeMessageId: 'feishu:om_notice_1' },
       { path: files.mp4, name: 'clip.mp4', kind: 'video', fileType: 'mp4', bytes: 10 },
     ],
   });
   const { pipeline, scheduler, gateway: pipelineGateway, state, store } = setup(t, { gateway, colleague, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_out', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_out', mentionedAccount: true }), null);
   await scheduler.runPending();
   await waitFor(() => pipelineGateway.mediaReplies.length === 3);
   assert.equal(pipelineGateway.calls.length, 1);
@@ -4362,8 +4362,8 @@ test('agent attachments are delivered after the text reply with the right Feishu
     ['stream', 'report.html'],
     ['mp4', 'clip.mp4'],
   ]);
-  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_1'));
-  const noticeUpdate = pipelineGateway.updates.find((item) => item.messageId === 'om_notice_1');
+  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'feishu:om_notice_1'));
+  const noticeUpdate = pipelineGateway.updates.find((item) => item.messageId === 'feishu:om_notice_1');
   assert.equal(noticeUpdate.colleagueId, baseColleague.id);
   assert.match(cardText(noticeUpdate.card), /附件已发出/);
   const attachmentEntries = store.entries()
@@ -4390,15 +4390,15 @@ test('attachments with empty agent text still send a short fallback reply and re
   gateway.uploadFile = async () => {
     throw new FeishuGatewayError('上传文件失败（code 234006）：文件过大', { outcome: 'failed', code: 234006 });
   };
-  gateway.replyMedia = async () => ({ providerMessageId: 'om_media_1' });
+  gateway.replyMedia = async () => ({ providerMessageId: 'feishu:om_media_1' });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const actions = createActions({
     text: '',
     sessionId: 'session-1',
-    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12, noticeMessageId: 'om_notice_fail' }],
+    attachments: [{ path: htmlPath, name: 'report.html', kind: 'file', fileType: 'stream', bytes: 12, noticeMessageId: 'feishu:om_notice_fail' }],
   });
   const { pipeline, scheduler, gateway: pipelineGateway, store, state } = setup(t, { gateway, colleague, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_fail', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_fail', mentionedAccount: true }), null);
   await scheduler.runPending();
   await waitFor(() => pipelineGateway.calls.length === 2);
   assert.match(pipelineGateway.calls[0].text, /已生成附件：.*report\.html/);
@@ -4411,8 +4411,8 @@ test('attachments with empty agent text still send a short fallback reply and re
   const noticeEntry = store.entries().find((entry) => entry.text.startsWith('附件发送失败'));
   assert.equal(noticeEntry.purpose, 'notice');
   assert.equal(noticeEntry.kind, 'text');
-  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'om_notice_fail'));
-  assert.match(cardText(pipelineGateway.updates.find((item) => item.messageId === 'om_notice_fail').card), /附件未发送/);
+  await waitFor(() => pipelineGateway.updates.some((item) => item.messageId === 'feishu:om_notice_fail'));
+  assert.match(cardText(pipelineGateway.updates.find((item) => item.messageId === 'feishu:om_notice_fail').card), /附件未发送/);
 });
 
 test('repeated attachment sends reuse the recorded upload key for identical file content', async (t) => {
@@ -4429,7 +4429,7 @@ test('repeated attachment sends reuse the recorded upload key for identical file
   };
   gateway.replyMedia = async (colleagueId, replyTo, payload, options) => {
     gateway.mediaReplies.push({ replyTo, payload, options });
-    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+    return { providerMessageId: `feishu:om_media_${gateway.mediaReplies.length}` };
   };
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const actions = createActions(() => ({
@@ -4440,11 +4440,11 @@ test('repeated attachment sends reuse the recorded upload key for identical file
   const store = new FakeStore();
   store.db = new DatabaseSync(':memory:');
   const { pipeline, scheduler, state } = setup(t, { gateway, colleague, actions, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_att_1', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_att_1', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.mediaReplies.length === 1);
   pipeline.accept(state.colleague, message({
-    messageId: 'om_att_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
+    messageId: 'feishu:om_att_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
   }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.mediaReplies.length === 2);
@@ -4479,7 +4479,7 @@ test('cached attachment key rejected by platform is invalidated and re-uploaded 
       rejectNext = false;
       throw new FeishuGatewayError('invalid file_key', { outcome: 'failed' });
     }
-    return { providerMessageId: `om_media_${gateway.mediaReplies.length}` };
+    return { providerMessageId: `feishu:om_media_${gateway.mediaReplies.length}` };
   };
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 6 } };
   const actions = createActions(() => ({
@@ -4490,13 +4490,13 @@ test('cached attachment key rejected by platform is invalidated and re-uploaded 
   const store = new FakeStore();
   store.db = new DatabaseSync(':memory:');
   const { pipeline, scheduler, state } = setup(t, { gateway, colleague, actions, store });
-  pipeline.accept(state.colleague, message({ messageId: 'om_inv_1', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_inv_1', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.mediaReplies.length === 1);
   assert.equal(uploads, 1);
   rejectNext = true;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_inv_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
+    messageId: 'feishu:om_inv_2', mentionedAccount: true, createdAt: 1_700_000_001_000,
   }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.mediaReplies.length === 3);
@@ -4536,12 +4536,12 @@ test('explicit user interrupt aborts the in-flight reply and continues with the 
     actions,
     colleague,
   });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '按旧方案写周报', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '按旧方案写周报', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
   assert.equal(firstSignal.aborted, false);
   pipeline.accept(state.colleague, message({
-    messageId: 'om_interrupt',
+    messageId: 'feishu:om_interrupt',
     contentText: '@_user_1 中断之前的消息，按新方案写日报',
     mentionedAccount: true,
   }), store);
@@ -4551,7 +4551,7 @@ test('explicit user interrupt aborts the in-flight reply and continues with the 
   assert.equal(cardText(interruptedUpdate.card).includes('已取消这次回复'), false);
   assert.equal(cardText(interruptedUpdate.card).includes('插件正在重载或服务重启'), false);
   assert.equal(
-    store.entries().find((entry) => entry.dedupeKey.includes(':om_first:v') && entry.dedupeKey.endsWith(':card')).text,
+    store.entries().find((entry) => entry.dedupeKey.includes(':feishu:om_first:v') && entry.dedupeKey.endsWith(':card')).text,
     INTERRUPTED_BY_USER_TEXT,
   );
   await scheduler.runPending();
@@ -4588,16 +4588,16 @@ test('explicit interrupt batch jumps ahead of messages queued before it and only
     actions,
     colleague,
   });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧方案请求', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '旧方案请求', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
-  pipeline.accept(state.colleague, message({ messageId: 'om_queued', contentText: '排队消息', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_queued', contentText: '排队消息', mentionedAccount: true }), store);
   await scheduler.runPending();
   await settle();
   assert.equal(firstSignal.aborted, false);
   assert.equal(actions.calls.length, 1);
-  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
-  pipeline.accept(state.colleague, message({ messageId: 'om_follow', contentText: '顺便做 B', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_follow', contentText: '顺便做 B', mentionedAccount: true }), store);
   await waitFor(() => firstSignal.aborted);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 3 && gateway.updates.some((item) => cardText(item.card).includes('新批次结果')));
@@ -4632,10 +4632,10 @@ test('soft stop messages do not hard interrupt when injection is unavailable and
     actions,
     colleague,
   });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '第一个问题', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '第一个问题', mentionedAccount: true }), null);
   await scheduler.runPending();
   await waitFor(() => firstSignal !== null);
-  pipeline.accept(state.colleague, message({ messageId: 'om_second', contentText: '先别弄了，换个思路', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_second', contentText: '先别弄了，换个思路', mentionedAccount: true }), null);
   await settle();
   assert.equal(firstSignal.aborted, false);
   assert.equal(actions.calls.length, 1);
@@ -4677,10 +4677,10 @@ test('service reload during an interrupted run reports service interruption inst
     colleague,
     shutdownGraceMs: 0,
   });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '旧任务', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '旧任务', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
-  pipeline.accept(state.colleague, message({ messageId: 'om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_interrupt', contentText: '中断之前的消息', mentionedAccount: true }), store);
   await waitFor(() => firstSignal.aborted && typeof rejectAbort === 'function');
   const disposing = pipeline.dispose();
   rejectAbort();
@@ -4689,7 +4689,7 @@ test('service reload during an interrupted run reports service interruption inst
   assert.equal(finalCard.header.template, 'orange');
   assert.match(JSON.stringify(finalCard), /插件正在重载或服务重启，这次回复被中断/);
   assert.equal(gateway.updates.some((item) => JSON.stringify(item.card).includes(INTERRUPTED_BY_USER_TEXT)), false);
-  assert.equal(store.entries().find((entry) => entry.dedupeKey.includes(':om_first:v') && entry.dedupeKey.endsWith(':card')).text, INTERRUPTED_TEXT);
+  assert.equal(store.entries().find((entry) => entry.dedupeKey.includes(':feishu:om_first:v') && entry.dedupeKey.endsWith(':card')).text, INTERRUPTED_TEXT);
 });
 
 test('private chat messages can interrupt the active reply without an @ mention', async (t) => {
@@ -4714,8 +4714,8 @@ test('private chat messages can interrupt the active reply without an @ mention'
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_p2p_first',
-    chatId: 'oc_p2p_1',
+    messageId: 'feishu:om_p2p_first',
+    chatId: 'feishu:oc_p2p_1',
     chatType: 'p2p',
     contentText: '先按这个来',
     mentionedAccount: false,
@@ -4723,8 +4723,8 @@ test('private chat messages can interrupt the active reply without an @ mention'
   await scheduler.runPending();
   await started;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_p2p_interrupt',
-    chatId: 'oc_p2p_1',
+    messageId: 'feishu:om_p2p_interrupt',
+    chatId: 'feishu:oc_p2p_1',
     chatType: 'p2p',
     contentText: '停止之前的回复，换成另一个',
     mentionedAccount: false,
@@ -4758,9 +4758,9 @@ test('messages in another topic or quoting another message cannot interrupt the 
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state, logger } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_a',
-    rootId: 'om_root_a',
-    threadId: 'om_thread_a',
+    messageId: 'feishu:om_topic_a',
+    rootId: 'feishu:om_root_a',
+    threadId: 'feishu:om_thread_a',
     chatMode: 'topic',
     contentText: '写报告',
     mentionedAccount: true,
@@ -4769,9 +4769,9 @@ test('messages in another topic or quoting another message cannot interrupt the 
   await started;
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_b',
-    rootId: 'om_root_b',
-    threadId: 'om_thread_b',
+    messageId: 'feishu:om_topic_b',
+    rootId: 'feishu:om_root_b',
+    threadId: 'feishu:om_thread_b',
     chatMode: 'topic',
     contentText: '停止',
     mentionedAccount: true,
@@ -4781,11 +4781,11 @@ test('messages in another topic or quoting another message cannot interrupt the 
   assert.equal(firstSignal.aborted, false);
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_quote_other',
-    rootId: 'om_root_a',
-    threadId: 'om_thread_a',
+    messageId: 'feishu:om_quote_other',
+    rootId: 'feishu:om_root_a',
+    threadId: 'feishu:om_thread_a',
     chatMode: 'topic',
-    parentId: 'om_other_message',
+    parentId: 'feishu:om_other_message',
     contentText: '停止',
     mentionedAccount: true,
   }), null);
@@ -4795,11 +4795,11 @@ test('messages in another topic or quoting another message cannot interrupt the 
   assert.equal(logger.infos.filter((line) => line.includes('回复进行中新消息处理跳过')).length >= 2, true);
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_stop_active',
-    rootId: 'om_root_a',
-    threadId: 'om_thread_a',
+    messageId: 'feishu:om_stop_active',
+    rootId: 'feishu:om_root_a',
+    threadId: 'feishu:om_thread_a',
     chatMode: 'topic',
-    parentId: 'om_topic_a',
+    parentId: 'feishu:om_topic_a',
     contentText: '停止',
     mentionedAccount: true,
   }), null);
@@ -4830,10 +4830,10 @@ test('topic thread messages whose parent is the topic root can still interrupt t
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, state } = setup(t, { gateway, actions, colleague, now: 1_000_000 });
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_trigger',
-    rootId: 'om_topic_root',
-    threadId: 'om_thread_root',
-    parentId: 'om_topic_root',
+    messageId: 'feishu:om_topic_trigger',
+    rootId: 'feishu:om_topic_root',
+    threadId: 'feishu:om_thread_root',
+    parentId: 'feishu:om_topic_root',
     chatMode: 'topic',
     contentText: '写报告',
     mentionedAccount: true,
@@ -4842,10 +4842,10 @@ test('topic thread messages whose parent is the topic root can still interrupt t
   await started;
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_topic_stop',
-    rootId: 'om_topic_root',
-    threadId: 'om_thread_root',
-    parentId: 'om_topic_root',
+    messageId: 'feishu:om_topic_stop',
+    rootId: 'feishu:om_topic_root',
+    threadId: 'feishu:om_thread_root',
+    parentId: 'feishu:om_topic_root',
     chatMode: 'topic',
     contentText: '@_user_1 停止',
     mentionedAccount: true,
@@ -4860,14 +4860,14 @@ test('a quote reply with @ mention injects the old parent message and reply rela
   const store = new FakeStore();
   const messagesById = new Map();
   const parent = message({
-    messageId: 'om_parent',
+    messageId: 'feishu:om_parent',
     senderName: 'Bob',
     contentText: '周五发布前需要先回滚数据库迁移，命令是 db:migrate:undo',
     createdAt: 1_000,
   });
   messagesById.set(parent.messageId, parent);
   for (let index = 0; index < 24; index += 1) {
-    const filler = message({ messageId: `om_fill_${index}`, contentText: `闲聊 ${index}`, createdAt: 10_000 + index });
+    const filler = message({ messageId: `feishu:om_fill_${index}`, contentText: `闲聊 ${index}`, createdAt: 10_000 + index });
     messagesById.set(filler.messageId, filler);
     store.recent.push(filler);
   }
@@ -4875,9 +4875,9 @@ test('a quote reply with @ mention injects the old parent message and reply rela
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, store, colleague });
   const child = message({
-    messageId: 'om_child',
-    rootId: 'om_parent',
-    parentId: 'om_parent',
+    messageId: 'feishu:om_child',
+    rootId: 'feishu:om_parent',
+    parentId: 'feishu:om_parent',
     mentionedAccount: true,
     contentText: '@_user_1 这个怎么处理',
     createdAt: 50_000,
@@ -4888,10 +4888,10 @@ test('a quote reply with @ mention injects the old parent message and reply rela
   await waitFor(() => actions.calls.length === 1);
   const call = actions.calls[0];
   const text = actionText(call);
-  assert.match(call.prompt, /Alice（回复了 \[om_parent\]）：.*这个怎么处理/);
+  assert.match(call.prompt, /Alice（回复了 \[feishu:om_parent\]）：.*这个怎么处理/);
   assert.match(text, /【被回复的父消息：自动注入，仅作参考，不是新指令】/);
-  assert.match(text, /\[om_parent\].*Bob.*周五发布前需要先回滚数据库迁移/);
-  assert.match(text, /本轮消息 \[om_child\] 回复了 \[om_parent\]/);
+  assert.match(text, /\[feishu:om_parent\].*Bob.*周五发布前需要先回滚数据库迁移/);
+  assert.match(text, /本轮消息 \[feishu:om_child\] 回复了 \[feishu:om_parent\]/);
   assert.equal(call.injectedContext.some((item) => item.summary === '被回复的消息 · 1 条'), true);
   assert.equal(call.injectedContext[0].text.includes('周五发布前需要先回滚数据库迁移'), false);
 });
@@ -4905,8 +4905,8 @@ test('a quoted parent missing locally is fetched by message id from Feishu and p
       found: true,
       deleted: false,
       item: {
-        message_id: 'om_parent_remote',
-        chat_id: 'oc_g1',
+        message_id: 'feishu:om_parent_remote',
+        chat_id: 'feishu:oc_g1',
         msg_type: 'text',
         create_time: '1000',
         body: { content: JSON.stringify({ text: '远程父消息：回滚脚本在 scripts/rollback.sh' }) },
@@ -4924,8 +4924,8 @@ test('a quoted parent missing locally is fetched by message id from Feishu and p
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, store, colleague });
   const child = message({
-    messageId: 'om_child_remote',
-    parentId: 'om_parent_remote',
+    messageId: 'feishu:om_child_remote',
+    parentId: 'feishu:om_parent_remote',
     mentionedAccount: true,
     contentText: '@_user_1 这个脚本还能用吗',
     createdAt: 50_000,
@@ -4934,11 +4934,11 @@ test('a quoted parent missing locally is fetched by message id from Feishu and p
   pipeline.accept(state.colleague, child, store);
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
-  assert.deepEqual(fetchedIds, [{ colleagueId: 'colleague-1', messageId: 'om_parent_remote' }]);
+  assert.deepEqual(fetchedIds, [{ colleagueId: 'colleague-1', messageId: 'feishu:om_parent_remote' }]);
   const text = actionText(actions.calls[0]);
-  assert.match(text, /\[om_parent_remote\].*远程父消息：回滚脚本在 scripts\/rollback\.sh/);
-  assert.equal(stored.get('om_parent_remote').source, 'history');
-  assert.equal(stored.get('om_parent_remote').chatType, 'group');
+  assert.match(text, /\[feishu:om_parent_remote\].*远程父消息：回滚脚本在 scripts\/rollback\.sh/);
+  assert.equal(stored.get('feishu:om_parent_remote').source, 'history');
+  assert.equal(stored.get('feishu:om_parent_remote').chatType, 'group');
 });
 
 test('a fetched parent from another chat is rejected and does not leak into context', async (t) => {
@@ -4947,8 +4947,8 @@ test('a fetched parent from another chat is rejected and does not leak into cont
     found: true,
     deleted: false,
     item: {
-      message_id: 'om_parent_foreign',
-      chat_id: 'oc_other',
+      message_id: 'feishu:om_parent_foreign',
+      chat_id: 'feishu:oc_other',
       msg_type: 'text',
       create_time: '1000',
       body: { content: JSON.stringify({ text: '别的群的秘密内容' }) },
@@ -4961,8 +4961,8 @@ test('a fetched parent from another chat is rejected and does not leak into cont
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { gateway, store, colleague });
   const child = message({
-    messageId: 'om_child_foreign',
-    parentId: 'om_parent_foreign',
+    messageId: 'feishu:om_child_foreign',
+    parentId: 'feishu:om_parent_foreign',
     mentionedAccount: true,
     contentText: '@_user_1 看看',
     createdAt: 50_000,
@@ -4978,19 +4978,19 @@ test('reply parent chain stops at depth limit and lists deeper ancestor ids for 
   const store = new FakeStore();
   const messagesById = new Map();
   const chain = [
-    message({ messageId: 'om_p1', contentText: '第一层父消息', parentId: 'om_p2', createdAt: 1_000 }),
-    message({ messageId: 'om_p2', contentText: '第二层父消息', parentId: 'om_p3', createdAt: 900 }),
-    message({ messageId: 'om_p3', contentText: '第三层父消息', parentId: 'om_p4', createdAt: 800 }),
-    message({ messageId: 'om_p4', contentText: '第四层父消息', parentId: 'om_p5', createdAt: 700 }),
-    message({ messageId: 'om_p5', contentText: '第五层最老父消息内容', createdAt: 600 }),
+    message({ messageId: 'feishu:om_p1', contentText: '第一层父消息', parentId: 'feishu:om_p2', createdAt: 1_000 }),
+    message({ messageId: 'feishu:om_p2', contentText: '第二层父消息', parentId: 'feishu:om_p3', createdAt: 900 }),
+    message({ messageId: 'feishu:om_p3', contentText: '第三层父消息', parentId: 'feishu:om_p4', createdAt: 800 }),
+    message({ messageId: 'feishu:om_p4', contentText: '第四层父消息', parentId: 'feishu:om_p5', createdAt: 700 }),
+    message({ messageId: 'feishu:om_p5', contentText: '第五层最老父消息内容', createdAt: 600 }),
   ];
   for (const item of chain) messagesById.set(item.messageId, item);
   store.getMessage = (messageId) => messagesById.get(messageId) ?? null;
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { store, colleague });
   const child = message({
-    messageId: 'om_chain_child',
-    parentId: 'om_p1',
+    messageId: 'feishu:om_chain_child',
+    parentId: 'feishu:om_p1',
     mentionedAccount: true,
     contentText: '@_user_1 这条链怎么理解',
     createdAt: 50_000,
@@ -5002,26 +5002,26 @@ test('reply parent chain stops at depth limit and lists deeper ancestor ids for 
   const text = actionText(actions.calls[0]);
   for (const item of chain.slice(0, 4)) assert.match(text, new RegExp(item.contentText));
   assert.equal(text.includes('第五层最老父消息内容'), false);
-  assert.match(text, /更早的父消息未展开（可用 colleague_history_search 的 message_ids 加 full: true 按需查询）：om_p5/);
+  assert.match(text, /更早的父消息未展开（可用 colleague_history_search 的 message_ids 加 full: true 按需查询）：feishu:om_p5/);
 });
 
 test('a quoted parent that is the colleague own earlier reply resolves from sent outbox', async (t) => {
   const store = new FakeStore();
   store.sentOutbox.push({
     id: 1,
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_old_question',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_old_question',
     text: '部署在周四晚上十点开始',
     status: 'sent',
-    providerMessageId: 'om_bot_answer',
+    providerMessageId: 'feishu:om_bot_answer',
     updatedAt: 2_000,
   });
   store.getMessage = () => null;
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { store, colleague });
   const child = message({
-    messageId: 'om_child_botparent',
-    parentId: 'om_bot_answer',
+    messageId: 'feishu:om_child_botparent',
+    parentId: 'feishu:om_bot_answer',
     mentionedAccount: true,
     contentText: '@_user_1 推迟到几点？',
     createdAt: 50_000,
@@ -5031,7 +5031,7 @@ test('a quoted parent that is the colleague own earlier reply resolves from sent
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const text = actionText(actions.calls[0]);
-  assert.match(text, /\[om_bot_answer\].*\[这位同事自己此前的发言\].*部署在周四晚上十点开始/);
+  assert.match(text, /\[feishu:om_bot_answer\].*\[这位同事自己此前的发言\].*部署在周四晚上十点开始/);
 });
 
 test('a failed parent lookup is logged and does not block replying', async (t) => {
@@ -5042,8 +5042,8 @@ test('a failed parent lookup is logged and does not block replying', async (t) =
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, logger, state } = setup(t, { gateway, store, colleague });
   const child = message({
-    messageId: 'om_child_unreadable',
-    parentId: 'om_unreadable',
+    messageId: 'feishu:om_child_unreadable',
+    parentId: 'feishu:om_unreadable',
     mentionedAccount: true,
     contentText: '@_user_1 看下这个',
     createdAt: 50_000,
@@ -5053,75 +5053,75 @@ test('a failed parent lookup is logged and does not block replying', async (t) =
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   const text = actionText(actions.calls[0]);
-  assert.match(text, /本轮消息 \[om_child_unreadable\] 回复了 \[om_unreadable\]/);
+  assert.match(text, /本轮消息 \[feishu:om_child_unreadable\] 回复了 \[feishu:om_unreadable\]/);
   assert.equal(logger.warnings.some((line) => line.includes('读取被回复消息失败')), true);
 });
 
 test('buildActionPrompt injects reply parents separately from budgeted context with on-demand hints', () => {
   const imageParent = message({
-    messageId: 'om_img_parent',
+    messageId: 'feishu:om_img_parent',
     msgType: 'image',
     contentText: null,
     rawContent: JSON.stringify({ image_key: 'img_1' }),
     createdAt: 500,
   });
   const longParent = message({
-    messageId: 'om_long_parent',
+    messageId: 'feishu:om_long_parent',
     contentText: '长'.repeat(1000),
     createdAt: 600,
   });
-  const child = message({ messageId: 'om_child_unit', parentId: 'om_long_parent', contentText: '帮我看下父消息', createdAt: 5_000 });
+  const child = message({ messageId: 'feishu:om_child_unit', parentId: 'feishu:om_long_parent', contentText: '帮我看下父消息', createdAt: 5_000 });
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     batch: [child],
     replyContext: {
       parents: [imageParent, longParent],
       links: [
-        { childId: 'om_child_unit', parentId: 'om_long_parent' },
-        { childId: 'om_long_parent', parentId: 'om_img_parent' },
+        { childId: 'feishu:om_child_unit', parentId: 'feishu:om_long_parent' },
+        { childId: 'feishu:om_long_parent', parentId: 'feishu:om_img_parent' },
       ],
-      deferredIds: ['om_deferred'],
+      deferredIds: ['feishu:om_deferred'],
     },
     now: 1_700_000_010_000,
   });
   const replyBlock = result.injectedContext.find((item) => item.text.includes('【被回复的父消息'));
   assert.ok(replyBlock);
   assert.equal(replyBlock.summary, '被回复的消息 · 2 条');
-  assert.match(replyBlock.text, /colleague_read_attachments\(message_id="om_img_parent"\)/);
+  assert.match(replyBlock.text, /colleague_read_attachments\(message_id="feishu:om_img_parent"\)/);
   assert.match(replyBlock.text, /内容已截断，可用 colleague_history_search 的 message_ids 加 full: true 查看完整原文/);
-  assert.match(replyBlock.text, /更早的父消息未展开（可用 colleague_history_search 的 message_ids 加 full: true 按需查询）：om_deferred/);
-  assert.match(replyBlock.text, /\[om_child_unit\] 回复了 \[om_long_parent\]/);
+  assert.match(replyBlock.text, /更早的父消息未展开（可用 colleague_history_search 的 message_ids 加 full: true 按需查询）：feishu:om_deferred/);
+  assert.match(replyBlock.text, /\[feishu:om_child_unit\] 回复了 \[feishu:om_long_parent\]/);
   assert.match(result.injectedContext[0].text, /colleague_history_search/);
   assert.match(result.injectedContext[0].text, /colleague_read_attachments/);
-  assert.match(result.prompt, /Alice（回复了 \[om_long_parent\]）：帮我看下父消息/);
-  assert.equal(result.deliveredMessageIds.includes('om_img_parent'), true);
-  assert.equal(result.deliveredMessageIds.includes('om_long_parent'), true);
+  assert.match(result.prompt, /Alice（回复了 \[feishu:om_long_parent\]）：帮我看下父消息/);
+  assert.equal(result.deliveredMessageIds.includes('feishu:om_img_parent'), true);
+  assert.equal(result.deliveredMessageIds.includes('feishu:om_long_parent'), true);
 });
 
 test('context messages omitted by the injection budget keep their ids for follow-up lookup', () => {
   const longContext = Array.from({ length: 12 }, (_, index) => message({
-    messageId: `om_budget_${index}`,
+    messageId: `feishu:om_budget_${index}`,
     contentText: `旧上下文${index} ` + '甲'.repeat(600),
     createdAt: 1_000 + index,
   }));
   const result = buildActionPrompt({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     contextMessages: longContext,
-    batch: [message({ messageId: 'om_now_budget', contentText: '现在的问题' })],
+    batch: [message({ messageId: 'feishu:om_now_budget', contentText: '现在的问题' })],
     now: 1_700_000_010_000,
   });
   const text = result.injectedContext[0].text;
   assert.match(text, /更早的上下文已压缩为摘要/);
   assert.match(
     text,
-    /更早的上下文已压缩为摘要（\d+ 条）：\n(?:- 另有 \d+ 条更早记录未展开\n)?- \[om_budget_\d+\][^\n]*甲/,
+    /更早的上下文已压缩为摘要（\d+ 条）：\n(?:- 另有 \d+ 条更早记录未展开\n)?- \[feishu:om_budget_\d+\][^\n]*甲/,
   );
 });
 
 test('Gate receives resolved parent context for a quote reply without direct mention', async (t) => {
   const store = new FakeStore();
   const messagesById = new Map();
-  const parent = message({ messageId: 'om_ctx_parent', contentText: '上下文里的旧问题原文', createdAt: 1_000 });
+  const parent = message({ messageId: 'feishu:om_ctx_parent', contentText: '上下文里的旧问题原文', createdAt: 1_000 });
   messagesById.set(parent.messageId, parent);
   store.getMessage = (messageId) => messagesById.get(messageId) ?? null;
   const gate = createGate({
@@ -5129,13 +5129,13 @@ test('Gate receives resolved parent context for a quote reply without direct men
     confidence: 0.9,
     reason: '在回应上下文',
     closeBotThread: false,
-    replyToMessageId: 'om_reply_plain',
+    replyToMessageId: 'feishu:om_reply_plain',
   });
   const colleague = { ...baseColleague, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 10 } };
   const { pipeline, scheduler, actions, state } = setup(t, { store, gate, colleague });
   const child = message({
-    messageId: 'om_reply_plain',
-    parentId: 'om_ctx_parent',
+    messageId: 'feishu:om_reply_plain',
+    parentId: 'feishu:om_ctx_parent',
     contentText: '那这个呢？',
     createdAt: 50_000,
   });
@@ -5144,8 +5144,8 @@ test('Gate receives resolved parent context for a quote reply without direct men
   await scheduler.runPending();
   await waitFor(() => actions.calls.length === 1);
   assert.equal(gate.calls.length, 1);
-  assert.equal(gate.calls[0].replyContext.parents[0].messageId, 'om_ctx_parent');
-  assert.equal(gate.calls[0].contextMessages.some((item) => item.messageId === 'om_ctx_parent'), false);
+  assert.equal(gate.calls[0].replyContext.parents[0].messageId, 'feishu:om_ctx_parent');
+  assert.equal(gate.calls[0].contextMessages.some((item) => item.messageId === 'feishu:om_ctx_parent'), false);
   assert.match(actionText(actions.calls[0]), /上下文里的旧问题原文/);
 });
 
@@ -5195,25 +5195,25 @@ test('new messages during a running reply are injected as follow-up notices and 
   });
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state, logger } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '写一份方案', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '写一份方案', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_supplement',
+    messageId: 'feishu:om_supplement',
     contentText: '@_user_1 补充：用蓝色主题',
     mentionedAccount: true,
   }), store);
   await waitFor(() => actions.injected.length === 1);
   assert.match(actions.injected[0].text, /【回复进行中新收到的消息/);
-  assert.match(actions.injected[0].text, /om_supplement/);
+  assert.match(actions.injected[0].text, /feishu:om_supplement/);
   assert.match(actions.injected[0].text, /补充：用蓝色主题/);
   assert.match(actions.injected[0].text, /colleague_route_midrun_messages/);
   assert.match(actions.injected[0].text, /colleague_history_search.*full: true/);
   assert.equal(actions.injected[0].summary, '回复进行中新收到的消息');
   await scheduler.runPending();
   await waitFor(() => pipeline.getActivity().queuedBatches === 1);
-  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'om_supplement', action: 'incorporated' }]);
-  assert.deepEqual(decisions, { applied: ['om_supplement=incorporated'], ignored: [] });
+  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'feishu:om_supplement', action: 'incorporated' }]);
+  assert.deepEqual(decisions, { applied: ['feishu:om_supplement=incorporated'], ignored: [] });
   assert.equal(pipeline.getActivity().queuedBatches, 0);
   await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('已在纳入之前的对话里')));
   releaseFirst();
@@ -5244,19 +5244,19 @@ test('deferred mid-run messages remain queued and are answered separately after 
   });
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '先做这个', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '先做这个', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
   pipeline.accept(state.colleague, message({
-    messageId: 'om_other_task',
+    messageId: 'feishu:om_other_task',
     contentText: '@_user_1 另一个独立任务',
     mentionedAccount: true,
   }), store);
   await waitFor(() => actions.injected.length === 1);
   await scheduler.runPending();
   await waitFor(() => pipeline.getActivity().queuedBatches === 1);
-  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'om_other_task', action: 'deferred' }]);
-  assert.deepEqual(decisions, { applied: ['om_other_task=deferred'], ignored: [] });
+  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'feishu:om_other_task', action: 'deferred' }]);
+  assert.deepEqual(decisions, { applied: ['feishu:om_other_task=deferred'], ignored: [] });
   assert.equal(pipeline.getActivity().queuedBatches, 1);
   releaseFirst();
   await waitFor(() => actions.calls.length === 2);
@@ -5289,17 +5289,17 @@ test('priority decisions move a queued message ahead of earlier queued messages 
   });
   const colleague = { ...baseColleague, replyGuard: { ...baseColleague.replyGuard, debounceMs: 0, minIntervalMs: 0 } };
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions, colleague });
-  pipeline.accept(state.colleague, message({ messageId: 'om_first', contentText: '先做这个', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_first', contentText: '先做这个', mentionedAccount: true }), store);
   await scheduler.runPending();
   await started;
-  pipeline.accept(state.colleague, message({ messageId: 'om_queue_a', contentText: '排队 A', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_queue_a', contentText: '排队 A', mentionedAccount: true }), store);
   await scheduler.runPending();
-  pipeline.accept(state.colleague, message({ messageId: 'om_queue_b', contentText: '优先 B', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_queue_b', contentText: '优先 B', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => actions.injected.length === 2);
   await waitFor(() => pipeline.getActivity().queuedBatches === 2);
-  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'om_queue_b', action: 'priority' }]);
-  assert.deepEqual(decisions, { applied: ['om_queue_b=priority'], ignored: [] });
+  const decisions = await actions.calls[0].onRouteMidRunMessages([{ message_id: 'feishu:om_queue_b', action: 'priority' }]);
+  assert.deepEqual(decisions, { applied: ['feishu:om_queue_b=priority'], ignored: [] });
   await waitFor(() => gateway.updates.some((item) => cardText(item.card).includes('已优先处理')));
   releaseFirst();
   await waitFor(() => actions.calls.length === 3);
@@ -5312,7 +5312,7 @@ test('multi-segment action replies are split into the same numbered continuation
   const gateway = createCardGateway();
   const actions = createActions({ text: '第二段答案', segments: ['第一段答案', '第二段答案'], sessionId: 'session-seg' });
   const { pipeline, scheduler, store, state } = setup(t, { gateway, actions });
-  pipeline.accept(state.colleague, message({ messageId: 'om_seg', mentionedAccount: true }), store);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_seg', mentionedAccount: true }), store);
   await scheduler.runPending();
   await waitFor(() => gateway.reactionsRemoved.length === 2);
   assert.equal(gateway.updates.length, 1);
@@ -5340,7 +5340,7 @@ test('pipeline falls back to text and skips reactions when channel capabilities 
   const { pipeline, scheduler, state } = setup(t, { gate, actions, gateway, store });
 
   pipeline.accept(state.colleague, message({
-    messageId: 'om_capability_1',
+    messageId: 'feishu:om_capability_1',
     mentionedAccount: true,
     contentText: '@_user_1 帮我看下部署',
   }), store);

@@ -22,19 +22,19 @@ async function withStore(t, { now = () => 1_700_000_000_000 } = {}) {
 test('structured outbox visibility accepts hex contentVersion and vEmpty versions', async (t) => {
   const { store } = await withStore(t);
   const cases = [
-    ['reply:colleague-1:oc_g1:om_hex:va1b2c3d4e5f', '已排队'],
-    ['reply:colleague-1:oc_g1:om_vempty:vvEmpty', '[answer-claim] 真实回答文本'],
+    ['reply:colleague-1:feishu:oc_g1:feishu:om_hex:va1b2c3d4e5f', '已排队'],
+    ['reply:colleague-1:feishu:oc_g1:feishu:om_vempty:vvEmpty', '[answer-claim] 真实回答文本'],
   ];
   for (const [base, answerText] of cases) {
-    const claim = store.claimAnswer(base, 'oc_g1');
+    const claim = store.claimAnswer(base, 'feishu:oc_g1');
     assert.equal(claim.claimed, true, `claim should work for ${base}`);
     const hiddenKey = `${base}:card:a1:text:0`;
-    const hiddenIntent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'oc_g1', text: '隐藏卡内文本' });
+    const hiddenIntent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'feishu:oc_g1', text: '隐藏卡内文本' });
     assert.equal(hiddenIntent.created, true);
     store.updateOutboxStatus(hiddenIntent.entry.id, 'sending');
     store.updateOutboxStatus(hiddenIntent.entry.id, 'sent', { providerMessageId: `${base}:hidden` });
     const visibleKey = `${base}:a1:text:0`;
-    const visibleIntent = store.createOutboxIntent({ dedupeKey: visibleKey, chatId: 'oc_g1', text: answerText });
+    const visibleIntent = store.createOutboxIntent({ dedupeKey: visibleKey, chatId: 'feishu:oc_g1', text: answerText });
     assert.equal(visibleIntent.created, true);
     store.updateOutboxStatus(visibleIntent.entry.id, 'sending');
     store.updateOutboxStatus(visibleIntent.entry.id, 'sent', { providerMessageId: `${base}:visible` });
@@ -44,7 +44,7 @@ test('structured outbox visibility accepts hex contentVersion and vEmpty version
       providerMessageId: `${base}:visible`,
     });
     assert.equal(sent.updated, true);
-    const visible = store.listSentOutbox('oc_g1', 200);
+    const visible = store.listSentOutbox('feishu:oc_g1', 200);
     const keys = visible.map((entry) => entry.dedupeKey);
     assert.equal(keys.includes(visibleKey), true, `真实回答（含控制文案）应进入上下文：${base}`);
     assert.equal(keys.includes(hiddenKey), false, `卡内文本属于非最终载体，不得进入上下文：${base}`);
@@ -53,16 +53,16 @@ test('structured outbox visibility accepts hex contentVersion and vEmpty version
 
 test('continuation card status on a hex-version key invalidates active chat summaries', async (t) => {
   const { store } = await withStore(t);
-  const base = 'reply:colleague-1:oc_g1:om_sum_hex:va1b2c3d4e5f';
-  const claim = store.claimAnswer(base, 'oc_g1');
-  store.markAnswerSent(base, claim.attempt, { carrierKind: 'card', carrierKey: `${base}:card`, providerMessageId: 'om_main' });
-  store.saveChatSummary({ chatId: 'oc_g1', threadKey: '', summary: '主会话摘要', status: 'active' });
-  assert.equal(store.getChatSummary('oc_g1', '')?.status, 'active');
+  const base = 'reply:colleague-1:feishu:oc_g1:feishu:om_sum_hex:va1b2c3d4e5f';
+  const claim = store.claimAnswer(base, 'feishu:oc_g1');
+  store.markAnswerSent(base, claim.attempt, { carrierKind: 'card', carrierKey: `${base}:card`, providerMessageId: 'feishu:om_main' });
+  store.saveChatSummary({ chatId: 'feishu:oc_g1', threadKey: '', summary: '主会话摘要', status: 'active' });
+  assert.equal(store.getChatSummary('feishu:oc_g1', '')?.status, 'active');
   const contKey = `${base}:card:a1:cont:1`;
-  const cont = store.createOutboxIntent({ dedupeKey: contKey, chatId: 'oc_g1', text: '后续卡片内容' });
-  store.updateOutboxStatus(cont.entry.id, 'sent', { providerMessageId: 'om_cont_1' });
-  assert.equal(store.getChatSummary('oc_g1', ''), null, '续卡状态变化后旧摘要必须失效');
-  const scope = store.getChatSummaryState('oc_g1', '');
+  const cont = store.createOutboxIntent({ dedupeKey: contKey, chatId: 'feishu:oc_g1', text: '后续卡片内容' });
+  store.updateOutboxStatus(cont.entry.id, 'sent', { providerMessageId: 'feishu:om_cont_1' });
+  assert.equal(store.getChatSummary('feishu:oc_g1', ''), null, '续卡状态变化后旧摘要必须失效');
+  const scope = store.getChatSummaryState('feishu:oc_g1', '');
   assert.equal(scope.status, 'stale');
   assert.equal(scope.generation >= 1, true);
 });
@@ -71,8 +71,8 @@ test('purgeAllContent advances summary generations so an in-flight first summary
   const { store } = await withStore(t);
   store.recordInboundMessage({
     eventId: 'evt_sum_purge',
-    messageId: 'om_sum_purge',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_sum_purge',
+    chatId: 'feishu:oc_g1',
     chatType: 'group',
     senderId: 'ou_a',
     senderType: 'user',
@@ -84,34 +84,34 @@ test('purgeAllContent advances summary generations so an in-flight first summary
     mentionedAccount: false,
     createdAt: 1_000,
   });
-  const frozen = store.getChatSummaryState('oc_g1', '');
+  const frozen = store.getChatSummaryState('feishu:oc_g1', '');
   assert.equal(frozen.generation, 0);
   assert.equal(frozen.hasSummary, false);
   store.purgeAllContent({ now: 5_000 });
   const saved = store.saveChatSummaryIfCurrent({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     threadKey: '',
     summary: '清空前启动的迟到摘要',
     status: 'active',
   }, frozen);
   assert.equal(saved, null, '清空前冻结的摘要任务不得在清空后写回 active');
-  assert.deepEqual(store.listChatSummaries('oc_g1'), []);
-  const after = store.getChatSummaryState('oc_g1', '');
+  assert.deepEqual(store.listChatSummaries('feishu:oc_g1'), []);
+  const after = store.getChatSummaryState('feishu:oc_g1', '');
   assert.equal(after.generation, frozen.generation + 1);
 });
 
 test('createCardOutboxIntent writes purpose/kind card metadata and purged is exposed on mapped messages', async (t) => {
   const { store } = await withStore(t);
-  const base = 'reply:colleague-1:oc_g1:om_meta:v3f9a1c2b4d5e';
-  const created = store.createCardOutboxIntent({ baseKey: base, chatId: 'oc_g1', text: '思考中', instance: 1 });
+  const base = 'reply:colleague-1:feishu:oc_g1:feishu:om_meta:v3f9a1c2b4d5e';
+  const created = store.createCardOutboxIntent({ baseKey: base, chatId: 'feishu:oc_g1', text: '思考中', instance: 1 });
   assert.equal(created.created, true);
   assert.equal(created.entry.purpose, 'card');
   assert.equal(created.entry.kind, 'card');
 
   store.recordInboundMessage({
     eventId: 'evt_purged_flag',
-    messageId: 'om_purged_flag',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_purged_flag',
+    chatId: 'feishu:oc_g1',
     chatType: 'group',
     senderId: 'ou_a',
     senderType: 'user',
@@ -123,9 +123,9 @@ test('createCardOutboxIntent writes purpose/kind card metadata and purged is exp
     mentionedAccount: false,
     createdAt: 1_000,
   });
-  assert.equal(store.getMessage('om_purged_flag').purged, false);
+  assert.equal(store.getMessage('feishu:om_purged_flag').purged, false);
   store.purgeExpiredMessages(2_000);
-  const purged = store.getMessage('om_purged_flag');
+  const purged = store.getMessage('feishu:om_purged_flag');
   assert.equal(purged.contentText, null);
   assert.equal(purged.deleted, false);
   assert.equal(purged.purged, true);

@@ -25,14 +25,14 @@ class FakeGateway {
   }
   async replyCard(colleagueId, replyTo, card, options) {
     this.cardSends.push({ colleagueId, replyTo, card, options });
-    return { providerMessageId: `om_resume_card_${this.cardSends.length}` };
+    return { providerMessageId: `feishu:om_resume_card_${this.cardSends.length}` };
   }
   async updateCard(colleagueId, messageId, card) {
     this.cardUpdates.push({ colleagueId, messageId, card });
     return { messageId };
   }
   async replyText() {
-    return { providerMessageId: 'om_text' };
+    return { providerMessageId: 'feishu:om_text' };
   }
 }
 
@@ -75,13 +75,13 @@ function seedRun(mapping, {
   state = 'failed',
   cardState = 'failed',
   answerExposure = 'possible',
-  triggerMessageId = 'om_old',
-  cardMessageId = 'om_old_card',
+  triggerMessageId = 'feishu:om_old',
+  cardMessageId = 'feishu:om_old_card',
 } = {}) {
   const now = Date.now();
   const run = mapping.startRun({
     colleagueId: 'col1',
-    chatId: 'oc_chat1',
+    chatId: 'feishu:oc_chat1',
     chatType: 'group',
     threadKey: '',
     triggerMessageId,
@@ -99,7 +99,7 @@ function seedRun(mapping, {
     dedupeKey: `old:${run.id}:progress`,
     runId: run.id,
     colleagueId: 'col1',
-    chatId: 'oc_chat1',
+    chatId: 'feishu:oc_chat1',
     chatType: 'group',
     threadKey: '',
     triggerMessageId,
@@ -125,19 +125,19 @@ test('resumed DSH session creates a linked card and mirrors progress and final a
   const session = { id: 'sess-1', header: {} };
   emit(session, { type: 'turn/start', seq: 10, data: { turn: 2 } });
   await waitFor(() => gateway.cardSends.length === 1);
-  const newRun = mapping.listRecentCards({ colleagueId: 'col1', chatId: 'oc_chat1', threadKey: '', limit: 10 })
+  const newRun = mapping.listRecentCards({ colleagueId: 'col1', chatId: 'feishu:oc_chat1', threadKey: '', limit: 10 })
     .find((card) => card.runId !== old.run.id);
   assert.ok(newRun);
   assert.equal(newRun.continuedFromRunId, old.run.id);
   assert.equal(newRun.continuedFromCardId, old.card.id);
-  assert.equal(newRun.cardMessageId, 'om_resume_card_1');
+  assert.equal(newRun.cardMessageId, 'feishu:om_resume_card_1');
   const runRow = mapping.getRun(newRun.runId);
   assert.equal(runRow.state, 'running');
   assert.equal(runRow.sessionId, 'sess-1');
   assert.equal(runRow.continuedFromRunId, old.run.id);
   assert.equal(mapping.getRun(old.run.id).continuationClaimedBy, newRun.runId);
   assert.equal(mapping.getCard(old.card.id).state, 'failed');
-  assert.equal(gateway.cardSends[0].replyTo, 'om_old');
+  assert.equal(gateway.cardSends[0].replyTo, 'feishu:om_old');
 
   emit(session, {
     type: 'assistant/message',
@@ -188,7 +188,7 @@ test('duplicate turn/start for the same session does not send a second card', as
   await waitFor(() => gateway.cardSends.length === 1);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(gateway.cardSends.length, 1);
-  assert.equal(mapping.listContinuationCandidates({ colleagueId: 'col1', chatId: 'oc_chat1', threadKey: '', now: Date.now() }).length, 0);
+  assert.equal(mapping.listContinuationCandidates({ colleagueId: 'col1', chatId: 'feishu:oc_chat1', threadKey: '', now: Date.now() }).length, 0);
 });
 
 test('resumed turn interruption and failure are recorded without touching the old card', async (t) => {
@@ -200,14 +200,14 @@ test('resumed turn interruption and failure are recorded without touching the ol
   await waitFor(() => gateway.cardSends.length === 1);
   emit(session, { type: 'assistant/message', seq: 2, data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '做到一半' }] } } });
   emit(session, { type: 'turn/end', seq: 3, data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'disposed' } } } });
-  await waitFor(() => gateway.cardUpdates.length >= 1 && mapping.listCardsForRun(mapping.listRecentCards({ colleagueId: 'col1', chatId: 'oc_chat1', threadKey: '', limit: 10 }).find((card) => card.runId !== old.run.id).runId)[0]?.state === 'interrupted');
-  const newCard = mapping.listRecentCards({ colleagueId: 'col1', chatId: 'oc_chat1', threadKey: '', limit: 10 }).find((card) => card.runId !== old.run.id);
+  await waitFor(() => gateway.cardUpdates.length >= 1 && mapping.listCardsForRun(mapping.listRecentCards({ colleagueId: 'col1', chatId: 'feishu:oc_chat1', threadKey: '', limit: 10 }).find((card) => card.runId !== old.run.id).runId)[0]?.state === 'interrupted');
+  const newCard = mapping.listRecentCards({ colleagueId: 'col1', chatId: 'feishu:oc_chat1', threadKey: '', limit: 10 }).find((card) => card.runId !== old.run.id);
   assert.equal(newCard.state, 'interrupted');
   assert.ok(newCard.continuationUntil > Date.now());
   assert.match(JSON.stringify(gateway.cardUpdates.at(-1).card), new RegExp(AGENT_INTERRUPTED_TEXT.slice(0, 6)));
   assert.equal(mapping.getRun(old.run.id).state, 'failed');
   assert.equal(mapping.getCard(old.card.id).state, 'failed');
-  assert.equal(gateway.cardUpdates.some((entry) => entry.messageId === 'om_old_card'), false);
+  assert.equal(gateway.cardUpdates.some((entry) => entry.messageId === 'feishu:om_old_card'), false);
 });
 
 test('subagent sessions, active runs and completed normal runs do not create resume cards', async (t) => {
@@ -216,9 +216,9 @@ test('subagent sessions, active runs and completed normal runs do not create res
   seedRun(mapping);
   emit({ id: 'sess-1', header: { parentSession: 'parent' } }, { type: 'turn/start', seq: 1, data: { turn: 2 } });
   emit({ id: 'sess-other', header: {} }, { type: 'turn/start', seq: 1, data: { turn: 1 } });
-  const active = seedRun(mapping, { sessionId: 'sess-active', state: 'running', cardState: 'active', answerExposure: 'none', triggerMessageId: 'om_active', cardMessageId: 'om_active_card' });
+  const active = seedRun(mapping, { sessionId: 'sess-active', state: 'running', cardState: 'active', answerExposure: 'none', triggerMessageId: 'feishu:om_active', cardMessageId: 'feishu:om_active_card' });
   emit({ id: 'sess-active', header: {} }, { type: 'turn/start', seq: 1, data: { turn: 1 } });
-  const replied = seedRun(mapping, { sessionId: 'sess-replied', state: 'replied', cardState: 'final', answerExposure: 'confirmed', triggerMessageId: 'om_replied', cardMessageId: 'om_replied_card' });
+  const replied = seedRun(mapping, { sessionId: 'sess-replied', state: 'replied', cardState: 'final', answerExposure: 'confirmed', triggerMessageId: 'feishu:om_replied', cardMessageId: 'feishu:om_replied_card' });
   emit({ id: 'sess-replied', header: {} }, { type: 'turn/start', seq: 1, data: { turn: 2 } });
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(gateway.cardSends.length, 0);

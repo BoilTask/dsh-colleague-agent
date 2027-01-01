@@ -164,12 +164,12 @@ test('POST memory summary rebuild forwards the request to the service', async ()
     new Request('http://local/api/colleague-agent/memory/summary/rebuild', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: 'colleague-1', chatId: 'oc_g1' }),
+      body: JSON.stringify({ id: 'colleague-1', chatId: 'feishu:oc_g1' }),
     }),
   );
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { updated: true, colleagueId: 'colleague-1', chatId: 'oc_g1', threadKey: '' });
-  assert.deepEqual(service.calls.at(-1), ['rebuildSummary', { id: 'colleague-1', chatId: 'oc_g1' }]);
+  assert.deepEqual(await response.json(), { updated: true, colleagueId: 'colleague-1', chatId: 'feishu:oc_g1', threadKey: '' });
+  assert.deepEqual(service.calls.at(-1), ['rebuildSummary', { id: 'colleague-1', chatId: 'feishu:oc_g1' }]);
 });
 
 test('GET state returns the service snapshot as JSON without caching', async () => {

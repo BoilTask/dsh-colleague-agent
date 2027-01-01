@@ -10,7 +10,7 @@ const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0
 
 function mediaMessage(overrides = {}) {
   return {
-    messageId: 'om_1',
+    messageId: 'feishu:om_1',
     senderId: 'ou_alice',
     senderName: 'Alice',
     msgType: 'image',
@@ -47,12 +47,12 @@ test('prepareInboundAttachments saves images, files, videos and video covers int
   const messages = [
     mediaMessage(),
     mediaMessage({
-      messageId: 'om_file',
+      messageId: 'feishu:om_file',
       msgType: 'file',
       rawContent: JSON.stringify({ file_key: 'file_html', file_name: '报告.html' }),
     }),
     mediaMessage({
-      messageId: 'om_video',
+      messageId: 'feishu:om_video',
       msgType: 'media',
       rawContent: JSON.stringify({ file_key: 'file_video', image_key: 'img_cover', file_name: '演示.mp4', duration: 5000 }),
     }),
@@ -65,13 +65,13 @@ test('prepareInboundAttachments saves images, files, videos and video covers int
     logger: { warn() {} },
   });
   assert.equal(attachments.length, 4);
-  const image = attachments.find((item) => item.messageId === 'om_1');
-  const file = attachments.find((item) => item.messageId === 'om_file');
-  const videoItem = attachments.find((item) => item.messageId === 'om_video' && item.kind === 'video');
-  const cover = attachments.find((item) => item.messageId === 'om_video' && item.role === 'video-cover');
+  const image = attachments.find((item) => item.messageId === 'feishu:om_1');
+  const file = attachments.find((item) => item.messageId === 'feishu:om_file');
+  const videoItem = attachments.find((item) => item.messageId === 'feishu:om_video' && item.kind === 'video');
+  const cover = attachments.find((item) => item.messageId === 'feishu:om_video' && item.role === 'video-cover');
   assert.equal(image.mediaType, 'image/png');
   assert.equal(image.path.endsWith('.png'), true);
-  assert.equal(image.path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'om_1')), true);
+  assert.equal(image.path.startsWith(path.join(workspace, '.colleague-agent', 'inbound', 'feishu_om_1')), true);
   assert.deepEqual(await readFile(file.path), html);
   assert.deepEqual(await readFile(videoItem.path), video);
   assert.equal(cover.mediaType, 'image/png');
@@ -102,7 +102,7 @@ test('prepareInboundAttachments records per-file failures and sanitizes file nam
   const gateway = fakeGateway({ file_bad: new Error('飞书返回 403') });
   const warnings = [];
   const messages = [mediaMessage({
-    messageId: 'om_bad',
+    messageId: 'feishu:om_bad',
     msgType: 'file',
     rawContent: JSON.stringify({ file_key: 'file_bad', file_name: '../../秘密.html' }),
   })];
@@ -118,7 +118,7 @@ test('prepareInboundAttachments records per-file failures and sanitizes file nam
   assert.equal(warnings.length, 1);
   const entries = buildInboundContextEntries({ messages, attachments });
   assert.match(entries[0].text, /下载失败：飞书返回 403/);
-  await assert.rejects(() => access(path.join(workspace, '.colleague-agent', 'inbound', 'om_bad', '1-秘密.html')));
+  await assert.rejects(() => access(path.join(workspace, '.colleague-agent', 'inbound', 'feishu_om_bad', '1-秘密.html')));
   assert.equal(sanitizeFileName('../../秘密.html', 'fallback'), '秘密.html');
   assert.equal(sanitizeFileName('a/b\\c.txt', 'fallback'), 'c.txt');
   assert.equal(sanitizeFileName('   ', 'fallback'), 'fallback');

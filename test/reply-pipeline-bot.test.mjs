@@ -30,7 +30,7 @@ function botMessage(overrides = {}) {
   });
 }
 
-function fetchedTextItem({ messageId, chatId = 'oc_g1', content, updateTime, createTime = 1_700_000_000_000, seq = 1 }) {
+function fetchedTextItem({ messageId, chatId = 'feishu:oc_g1', content, updateTime, createTime = 1_700_000_000_000, seq = 1 }) {
   return {
     status: 'found',
     found: true,
@@ -56,15 +56,15 @@ test('admitBotMessage applies readability, chat, self, echo and disabled filters
   const gateway = createGateway();
   gateway.getStatus = () => ({ botOpenId: 'cli_self', appId: 'cli_app' });
   const { pipeline, scheduler, state } = setup(t, { gateway, colleague: colleagueFast() });
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_empty', contentText: '@_user_1   ' }), null), false);
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_placeholder', contentText: '[图片]' }), null), false);
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_p2p', chatType: 'p2p', chatId: 'oc_dm' }), null), false);
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_self', senderId: 'cli_self' }), null), false);
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_disallowed', chatId: 'oc_other' }), null), false);
-  assert.equal(pipeline.admitBotMessage({ ...state.colleague, diagnosticEcho: true }, botMessage({ messageId: 'om_echo' }), null), false);
-  assert.equal(pipeline.admitBotMessage({ ...state.colleague, enabled: false }, botMessage({ messageId: 'om_disabled' }), null), false);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_empty', contentText: '@_user_1   ' }), null), false);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_placeholder', contentText: '[图片]' }), null), false);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_p2p', chatType: 'p2p', chatId: 'feishu:oc_dm' }), null), false);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_self', senderId: 'cli_self' }), null), false);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_disallowed', chatId: 'feishu:oc_other' }), null), false);
+  assert.equal(pipeline.admitBotMessage({ ...state.colleague, diagnosticEcho: true }, botMessage({ messageId: 'feishu:om_echo' }), null), false);
+  assert.equal(pipeline.admitBotMessage({ ...state.colleague, enabled: false }, botMessage({ messageId: 'feishu:om_disabled' }), null), false);
   assert.equal(scheduler.pending.length, 0);
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_ok', contentText: '发布完成' }), null), true);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_ok', contentText: '发布完成' }), null), true);
   assert.equal(scheduler.pending.length, 1);
   assert.equal(scheduler.pending[0].delay, 8000);
 });
@@ -72,16 +72,16 @@ test('admitBotMessage applies readability, chat, self, echo and disabled filters
 test('bot-only pending uses an 8s settle window with a 20s hard cap, edits refresh lastBotAt without resetting firstBotAt', (t) => {
   const { pipeline, scheduler, state } = setup(t, { colleague: colleagueFast() });
   state.now = 1_000;
-  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b1', contentText: '第一段' }), null);
+  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b1', contentText: '第一段' }), null);
   assert.equal(scheduler.pending[0].delay, 8000);
   state.now = 5_000;
-  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b2', contentText: '第二段' }), null);
+  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b2', contentText: '第二段' }), null);
   assert.equal(scheduler.pending[0].delay, 8000);
   state.now = 15_000;
-  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b3', contentText: '第三段' }), null);
+  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b3', contentText: '第三段' }), null);
   assert.equal(scheduler.pending[0].delay, 6_000);
   state.now = 16_000;
-  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b1', contentText: '第一段（已编辑）' }), null), true);
+  assert.equal(pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b1', contentText: '第一段（已编辑）' }), null), true);
   assert.equal(scheduler.pending[0].delay, 5_000);
   assert.equal(scheduler.pending.length, 1);
 });
@@ -89,20 +89,20 @@ test('bot-only pending uses an 8s settle window with a 20s hard cap, edits refre
 test('human pending windows are not extended by later bot fragments', (t) => {
   const { pipeline, scheduler, state } = setup(t, { colleague: { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0 } } });
   state.now = 10_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_h1', contentText: '@_user_1 帮我看下', mentionedAccount: true }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_h1', contentText: '@_user_1 帮我看下', mentionedAccount: true }), null);
   assert.equal(scheduler.pending[0].delay, 250);
   state.now = 10_001;
-  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b1' }), null);
+  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b1' }), null);
   assert.equal(scheduler.pending[0].delay, 249);
 });
 
 test('human non-@ pending windows are controlled by the latest human message, not bot fragments', (t) => {
   const { pipeline, scheduler, state } = setup(t, { colleague: { ...baseColleague, replyGuard: { debounceMs: 5000, minIntervalMs: 0 } } });
   state.now = 20_000;
-  pipeline.accept(state.colleague, message({ messageId: 'om_h2', contentText: '补充一句' }), null);
+  pipeline.accept(state.colleague, message({ messageId: 'feishu:om_h2', contentText: '补充一句' }), null);
   assert.equal(scheduler.pending[0].delay, 5000);
   state.now = 20_001;
-  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'om_b2' }), null);
+  pipeline.admitBotMessage(state.colleague, botMessage({ messageId: 'feishu:om_b2' }), null);
   assert.equal(scheduler.pending[0].delay, 4999);
 });
 
@@ -112,7 +112,7 @@ test('single bot batches count Gate rounds, stop at six, and human input resets 
   const colleague = colleagueFast();
   const ctx = setup(t, { gate, colleague });
   for (let index = 1; index <= 7; index += 1) {
-    ctx.pipeline.accept(ctx.state.colleague, botMessage({ messageId: `om_b${index}`, contentText: `广播 ${index}` }), ctx.store);
+    ctx.pipeline.accept(ctx.state.colleague, botMessage({ messageId: `feishu:om_b${index}`, contentText: `广播 ${index}` }), ctx.store);
     await ctx.scheduler.runPending();
     await settle();
   }
@@ -122,11 +122,11 @@ test('single bot batches count Gate rounds, stop at six, and human input resets 
   assert.equal(ctx.store.gateDecisions[6].reply, false);
   assert.equal(ctx.store.gateDecisions[6].confidence, 0);
   // 真人消息清零轮次后，机器人消息重新可判断。
-  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'om_human', contentText: '真人消息' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, message({ messageId: 'feishu:om_human', contentText: '真人消息' }), ctx.store);
   await ctx.scheduler.runPending();
   await settle();
   await waitFor(() => gate.calls.length === 7);
-  ctx.pipeline.accept(ctx.state.colleague, botMessage({ messageId: 'om_after_human', contentText: '机器人新消息' }), ctx.store);
+  ctx.pipeline.accept(ctx.state.colleague, botMessage({ messageId: 'feishu:om_after_human', contentText: '机器人新消息' }), ctx.store);
   await ctx.scheduler.runPending();
   await settle();
   await waitFor(() => gate.calls.length === 8);
@@ -134,9 +134,9 @@ test('single bot batches count Gate rounds, stop at six, and human input resets 
 
 test('real SQLite recheck updates an edited bot message and delivers the new version exactly once', async (t) => {
   const store = await createRealStore(t);
-  const initial = botMessage({ messageId: 'om_bot_edit', contentText: '旧内容', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
+  const initial = botMessage({ messageId: 'feishu:om_bot_edit', contentText: '旧内容', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
   recordRows(store, [initial]);
-  let fetchResult = fetchedTextItem({ messageId: 'om_bot_edit', content: '旧内容', updateTime: 1_700_000_000_000, seq: 1 });
+  let fetchResult = fetchedTextItem({ messageId: 'feishu:om_bot_edit', content: '旧内容', updateTime: 1_700_000_000_000, seq: 1 });
   const gateway = createGateway();
   gateway.getMessage = async () => fetchResult;
   const gate = createGate((request) => ({
@@ -152,18 +152,18 @@ test('real SQLite recheck updates an edited bot message and delivers the new ver
   await waitFor(() => gate.calls.length === 1);
   await settle();
   assert.equal(gate.calls[0].batch[0].contentText, '旧内容');
-  assert.equal(store.getMessage('om_bot_edit').contentText, '旧内容');
+  assert.equal(store.getMessage('feishu:om_bot_edit').contentText, '旧内容');
 
-  fetchResult = fetchedTextItem({ messageId: 'om_bot_edit', content: '新内容', updateTime: 1_700_000_002_000, seq: 2 });
+  fetchResult = fetchedTextItem({ messageId: 'feishu:om_bot_edit', content: '新内容', updateTime: 1_700_000_002_000, seq: 2 });
   ctx.state.now = 1_700_000_020_000;
   await ctx.scheduler.runPending();
-  await waitFor(() => store.getMessage('om_bot_edit').contentText === '新内容');
+  await waitFor(() => store.getMessage('feishu:om_bot_edit').contentText === '新内容');
   await waitFor(() => ctx.scheduler.pending.length > 0);
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
   await settle();
   assert.equal(gate.calls[1].batch[0].contentText, '新内容');
-  assert.equal(store.getMessage('om_bot_edit').contentText, '新内容');
+  assert.equal(store.getMessage('feishu:om_bot_edit').contentText, '新内容');
   // 没有更多重查交付：再跑一轮不会产生第三次判断。
   await ctx.scheduler.runPending();
   await settle();
@@ -172,11 +172,11 @@ test('real SQLite recheck updates an edited bot message and delivers the new ver
 
 test('real SQLite recheck delivers once even when updateInboundMessage reports updated=false for a row already at v2', async (t) => {
   const store = await createRealStore(t);
-  const initial = botMessage({ messageId: 'om_bot_ext', contentText: '旧内容', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
+  const initial = botMessage({ messageId: 'feishu:om_bot_ext', contentText: '旧内容', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
   recordRows(store, [initial]);
   const gateway = createGateway();
   gateway.getMessage = async () => fetchedTextItem({
-    messageId: 'om_bot_ext',
+    messageId: 'feishu:om_bot_ext',
     content: '外部新内容',
     updateTime: 1_700_000_003_000,
     seq: 5,
@@ -185,13 +185,13 @@ test('real SQLite recheck delivers once even when updateInboundMessage reports u
   const ctx = setup(t, { store, gateway, gate, colleague: colleagueFast(), now: 1_700_000_000_000 });
   ctx.pipeline.admitBotMessage(ctx.state.colleague, initial, store);
   // 外部工具先写入 v2（不通知管线），随后重查返回同一版本，updated=false。
-  store.updateInboundMessage('om_bot_ext', {
+  store.updateInboundMessage('feishu:om_bot_ext', {
     outcome: 'readable',
     contentText: '外部新内容',
     updateTime: 1_700_000_003_000,
     seq: 4,
   });
-  assert.equal(store.getMessage('om_bot_ext').contentText, '外部新内容');
+  assert.equal(store.getMessage('feishu:om_bot_ext').contentText, '外部新内容');
   ctx.state.now = 1_700_000_020_000;
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length >= 1);
@@ -204,9 +204,9 @@ test('real SQLite recheck delivers once even when updateInboundMessage reports u
 
 test('confirmed-empty clears source content and later readable recovery is delivered once', async (t) => {
   const store = await createRealStore(t);
-  const initial = botMessage({ messageId: 'om_bot_empty', contentText: '可读原文', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
+  const initial = botMessage({ messageId: 'feishu:om_bot_empty', contentText: '可读原文', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
   recordRows(store, [initial]);
-  let fetchResult = fetchedTextItem({ messageId: 'om_bot_empty', content: '可读原文', updateTime: 1_700_000_000_000, seq: 1 });
+  let fetchResult = fetchedTextItem({ messageId: 'feishu:om_bot_empty', content: '可读原文', updateTime: 1_700_000_000_000, seq: 1 });
   const gateway = createGateway();
   gateway.getMessage = async () => fetchResult;
   const gate = createGate({ reply: false, confidence: 0.9, reason: '判断', closeBotThread: false, waitForMore: false });
@@ -215,7 +215,7 @@ test('confirmed-empty clears source content and later readable recovery is deliv
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
-  assert.equal(store.getMessage('om_bot_empty').contentText, '可读原文');
+  assert.equal(store.getMessage('feishu:om_bot_empty').contentText, '可读原文');
 
   // 第一次重查：确认空卡片
   fetchResult = {
@@ -224,11 +224,11 @@ test('confirmed-empty clears source content and later readable recovery is deliv
     deleted: false,
     subtype: 'confirmed-empty',
     seq: 2,
-    messageId: 'om_bot_empty',
+    messageId: 'feishu:om_bot_empty',
     colleagueId: 'colleague-1',
     item: {
-      message_id: 'om_bot_empty',
-      chat_id: 'oc_g1',
+      message_id: 'feishu:om_bot_empty',
+      chat_id: 'feishu:oc_g1',
       msg_type: 'interactive',
       body: { content: JSON.stringify({ title: ' ', elements: [[{ tag: 'text', text: ' ' }]] }) },
       sender: { id: 'cli_other_bot', sender_type: 'app', sender_name: '小蓝' },
@@ -239,19 +239,19 @@ test('confirmed-empty clears source content and later readable recovery is deliv
   };
   ctx.state.now = 1_700_000_020_000;
   await ctx.scheduler.runPending();
-  await waitFor(() => store.getMessage('om_bot_empty').contentText === null);
-  const emptied = store.getMessage('om_bot_empty');
+  await waitFor(() => store.getMessage('feishu:om_bot_empty').contentText === null);
+  const emptied = store.getMessage('feishu:om_bot_empty');
   assert.equal(emptied.sourceReadable, false);
   assert.equal(emptied.sourceVersion, 'vEmpty');
-  assert.equal(store.searchMessages('可读原文', 10).some((item) => item.messageId === 'om_bot_empty'), false);
+  assert.equal(store.searchMessages('可读原文', 10).some((item) => item.messageId === 'feishu:om_bot_empty'), false);
   await settle();
   assert.equal(gate.calls.length, 1);
 
   // 第二次重查：恢复可读
-  fetchResult = fetchedTextItem({ messageId: 'om_bot_empty', content: '恢复可读', updateTime: 1_700_000_004_000, seq: 3 });
+  fetchResult = fetchedTextItem({ messageId: 'feishu:om_bot_empty', content: '恢复可读', updateTime: 1_700_000_004_000, seq: 3 });
   ctx.state.now = 1_700_000_060_000;
   await ctx.scheduler.runPending();
-  await waitFor(() => store.getMessage('om_bot_empty').contentText === '恢复可读');
+  await waitFor(() => store.getMessage('feishu:om_bot_empty').contentText === '恢复可读');
   await waitFor(() => ctx.scheduler.pending.length > 0);
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length === 2);
@@ -260,9 +260,9 @@ test('confirmed-empty clears source content and later readable recovery is deliv
 
 test('unexpandable and parse-error results keep local content and source state', async (t) => {
   const store = await createRealStore(t);
-  const initial = botMessage({ messageId: 'om_bot_card', contentText: '卡片原文', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
+  const initial = botMessage({ messageId: 'feishu:om_bot_card', contentText: '卡片原文', createdAt: 1_700_000_000_000, updateTime: 1_700_000_000_000 });
   recordRows(store, [initial]);
-  let fetchResult = fetchedTextItem({ messageId: 'om_bot_card', content: '卡片原文', updateTime: 1_700_000_000_000, seq: 1 });
+  let fetchResult = fetchedTextItem({ messageId: 'feishu:om_bot_card', content: '卡片原文', updateTime: 1_700_000_000_000, seq: 1 });
   const gateway = createGateway();
   gateway.getMessage = async () => fetchResult;
   const gate = createGate({ reply: false, confidence: 0.9, reason: '判断', closeBotThread: false, waitForMore: false });
@@ -271,25 +271,25 @@ test('unexpandable and parse-error results keep local content and source state',
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length === 1);
   await settle();
-  fetchResult = { status: 'found', found: true, deleted: false, subtype: 'unexpandable', seq: 2, messageId: 'om_bot_card', colleagueId: 'colleague-1', item: { message_id: 'om_bot_card', chat_id: 'oc_g1', msg_type: 'interactive', body: { content: JSON.stringify({ type: 'card', data: { card_id: 'card_x' } }) } } };
+  fetchResult = { status: 'found', found: true, deleted: false, subtype: 'unexpandable', seq: 2, messageId: 'feishu:om_bot_card', colleagueId: 'colleague-1', item: { message_id: 'feishu:om_bot_card', chat_id: 'feishu:oc_g1', msg_type: 'interactive', body: { content: JSON.stringify({ type: 'card', data: { card_id: 'card_x' } }) } } };
   ctx.state.now = 1_700_000_020_000;
   await ctx.scheduler.runPending();
   await settle();
-  const row = store.getMessage('om_bot_card');
+  const row = store.getMessage('feishu:om_bot_card');
   assert.equal(row.contentText, '卡片原文');
   assert.equal(row.sourceReadable, true);
-  fetchResult = { status: 'found', found: true, deleted: false, subtype: 'parse-error', seq: 3, messageId: 'om_bot_card', colleagueId: 'colleague-1', item: { message_id: 'om_bot_card', chat_id: 'oc_g1', msg_type: 'interactive', body: { content: '{bad json' } } };
+  fetchResult = { status: 'found', found: true, deleted: false, subtype: 'parse-error', seq: 3, messageId: 'feishu:om_bot_card', colleagueId: 'colleague-1', item: { message_id: 'feishu:om_bot_card', chat_id: 'feishu:oc_g1', msg_type: 'interactive', body: { content: '{bad json' } } };
   ctx.state.now = 1_700_000_060_000;
   await ctx.scheduler.runPending();
   await settle();
-  assert.equal(store.getMessage('om_bot_card').contentText, '卡片原文');
+  assert.equal(store.getMessage('feishu:om_bot_card').contentText, '卡片原文');
   assert.equal(gate.calls.length, 1);
 });
 
 test('recalling a pending bot message removes it and recomputes the window immediately', async (t) => {
   const store = new FakeStore();
-  const first = botMessage({ messageId: 'om_bot_r1', contentText: '第一段', createdAt: 1_700_000_000_000 });
-  const second = botMessage({ messageId: 'om_bot_r2', contentText: '第二段', createdAt: 1_700_000_000_100 });
+  const first = botMessage({ messageId: 'feishu:om_bot_r1', contentText: '第一段', createdAt: 1_700_000_000_000 });
+  const second = botMessage({ messageId: 'feishu:om_bot_r2', contentText: '第二段', createdAt: 1_700_000_000_100 });
   const gateway = createGateway();
   gateway.getMessage = async () => ({ status: 'unavailable', found: false, deleted: false, subtype: null, seq: 1, item: null });
   const gate = createGate({ reply: false, confidence: 0.9, reason: '判断', closeBotThread: false, waitForMore: false });
@@ -298,10 +298,10 @@ test('recalling a pending bot message removes it and recomputes the window immed
   ctx.state.now = 1_700_000_000_100;
   ctx.pipeline.admitBotMessage(ctx.state.colleague, second, store);
   assert.equal(ctx.scheduler.pending.length, 1);
-  store.markMessageDeleted('om_bot_r2');
-  await ctx.pipeline.handleMessageRecalled('colleague-1', 'om_bot_r2');
+  store.markMessageDeleted('feishu:om_bot_r2');
+  await ctx.pipeline.handleMessageRecalled('colleague-1', 'feishu:om_bot_r2');
   await ctx.scheduler.runPending();
   await settle();
   await waitFor(() => gate.calls.length === 1);
-  assert.deepEqual(gate.calls[0].batch.map((item) => item.messageId), ['om_bot_r1']);
+  assert.deepEqual(gate.calls[0].batch.map((item) => item.messageId), ['feishu:om_bot_r1']);
 });

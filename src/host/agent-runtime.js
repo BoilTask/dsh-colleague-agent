@@ -27,7 +27,7 @@ import {
 import { AttachmentReviewer, SUSPICIOUS_SOURCE_MIN_CONFIDENCE } from './outbound-review.js';
 import { buildAttachmentReviewCard } from './cards.js';
 import { workspaceChatKey } from './workspace-resolver.js';
-import { platformChatId } from './channels/conversation.js';
+import { platformChatId, canonicalChatId, canonicalThreadKey } from './channels/conversation.js';
 import { MIDRUN_ROUTE_TOOL_NAME } from './midrun-input.js';
 import { describeToolHint } from './tool-title.js';
 import { ACTIVITY_TOOL_NAME } from './tool-names.js';
@@ -2521,7 +2521,7 @@ export class DshAgentRuntime {
     const base = workspace.mode === 'dsh'
       ? `${colleague.id}:${channelChatId}:${workspace.workspaceId}`
       : `${colleague.id}:${channelChatId}`;
-    return threadKey ? `${base}:thread:${threadKey}` : base;
+    return threadKey ? `${base}:thread:${canonicalThreadKey(threadKey, colleague.channel ?? 'feishu')}` : base;
   }
 
   #resolveRunWorkspace(colleague, chatId, store, threadKey = '') {
@@ -2975,6 +2975,9 @@ export class DshAgentRuntime {
     onSession = null,
   }) {
     if (signal?.aborted) throw abortError();
+    const channelPlatform = colleague?.channel ?? 'feishu';
+    chatId = canonicalChatId(chatId, channelPlatform);
+    threadKey = canonicalThreadKey(threadKey, channelPlatform);
     const defaults = typeof this.getDefaults === 'function' ? this.getDefaults() : null;
     const defaultMethodology = typeof defaults?.methodology === 'string' ? defaults.methodology : '';
   const systemPrompt = buildActionSystemPrompt(colleague, chatType, { chatName, isTopic, defaultMethodology, unrestrictedAccess: this.#isUnrestricted() });

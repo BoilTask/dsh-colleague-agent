@@ -47,7 +47,7 @@ function baseColleague(overrides = {}) {
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_abc123' },
     workspace: 'C:/dsh-colleagues/xiaotong',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
     approvals: { whitelist: ['ou_user1'] },
     ...overrides,
   };

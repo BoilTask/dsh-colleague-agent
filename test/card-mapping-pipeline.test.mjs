@@ -22,14 +22,14 @@ const NOW = 1_700_000_000_000;
 function colleagueFast() {
   return {
     ...baseColleague, id: 'colleague-test', feishu: { appId: 'cli_test', appSecretRef: 'secret' },
-    groups: { allow: ['oc_g1'] }, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 20 },
+    groups: { allow: ['feishu:oc_g1'] }, replyGuard: { debounceMs: 0, minIntervalMs: 0, maxAutoPerHour: 20 },
   };
 }
 
 function humanMessage(overrides = {}) {
   return message({
-    messageId: 'om_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_1',
+    chatId: 'feishu:oc_g1',
     contentText: '@_user_1 帮我看下部署',
     mentionedAccount: true,
     createdAt: NOW,
@@ -60,7 +60,7 @@ function addOutbound(gateway) {
 
 test('real pipeline reply is mapped to a final card and run', async (t) => {
   const store = await createRealStore(t);
-  const first = humanMessage({ messageId: 'om_map_1' });
+  const first = humanMessage({ messageId: 'feishu:om_map_1' });
   recordRows(store, [first]);
   const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
@@ -73,18 +73,18 @@ test('real pipeline reply is mapped to a final card and run', async (t) => {
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
   await waitFor(() => store.getAnswerState(baseKeyFor(first, 'colleague-test')).status === 'sent');
-  const runId = 'reply:colleague-test:om_map_1';
+  const runId = 'reply:colleague-test:feishu:om_map_1';
   await waitFor(() => mapping.getRun(runId)?.state === 'replied');
   const run = mapping.getRun(runId);
   assert.ok(run);
   assert.equal(run.sessionId, 'session-map-1');
   assert.match(run.answerExcerpt, /可以，部署正常/);
-  assert.equal(store.getMessage('om_map_1').replyState, 'replied');
-  assert.equal(store.getMessage('om_map_1').replyRunId, runId);
+  assert.equal(store.getMessage('feishu:om_map_1').replyState, 'replied');
+  assert.equal(store.getMessage('feishu:om_map_1').replyRunId, runId);
   const cards = mapping.listCardsForRun(runId);
   const primary = cards.find((card) => card.kind === 'progress');
   assert.ok(primary);
-  assert.equal(primary.cardMessageId, gateway.cardCalls[0] ? `om_card_1` : primary.cardMessageId);
+  assert.equal(primary.cardMessageId, gateway.cardCalls[0] ? `feishu:om_card_1` : primary.cardMessageId);
   assert.equal(primary.messageState, 'confirmed');
   assert.equal(primary.finalWriteState, 'confirmed');
   assert.equal(primary.state, 'final');
@@ -101,17 +101,17 @@ test('real pipeline continue creates a new linked card and injects old task cont
   });
   const mapping = observer.mappingFor(store);
   const oldRun = mapping.startRun({
-    id: 'reply:colleague-test:om_old', colleagueId: 'colleague-test', chatId: 'oc_g1', chatType: 'group',
-    threadKey: '', triggerMessageId: 'om_old', requestExcerpt: '整理发布清单', state: 'interrupted', now: NOW - 2000,
+    id: 'reply:colleague-test:feishu:om_old', colleagueId: 'colleague-test', chatId: 'feishu:oc_g1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'feishu:om_old', requestExcerpt: '整理发布清单', state: 'interrupted', now: NOW - 2000,
   }).run;
   const oldCard = mapping.createCard({
-    dedupeKey: 'old-progress', runId: oldRun.id, colleagueId: 'colleague-test', chatId: 'oc_g1', chatType: 'group',
-    threadKey: '', triggerMessageId: 'om_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
-    cardMessageId: 'om_old_card', state: 'interrupted', interruptedAt: NOW - 1000,
+    dedupeKey: 'old-progress', runId: oldRun.id, colleagueId: 'colleague-test', chatId: 'feishu:oc_g1', chatType: 'group',
+    threadKey: '', triggerMessageId: 'feishu:om_old', mode: 'patch', kind: 'progress', messageState: 'confirmed',
+    cardMessageId: 'feishu:om_old_card', state: 'interrupted', interruptedAt: NOW - 1000,
     continuationUntil: NOW + 60_000, requestExcerpt: '整理发布清单', answerExcerpt: '已完成一半', now: NOW - 1000,
   }).card;
 
-  const next = humanMessage({ messageId: 'om_continue', contentText: '@_user_1 继续', createdAt: NOW + 1, updateTime: NOW + 1 });
+  const next = humanMessage({ messageId: 'feishu:om_continue', contentText: '@_user_1 继续', createdAt: NOW + 1, updateTime: NOW + 1 });
   recordRows(store, [next]);
   ctx.pipeline.accept(ctx.state.colleague, next, store);
   await ctx.scheduler.runPending();
@@ -122,7 +122,7 @@ test('real pipeline continue creates a new linked card and injects old task cont
   assert.match(injected.text, /整理发布清单/);
   assert.match(injected.text, /已完成一半/);
   await waitFor(() => store.getAnswerState(baseKeyFor(next, 'colleague-test')).status === 'sent');
-  const newRunId = 'reply:colleague-test:om_continue';
+  const newRunId = 'reply:colleague-test:feishu:om_continue';
   await waitFor(() => mapping.getRun(newRunId)?.state === 'replied');
   const newRun = mapping.getRun(newRunId);
   assert.equal(newRun.continuedFromRunId, oldRun.id);
@@ -131,7 +131,7 @@ test('real pipeline continue creates a new linked card and injects old task cont
   assert.equal(oldAfter.continuationClaimedBy, newRunId);
   const oldCardAfter = mapping.getCard(oldCard.id);
   assert.equal(oldCardAfter.state, 'interrupted');
-  assert.equal(oldCardAfter.cardMessageId, 'om_old_card');
+  assert.equal(oldCardAfter.cardMessageId, 'feishu:om_old_card');
   const newCard = mapping.listCardsForRun(newRunId).find((card) => card.kind === 'progress');
   assert.ok(newCard);
   assert.equal(newCard.continuedFromCardId, oldCard.id);
@@ -139,12 +139,12 @@ test('real pipeline continue creates a new linked card and injects old task cont
   assert.equal(newCard.state, 'final');
   // Old card is not rewritten as final; a new card message was sent instead.
   assert.equal(gateway.cardCalls.length >= 1, true);
-  assert.equal(gateway.updates.some((entry) => entry.messageId === 'om_old_card'), false);
+  assert.equal(gateway.updates.some((entry) => entry.messageId === 'feishu:om_old_card'), false);
 });
 
 test('real outbound unknown final update marks run delivery unknown and blocks regeneration', async (t) => {
   const store = await createRealStore(t);
-  const first = humanMessage({ messageId: 'om_unknown_outbound' });
+  const first = humanMessage({ messageId: 'feishu:om_unknown_outbound' });
   recordRows(store, [first]);
   const gateway = addOutbound(createCardGateway());
   let updateCalls = 0;
@@ -164,7 +164,7 @@ test('real outbound unknown final update marks run delivery unknown and blocks r
   const mapping = observer.mappingFor(store);
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
-  const runId = 'reply:colleague-test:om_unknown_outbound';
+  const runId = 'reply:colleague-test:feishu:om_unknown_outbound';
   await waitFor(() => mapping.getRun(runId)?.deliveryUnknown === true);
   const run = mapping.getRun(runId);
   assert.equal(run.deliveryUnknown, true);
@@ -174,7 +174,7 @@ test('real outbound unknown final update marks run delivery unknown and blocks r
   assert.equal(card.finalWriteState, 'uncertain');
   assert.equal(card.finalUnknownSeen, true);
   // Quoting the unknown card with 继续 must send one fixed notice, not call Agent again.
-  const next = humanMessage({ messageId: 'om_unknown_continue', contentText: '@_user_1 继续', parentId: card.cardMessageId, createdAt: NOW + 1, updateTime: NOW + 1 });
+  const next = humanMessage({ messageId: 'feishu:om_unknown_continue', contentText: '@_user_1 继续', parentId: card.cardMessageId, createdAt: NOW + 1, updateTime: NOW + 1 });
   recordRows(store, [next]);
   ctx.pipeline.accept(ctx.state.colleague, next, store);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -185,7 +185,7 @@ test('real outbound unknown final update marks run delivery unknown and blocks r
 
 test('real pipeline failure card is not recorded as a completed final answer', async (t) => {
   const store = await createRealStore(t);
-  const first = humanMessage({ messageId: 'om_empty_result' });
+  const first = humanMessage({ messageId: 'feishu:om_empty_result' });
   recordRows(store, [first]);
   const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
@@ -197,7 +197,7 @@ test('real pipeline failure card is not recorded as a completed final answer', a
   const mapping = observer.mappingFor(store);
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
-  const runId = 'reply:colleague-test:om_empty_result';
+  const runId = 'reply:colleague-test:feishu:om_empty_result';
   await waitFor(() => ['failed', 'interrupted', 'cancelled'].includes(mapping.getRun(runId)?.state));
   const run = mapping.getRun(runId);
   assert.notEqual(run.state, 'replied');
@@ -208,7 +208,7 @@ test('real pipeline failure card is not recorded as a completed final answer', a
 
 test('agent disposed interruption persists the session id and finishes with an interrupted card', async (t) => {
   const store = await createRealStore(t);
-  const first = humanMessage({ messageId: 'om_disposed_1' });
+  const first = humanMessage({ messageId: 'feishu:om_disposed_1' });
   recordRows(store, [first]);
   const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
@@ -226,7 +226,7 @@ test('agent disposed interruption persists the session id and finishes with an i
   const mapping = observer.mappingFor(store);
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
-  const runId = 'reply:colleague-test:om_disposed_1';
+  const runId = 'reply:colleague-test:feishu:om_disposed_1';
   await waitFor(() => mapping.getRun(runId)?.state === 'interrupted');
   const run = mapping.getRun(runId);
   assert.equal(run.sessionId, 'session-disposed-1');
@@ -241,7 +241,7 @@ test('agent disposed interruption persists the session id and finishes with an i
 
 test('group messages outside chat authorization or eligibility window are dropped before pipeline', async (t) => {
   const store = await createRealStore(t);
-  const first = humanMessage({ messageId: 'om_auth_1' });
+  const first = humanMessage({ messageId: 'feishu:om_auth_1' });
   recordRows(store, [first]);
   const gateway = addOutbound(createCardGateway());
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确在问我', closeBotThread: false, waitForMore: false });
@@ -251,19 +251,19 @@ test('group messages outside chat authorization or eligibility window are droppe
     pipeline: ctx.pipeline, storeFor: () => store, logger: ctx.logger, now: () => ctx.state.now,
   });
   const auth = new ChatAuthStore({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
-  auth.setAllowedConfig({ chatId: 'oc_g1', allowed: false, now: NOW });
+  auth.setAllowedConfig({ chatId: 'feishu:oc_g1', allowed: false, now: NOW });
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
   assert.equal(actions.calls.length, 0);
   assert.equal(gateway.calls.length, 0);
-  assert.equal(store.getMessage('om_auth_1').replyState, 'skipped');
+  assert.equal(store.getMessage('feishu:om_auth_1').replyState, 'skipped');
 
-  auth.setAllowedConfig({ chatId: 'oc_g1', allowed: true, now: NOW + 10_000 });
+  auth.setAllowedConfig({ chatId: 'feishu:oc_g1', allowed: true, now: NOW + 10_000 });
   ctx.pipeline.accept(ctx.state.colleague, first, store);
   await ctx.scheduler.runPending();
   assert.equal(actions.calls.length, 0, '重新允许前创建的消息不处理');
 
-  const fresh = humanMessage({ messageId: 'om_auth_2', createdAt: NOW + 10_000, updateTime: NOW + 10_000 });
+  const fresh = humanMessage({ messageId: 'feishu:om_auth_2', createdAt: NOW + 10_000, updateTime: NOW + 10_000 });
   recordRows(store, [fresh]);
   ctx.pipeline.accept(ctx.state.colleague, fresh, store);
   await ctx.scheduler.runPending();
@@ -272,12 +272,12 @@ test('group messages outside chat authorization or eligibility window are droppe
   assert.ok(gateway.cardCalls.length >= 1);
 
   store.setMeta('identity_eligible_from', String(NOW + 20_000));
-  const oldIdentity = humanMessage({ messageId: 'om_auth_3', createdAt: NOW + 15_000, updateTime: NOW + 15_000 });
+  const oldIdentity = humanMessage({ messageId: 'feishu:om_auth_3', createdAt: NOW + 15_000, updateTime: NOW + 15_000 });
   recordRows(store, [oldIdentity]);
   ctx.pipeline.accept(ctx.state.colleague, oldIdentity, store);
   await ctx.scheduler.runPending();
   assert.equal(actions.calls.length, 1, '身份变更前创建的旧消息不处理');
-  const newIdentity = humanMessage({ messageId: 'om_auth_4', createdAt: NOW + 20_000, updateTime: NOW + 20_000 });
+  const newIdentity = humanMessage({ messageId: 'feishu:om_auth_4', createdAt: NOW + 20_000, updateTime: NOW + 20_000 });
   recordRows(store, [newIdentity]);
   ctx.pipeline.accept(ctx.state.colleague, newIdentity, store);
   await ctx.scheduler.runPending();
@@ -285,8 +285,8 @@ test('group messages outside chat authorization or eligibility window are droppe
   assert.equal(actions.calls.length, 2);
 
   const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: 'colleague-test', now: () => ctx.state.now });
-  ledger.begin({ scope: 'group', chatId: 'oc_g1', oldFingerprint: 'a', newFingerprint: 'b', now: ctx.state.now });
-  const frozen = humanMessage({ messageId: 'om_auth_5', createdAt: NOW + 30_000, updateTime: NOW + 30_000 });
+  ledger.begin({ scope: 'group', chatId: 'feishu:oc_g1', oldFingerprint: 'a', newFingerprint: 'b', now: ctx.state.now });
+  const frozen = humanMessage({ messageId: 'feishu:om_auth_5', createdAt: NOW + 30_000, updateTime: NOW + 30_000 });
   recordRows(store, [frozen]);
   ctx.pipeline.accept(ctx.state.colleague, frozen, store);
   await ctx.scheduler.runPending();

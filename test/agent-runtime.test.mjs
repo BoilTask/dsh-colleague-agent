@@ -264,7 +264,7 @@ function createHarness({
 function createStore(initialSessionId = null) {
   const sessions = new Map();
   const modelStates = new Map();
-  if (initialSessionId) sessions.set('colleague-1:oc_g1', initialSessionId);
+  if (initialSessionId) sessions.set('colleague-1:feishu:oc_g1', initialSessionId);
   return {
     sessions,
     modelStates,
@@ -381,7 +381,7 @@ test('runAction reads plugin default methodology on each new agent setup', async
   const store = createStore();
   await runtime.runAction({
     colleague: { ...colleague, methodology: '同事专属：先给结论。' },
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '你好',
   });
@@ -405,15 +405,15 @@ test('runAction uses a direct-chat system prompt and separate session for privat
   const { colleague } = await withWorkspace(t);
   const { runtime, agents, records } = createHarness();
   const store = createStore();
-  const group = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '群里好' });
-  const direct = await runtime.runAction({ colleague, chatId: 'oc_dm_1', store, prompt: '私聊好', chatType: 'p2p' });
+  const group = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '群里好' });
+  const direct = await runtime.runAction({ colleague, chatId: 'feishu:oc_dm_1', store, prompt: '私聊好', chatType: 'p2p' });
   assert.notEqual(group.sessionId, direct.sessionId);
   assert.equal(agents.creates.length, 2);
   const personas = records.sections.filter((section) => section.name === 'colleague:persona');
   assert.match(personas[0].text, /飞书群里的 AI 同事/);
   assert.match(personas[1].text, /飞书私聊里的 AI 同事/);
   assert.match(personas[1].text, /私聊回复要求/);
-  assert.deepEqual(store.setCalls.map(([key]) => key), ['colleague-1:oc_g1', 'colleague-1:oc_dm_1']);
+  assert.deepEqual(store.setCalls.map(([key]) => key), ['colleague-1:feishu:oc_g1', 'colleague-1:feishu:oc_dm_1']);
   await runtime.dispose();
 });
 
@@ -423,7 +423,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   const { runtime, agents, handles, records, approval } = harness;
   const store = createStore();
 
-  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '请回复：在吗？' });
+  const result = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '请回复：在吗？' });
   assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-1' });
   assert.equal(agents.creates.length, 1);
   assert.equal(agents.creates[0].meta.cwd, colleague.workspace);
@@ -446,7 +446,7 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.equal(records.sections[2].name, 'colleague:chat');
   assert.equal(records.sections[2].order, 160);
   assert.equal(records.sections[2].interpolate, false);
-  assert.match(sectionText(records, 'colleague:chat'), /飞书群：oc_g1/);
+  assert.match(sectionText(records, 'colleague:chat'), /飞书群：feishu:oc_g1/);
   assert.equal(sectionText(records, 'colleague:mentions'), '');
   assert.match(sectionText(records, 'colleague:workspace'), /当前工作区：「默认工作区」（插件默认工作区）/);
   assert.equal(harness.presets.calls.length, 1);
@@ -465,19 +465,19 @@ test('runAction creates one restricted agent per chat, injects persona and extra
   assert.deepEqual(handles[0].agent.followups[0].content, [{ type: 'text', text: '请回复：在吗？' }]);
   assert.deepEqual(handles[0].agent.followups[0].source, { kind: 'user' });
   assert.equal(typeof handles[0].agent.followups[0].id, 'string');
-  assert.deepEqual(store.setCalls, [['colleague-1:oc_g1', 'session-1']]);
+  assert.deepEqual(store.setCalls, [['colleague-1:feishu:oc_g1', 'session-1']]);
 
   // 同群复用已缓存的句柄，不同群各自创建会话。
-  const second = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二问' });
+  const second = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第二问' });
   assert.equal(second.text, '好的，我来看看。');
   assert.equal(agents.creates.length, 1);
   assert.equal(handles[0].agent.followups.length, 2);
-  const otherChat = await runtime.runAction({ colleague, chatId: 'oc_g2', store, prompt: '另一个群' });
+  const otherChat = await runtime.runAction({ colleague, chatId: 'feishu:oc_g2', store, prompt: '另一个群' });
   assert.equal(agents.creates.length, 2);
   assert.equal(otherChat.sessionId, 'session-2');
   assert.deepEqual(store.setCalls, [
-    ['colleague-1:oc_g1', 'session-1'],
-    ['colleague-1:oc_g2', 'session-2'],
+    ['colleague-1:feishu:oc_g1', 'session-1'],
+    ['colleague-1:feishu:oc_g2', 'session-2'],
   ]);
 
   await runtime.releaseColleague('colleague-1');
@@ -492,23 +492,23 @@ test('runAction isolates topic sessions and reuses the session of the same topic
   const { runtime, agents, records } = createHarness();
   const store = createStore();
   const first = await runtime.runAction({
-    colleague, chatId: 'oc_g1', store, prompt: '话题A', threadKey: 'om_root_a', isTopic: true, chatName: '研发群',
+    colleague, chatId: 'feishu:oc_g1', store, prompt: '话题A', threadKey: 'feishu:om_root_a', isTopic: true, chatName: '研发群',
   });
   const followUp = await runtime.runAction({
-    colleague, chatId: 'oc_g1', store, prompt: '话题A追问', threadKey: 'om_root_a', isTopic: true, chatName: '研发群',
+    colleague, chatId: 'feishu:oc_g1', store, prompt: '话题A追问', threadKey: 'feishu:om_root_a', isTopic: true, chatName: '研发群',
   });
   const otherTopic = await runtime.runAction({
-    colleague, chatId: 'oc_g1', store, prompt: '话题B', threadKey: 'om_root_b', isTopic: true, chatName: '研发群',
+    colleague, chatId: 'feishu:oc_g1', store, prompt: '话题B', threadKey: 'feishu:om_root_b', isTopic: true, chatName: '研发群',
   });
-  const main = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '主群', chatName: '研发群' });
+  const main = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '主群', chatName: '研发群' });
   assert.equal(first.sessionId, followUp.sessionId);
   assert.notEqual(first.sessionId, otherTopic.sessionId);
   assert.notEqual(first.sessionId, main.sessionId);
   assert.equal(agents.creates.length, 3);
   assert.deepEqual(store.setCalls.map(([key]) => key), [
-    'colleague-1:oc_g1:thread:om_root_a',
-    'colleague-1:oc_g1:thread:om_root_b',
-    'colleague-1:oc_g1',
+    'colleague-1:feishu:oc_g1:thread:feishu:om_root_a',
+    'colleague-1:feishu:oc_g1:thread:feishu:om_root_b',
+    'colleague-1:feishu:oc_g1',
   ]);
   const personas = records.sections.filter((section) => section.name === 'colleague:persona');
   assert.match(personas[0].text, /飞书群「研发群」/);
@@ -527,7 +527,7 @@ test('runAction resumes a stored session, applies setup again and ignores older 
   ];
   const { runtime, agents, handles, records } = createHarness({ seedEvents, unrestrictedAccess: true });
   const store = createStore('session-old');
-  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '继续' });
+  const result = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '继续' });
   assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-old' });
   assert.equal(agents.creates.length, 0);
   assert.equal(agents.resumes.length, 1);
@@ -546,13 +546,13 @@ test('a failed resume falls back to a fresh session and replaces the stored mapp
   const { colleague } = await withWorkspace(t);
   const { runtime, agents, logger } = createHarness({ resumeBehavior: 'fail' });
   const store = createStore('session-missing');
-  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '你好' });
+  const result = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '你好' });
   assert.deepEqual(result, { text: '好的，我来看看。', sessionId: 'session-1' });
   assert.equal(agents.resumes.length, 1);
   assert.equal(agents.creates.length, 1);
-  assert.deepEqual(store.deleteCalls, ['colleague-1:oc_g1']);
-  assert.deepEqual(store.setCalls, [['colleague-1:oc_g1', 'session-1']]);
-  assert.equal(store.getAgentSession('colleague-1:oc_g1'), 'session-1');
+  assert.deepEqual(store.deleteCalls, ['colleague-1:feishu:oc_g1']);
+  assert.deepEqual(store.setCalls, [['colleague-1:feishu:oc_g1', 'session-1']]);
+  assert.equal(store.getAgentSession('colleague-1:feishu:oc_g1'), 'session-1');
   assert.match(logger.warnings[0], /恢复群会话失败/);
   await runtime.dispose();
 });
@@ -615,7 +615,7 @@ test('aborting the signal cancels the live agent turn and rejects with AbortErro
   });
   const controller = new AbortController();
   const promise = runtime.runAction({
-    colleague, chatId: 'oc_g1', store: createStore(), prompt: '慢慢想', signal: controller.signal,
+    colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '慢慢想', signal: controller.signal,
   });
   await started;
   controller.abort();
@@ -641,7 +641,7 @@ test('agent disposal reports the session id early and rejects as an interruption
   await assert.rejects(
     () => runtime.runAction({
       colleague,
-      chatId: 'oc_disposed',
+      chatId: 'feishu:oc_disposed',
       store: createStore(),
       prompt: '测试中断',
       onSession: (sessionId) => sessionIds.push(sessionId),
@@ -657,7 +657,7 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
   const { runtime, handles, records } = createHarness();
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '帮我查一下部署',
     injectedContext: [
@@ -665,7 +665,7 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
       { summary: `回复要求 · ${'长'.repeat(140)}`, text: '【回复要求】保持简洁' },
     ],
     runtimeContext: {
-      chat: '【当前会话】\n飞书群「研发群」：oc_g1',
+      chat: '【当前会话】\n飞书群「研发群」：feishu:oc_g1',
       mentions: '【群成员 @ 映射】\n- Bob: ou_bob',
     },
   });
@@ -687,7 +687,7 @@ test('runAction injects plugin-sourced context before the clean user prompt', as
   assert.deepEqual(agent.followups[0].content, [{ type: 'text', text: '帮我查一下部署' }]);
   assert.deepEqual(agent.followups[0].source, { kind: 'user' });
   assert.equal(typeof agent.followups[0].id, 'string');
-  assert.equal(sectionText(records, 'colleague:chat'), '【当前会话】\n飞书群「研发群」：oc_g1');
+  assert.equal(sectionText(records, 'colleague:chat'), '【当前会话】\n飞书群「研发群」：feishu:oc_g1');
   assert.equal(sectionText(records, 'colleague:mentions'), '【群成员 @ 映射】\n- Bob: ou_bob');
   await runtime.dispose();
 });
@@ -716,7 +716,7 @@ test('runAction attaches inbound images as DSH image blocks and falls back to te
   const { runtime, handles } = createHarness({ attachments });
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '看看这张图',
     injectedContext: [{
@@ -789,8 +789,8 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
   };
   const store = createStore();
   store.getMessagesByIds = () => [{
-    messageId: 'om_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_1',
+    chatId: 'feishu:oc_g1',
     msgType: 'image',
     deleted: false,
     rawContent: JSON.stringify({ image_key: 'img_1' }),
@@ -802,7 +802,7 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
     onFollowup: async ({ agent }) => {
       const tool = registeredTools.get('colleague_read_attachments');
       assert.ok(tool);
-      toolResult = await tool.execute({ message_id: 'om_1', indices: [1] });
+      toolResult = await tool.execute({ message_id: 'feishu:om_1', indices: [1] });
       agent.append('turn/start', { turn: 1 });
       agent.append('assistant/message', {
         turn: 1,
@@ -815,7 +815,7 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '看看图',
     injectedContext: [],
@@ -824,7 +824,7 @@ test('runAction registers colleague_read_attachments and it can fetch images thr
   assert.equal(result.text, '看到了。');
   assert.equal(registeredTools.has('colleague_read_attachments'), true);
   assert.deepEqual(downloads.map((call) => [call.colleagueId, call.messageId, call.key, call.options.type]), [
-    ['colleague-1', 'om_1', 'img_1', 'image'],
+    ['colleague-1', 'feishu:om_1', 'img_1', 'image'],
   ]);
   assert.equal(toolResult.images.length, 1);
   assert.equal(toolResult.images[0].attachmentId, 'sha256:tool');
@@ -865,13 +865,13 @@ test('runAction registers colleague_activity and returns a sanitized activity sn
       snapshot = {
         idle: false,
         activeReplies: [{
-          id: 'key:om_demo1:1',
+          id: 'key:feishu:om_demo1:1',
           colleagueId: 'colleague-1',
           colleagueLabel: '小同',
-          chatId: 'oc_demo00000000000000000000000000',
+          chatId: 'feishu:oc_demo00000000000000000000000000',
           chatName: '内部群',
           chatType: 'group',
-          triggerMessageId: 'om_demo00000000000000000000000001',
+          triggerMessageId: 'feishu:om_demo00000000000000000000000001',
           startedAt: 1000,
           elapsedMs: 65012.4,
         }],
@@ -894,7 +894,7 @@ test('runAction registers colleague_activity and returns a sanitized activity sn
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '查看运行状态',
   });
@@ -916,9 +916,9 @@ test('runAction registers colleague_activity and returns a sanitized activity sn
     activeReplies: [{
       colleagueLabel: '小同',
       colleagueId: 'colleague-1',
-      chatId: 'oc_demo00000000000000000000000000',
+      chatId: 'feishu:oc_demo00000000000000000000000000',
       chatType: 'group',
-      triggerMessageId: 'om_demo00000000000000000000000001',
+      triggerMessageId: 'feishu:om_demo00000000000000000000000001',
       elapsedMs: 65012,
     }],
     queuedBatches: 2,
@@ -961,7 +961,7 @@ test('colleague_activity treats a missing or failing activity source as not safe
     },
   });
   t.after(() => runtime.dispose());
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '查看运行状态' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '查看运行状态' });
   assert.deepEqual(result, {
     idle: false,
     disposed: false,
@@ -997,7 +997,7 @@ test('colleague_activity is not registered when the runtime has no activity sour
     },
   });
   t.after(() => runtime.dispose());
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '你好' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '你好' });
   assert.equal(registeredTools.has('colleague_activity'), false);
 });
 
@@ -1009,7 +1009,7 @@ test('runAction removes unclaimed injected context when followup fails', async (
   await assert.rejects(
     () => runtime.runAction({
       colleague,
-      chatId: 'oc_g1',
+      chatId: 'feishu:oc_g1',
       store: createStore(),
       prompt: '你好',
       injectedContext: [{ summary: '群聊上下文', text: '背景信息' }],
@@ -1029,14 +1029,14 @@ test('already aborted signal, missing default model, missing prompt or presets f
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(
-    () => preAborted.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x', signal: controller.signal }),
+    () => preAborted.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: 'x', signal: controller.signal }),
     (error) => error.name === 'AbortError',
   );
   assert.equal(preAborted.agents.creates.length, 0);
 
   const noModel = createHarness({ selection: null });
   await assert.rejects(
-    () => noModel.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    () => noModel.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: 'x' }),
     /没有可用的默认模型/,
   );
   assert.equal(noModel.agents.creates.length, 0);
@@ -1045,19 +1045,19 @@ test('already aborted signal, missing default model, missing prompt or presets f
     setupCtx: { systemPrompt: { getSectionOrder() { return 0; }, section() {} }, tools: {} },
     unrestrictedAccess: true,
   });
-  const noToolsResult = await noTools.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' });
+  const noToolsResult = await noTools.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: 'x' });
   assert.equal(noToolsResult.text, '好的，我来看看。');
   assert.deepEqual(noTools.records.restricts, []);
 
   const noPrompt = createHarness({ setupCtx: { systemPrompt: {}, tools: { restrict() {} } } });
   await assert.rejects(
-    () => noPrompt.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    () => noPrompt.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: 'x' }),
     /系统提示词服务不可用/,
   );
 
   const noPresets = createHarness({ noPresets: true });
   await assert.rejects(
-    () => noPresets.runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: 'x' }),
+    () => noPresets.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: 'x' }),
     /Agent 预设服务不可用/,
   );
   assert.equal(noPresets.records.restricts.length, 0);
@@ -1067,13 +1067,13 @@ test('a failed policy listener binding disposes the agent and never caches an un
   const { colleague } = await withWorkspace(t);
   const { runtime, handles } = createHarness({ breakOn: 'tools/pre-execute', unrestrictedAccess: false });
   await assert.rejects(
-    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '运行命令' }),
+    () => runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '运行命令' }),
     /注册 tools\/pre-execute 监听失败/,
   );
   assert.equal(handles.length, 1);
   assert.equal(handles[0].disposed, 1);
   await assert.rejects(
-    () => runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '再试一次' }),
+    () => runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '再试一次' }),
     /注册 tools\/pre-execute 监听失败/,
   );
   assert.equal(handles.length, 2);
@@ -1102,13 +1102,13 @@ test('a failed root approval registration warns and falls back to per-agent appr
   });
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '运行命令',
     approvalContext: {
       approvalBroker: broker,
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       requesterName: 'Alice',
       triggerers: [{ id: 'ou_user' }],
     },
@@ -1169,7 +1169,7 @@ test('runAction forwards streaming, tool and pause progress events and disposes 
   });
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '查一下部署',
     onProgress: (event) => progress.push(event),
@@ -1222,7 +1222,7 @@ test('runAction reads tool definitions and attaches presentCall titles as tool-c
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '测试',
     onProgress: (event) => progress.push(event),
@@ -1253,7 +1253,7 @@ test('runAction emits the current session title and follows session/title events
   });
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '检查部署',
     onProgress: (event) => progress.push(event),
@@ -1294,7 +1294,7 @@ test('runAction emits an existing session title before the new turn starts', asy
   });
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore('session-old'),
     prompt: '继续',
     onProgress: (event) => progress.push(event),
@@ -1346,7 +1346,7 @@ test('tool policy and approval requests are wired per agent and fail closed with
     },
   });
   const store = createStore();
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '先创建会话' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '先创建会话' });
   const agent = handles[0].agent;
   assert.deepEqual(approval.calls, [['session-1', 'ask']]);
   assert.deepEqual(
@@ -1358,15 +1358,15 @@ test('tool policy and approval requests are wired per agent and fail closed with
   phase = 'test';
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '执行',
     onProgress: (event) => progress.push(event),
     approvalContext: {
       approvalBroker: broker,
       colleague,
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       replyInThread: false,
       requesterName: 'Alice',
     },
@@ -1391,8 +1391,8 @@ test('tool policy and approval requests are wired per agent and fail closed with
   assert.equal(broker.requests.length, 1);
   assert.equal(broker.requests[0].toolName, 'pwsh');
   assert.match(broker.requests[0].argsSummary, /echo hi/);
-  assert.equal(broker.requests[0].chatId, 'oc_g1');
-  assert.equal(broker.requests[0].replyToMessageId, 'om_1');
+  assert.equal(broker.requests[0].chatId, 'feishu:oc_g1');
+  assert.equal(broker.requests[0].replyToMessageId, 'feishu:om_1');
   assert.equal(broker.requests[0].requesterName, 'Alice');
   await runtime.dispose();
 });
@@ -1424,7 +1424,7 @@ test('explicit unrestricted mode exposes every tool and only guards the DSH conf
       agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     },
   });
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '执行' });
   const agent = handles[0].agent;
   assert.deepEqual(records.restricts, [{ deny: [...COLLEAGUE_DENIED_TOOL_NAMES] }]);
   assert.equal(agent.listenerCount('tools/pre-execute'), 1);
@@ -1457,7 +1457,7 @@ test('controlled mode is the default and a runtime getter can switch access mode
       agent.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
     },
   });
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '执行' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '执行' });
   assert.deepEqual(observed.controlledRestrict, [
     { allow: [...PRESET_TOOL_NAMES] },
     { deny: [...COLLEAGUE_DENIED_TOOL_NAMES] },
@@ -1505,8 +1505,8 @@ test('administrator-triggered batches bypass approval while hard denies and non-
   const approvalContext = {
     approvalBroker: broker,
     colleague: adminColleague,
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_1',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1',
     replyInThread: false,
     requesterName: '管理员',
     triggerers: [{ id: 'ou_admin', name: '管理员' }],
@@ -1519,7 +1519,7 @@ test('administrator-triggered batches bypass approval while hard denies and non-
       triggerers: [{ id: 'ou_admin', name: '管理员' }],
     }),
   };
-  await runtime.runAction({ colleague: adminColleague, chatId: 'oc_g1', store, prompt: '管理员请求', approvalContext });
+  await runtime.runAction({ colleague: adminColleague, chatId: 'feishu:oc_g1', store, prompt: '管理员请求', approvalContext });
   assert.deepEqual(observed.adminPwsh, { kind: 'allow' });
   assert.deepEqual(observed.adminCua, { kind: 'allow' });
   assert.deepEqual(observed.adminOutside, { kind: 'allow' });
@@ -1530,7 +1530,7 @@ test('administrator-triggered batches bypass approval while hard denies and non-
   phase = 'user';
   await runtime.runAction({
     colleague: adminColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '普通成员请求',
     approvalContext: { ...approvalContext, triggerers: [{ id: 'ou_user', name: 'Bob' }] },
@@ -1597,13 +1597,13 @@ test('agent user-questions requests go to the Feishu question broker only during
   const store = createStore();
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '问一下',
     approvalContext: {
       colleague,
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       replyInThread: false,
       requesterName: 'Alice',
       triggerers: [{ id: 'ou_alice', name: 'Alice' }],
@@ -1613,8 +1613,8 @@ test('agent user-questions requests go to the Feishu question broker only during
   assert.deepEqual(observed.cuaApproval, { answers: [{ id: 'q1', selected: ['是'] }] });
   assert.deepEqual(held, [['session-1', 'timeout-1']]);
   assert.equal(calls.length, 2);
-  assert.equal(calls[0].chatId, 'oc_g1');
-  assert.equal(calls[0].replyToMessageId, 'om_1');
+  assert.equal(calls[0].chatId, 'feishu:oc_g1');
+  assert.equal(calls[0].replyToMessageId, 'feishu:om_1');
   assert.deepEqual(calls[0].triggerers, [{ id: 'ou_alice', name: 'Alice' }]);
   assert.equal(calls[0].questions[0].question, '继续吗？');
   assert.equal(calls[1].questions[0].id, 'cua-app-access');
@@ -1662,16 +1662,16 @@ test('private-chat approvals and questions are handed back to DSH native answere
   runtime.setQuestionBroker(questionBroker);
   await runtime.runAction({
     colleague,
-    chatId: 'oc_dm_1',
+    chatId: 'feishu:oc_dm_1',
     chatType: 'p2p',
     store: createStore(),
     prompt: '私聊请求',
     approvalContext: {
       approvalBroker: broker,
       colleague,
-      chatId: 'oc_dm_1',
+      chatId: 'feishu:oc_dm_1',
       chatType: 'p2p',
-      replyToMessageId: 'om_1',
+      replyToMessageId: 'feishu:om_1',
       replyInThread: false,
       requesterName: 'Alice',
       triggerers: [{ id: 'ou_alice', name: 'Alice' }],
@@ -1732,13 +1732,13 @@ test('root answerers are prepended ahead of DSH built-in answerers and let other
   assert.equal(rootListeners.get('user-questions/request').length, 2);
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '审批',
     approvalContext: {
       approvalBroker: broker,
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       requesterName: 'Alice',
       triggerers: [{ id: 'ou_user' }],
     },
@@ -1770,15 +1770,15 @@ test('resetChatSessions disposes a chat handle and clears its persisted mapping'
   const store = createStore();
   store.deleteAgentSessionsForChat = (colleagueId, chatId) => {
     store.deletedForChat = [colleagueId, chatId];
-    return store.sessions.delete('colleague-1:oc_g1') ? 1 : 0;
+    return store.sessions.delete('colleague-1:feishu:oc_g1') ? 1 : 0;
   };
-  const first = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第一问' });
+  const first = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第一问' });
   assert.equal(first.sessionId, 'session-1');
-  const reset = await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+  const reset = await runtime.resetChatSessions('colleague-1', 'feishu:oc_g1', { store });
   assert.deepEqual(reset, { deferred: false, reset: 1 });
   assert.equal(handles[0].disposed, 1);
-  assert.deepEqual(store.deletedForChat, ['colleague-1', 'oc_g1']);
-  const second = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二问' });
+  assert.deepEqual(store.deletedForChat, ['colleague-1', 'feishu:oc_g1']);
+  const second = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第二问' });
   assert.notEqual(second.sessionId, first.sessionId);
   assert.equal(agents.creates.length, 2);
   assert.equal(agents.resumes.length, 0);
@@ -1788,12 +1788,12 @@ test('resetChatSessions disposes a chat handle and clears its persisted mapping'
 test('resetChatSessions defers while the chat is busy and flushes after the turn', async (t) => {
   const { colleague } = await withWorkspace(t);
   const store = createStore();
-  store.deleteAgentSessionsForChat = () => (store.sessions.delete('colleague-1:oc_g1') ? 1 : 0);
+  store.deleteAgentSessionsForChat = () => (store.sessions.delete('colleague-1:feishu:oc_g1') ? 1 : 0);
   let runtime = null;
   let deferredResult = null;
   const harness = createHarness({
     onFollowup: async ({ agent }) => {
-      deferredResult = await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+      deferredResult = await runtime.resetChatSessions('colleague-1', 'feishu:oc_g1', { store });
       agent.append('turn/start', { turn: 1 });
       agent.append('assistant/message', {
         turn: 1,
@@ -1804,11 +1804,11 @@ test('resetChatSessions defers while the chat is busy and flushes after the turn
     },
   });
   runtime = harness.runtime;
-  const result = await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '请回复' });
+  const result = await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '请回复' });
   assert.equal(result.text, '好的');
   assert.deepEqual(deferredResult, { deferred: true, reset: 0 });
   assert.equal(harness.handles[0].disposed, 0);
-  const flushed = await runtime.flushPendingChatReset('colleague-1', 'oc_g1');
+  const flushed = await runtime.flushPendingChatReset('colleague-1', 'feishu:oc_g1');
   assert.deepEqual(flushed, { deferred: false, reset: 1 });
   assert.equal(harness.handles[0].disposed, 1);
   assert.equal(store.sessions.size, 0);
@@ -1872,7 +1872,7 @@ test('runAction waits for the subagent tree and returns the final root answer af
   });
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '请委派审查',
   });
@@ -1965,7 +1965,7 @@ test('tree session events become subtask progress, inject child context and feed
   });
   const result = await harness.runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '请委派审查',
     onProgress: (event) => progressEvents.push(event),
@@ -2007,8 +2007,8 @@ test('runAction enables Team mode for colleague root sessions once and degrades 
     },
   };
   const { runtime, handles } = createHarness({ agentTeams, unrestrictedAccess: true });
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '团队任务' });
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store: createStore(), prompt: '继续' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '团队任务' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: createStore(), prompt: '继续' });
   assert.deepEqual(calls, [['session-1', true, false]]);
   assert.equal(handles[0].agent.followups.length, 2);
   await runtime.dispose();
@@ -2021,13 +2021,13 @@ test('runAction enables Team mode for colleague root sessions once and degrades 
       async setEnabled(agent, value) { controlledCalls.push([agent.id, value]); },
     },
   });
-  await controlled.runtime.runAction({ colleague, chatId: 'oc_g2', store: createStore(), prompt: '受控模式' });
+  await controlled.runtime.runAction({ colleague, chatId: 'feishu:oc_g2', store: createStore(), prompt: '受控模式' });
   assert.deepEqual(controlledCalls, []);
   await controlled.runtime.dispose();
 
   const unavailable = createHarness({ agentTeams: { isEnabled() { return false; } }, unrestrictedAccess: true });
-  await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '没有 Team' });
-  await unavailable.runtime.runAction({ colleague, chatId: 'oc_g3', store: createStore(), prompt: '再次' });
+  await unavailable.runtime.runAction({ colleague, chatId: 'feishu:oc_g3', store: createStore(), prompt: '没有 Team' });
+  await unavailable.runtime.runAction({ colleague, chatId: 'feishu:oc_g3', store: createStore(), prompt: '再次' });
   assert.equal(unavailable.logger.warnings.filter((line) => line.includes('Team 任务服务不可用')).length, 1);
   await unavailable.runtime.dispose();
 });
@@ -2071,7 +2071,7 @@ test('aborting interrupts live descendant agents in addition to cancelling the r
   const controller = new AbortController();
   const action = runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '运行子任务',
     signal: controller.signal,
@@ -2129,7 +2129,7 @@ test('a subagent started after abort is cancelled immediately instead of keeping
   const controller = new AbortController();
   const action = harness.runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '运行子任务',
     signal: controller.signal,
@@ -2152,14 +2152,14 @@ test('resetting chat sessions drains descendants before releasing the root handl
   };
   const { runtime, handles } = createHarness({ subagents });
   const store = createStore();
-  await runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '先创建会话' });
+  await runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '先创建会话' });
   const handle = handles[0];
   const originalDispose = handle.dispose;
   handle.dispose = async () => {
     order.push(['dispose', handle.agent.id]);
     await originalDispose();
   };
-  await runtime.resetChatSessions('colleague-1', 'oc_g1', { store });
+  await runtime.resetChatSessions('colleague-1', 'feishu:oc_g1', { store });
   assert.deepEqual(order, [
     ['drain', ['session-1']],
     ['dispose', 'session-1'],
@@ -2189,7 +2189,7 @@ test('runAction exposes a mid-run injector that steers a notice into the running
   const injectors = [];
   const pending = runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '先写方案',
     onInjector: (injector) => injectors.push(injector),
@@ -2234,7 +2234,7 @@ test('runAction registers colleague_route_midrun_messages and returns multiple f
     onFollowup: async ({ agent }) => {
       const tool = registeredTools.get('colleague_route_midrun_messages');
       assert.ok(tool);
-      toolResult = await tool.execute({ decisions: [{ message_id: 'om_mid_1', action: 'incorporated' }] });
+      toolResult = await tool.execute({ decisions: [{ message_id: 'feishu:om_mid_1', action: 'incorporated' }] });
       agent.append('turn/start', { turn: 1 });
       agent.append('assistant/message', {
         turn: 1,
@@ -2252,7 +2252,7 @@ test('runAction registers colleague_route_midrun_messages and returns multiple f
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '先回答',
     onRouteMidRunMessages: async (list) => {
@@ -2260,8 +2260,8 @@ test('runAction registers colleague_route_midrun_messages and returns multiple f
       return { applied: list.map((item) => `${item.message_id}=${item.action}`), ignored: [] };
     },
   });
-  assert.deepEqual(decisions, [{ message_id: 'om_mid_1', action: 'incorporated' }]);
-  assert.deepEqual(toolResult.applied, ['om_mid_1=incorporated']);
+  assert.deepEqual(decisions, [{ message_id: 'feishu:om_mid_1', action: 'incorporated' }]);
+  assert.deepEqual(toolResult.applied, ['feishu:om_mid_1=incorporated']);
   assert.match(toolResult.message, /未标记的消息默认按排队另行处理/);
   assert.deepEqual(result.segments, ['第一段答案', '第二段答案']);
   assert.equal(result.text, '第二段答案');
@@ -2327,7 +2327,7 @@ test('runAction emits per-request usage, TTFT timing and model metadata while pr
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '查一下',
     onProgress: (event) => progress.push(event),
@@ -2398,7 +2398,7 @@ test('runAction counts streams that end without request-finish and tolerates mal
   t.after(() => runtime.dispose());
   await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '查一下',
     onProgress: (event) => progress.push(event),
@@ -2461,7 +2461,7 @@ test('runAction clears an attempt from incomplete streams once request-finish re
   t.after(() => runtime.dispose());
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: createStore(),
     prompt: '查一下',
     onProgress: (event) => progress.push(event),
@@ -2527,32 +2527,32 @@ test('runAction follows colleague primary default per chat and keeps legacy sess
   t.after(() => harness.runtime.dispose());
   const store = createStore();
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第一轮' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第一轮' });
   assert.deepEqual(harness.agents.creates[0].agentOptions, {
     provider: 'p2', model: 'm2', reasoningEffort: 'low',
   });
   assert.equal(harness.handles[0].agent.model.currentSelection.provider, 'p2');
-  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+  assert.equal(store.getChatModelState('colleague-1:feishu:oc_g1', 'primary').followingDefault, true);
 
   colleague.models = { primary: { provider: 'p3', model: 'm3', reasoningEffort: 'high' } };
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第二轮' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第二轮' });
   assert.equal(harness.agents.creates.length, 1);
   assert.deepEqual(harness.handles[0].agent.model.selected.at(-1), {
     provider: 'p3', model: 'm3', reasoningEffort: 'high',
   });
 
-  store.setChatModelOverride('colleague-1:oc_g1', 'primary', {
+  store.setChatModelOverride('colleague-1:feishu:oc_g1', 'primary', {
     provider: 'p4', model: 'm4', reasoningEffort: 'off',
   });
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '第三轮' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '第三轮' });
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'p4', model: 'm4', reasoningEffort: 'off',
   });
 
-  store.setChatModelOverride('colleague-1:oc_g2', 'primary', {
+  store.setChatModelOverride('colleague-1:feishu:oc_g2', 'primary', {
     provider: 'p4', model: 'm4', reasoningEffort: 'off',
   });
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store, prompt: '新会话' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g2', store, prompt: '新会话' });
   assert.deepEqual(harness.agents.creates[1].agentOptions, {
     provider: 'p4', model: 'm4', reasoningEffort: 'off',
   });
@@ -2570,13 +2570,13 @@ test('runAction keeps the recorded session model when no default is configured',
   t.after(() => harness.runtime.dispose());
   const store = createStore('session-old');
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '继续' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '继续' });
   assert.equal(harness.agents.resumes.length, 1);
   assert.deepEqual(harness.handles[0].agent.model.selected, []);
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'legacy', model: 'legacy-model',
   });
-  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary'), null);
+  assert.equal(store.getChatModelState('colleague-1:feishu:oc_g1', 'primary'), null);
 });
 
 test('colleague_switch_model sets and resets primary model for the current chat', async (t) => {
@@ -2613,12 +2613,12 @@ test('colleague_switch_model sets and resets primary model for the current chat'
   t.after(() => harness.runtime.dispose());
   const store = createStore();
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '切主模型' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '切主模型' });
   assert.equal(toolResult.switched, true);
   assert.equal(toolResult.provider, 'p9');
   assert.equal(toolResult.reasoningEffort, 'high');
-  assert.deepEqual(store.getChatModelState('colleague-1:oc_g1', 'primary'), {
-    chatKey: 'colleague-1:oc_g1',
+  assert.deepEqual(store.getChatModelState('colleague-1:feishu:oc_g1', 'primary'), {
+    chatKey: 'colleague-1:feishu:oc_g1',
     role: 'primary',
     followingDefault: false,
     provider: 'p9',
@@ -2630,10 +2630,10 @@ test('colleague_switch_model sets and resets primary model for the current chat'
   });
 
   phase = 'reset';
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复主模型' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '恢复主模型' });
   assert.equal(toolResult.action, 'reset');
   assert.equal(toolResult.source, 'colleague');
-  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+  assert.equal(store.getChatModelState('colleague-1:feishu:oc_g1', 'primary').followingDefault, true);
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'p2', model: 'm2', reasoningEffort: 'high',
   });
@@ -2662,13 +2662,13 @@ test('colleague_switch_model resets primary to the recorded session model when n
   t.after(() => harness.runtime.dispose());
   const store = createStore('session-old');
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复主模型' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '恢复主模型' });
   assert.equal(toolResult.source, 'session');
   assert.equal(toolResult.provider, 'legacy');
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'legacy', model: 'legacy-model',
   });
-  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'primary').followingDefault, true);
+  assert.equal(store.getChatModelState('colleague-1:feishu:oc_g1', 'primary').followingDefault, true);
 });
 
 test('colleague_switch_model sets and resets auxiliary model without touching the primary model', async (t) => {
@@ -2705,11 +2705,11 @@ test('colleague_switch_model sets and resets auxiliary model without touching th
   t.after(() => harness.runtime.dispose());
   const store = createStore();
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '切辅助模型' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '切辅助模型' });
   assert.equal(toolResult.provider, 'p8');
   assert.equal(toolResult.reasoningEffort, 'off');
-  assert.deepEqual(store.getChatModelState('colleague-1:oc_g1', 'auxiliary'), {
-    chatKey: 'colleague-1:oc_g1',
+  assert.deepEqual(store.getChatModelState('colleague-1:feishu:oc_g1', 'auxiliary'), {
+    chatKey: 'colleague-1:feishu:oc_g1',
     role: 'auxiliary',
     followingDefault: false,
     provider: 'p8',
@@ -2721,9 +2721,9 @@ test('colleague_switch_model sets and resets auxiliary model without touching th
   });
 
   phase = 'reset';
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '恢复辅助模型' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '恢复辅助模型' });
   assert.equal(toolResult.action, 'reset');
-  assert.equal(store.getChatModelState('colleague-1:oc_g1', 'auxiliary'), null);
+  assert.equal(store.getChatModelState('colleague-1:feishu:oc_g1', 'auxiliary'), null);
   assert.deepEqual(harness.handles[0].agent.model.currentSelection, {
     provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high',
   });
@@ -2764,7 +2764,7 @@ test('coding delegation tool follows provider availability and the admin switch'
   t.after(() => harness.runtime.dispose());
   const store = createStore();
 
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '看看测试' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '看看测试' });
   assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
   assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /当前没有可用的外部编码专家/);
   assert.deepEqual(harness.runtime.getCodingDelegationStatus(), { enabled: true, experts: [], worktrees: false });
@@ -2781,7 +2781,7 @@ test('coding delegation tool follows provider availability and the admin switch'
   });
 
   enabled = false;
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store, prompt: '再看一次' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store, prompt: '再看一次' });
   assert.equal(registeredTools.has(CODING_DELEGATION_TOOL_NAME), false);
   assert.match(sectionText({ sections }, 'colleague:coding-delegation'), /管理员已关闭/);
 
@@ -2863,7 +2863,7 @@ test('runAction delegates coding work into an isolated worktree and exposes the 
 
   const result = await harness.runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '用 Codex 修复测试',
   });

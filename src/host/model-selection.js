@@ -4,7 +4,7 @@ import {
   normalizeModelSelection,
 } from '../shared/config.js';
 import { workspaceChatKey } from './workspace-resolver.js';
-import { platformChatId } from './channels/conversation.js';
+import { platformChatId, canonicalThreadKey } from './channels/conversation.js';
 
 const DEFAULT_CATALOG_TTL_MS = 60_000;
 
@@ -72,7 +72,7 @@ export function resolveLivePrimarySelection({ agents, store, colleagueId, chatId
   }
   const channelChatId = platformChatId(platform, chatId);
   const base = workspaceId !== '' ? `${colleagueId}:${channelChatId}:${workspaceId}` : `${colleagueId}:${channelChatId}`;
-  const sessionKey = threadKey ? `${base}:thread:${threadKey}` : base;
+  const sessionKey = threadKey ? `${base}:thread:${canonicalThreadKey(threadKey, platform)}` : base;
   let sessionId = null;
   try {
     sessionId = store.getAgentSession?.(sessionKey) ?? null;

@@ -24,7 +24,7 @@ function baseColleague(overrides = {}) {
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_abc123' },
     workspace: 'C:/dsh-colleagues/xiaotong',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
     approvals: { whitelist: ['ou_user1'] },
     ...overrides,
   };
@@ -343,13 +343,13 @@ test('DirectLlm resolves auxiliary selection from explicit config, shared slot a
 
 test('resolveLivePrimarySelection reads the recorded model of a loaded session for the active workspace', () => {
   const sessions = new Map([
-    ['colleague-1:oc_g1:ws-1', 'session-1'],
-    ['colleague-1:oc_g1:ws-1:thread:thread-1', 'session-2'],
-    ['colleague-1:oc_g1', 'session-legacy'],
+    ['colleague-1:feishu:oc_g1:ws-1', 'session-1'],
+    ['colleague-1:feishu:oc_g1:ws-1:thread:feishu:thread-1', 'session-2'],
+    ['colleague-1:feishu:oc_g1', 'session-legacy'],
   ]);
   const workspaces = new Map([
-    ['colleague-1:oc_g1', { workspaceId: 'ws-1', configBinding: 'chat' }],
-    ['colleague-1:oc_g1:thread:thread-1', { workspaceId: 'ws-1', configBinding: 'chat' }],
+    ['colleague-1:feishu:oc_g1', { workspaceId: 'ws-1', configBinding: 'chat' }],
+    ['colleague-1:feishu:oc_g1:thread:feishu:thread-1', { workspaceId: 'ws-1', configBinding: 'chat' }],
   ]);
   const agents = {
     calls: [],
@@ -366,19 +366,19 @@ test('resolveLivePrimarySelection reads the recorded model of a loaded session f
     getAgentSession(sessionKey) { return sessions.get(sessionKey) ?? null; },
   };
   assert.deepEqual(resolveLivePrimarySelection({
-    agents, store, colleagueId: 'colleague-1', chatId: 'oc_g1',
+    agents, store, colleagueId: 'colleague-1', chatId: 'feishu:oc_g1',
   }), { provider: 'p2', model: 'm2', reasoningEffort: 'high' });
   assert.deepEqual(resolveLivePrimarySelection({
-    agents, store, colleagueId: 'colleague-1', chatId: 'oc_g1', threadKey: 'thread-1',
+    agents, store, colleagueId: 'colleague-1', chatId: 'feishu:oc_g1', threadKey: 'thread-1',
   }), { provider: 'p3', model: 'm3' });
-  workspaces.delete('colleague-1:oc_g1');
+  workspaces.delete('colleague-1:feishu:oc_g1');
   assert.deepEqual(resolveLivePrimarySelection({
-    agents, store, colleagueId: 'colleague-1', chatId: 'oc_g1',
+    agents, store, colleagueId: 'colleague-1', chatId: 'feishu:oc_g1',
   }), { provider: 'p4', model: 'm4' });
   assert.equal(resolveLivePrimarySelection({
-    agents, store, colleagueId: 'colleague-1', chatId: 'oc_unknown',
+    agents, store, colleagueId: 'colleague-1', chatId: 'feishu:oc_unknown',
   }), null);
   assert.equal(resolveLivePrimarySelection({
-    agents: null, store, colleagueId: 'colleague-1', chatId: 'oc_g1',
+    agents: null, store, colleagueId: 'colleague-1', chatId: 'feishu:oc_g1',
   }), null);
 });

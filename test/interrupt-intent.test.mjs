@@ -8,8 +8,8 @@ import {
 
 function message(overrides = {}) {
   return {
-    messageId: 'om_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_alice',
     senderName: 'Alice',
     senderType: 'user',
@@ -74,12 +74,12 @@ test('interrupt text extraction only accepts human text or rich-text messages', 
 test('rule hits resolve the active reply target without any model call', () => {
   const decision = resolveExplicitInterrupt({
     message: message(),
-    activeReply: { triggerMessageId: 'om_prev', triggerMessageIds: ['om_prev'] },
+    activeReply: { triggerMessageId: 'feishu:om_prev', triggerMessageIds: ['feishu:om_prev'] },
   });
   assert.equal(decision.interrupt, true);
   assert.equal(decision.source, 'rule');
   assert.equal(decision.confidence, 1);
-  assert.equal(decision.targetMessageId, 'om_prev');
+  assert.equal(decision.targetMessageId, 'feishu:om_prev');
 
   const unlocated = resolveExplicitInterrupt({ message: message() });
   assert.equal(unlocated.interrupt, false);
@@ -87,14 +87,14 @@ test('rule hits resolve the active reply target without any model call', () => {
 
   const nonStop = resolveExplicitInterrupt({
     message: message({ contentText: '不对，换个思路' }),
-    activeReply: { triggerMessageId: 'om_prev' },
+    activeReply: { triggerMessageId: 'feishu:om_prev' },
   });
   assert.equal(nonStop.interrupt, false);
   assert.equal(nonStop.source, 'rule');
 
   const nonText = resolveExplicitInterrupt({
     message: message({ msgType: 'image', contentText: '[图片]' }),
-    activeReply: { triggerMessageId: 'om_prev' },
+    activeReply: { triggerMessageId: 'feishu:om_prev' },
   });
   assert.equal(nonText.interrupt, false);
   assert.equal(nonText.source, 'none');
@@ -103,8 +103,8 @@ test('rule hits resolve the active reply target without any model call', () => {
 test('batch trigger ids fall back to the first active message when the trigger id is absent', () => {
   const decision = resolveExplicitInterrupt({
     message: message({ contentText: '停止' }),
-    activeReply: { triggerMessageId: '', triggerMessageIds: ['om_a', 'om_b'] },
+    activeReply: { triggerMessageId: '', triggerMessageIds: ['feishu:om_a', 'feishu:om_b'] },
   });
   assert.equal(decision.interrupt, true);
-  assert.equal(decision.targetMessageId, 'om_a');
+  assert.equal(decision.targetMessageId, 'feishu:om_a');
 });

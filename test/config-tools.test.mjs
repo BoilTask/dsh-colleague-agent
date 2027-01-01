@@ -23,7 +23,7 @@ function baseColleague(overrides = {}) {
     workspace: 'C:\\old-workspace',
     workspaceId: 'ws-1',
     switchableWorkspaceIds: ['ws-2'],
-    groups: { allow: ['oc_g1'], requireAddedByToEnable: true },
+    groups: { allow: ['feishu:oc_g1'], requireAddedByToEnable: true },
     approvals: { whitelist: ['ou_admin'] },
     replyGuard: { debounceMs: 5000, minIntervalMs: 30000 },
     context: { initialBackfill: 100, historyMode: 'on-demand', originalRetentionDays: 30 },
@@ -31,7 +31,7 @@ function baseColleague(overrides = {}) {
     secretConfigured: true,
     secretSource: 'keychain',
     status: { state: 'connected', error: null },
-    pendingGroups: [{ chatId: 'oc_g2', addedBy: 'ou_member', firstSeenAt: 1, lastSeenAt: 2 }],
+    pendingGroups: [{ chatId: 'feishu:oc_g2', addedBy: 'ou_member', firstSeenAt: 1, lastSeenAt: 2 }],
     recentMessages: [{ messageId: 'm1', contentText: '私密聊天内容' }],
     ...overrides,
   };
@@ -204,8 +204,8 @@ test('state returns a sanitized config view without messages, credential referen
   assert.equal(colleague.appId, 'cli_a1');
   assert.equal(colleague.secretConfigured, true);
   assert.equal(colleague.connection, 'connected');
-  assert.deepEqual(colleague.groups.allow, ['oc_g1']);
-  assert.deepEqual(colleague.pendingGroups, [{ chatId: 'oc_g2', addedBy: 'ou_member', lastSeenAt: 2 }]);
+  assert.deepEqual(colleague.groups.allow, ['feishu:oc_g1']);
+  assert.deepEqual(colleague.pendingGroups, [{ chatId: 'feishu:oc_g2', addedBy: 'ou_member', lastSeenAt: 2 }]);
   assert.deepEqual(view.dshWorkspaces.map((workspace) => [workspace.id, workspace.available]), [
     ['ws-1', true],
     ['ws-2', true],
@@ -288,7 +288,7 @@ test('update rejects invalid targets, missing fields, and unsafe group edits', a
   await assert.rejects(() => run({ label: 'x' }), /需要提供同事 id/);
   await assert.rejects(() => run({ id: 'colleague-missing', label: 'x' }), /找不到同事 colleague-missing/);
   await assert.rejects(() => run({ id: 'colleague-1' }), /没有可保存的字段/);
-  await assert.rejects(() => run({ id: 'colleague-1', groups: { allow: ['oc_g1'] } }), /set_group_allowed/);
+  await assert.rejects(() => run({ id: 'colleague-1', groups: { allow: ['feishu:oc_g1'] } }), /set_group_allowed/);
   await assert.rejects(() => run({ id: 'colleague-1', workspaceId: 'ws-unknown' }), /找不到 DSH 工作区/);
   await assert.rejects(() => run({ id: 'colleague-1', workspaceId: 'ws-missing' }), /主目录不可用/);
   await assert.rejects(() => run({ id: 'colleague-1', switchableWorkspaceIds: 'ws-1' }), /应为工作区 id 数组/);
@@ -310,7 +310,7 @@ test('update rejects invalid targets, missing fields, and unsafe group edits', a
   const legacyPayload = service.calls.saveColleague.at(-1);
   assert.deepEqual(legacyPayload.switchableWorkspaceIds, ['ws-1']);
   await assert.rejects(
-    () => run({ id: 'colleague-1', groups: { workspaceOverrides: { oc_g1: 'ws-1' } } }),
+    () => run({ id: 'colleague-1', groups: { workspaceOverrides: { 'feishu:oc_g1': 'ws-1' } } }),
     /groups 不支持字段：workspaceOverrides/,
   );
   service.setState(baseState());
@@ -325,18 +325,18 @@ test('set_group_allowed and test delegate to the service and report readable res
   const service = createService();
   const [configTool] = definitionsFor(service);
 
-  const allowed = await configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'oc_g2' }, {});
+  const allowed = await configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'feishu:oc_g2' }, {});
   assert.equal(allowed.ok, true);
-  assert.match(allowed.message, /已允许群 oc_g2/);
-  assert.match(allowed.message, /oc_g1、oc_g2/);
-  assert.deepEqual(service.calls.setGroupAllowed[0], { id: 'colleague-1', chatId: 'oc_g2', allowed: true });
+  assert.match(allowed.message, /已允许群 feishu:oc_g2/);
+  assert.match(allowed.message, /feishu:oc_g1、feishu:oc_g2/);
+  assert.deepEqual(service.calls.setGroupAllowed[0], { id: 'colleague-1', chatId: 'feishu:oc_g2', allowed: true });
 
-  const revoked = await configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'oc_g1', allowed: false }, {});
-  assert.match(revoked.message, /已取消允许群 oc_g1/);
-  assert.deepEqual(service.calls.setGroupAllowed[1], { id: 'colleague-1', chatId: 'oc_g1', allowed: false });
+  const revoked = await configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'feishu:oc_g1', allowed: false }, {});
+  assert.match(revoked.message, /已取消允许群 feishu:oc_g1/);
+  assert.deepEqual(service.calls.setGroupAllowed[1], { id: 'colleague-1', chatId: 'feishu:oc_g1', allowed: false });
 
   await assert.rejects(() => configTool.execute({ action: 'set_group_allowed', id: 'colleague-1' }, {}), /需要提供 chatId/);
-  await assert.rejects(() => configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'oc_g1', allowed: 'yes' }, {}), /allowed 应为布尔值/);
+  await assert.rejects(() => configTool.execute({ action: 'set_group_allowed', id: 'colleague-1', chatId: 'feishu:oc_g1', allowed: 'yes' }, {}), /allowed 应为布尔值/);
 
   const tested = await configTool.execute({ action: 'test', id: 'colleague-1' }, {});
   assert.match(tested.message, /连接测试通过/);
@@ -358,7 +358,7 @@ test('managed Feishu colleague agents are blocked from config tools and agent se
       ? { action: 'state' }
       : definition.name === 'colleague_register_app'
         ? { action: 'status' }
-        : { colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' };
+        : { colleague: '小同', chatId: 'feishu:oc_g1', kind: 'text', text: 'hi' };
     await assert.rejects(
       () => definition.execute(args, { agent: { id: 'managed-1', managed: true } }),
       definition.name === AGENT_SEND_TOOL_NAME
@@ -521,7 +521,7 @@ test('installConfigTools registers all tools on the tools service and wires mana
   const ok = await registered[0].execute({ action: 'state' }, { agent: { managed: false } });
   assert.equal(ok.ok, true);
   await assert.rejects(
-    () => registered[2].execute({ colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' }, { agent: { managed: true } }),
+    () => registered[2].execute({ colleague: '小同', chatId: 'feishu:oc_g1', kind: 'text', text: 'hi' }, { agent: { managed: true } }),
     /飞书同事会话不能调用代发工具/,
   );
 });
@@ -536,7 +536,7 @@ test('colleague_send_message forwards caller-authored content and rejects collea
   assert.deepEqual(sendTool.parameters.required, ['colleague', 'chatId', 'kind']);
   const card = { schema: '2.0', body: { elements: [] } };
   const result = await sendTool.execute(
-    { colleague: '小同', chatId: 'oc_g1', kind: 'card', card, idempotencyKey: 'k1' },
+    { colleague: '小同', chatId: 'feishu:oc_g1', kind: 'card', card, idempotencyKey: 'k1' },
     { agent: { id: 'lead-1', managed: false } },
   );
   assert.equal(result.ok, true);
@@ -544,7 +544,7 @@ test('colleague_send_message forwards caller-authored content and rejects collea
   assert.equal(service.calls.sendAsColleague.length, 1);
   assert.deepEqual(service.calls.sendAsColleague[0], {
     colleague: '小同',
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     kind: 'card',
     card,
     idempotencyKey: 'k1',
@@ -552,7 +552,7 @@ test('colleague_send_message forwards caller-authored content and rejects collea
   });
   await assert.rejects(
     () => sendTool.execute(
-      { colleague: '小同', chatId: 'oc_g1', kind: 'text', text: 'hi' },
+      { colleague: '小同', chatId: 'feishu:oc_g1', kind: 'text', text: 'hi' },
       { agent: { id: 'colleague-session', managed: true } },
     ),
     /飞书同事会话不能调用代发工具/,

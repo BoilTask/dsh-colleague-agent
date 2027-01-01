@@ -84,7 +84,7 @@ test('describeFeishuMessage falls back for legacy rows and unknown types', () =>
 
 test('describeMessageAttachments lists rich-text, image and file attachments with the read tool hint', () => {
   const post = {
-    messageId: 'om_post',
+    messageId: 'feishu:om_post',
     msgType: 'post',
     rawContent: JSON.stringify({
       zh_cn: {
@@ -97,17 +97,17 @@ test('describeMessageAttachments lists rich-text, image and file attachments wit
   };
   assert.equal(
     describeMessageAttachments(post),
-    '〔附件2个：1 图片、2 视频；按需读取：colleague_read_attachments(message_id="om_post")〕',
+    '〔附件2个：1 图片、2 视频；按需读取：colleague_read_attachments(message_id="feishu:om_post")〕',
   );
   const file = {
-    messageId: 'om_file',
+    messageId: 'feishu:om_file',
     msgType: 'file',
     rawContent: JSON.stringify({ file_key: 'file_1', file_name: '季度报告.pdf' }),
   };
   assert.equal(
     describeMessageAttachments(file),
-    '〔附件1个：1 文件「季度报告.pdf」；按需读取：colleague_read_attachments(message_id="om_file")〕',
+    '〔附件1个：1 文件「季度报告.pdf」；按需读取：colleague_read_attachments(message_id="feishu:om_file")〕',
   );
-  assert.equal(describeMessageAttachments({ messageId: 'om_text', msgType: 'text', rawContent: JSON.stringify({ text: '你好' }) }), '');
+  assert.equal(describeMessageAttachments({ messageId: 'feishu:om_text', msgType: 'text', rawContent: JSON.stringify({ text: '你好' }) }), '');
   assert.equal(describeMessageAttachments({ messageId: '', msgType: 'image', rawContent: JSON.stringify({ image_key: 'img_1' }) }), '');
 });

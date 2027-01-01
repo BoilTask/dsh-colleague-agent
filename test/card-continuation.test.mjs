@@ -17,7 +17,7 @@ const NOW = 1_800_000_000_000;
 function card(overrides = {}) {
   return {
     id: 'card-a',
-    cardMessageId: 'om_card_a',
+    cardMessageId: 'feishu:om_card_a',
     state: 'interrupted',
     messageState: 'confirmed',
     finalWriteState: 'none',
@@ -37,7 +37,7 @@ function card(overrides = {}) {
 function candidate(overrides = {}) {
   return {
     id: 'candidate_1',
-    cardMessageId: 'om_card_1',
+    cardMessageId: 'feishu:om_card_1',
     state: 'interrupted',
     messageState: 'confirmed',
     finalWriteState: 'none',
@@ -128,7 +128,7 @@ test('strict judge output parsing rejects fences, extra text, extra fields and u
 });
 
 test('judge calls lightweight LLM, validates candidate alias, and degrades on bad output or timeout', async () => {
-  const candidates = [candidate({ id: 'c1', cardMessageId: 'om_1' }), candidate({ id: 'c2', cardMessageId: 'om_2' })];
+  const candidates = [candidate({ id: 'c1', cardMessageId: 'feishu:om_1' }), candidate({ id: 'c2', cardMessageId: 'feishu:om_2' })];
   const calls = [];
   const judge = new CardContinuationJudge({
     llm: {
@@ -145,7 +145,7 @@ test('judge calls lightweight LLM, validates candidate alias, and degrades on ba
   assert.equal(calls.length, 1);
   assert.equal(calls[0].lightweight, true);
   assert.match(calls[0].prompt, /candidate_1/);
-  assert.doesNotMatch(calls[0].prompt, /om_1/);
+  assert.doesNotMatch(calls[0].prompt, /feishu:om_1/);
 
   const bad = new CardContinuationJudge({ llm: { async complete() { return '不是 JSON'; } }, logger: { warn() {} } });
   assert.deepEqual(await bad.judge({ candidates, messageText: '继续' }), {

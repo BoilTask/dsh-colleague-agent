@@ -16,7 +16,7 @@ function createGateway() {
     textReplies: [],
     async replyCard(colleagueId, replyTo, card, options) {
       gateway.cardReplies.push({ colleagueId, replyTo, card, options });
-      return { providerMessageId: `om_q_${gateway.cardReplies.length}` };
+      return { providerMessageId: `feishu:om_q_${gateway.cardReplies.length}` };
     },
     async updateCard(colleagueId, messageId, card) {
       gateway.cardUpdates.push({ colleagueId, messageId, card });
@@ -24,7 +24,7 @@ function createGateway() {
     },
     async replyText(colleagueId, replyTo, text, options) {
       gateway.textReplies.push({ colleagueId, replyTo, text, options });
-      return { providerMessageId: `om_text_${gateway.textReplies.length}` };
+      return { providerMessageId: `feishu:om_text_${gateway.textReplies.length}` };
     },
   };
   return gateway;
@@ -55,8 +55,8 @@ async function waitFor(predicate, timeoutMs = 1500) {
 function requestArgs(overrides = {}) {
   return {
     colleague,
-    chatId: 'oc_g1',
-    replyToMessageId: 'om_1',
+    chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1',
     replyInThread: false,
     requesterName: 'Alice',
     requesterId: 'ou_alice',
@@ -79,7 +79,7 @@ function questionId(card) {
   return card.body.elements.find((element) => element.tag === 'button')?.behaviors?.[0]?.value?.questionId ?? null;
 }
 
-function cardEvent({ operator = 'ou_alice', questionId: id, action = 'answer_question', questionIndex = 0, optionIndex = 0, chatId = 'oc_g1', formValue = undefined }) {
+function cardEvent({ operator = 'ou_alice', questionId: id, action = 'answer_question', questionIndex = 0, optionIndex = 0, chatId = 'feishu:oc_g1', formValue = undefined }) {
   return {
     event: {
       operator: { open_id: operator },
@@ -198,7 +198,7 @@ test('CUA approval questions render localized cards and map answers back to cano
   await waitFor(() => gateway.cardReplies.length === 2);
   const code = questionCode(gateway.cardReplies[1].card);
   await broker.handleTextCommand(colleague, {
-    messageId: 'om_alice', contentText: `回答 ${code} 本会话允许`, chatId: 'oc_g1', senderId: 'ou_alice',
+    messageId: 'feishu:om_alice', contentText: `回答 ${code} 本会话允许`, chatId: 'feishu:oc_g1', senderId: 'ou_alice',
   });
   assert.deepEqual(await textPromise, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
 });
@@ -304,13 +304,13 @@ test('text fallback answers single and multiple questions and rejects unauthoriz
   const code = questionCode(gateway.cardReplies[0].card);
   assert.ok(code);
   assert.equal(await broker.handleTextCommand(colleague, {
-    messageId: 'om_other', contentText: `回答 ${code} 继续`, chatId: 'oc_g1', senderId: 'ou_other',
+    messageId: 'feishu:om_other', contentText: `回答 ${code} 继续`, chatId: 'feishu:oc_g1', senderId: 'ou_other',
   }), true);
   assert.match(gateway.textReplies[0].text, /无权限/);
   assert.match(gateway.textReplies[0].text, /Alice 触发者/);
   assert.equal(broker.pendingCount(), 1);
   assert.equal(await broker.handleTextCommand(colleague, {
-    messageId: 'om_alice', contentText: `回答 ${code.toLowerCase()} 2`, chatId: 'oc_g1', senderId: 'ou_alice',
+    messageId: 'feishu:om_alice', contentText: `回答 ${code.toLowerCase()} 2`, chatId: 'feishu:oc_g1', senderId: 'ou_alice',
   }), true);
   assert.deepEqual(await single, { answers: [{ id: 'q1', selected: ['停止'] }] });
 
@@ -323,7 +323,7 @@ test('text fallback answers single and multiple questions and rejects unauthoriz
   await waitFor(() => gateway.cardReplies.length === 2);
   const multiCode = questionCode(gateway.cardReplies[1].card);
   assert.equal(await broker.handleTextCommand(colleague, {
-    messageId: 'om_admin', contentText: `回答 ${multiCode} 1=乙 2=A,B`, chatId: 'oc_g1', senderId: 'ou_admin',
+    messageId: 'feishu:om_admin', contentText: `回答 ${multiCode} 1=乙 2=A,B`, chatId: 'feishu:oc_g1', senderId: 'ou_admin',
   }), true);
   assert.deepEqual(await multiple, {
     answers: [
@@ -385,7 +385,7 @@ test('pending questions persist card identity and partial answers, then clear on
   }));
   await waitFor(() => saved.size === 1);
   const entry = saved.values().next().value;
-  assert.equal(entry.messageId, 'om_q_1');
+  assert.equal(entry.messageId, 'feishu:om_q_1');
   assert.equal(entry.questions.length, 2);
   assert.deepEqual([...entry.authorizedIds].sort(), ['ou_admin', 'ou_alice']);
   assert.ok(JSON.stringify(gateway.cardReplies[0].card).includes(entry.id), '提问卡携带持久化的 questionId');
@@ -396,7 +396,7 @@ test('pending questions persist card identity and partial answers, then clear on
   assert.equal(partial.toast.type, 'success');
   assert.deepEqual(saved.get(entry.id).answers, [['q1', { selected: ['A'], custom: '' }]]);
   const handled = await broker.handleTextCommand(colleague, {
-    chatId: 'oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 2=否`,
+    chatId: 'feishu:oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 2=否`,
   });
   assert.equal(handled, true);
   assert.equal(saved.size, 0, '提交回答后清除持久记录');
@@ -409,12 +409,12 @@ test('pending questions persist card identity and partial answers, then clear on
 test('startup recovery closes stale question cards and clears persisted rows', async () => {
   const gateway = createGateway();
   const stale = {
-    id: 'q_stale', code: 'ABCDEF', colleagueId: 'colleague-1', colleagueLabel: '小同', chatId: 'oc_g1',
-    replyToMessageId: 'om_1', replyInThread: false, requesterName: 'Alice', requesterId: 'ou_alice',
+    id: 'q_stale', code: 'ABCDEF', colleagueId: 'colleague-1', colleagueLabel: '小同', chatId: 'feishu:oc_g1',
+    replyToMessageId: 'feishu:om_1', replyInThread: false, requesterName: 'Alice', requesterId: 'ou_alice',
     questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }, { label: '停止' }] }],
     answers: [['q1', { selected: ['继续'], custom: '' }]],
     authorizedIds: ['ou_admin', 'ou_alice'], authorizedPeople: [{ id: 'ou_alice', name: 'Alice' }],
-    createdAt: 1_700_000_000_000, messageId: 'om_q_stale',
+    createdAt: 1_700_000_000_000, messageId: 'feishu:om_q_stale',
   };
   let rows = [stale];
   const store = {
@@ -427,7 +427,7 @@ test('startup recovery closes stale question cards and clears persisted rows', a
   const recovered = await broker.recoverStale('colleague-1');
   assert.equal(recovered, 1);
   assert.equal(gateway.cardUpdates.length, 1);
-  assert.equal(gateway.cardUpdates[0].messageId, 'om_q_stale');
+  assert.equal(gateway.cardUpdates[0].messageId, 'feishu:om_q_stale');
   assert.match(cardText(gateway.cardUpdates[0].card), /已取消/);
   assert.deepEqual(rows, []);
   assert.equal(broker.pendingCount(), 0);
@@ -455,7 +455,7 @@ test('failed question card update keeps the settled record and recovery retries 
   await waitFor(() => saved.size === 1);
   const entry = saved.values().next().value;
   const handled = await broker.handleTextCommand(colleague, {
-    chatId: 'oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 继续`,
+    chatId: 'feishu:oc_g1', senderId: 'ou_alice', contentText: `回答 ${entry.code} 继续`,
   });
   assert.equal(handled, true);
   assert.equal(saved.size, 1, '卡片更新失败保留终态记录');
@@ -640,11 +640,11 @@ test('English text answers accept answer commands and keep the entry locale duri
   await waitFor(() => saved.size === 1);
   const entry = [...saved.values()][0];
   const code = entry.code;
-  const send = (contentText, senderId = 'ou_alice', messageId = 'om_en') => broker.handleTextCommand(colleague, {
-    messageId, contentText, chatId: 'oc_g1', senderId,
+  const send = (contentText, senderId = 'ou_alice', messageId = 'feishu:om_en') => broker.handleTextCommand(colleague, {
+    messageId, contentText, chatId: 'feishu:oc_g1', senderId,
   });
 
-  assert.equal(await send(`answer ${code} Yes`, 'ou_other', 'om_other'), true);
+  assert.equal(await send(`answer ${code} Yes`, 'ou_other', 'feishu:om_other'), true);
   assert.equal(gateway.textReplies.at(-1).text, 'Permission denied. Authorized responders: administrator, Alice (triggerer).');
   assert.equal(broker.pendingCount(), 1);
   assert.equal(await send(`answer ${code}`), true);

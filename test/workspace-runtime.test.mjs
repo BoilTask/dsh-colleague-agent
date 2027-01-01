@@ -240,7 +240,7 @@ const baseColleague = {
   workspace: 'C:/legacy',
   workspaceId: 'ws-ss',
   switchableWorkspaceIds: ['ws-other'],
-  groups: { allow: ['oc_g1', 'oc_g2'] },
+  groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
 };
 
 test('DSH workspace binding sets cwd, attaches sessions and lists allowed workspaces in the prompt', async (t) => {
@@ -270,7 +270,7 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
       finish(agent, `完成-${agent.id}`);
     },
   });
-  const group1 = await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '默认群请求' });
+  const group1 = await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '默认群请求' });
   assert.deepEqual(group1, {
     text: '完成-session-1',
     sessionId: 'session-1',
@@ -280,8 +280,8 @@ test('DSH workspace binding sets cwd, attaches sessions and lists allowed worksp
   });
   assert.equal(harness.creates[0].meta.cwd, harness.dirs.ssDir);
   assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1']);
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss'), 'session-1');
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
   assert.equal(capturedPrompt, '默认群请求');
   const workspaceContext = capturedWorkspace;
   assert.match(workspaceContext, /当前工作区：「SS」（id: ws-ss）/);
@@ -317,7 +317,7 @@ test('colleague_switch_workspace changes cwd inside the same workspace immediate
   });
   const result = await harness.runtime.runAction({
     colleague: baseColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '看子项目',
   });
@@ -362,7 +362,7 @@ test('colleague_switch_workspace to another allowed workspace starts a new attac
   const titleState = new ProgressState({ label: '小同' });
   const result = await harness.runtime.runAction({
     colleague: baseColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '请处理另一个项目',
     onProgress: (event) => {
@@ -382,9 +382,9 @@ test('colleague_switch_workspace to another allowed workspace starts a new attac
   assert.equal(harness.creates[1].meta.cwd, harness.dirs.otherDir);
   assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1']);
   assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-other', configBinding: 'ws-ss' });
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-other'), 'session-2');
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1'), { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(prompts.length, 2);
   assert.deepEqual(prompts, ['请处理另一个项目', '请处理另一个项目']);
   const rerunContext = workspaceBySession.get('session-2') ?? '';
@@ -431,7 +431,7 @@ test('colleague_switch_workspace rejects targets outside the allowlist and subdi
       finish(agent, '参数校验完成');
     },
   });
-  const result = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '测试非法切换' });
+  const result = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '测试非法切换' });
   assert.equal(result.text, '参数校验完成');
   assert.equal(errors.length, 4);
   assert.match(errors[0], /不在允许列表中/);
@@ -451,7 +451,7 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1'] },
+    groups: { allow: ['feishu:oc_g1'] },
   };
   const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const harness = await createHarness(t, {
@@ -485,7 +485,7 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
 
   const first = await harness.runtime.runAction({
     colleague: legacyColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '去 Other 讨论',
   });
@@ -499,9 +499,9 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
   assert.equal(harness.creates[0].meta.cwd, harness.dirs.legacyDir);
   assert.equal(harness.creates[1].meta.cwd, harness.dirs.otherDir);
   assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-other', configBinding: 'legacy' });
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1'), 'session-1');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1'), { workspaceId: 'ws-other', configBinding: 'legacy' });
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-other'), 'session-2');
   const legacyContext = workspaceBySession.get('1:session-1') ?? '';
   assert.match(legacyContext, /当前工作区：「默认工作区」（插件默认工作区）/);
   assert.match(legacyContext, /允许的工作区：/);
@@ -517,7 +517,7 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
   phase = 2;
   const second = await harness.runtime.runAction({
     colleague: legacyColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '回默认工作区',
   });
@@ -525,8 +525,8 @@ test('plugin default workspace switches a chat to a DSH workspace and back', asy
     text: '已回到默认工作区',
     sessionId: 'session-3',
   });
-  assert.equal(harness.store.chatWorkspaces.has('colleague-1:oc_g1'), false);
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1'), 'session-3');
+  assert.equal(harness.store.chatWorkspaces.has('colleague-1:feishu:oc_g1'), false);
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1'), 'session-3');
   assert.equal(harness.handles[0].disposed, 1);
   assert.deepEqual(harness.workingDirectory.setCalls, [
     { agentId: 'session-2', target: harness.dirs.otherDir },
@@ -551,7 +551,7 @@ test('workspace switches are isolated per topic within the same group chat', asy
 
   const topicA = await harness.runtime.runAction({
     colleague: baseColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     threadKey: 'thread-a',
     store: harness.store,
     prompt: '话题 A 去 Other 讨论',
@@ -563,16 +563,16 @@ test('workspace switches are isolated per topic within the same group chat', asy
     workspaceTitle: 'Other',
     cwd: harness.dirs.otherDir,
   });
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1:thread:thread-a'), {
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1:thread:feishu:thread-a'), {
     workspaceId: 'ws-other',
     configBinding: 'ws-ss',
   });
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss:thread:thread-a'), 'session-1');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other:thread:thread-a'), 'session-2');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss:thread:feishu:thread-a'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-other:thread:feishu:thread-a'), 'session-2');
 
   const topicB = await harness.runtime.runAction({
     colleague: baseColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     threadKey: 'thread-b',
     store: harness.store,
     prompt: '话题 B 留在默认工作区',
@@ -586,12 +586,12 @@ test('workspace switches are isolated per topic within the same group chat', asy
   });
   assert.equal(harness.creates.length, 3);
   assert.equal(harness.creates[2].meta.cwd, harness.dirs.ssDir);
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1:thread:thread-b'), {
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1:thread:feishu:thread-b'), {
     workspaceId: 'ws-ss',
     configBinding: 'ws-ss',
   });
-  assert.equal(harness.store.chatWorkspaces.has('colleague-1:oc_g1'), false);
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss:thread:thread-b'), 'session-3');
+  assert.equal(harness.store.chatWorkspaces.has('colleague-1:feishu:oc_g1'), false);
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss:thread:feishu:thread-b'), 'session-3');
   assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
   assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1', 'session-3']);
   await harness.runtime.dispose();
@@ -622,14 +622,14 @@ test('switching back to a workspace starts a fresh session instead of resuming t
     },
   });
 
-  const first = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '切到 Other' });
+  const first = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '切到 Other' });
   assert.equal(first.sessionId, 'session-2');
   assert.equal(first.workspaceId, 'ws-other');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-1');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss'), 'session-1');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-other'), 'session-2');
 
   phase = 2;
-  const second = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '切回 SS' });
+  const second = await harness.runtime.runAction({ colleague: baseColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '切回 SS' });
   assert.deepEqual(second, {
     text: '已回到 SS 新会话-session-3',
     sessionId: 'session-3',
@@ -641,11 +641,11 @@ test('switching back to a workspace starts a fresh session instead of resuming t
   assert.equal(harness.resumes.length, 0);
   assert.deepEqual(harness.creates.map((request) => request.meta.cwd), [harness.dirs.ssDir, harness.dirs.otherDir, harness.dirs.ssDir]);
   assert.equal(harness.handles[0].disposed, 1);
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-3');
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-other'), 'session-2');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss'), 'session-3');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-other'), 'session-2');
   assert.deepEqual(harness.workspaces.get('ws-ss').sessionIds, ['session-1', 'session-3']);
   assert.deepEqual(harness.workspaces.get('ws-other').sessionIds, ['session-2']);
-  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
+  assert.deepEqual(harness.store.chatWorkspaces.get('colleague-1:feishu:oc_g1'), { workspaceId: 'ws-ss', configBinding: 'ws-ss' });
   await harness.runtime.dispose();
 });
 
@@ -657,7 +657,7 @@ test('bound default workspace can switch to an available workspace not listed in
     workspace: 'C:/legacy-placeholder',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1'] },
+    groups: { allow: ['feishu:oc_g1'] },
   };
   const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const harness = await createHarness(t, {
@@ -674,7 +674,7 @@ test('bound default workspace can switch to an available workspace not listed in
       finish(agent, '已切换');
     },
   });
-  const result = await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '切到 Other' });
+  const result = await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '切到 Other' });
   assert.equal(switched.workspaceId, 'ws-other');
   assert.equal(result.workspaceId, 'ws-other');
   assert.equal(result.cwd, harness.dirs.otherDir);
@@ -693,10 +693,10 @@ test('a stored session for the same chat and workspace resumes with its persiste
       finish(agent, `恢复-${agent.id}`);
     },
   });
-  harness.store.sessions.set('colleague-1:oc_g1:ws-ss', 'session-old');
+  harness.store.sessions.set('colleague-1:feishu:oc_g1:ws-ss', 'session-old');
   const result = await harness.runtime.runAction({
     colleague: baseColleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '继续子项目',
   });
@@ -708,7 +708,7 @@ test('a stored session for the same chat and workspace resumes with its persiste
   assert.equal(resumeInput.content[0].text, '继续子项目');
   assert.match(resumeContext, /当前工作目录：/);
   assert.match(resumeContext, new RegExp(harness.dirs.ssSubdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.equal(harness.store.sessions.get('colleague-1:oc_g1:ws-ss'), 'session-old');
+  assert.equal(harness.store.sessions.get('colleague-1:feishu:oc_g1:ws-ss'), 'session-old');
   await harness.runtime.dispose();
 });
 
@@ -741,12 +741,12 @@ test('colleague_send_attachment queues readable files from any workspace and rej
 
   const result = await harness.runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store: harness.store,
     prompt: '把报告、图片和视频发给我',
     approvalContext: {
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       requesterName: 'Admin',
       triggerers: [{ id: 'ou_admin', name: 'Admin' }],
       allTrustedHuman: true,
@@ -783,11 +783,11 @@ test('session creation and reset notify the session-change callback once per cha
     behavior: async ({ agent }) => { finish(agent, `完成-${agent.id}`); },
   });
   const before = harness.sessionChanges();
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '第一次' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '第一次' });
   assert.equal(harness.sessionChanges(), before + 1);
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '第二次' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '第二次' });
   assert.equal(harness.sessionChanges(), before + 1);
-  await harness.runtime.resetChatSessions(colleague.id, 'oc_g1', { store: harness.store, deferIfActive: false });
+  await harness.runtime.resetChatSessions(colleague.id, 'feishu:oc_g1', { store: harness.store, deferIfActive: false });
   assert.equal(harness.sessionChanges(), before + 2);
   await harness.runtime.releaseColleague(colleague.id);
   assert.equal(harness.sessionChanges(), before + 2);
@@ -799,9 +799,9 @@ test('resuming a stored session notifies the session-change callback', async (t)
     resumeSessions: ({ dirs }) => ({ 'session-old': { cwd: dirs.ssSubdir, workspaceId: 'ws-ss' } }),
     behavior: async ({ agent }) => { finish(agent, `恢复-${agent.id}`); },
   });
-  harness.store.sessions.set('colleague-1:oc_g1:ws-ss', 'session-old');
+  harness.store.sessions.set('colleague-1:feishu:oc_g1:ws-ss', 'session-old');
   const before = harness.sessionChanges();
-  await harness.runtime.runAction({ colleague: baseColleague, chatId: 'oc_g1', store: harness.store, prompt: '继续' });
+  await harness.runtime.runAction({ colleague: baseColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '继续' });
   assert.equal(harness.resumes.length, 1);
   assert.equal(harness.sessionChanges(), before + 1);
 });
@@ -813,7 +813,7 @@ test('first interaction in a plugin default workspace asks for a concrete worksp
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g1', 'oc_g2'] },
+    groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
   };
   const other = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
   const contexts = [];
@@ -827,7 +827,7 @@ test('first interaction in a plugin default workspace asks for a concrete worksp
   });
   legacyColleague.workspace = harness.dirs.legacyDir;
 
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', store: harness.store, prompt: '帮我看看代码' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '帮我看看代码' });
   const first = contexts.at(-1);
   assert.match(first, /配置默认工作区：「默认工作区」（插件默认工作区）/);
   assert.match(first, /这是本对话的第一次有效交互/);
@@ -841,19 +841,19 @@ test('first interaction in a plugin default workspace asks for a concrete worksp
   assert.match(first, /若 X 不在可用工作区列表里/);
   assert.match(first, /用户明确说开始新对话或换个话题时/);
 
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', store: harness.store, prompt: '继续' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '继续' });
   const second = contexts.at(-1);
   assert.equal(second.includes('这是本对话的第一次有效交互'), false);
   assert.match(second, /切换规则：/);
 
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g2', store: harness.store, prompt: '新群' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g2', store: harness.store, prompt: '新群' });
   assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
 
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '新话题' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '新话题' });
   assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '同话题继续' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g1', threadKey: 'thread-a', store: harness.store, prompt: '同话题继续' });
   assert.equal(contexts.at(-1).includes('这是本对话的第一次有效交互'), false);
-  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g1', threadKey: 'thread-b', store: harness.store, prompt: '另一个新话题' });
+  await harness.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g1', threadKey: 'thread-b', store: harness.store, prompt: '另一个新话题' });
   assert.match(contexts.at(-1), /这是本对话的第一次有效交互/);
   await harness.runtime.dispose();
 });
@@ -868,12 +868,12 @@ test('a concrete default workspace skips the first-interaction question', async 
       finish(agent, `完成-${agent.id}`);
     },
   });
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g1', store: harness.store, prompt: '看看 SS' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g1', store: harness.store, prompt: '看看 SS' });
   const bound = contexts.at(-1);
   assert.match(bound, /当前工作区：「SS」（id: ws-ss）/);
   assert.match(bound, /配置默认工作区：「SS」（id: ws-ss）/);
   assert.equal(bound.includes('这是本对话的第一次有效交互'), false);
-  await harness.runtime.runAction({ colleague, chatId: 'oc_g2', store: harness.store, prompt: '看看 SS' });
+  await harness.runtime.runAction({ colleague, chatId: 'feishu:oc_g2', store: harness.store, prompt: '看看 SS' });
   const groupTwo = contexts.at(-1);
   assert.match(groupTwo, /当前工作区：「SS」（id: ws-ss）/);
   assert.equal(groupTwo.includes('这是本对话的第一次有效交互'), false);
@@ -885,7 +885,7 @@ test('a concrete default workspace skips the first-interaction question', async 
     workspace: 'C:/legacy-placeholder',
     workspaceId: '',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_g3'] },
+    groups: { allow: ['feishu:oc_g3'] },
   };
   const legacyContexts = [];
   const second = await createHarness(t, {
@@ -895,7 +895,7 @@ test('a concrete default workspace skips the first-interaction question', async 
       finish(agent, `完成-${agent.id}`);
     },
   });
-  await second.runtime.runAction({ colleague: legacyColleague, chatId: 'oc_g3', store: second.store, prompt: '看看代码' });
+  await second.runtime.runAction({ colleague: legacyColleague, chatId: 'feishu:oc_g3', store: second.store, prompt: '看看代码' });
   assert.match(legacyContexts.at(-1), /配置默认工作区：「默认工作区」（插件默认工作区）/);
   assert.match(legacyContexts.at(-1), /这是本对话的第一次有效交互/);
   assert.match(legacyContexts.at(-1), /先主动问用户想用哪个具体工作区/);

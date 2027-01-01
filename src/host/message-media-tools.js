@@ -1,6 +1,7 @@
 import { MAX_INBOUND_IMAGES } from './attachments.js';
 import { extractMessageAttachments } from './feishu-content.js';
 import { downloadMessageAttachments } from './inbound-media.js';
+import { canonicalMessageId } from './channels/conversation.js';
 import { MESSAGE_MEDIA_TOOL_NAME } from './tool-names.js';
 
 export { MESSAGE_MEDIA_TOOL_NAME };
@@ -94,7 +95,9 @@ async function readAttachments(context, args) {
     throw new Error('当前没有可用的飞书聊天上下文，无法读取消息附件');
   }
   const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
-  const messageId = typeof input.message_id === 'string' ? input.message_id.trim() : '';
+  const messageId = typeof input.message_id === 'string'
+    ? canonicalMessageId(input.message_id.trim(), context.platform ?? 'feishu')
+    : '';
   if (messageId === '') throw new Error('需要提供 message_id');
   const store = context.store;
   const found = typeof store.getMessagesByIds === 'function' ? store.getMessagesByIds([messageId], context.chatId) : [];
@@ -186,7 +189,7 @@ export function registerMessageMediaTools(agent, { getContext, saveImage, logger
     parameters: {
       type: 'object',
       properties: {
-        message_id: { type: 'string', description: '要读取附件的飞书消息 ID（例如 om_xxx），必须是当前聊天里的消息。' },
+      message_id: { type: 'string', description: '要读取附件的消息 ID（例如 feishu:om_xxx），必须是当前聊天里的消息。' },
         indices: {
           type: 'array',
           items: { type: 'integer' },

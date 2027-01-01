@@ -50,7 +50,7 @@ test('workspace file tools and web_search are allowed, commands and outside path
   assert.deepEqual(policy('skill', { name: 'coding-standards' }), { kind: 'allow' });
   assert.deepEqual(policy('colleague_send_attachment', { path: 'report.html' }), { kind: 'allow' });
   assert.deepEqual(policy(SENSITIVE_SHARE_TOOL_NAME, { category: '内部财务数据', purpose: '核对' }), { kind: 'allow' });
-  assert.deepEqual(policy(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1] }), { kind: 'allow' });
+  assert.deepEqual(policy(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'feishu:om_1', indices: [1] }), { kind: 'allow' });
   assert.deepEqual(policy('colleague_activity', {}), { kind: 'allow' });
   const coding = policy(CODING_DELEGATION_TOOL_NAME, { expert: 'codex', task: '检查测试失败原因' });
   assert.equal(coding.kind, 'ask');
@@ -223,7 +223,7 @@ test('summarizeToolCall produces short safe action summaries', () => {
   assert.match(summarizeToolCall('read', { file_path: 'notes.md' }), /^路径：notes\.md$/);
   assert.equal(summarizeToolCall('skill', { name: 'coding-standards' }), '加载技能：coding-standards');
   assert.equal(summarizeToolCall('colleague_send_attachment', { path: 'out/report.html' }), '发送附件：out/report.html');
-  assert.equal(summarizeToolCall(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'om_1', indices: [1, 3] }), '读取消息附件：om_1；序号 1,3');
+  assert.equal(summarizeToolCall(MESSAGE_MEDIA_TOOL_NAME, { message_id: 'feishu:om_1', indices: [1, 3] }), '读取消息附件：feishu:om_1；序号 1,3');
   assert.equal(summarizeToolCall('colleague_activity', {}), '查看同事插件运行状态');
   assert.match(summarizeToolCall(CODING_DELEGATION_TOOL_NAME, { expert: 'codex', task: '修复测试失败' }), /^委派编码任务：codex · 修复测试失败/);
   assert.equal(summarizeToolCall(CODING_CHANGES_TOOL_NAME, { action: 'review' }), '编码任务改动：查看差异');

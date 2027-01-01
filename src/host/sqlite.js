@@ -10,8 +10,15 @@ import { ensureAttachmentUploadSchema } from './attachment-uploads.js';
 import { ensureChatAuthSchema } from './chat-auth.js';
 import { ensureConfigChangesSchema } from './config-changes.js';
 import { ensureEnableIntentsSchema } from './enable-intents.js';
+import {
+  canonicalChatId,
+  canonicalMessageId,
+  canonicalThreadKey,
+  platformOfId,
+  rewriteFeishuTokens,
+} from './channels/conversation.js';
 
-const SCHEMA_VERSION = 34;
+const SCHEMA_VERSION = 35;
 export const V_EMPTY_CONTENT_VERSION = 'vEmpty';
 export const ANSWER_CLAIM_LEASE_MS = 120000;
 export const ANSWER_DELIVERY_MAX_ATTEMPTS = 2;
@@ -33,8 +40,9 @@ const UPDATE_OUTCOMES = new Set([
   'forbidden',
   'deleted',
 ]);
-const REPLY_BASE_RE = /^reply:([^:]+):([^:]+):([^:]+):v([0-9a-fA-F]+|vEmpty)$/;
-const CARD_KEY_RE = /^(reply:[^:]+:[^:]+:[^:]+:v(?:[0-9a-fA-F]+|vEmpty)):card(?::i([0-9]+))?(?::a([0-9]+):cont:([0-9]+))?$/;
+const ID_KEY_PART = '(?:[a-z][a-z0-9_-]*:)?[^:]+';
+const REPLY_BASE_RE = new RegExp(`^reply:([^:]+):(${ID_KEY_PART}):(${ID_KEY_PART}):v([0-9a-fA-F]+|vEmpty)$`);
+const CARD_KEY_RE = new RegExp(`^(reply:[^:]+:${ID_KEY_PART}:${ID_KEY_PART}:v(?:[0-9a-fA-F]+|vEmpty)):card(?::i([0-9]+))?(?::a([0-9]+):cont:([0-9]+))?$`);
 const SESSION_PROVENANCE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_PROVENANCE_MAX_PATHS = 200;
 const SESSION_PROVENANCE_MAX_WINDOWS = 8;
@@ -460,13 +468,15 @@ function normalizeMemoryStatus(value) {
 }
 
 function normalizeChatSummaryEntry(entry) {
-  const chatId = requireNonEmptyString(entry?.chatId, 'summary.chatId');
-  const threadKey = typeof entry?.threadKey === 'string' ? entry.threadKey : '';
+  const chatId = canonicalChatId(requireNonEmptyString(entry?.chatId, 'summary.chatId'));
+  const threadKey = canonicalThreadKey(typeof entry?.threadKey === 'string' ? entry.threadKey : '');
   const summary = requireNonEmptyString(entry?.summary, 'summary.summary');
   if ([...summary].length > 8000) throw new TypeError('summary.summary 不能超过 8000 字');
   const status = entry?.status === undefined ? 'active' : entry.status;
   if (!SUMMARY_STATUSES.has(status)) throw new TypeError(`未知的摘要状态：${status}`);
-  const coveredUntilMessageId = optionalString(entry?.coveredUntilMessageId);
+  const coveredUntilMessageId = optionalString(entry?.coveredUntilMessageId)
+    ? canonicalMessageId(optionalString(entry.coveredUntilMessageId))
+    : null;
   const coveredUntilCreatedAt = Number.isFinite(Number(entry?.coveredUntilCreatedAt))
     && entry?.coveredUntilCreatedAt !== null
     && entry?.coveredUntilCreatedAt !== undefined
@@ -733,7 +743,8 @@ function encodeDeliveryState(deliveryAttempts, reason) {
 
 function parseAnswerBaseKey(key, field = 'key') {
   if (typeof key !== 'string' || key === '') throw new TypeError(`${field} 不能为空`);
-  const base = key.endsWith(':answered') ? key.slice(0, -':answered'.length) : key;
+  const canonicalKey = rewriteFeishuTokens(key);
+  const base = canonicalKey.endsWith(':answered') ? canonicalKey.slice(0, -':answered'.length) : canonicalKey;
   const match = REPLY_BASE_RE.exec(base);
   if (!match) throw new TypeError(`${field} 不是合法的版本化回答键：${key}`);
   return {
@@ -747,7 +758,7 @@ function parseAnswerBaseKey(key, field = 'key') {
 
 function requireMatchingChatId(parsed, chatId) {
   if (chatId === undefined || chatId === null) return;
-  const value = requireNonEmptyString(chatId, 'chatId');
+  const value = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
   if (value !== parsed.chatId) throw new TypeError(`chatId 与回答键不一致：${value}`);
 }
 
@@ -788,7 +799,8 @@ function resolveUpdateOutcome(patch) {
 
 function parseCardKey(key, field = 'cardKey') {
   if (typeof key !== 'string' || key === '') throw new TypeError(`${field} 不能为空`);
-  const match = CARD_KEY_RE.exec(key);
+  const canonicalKey = rewriteFeishuTokens(key);
+  const match = CARD_KEY_RE.exec(canonicalKey);
   if (!match) throw new TypeError(`${field} 不是合法的卡片实例键：${key}`);
   const instance = match[2] === undefined ? 1 : Number(match[2]);
   if (match[2] !== undefined && instance < 2) {
@@ -828,8 +840,8 @@ function parseFinalCarrierRow(row) {
 
 function isStructuredOutboxKey(key) {
   return typeof key === 'string' && (
-    /^reply:[^:]+:[^:]+:[^:]+:v[^:]+:/.test(key)
-    || /^attachment:[^:]+:[^:]+:[^:]+:v[^:]+:a[0-9]+:i[0-9]+:/.test(key)
+    /^reply:[^:]+:(?:[a-z][a-z0-9_-]*:)?[^:]+:(?:[a-z][a-z0-9_-]*:)?[^:]+:v[^:]+:/.test(key)
+    || /^attachment:[^:]+:(?:[a-z][a-z0-9_-]*:)?[^:]+:(?:[a-z][a-z0-9_-]*:)?[^:]+:v[^:]+:a[0-9]+:i[0-9]+:/.test(key)
   );
 }
 
@@ -1383,6 +1395,332 @@ function backupBeforeMigration(db, dbPath, version) {
   }
 }
 
+function rewriteStructuredKey(value, pairs = []) {
+  if (typeof value !== 'string' || value === '') return value;
+  let next = value;
+  for (const [from, to] of pairs) {
+    if (typeof from !== 'string' || from === '' || from === to) continue;
+    next = next.split(from).join(to);
+  }
+  return rewriteFeishuTokens(next);
+}
+
+function rewriteIdArrayJson(raw, platform = 'feishu') {
+  if (typeof raw !== 'string' || raw === '') return raw;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!Array.isArray(parsed)) return raw;
+  return JSON.stringify(parsed.map((item) => (
+    typeof item === 'string' && item !== '' ? canonicalMessageId(item, platform) : item
+  )));
+}
+
+function rewriteIdFields(value, platform = 'feishu') {
+  if (Array.isArray(value)) return value.map((item) => rewriteIdFields(item, platform));
+  if (!value || typeof value !== 'object') return value;
+  const next = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string' && item !== '') {
+      if (key === 'chatId') next[key] = canonicalChatId(item, platform);
+      else if (key === 'messageId' || key === 'replyToMessageId' || key === 'triggerMessageId') {
+        next[key] = canonicalMessageId(item, platform);
+      } else next[key] = item;
+    } else {
+      next[key] = rewriteIdFields(item, platform);
+    }
+  }
+  return next;
+}
+
+function rewriteIdPayloadJson(raw, platform = 'feishu') {
+  if (typeof raw !== 'string' || raw === '') return raw;
+  try {
+    return JSON.stringify(rewriteIdFields(JSON.parse(raw), platform));
+  } catch {
+    return raw;
+  }
+}
+
+function migrateFeishuIds(db) {
+  const hasTable = (name) => Boolean(db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type='table' AND name=?").get(name));
+
+  const messageIdMap = new Map();
+  if (hasTable('messages')) {
+    const columns = db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
+    const optionalColumns = ['thread_id', 'root_id', 'parent_id'].filter((column) => columns.includes(column));
+    const rows = db.prepare(`
+      SELECT rowid AS row_key, platform, message_id, chat_id${optionalColumns.map((column) => `, ${column}`).join('')} FROM messages
+    `).all();
+    const update = db.prepare(`
+      UPDATE messages SET message_id = ?, chat_id = ?${optionalColumns.map((column) => `, ${column} = ?`).join('')} WHERE rowid = ?
+    `);
+    for (const row of rows) {
+      const platform = typeof row.platform === 'string' && row.platform !== '' ? row.platform : 'feishu';
+      const messageId = canonicalMessageId(row.message_id, platform);
+      const chatId = canonicalChatId(row.chat_id, platform);
+      const nullable = (value) => (typeof value === 'string' && value !== '' ? canonicalMessageId(value, platform) : value);
+      messageIdMap.set(row.message_id, messageId);
+      update.run(
+        messageId,
+        chatId,
+        ...optionalColumns.map((column) => nullable(row[column])),
+        row.row_key,
+      );
+    }
+  }
+  if (hasTable('messages_fts')) {
+    const rows = db.prepare('SELECT rowid AS row_key, message_id FROM messages_fts').all();
+    const update = db.prepare('UPDATE messages_fts SET message_id = ? WHERE rowid = ?');
+    for (const row of rows) {
+      if (typeof row.message_id !== 'string' || row.message_id === '') continue;
+      const next = messageIdMap.get(row.message_id) ?? canonicalMessageId(row.message_id, 'feishu');
+      if (next !== row.message_id) update.run(next, row.row_key);
+    }
+  }
+
+  if (hasTable('seen_events')) {
+    const rows = db.prepare('SELECT rowid AS row_key, event_id, message_id FROM seen_events').all();
+    const update = db.prepare('UPDATE seen_events SET event_id = ?, message_id = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(
+        rewriteFeishuTokens(row.event_id),
+        typeof row.message_id === 'string' && row.message_id !== '' ? canonicalMessageId(row.message_id) : row.message_id,
+        row.row_key,
+      );
+    }
+  }
+
+  if (hasTable('pending_groups')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, added_by_event_id FROM pending_groups').all();
+    const update = db.prepare('UPDATE pending_groups SET chat_id = ?, added_by_event_id = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(canonicalChatId(row.chat_id), rewriteFeishuTokens(row.added_by_event_id), row.row_key);
+    }
+  }
+
+  if (hasTable('outbox')) {
+    const rows = db.prepare(`
+      SELECT rowid AS row_key, chat_id, reply_to_message_id, provider_message_id, dedupe_key, text FROM outbox
+    `).all();
+    const update = db.prepare(`
+      UPDATE outbox SET chat_id = ?, reply_to_message_id = ?, provider_message_id = ?, dedupe_key = ?, text = ?
+      WHERE rowid = ?
+    `);
+    for (const row of rows) {
+      const chatId = canonicalChatId(row.chat_id);
+      const replyTo = typeof row.reply_to_message_id === 'string' && row.reply_to_message_id !== ''
+        ? canonicalMessageId(row.reply_to_message_id)
+        : row.reply_to_message_id;
+      const provider = typeof row.provider_message_id === 'string' && row.provider_message_id !== ''
+        ? canonicalMessageId(row.provider_message_id)
+        : row.provider_message_id;
+      const pairs = [[row.chat_id, chatId], [row.reply_to_message_id, replyTo]];
+      const dedupeKey = rewriteStructuredKey(row.dedupe_key, pairs);
+      const text = typeof row.text === 'string' && row.text.startsWith('[final-carrier:card:')
+        ? rewriteStructuredKey(row.text, pairs)
+        : row.text;
+      update.run(chatId, replyTo, provider, dedupeKey, text, row.row_key);
+    }
+  }
+
+  if (hasTable('agent_outbox')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, provider_message_id FROM agent_outbox').all();
+    const update = db.prepare('UPDATE agent_outbox SET chat_id = ?, provider_message_id = ? WHERE rowid = ?');
+    for (const row of rows) {
+      const provider = typeof row.provider_message_id === 'string' && row.provider_message_id !== ''
+        ? canonicalMessageId(row.provider_message_id)
+        : row.provider_message_id;
+      update.run(canonicalChatId(row.chat_id), provider, row.row_key);
+    }
+  }
+
+  for (const table of ['agent_sessions', 'chat_workspaces', 'chat_model_state']) {
+    if (!hasTable(table)) continue;
+    const keyColumn = table === 'agent_sessions' ? 'session_key' : 'chat_key';
+    const rows = db.prepare(`SELECT rowid AS row_key, ${keyColumn} AS key_value FROM ${table}`).all();
+    const update = db.prepare(`UPDATE ${table} SET ${keyColumn} = ? WHERE rowid = ?`);
+    for (const row of rows) update.run(rewriteStructuredKey(row.key_value), row.row_key);
+  }
+
+  if (hasTable('chat_auth')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id FROM chat_auth').all();
+    const update = db.prepare('UPDATE chat_auth SET chat_id = ? WHERE rowid = ?');
+    for (const row of rows) update.run(canonicalChatId(row.chat_id), row.row_key);
+  }
+
+  if (hasTable('chat_watermarks')) {
+    const rows = db.prepare(`
+      SELECT rowid AS row_key, chat_id, last_message_id, scan_last_message_id FROM chat_watermarks
+    `).all();
+    const update = db.prepare(`
+      UPDATE chat_watermarks SET chat_id = ?, last_message_id = ?, scan_last_message_id = ? WHERE rowid = ?
+    `);
+    for (const row of rows) {
+      const nullable = (value) => (typeof value === 'string' && value !== '' ? canonicalMessageId(value) : value);
+      update.run(canonicalChatId(row.chat_id), nullable(row.last_message_id), nullable(row.scan_last_message_id), row.row_key);
+    }
+  }
+
+  for (const table of ['chat_summaries', 'summary_generations']) {
+    if (!hasTable(table)) continue;
+    const rows = table === 'chat_summaries'
+      ? db.prepare('SELECT rowid AS row_key, chat_id, thread_key, covered_until_message_id FROM chat_summaries').all()
+      : db.prepare('SELECT rowid AS row_key, chat_id, thread_key FROM summary_generations').all();
+    for (const row of rows) {
+      if (table === 'chat_summaries') {
+        db.prepare(`
+          UPDATE chat_summaries SET chat_id = ?, thread_key = ?, covered_until_message_id = ? WHERE rowid = ?
+        `).run(
+          canonicalChatId(row.chat_id),
+          canonicalThreadKey(row.thread_key),
+          typeof row.covered_until_message_id === 'string' && row.covered_until_message_id !== ''
+            ? canonicalMessageId(row.covered_until_message_id)
+            : row.covered_until_message_id,
+          row.row_key,
+        );
+      } else {
+        db.prepare('UPDATE summary_generations SET chat_id = ?, thread_key = ? WHERE rowid = ?')
+          .run(canonicalChatId(row.chat_id), canonicalThreadKey(row.thread_key), row.row_key);
+      }
+    }
+  }
+
+  if (hasTable('enable_intents')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, trigger_message_id FROM enable_intents').all();
+    const update = db.prepare('UPDATE enable_intents SET chat_id = ?, trigger_message_id = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(
+        canonicalChatId(row.chat_id),
+        typeof row.trigger_message_id === 'string' && row.trigger_message_id !== ''
+          ? canonicalMessageId(row.trigger_message_id)
+          : row.trigger_message_id,
+        row.row_key,
+      );
+    }
+  }
+
+  if (hasTable('gate_decisions')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, message_ids FROM gate_decisions').all();
+    const update = db.prepare('UPDATE gate_decisions SET chat_id = ?, message_ids = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(canonicalChatId(row.chat_id), rewriteIdArrayJson(row.message_ids), row.row_key);
+    }
+  }
+
+  if (hasTable('reply_guard_events')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, message_ids FROM reply_guard_events').all();
+    const update = db.prepare('UPDATE reply_guard_events SET chat_id = ?, message_ids = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(canonicalChatId(row.chat_id), rewriteIdArrayJson(row.message_ids), row.row_key);
+    }
+  }
+
+  if (hasTable('reply_runs')) {
+    const rows = db.prepare(`
+      SELECT rowid AS row_key, chat_id, thread_key, trigger_message_id, trigger_message_ids_json, reply_to_message_id FROM reply_runs
+    `).all();
+    const update = db.prepare(`
+      UPDATE reply_runs SET chat_id = ?, thread_key = ?, trigger_message_id = ?, trigger_message_ids_json = ?,
+        reply_to_message_id = ? WHERE rowid = ?
+    `);
+    for (const row of rows) {
+      update.run(
+        canonicalChatId(row.chat_id),
+        canonicalThreadKey(row.thread_key),
+        canonicalMessageId(row.trigger_message_id),
+        rewriteIdArrayJson(row.trigger_message_ids_json),
+        typeof row.reply_to_message_id === 'string' && row.reply_to_message_id !== ''
+          ? canonicalMessageId(row.reply_to_message_id)
+          : row.reply_to_message_id,
+        row.row_key,
+      );
+    }
+  }
+
+  if (hasTable('reply_cards')) {
+    const rows = db.prepare(`
+      SELECT rowid AS row_key, chat_id, thread_key, trigger_message_id, reply_to_message_id, card_message_id, dedupe_key FROM reply_cards
+    `).all();
+    const update = db.prepare(`
+      UPDATE reply_cards SET chat_id = ?, thread_key = ?, trigger_message_id = ?, reply_to_message_id = ?,
+        card_message_id = ?, dedupe_key = ? WHERE rowid = ?
+    `);
+    for (const row of rows) {
+      const chatId = canonicalChatId(row.chat_id);
+      const triggerId = canonicalMessageId(row.trigger_message_id);
+      const replyTo = typeof row.reply_to_message_id === 'string' && row.reply_to_message_id !== ''
+        ? canonicalMessageId(row.reply_to_message_id)
+        : row.reply_to_message_id;
+      const cardMessageId = typeof row.card_message_id === 'string' && row.card_message_id !== ''
+        ? canonicalMessageId(row.card_message_id)
+        : row.card_message_id;
+      update.run(
+        chatId,
+        canonicalThreadKey(row.thread_key),
+        triggerId,
+        replyTo,
+        cardMessageId,
+        rewriteStructuredKey(row.dedupe_key, [[row.chat_id, chatId], [row.trigger_message_id, triggerId]]),
+        row.row_key,
+      );
+    }
+  }
+
+  for (const table of ['pending_approvals', 'question_requests', 'attachment_reviews']) {
+    if (!hasTable(table)) continue;
+    const rows = db.prepare(`SELECT rowid AS row_key, chat_id, message_id, payload_json FROM ${table}`).all();
+    const update = db.prepare(`UPDATE ${table} SET chat_id = ?, message_id = ?, payload_json = ? WHERE rowid = ?`);
+    for (const row of rows) {
+      update.run(
+        canonicalChatId(row.chat_id),
+        typeof row.message_id === 'string' && row.message_id !== '' ? canonicalMessageId(row.message_id) : row.message_id,
+        rewriteIdPayloadJson(row.payload_json),
+        row.row_key,
+      );
+    }
+  }
+
+  if (hasTable('pending_config_change')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, operation_json FROM pending_config_change').all();
+    const update = db.prepare('UPDATE pending_config_change SET chat_id = ?, operation_json = ? WHERE rowid = ?');
+    for (const row of rows) {
+      update.run(canonicalChatId(row.chat_id), rewriteIdPayloadJson(row.operation_json), row.row_key);
+    }
+  }
+
+  if (hasTable('reply_sends')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id FROM reply_sends').all();
+    const update = db.prepare('UPDATE reply_sends SET chat_id = ? WHERE rowid = ?');
+    for (const row of rows) update.run(canonicalChatId(row.chat_id), row.row_key);
+  }
+
+  if (hasTable('message_reactions')) {
+    const rows = db.prepare('SELECT rowid AS row_key, message_id FROM message_reactions').all();
+    const update = db.prepare('UPDATE message_reactions SET message_id = ? WHERE rowid = ?');
+    for (const row of rows) update.run(canonicalMessageId(row.message_id), row.row_key);
+  }
+
+  if (hasTable('protected_messages')) {
+    const rows = db.prepare('SELECT rowid AS row_key, message_id FROM protected_messages').all();
+    const update = db.prepare('UPDATE protected_messages SET message_id = ? WHERE rowid = ?');
+    for (const row of rows) update.run(canonicalMessageId(row.message_id), row.row_key);
+  }
+
+  if (hasTable('memories')) {
+    const rows = db.prepare('SELECT rowid AS row_key, chat_id, platform, source_message_ids FROM memories').all();
+    const update = db.prepare('UPDATE memories SET chat_id = ?, source_message_ids = ? WHERE rowid = ?');
+    for (const row of rows) {
+      const platform = typeof row.platform === 'string' && row.platform !== '' ? row.platform : 'feishu';
+      const chatId = row.chat_id === 'global' ? 'global' : canonicalChatId(row.chat_id, platform);
+      update.run(chatId, rewriteIdArrayJson(row.source_message_ids, platform), row.row_key);
+    }
+  }
+}
+
 function migrate(db, dbPath) {
   const row = db.prepare('PRAGMA user_version').get();
   const version = Number(row?.user_version ?? 0);
@@ -1506,6 +1844,7 @@ function migrate(db, dbPath) {
     ensureChatAuthSchema(db);
     ensureConfigChangesSchema(db);
     ensureEnableIntentsSchema(db);
+    if (version < 35) migrateFeishuIds(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
   } catch (error) {
@@ -1579,16 +1918,24 @@ export class ColleagueStore {
   }
 
   recordInboundMessage(message) {
-    const messageId = requireNonEmptyString(message?.messageId, 'message.messageId');
-    const platform = optionalString(message?.platform) ?? 'feishu';
-    const chatId = requireNonEmptyString(message?.chatId, 'message.chatId');
+    const rawMessageId = requireNonEmptyString(message?.messageId, 'message.messageId');
+    const platform = optionalString(message?.platform) ?? platformOfId(rawMessageId) ?? 'feishu';
+    const messageId = canonicalMessageId(rawMessageId, platform);
+    const chatId = canonicalChatId(requireNonEmptyString(message?.chatId, 'message.chatId'), platform);
+    const canonicalOptional = (value) => {
+      const text = optionalString(value);
+      return text ? canonicalMessageId(text, platform) : text;
+    };
+    const threadId = canonicalOptional(message.threadId);
+    const rootId = canonicalOptional(message.rootId);
+    const parentId = canonicalOptional(message.parentId);
     const senderId = requireNonEmptyString(message?.senderId, 'message.senderId');
     const msgType = requireNonEmptyString(message?.msgType, 'message.msgType');
     const chatType = requireNonEmptyString(message?.chatType, 'message.chatType');
     const senderType = requireNonEmptyString(message?.senderType, 'message.senderType');
     const createdAt = Number(message?.createdAt);
     if (!Number.isFinite(createdAt) || createdAt <= 0) throw new TypeError('message.createdAt 应为毫秒时间戳');
-    const eventId = optionalString(message.eventId);
+    const eventId = rewriteFeishuTokens(optionalString(message.eventId));
     const receivedAt = this.now();
     const source = typeof message.source === 'string' && message.source !== '' ? message.source : 'event';
     const incomingConfirmed = source === 'event' && CONFIRMED_SENDER_TYPES.has(senderType);
@@ -1660,9 +2007,9 @@ export class ColleagueStore {
         platform,
         chatId,
         chatType,
-        optionalString(message.threadId),
-        optionalString(message.rootId),
-        optionalString(message.parentId),
+        threadId,
+        rootId,
+        parentId,
         senderId,
         senderType,
         optionalString(message.senderName),
@@ -1687,19 +2034,24 @@ export class ColleagueStore {
   }
 
   recordSimpleEvent({ eventId, kind, messageId = null }) {
-    const id = requireNonEmptyString(eventId, 'eventId');
+    const id = rewriteFeishuTokens(requireNonEmptyString(eventId, 'eventId'));
     const eventKind = requireNonEmptyString(kind, 'kind');
     return this.#transaction(() => {
       const seen = this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(id);
       if (seen) return false;
       this.db.prepare('INSERT INTO seen_events(event_id, kind, message_id, received_at) VALUES (?, ?, ?, ?)')
-        .run(id, eventKind, optionalString(messageId), this.now());
+        .run(
+          id,
+          eventKind,
+          optionalString(messageId) ? canonicalMessageId(optionalString(messageId)) : null,
+          this.now(),
+        );
       return true;
     });
   }
 
   recordRecallTombstone(messageId) {
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     return this.#transaction(() => {
       const now = this.now();
       const inserted = insertTombstoneDb(this.db, id, now);
@@ -1730,13 +2082,13 @@ export class ColleagueStore {
 
   isMessageTombstoned(messageId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     return isTombstonedDb(this.db, id);
   }
 
   recordMessageRecall({ eventId = null, messageId, source = null } = {}) {
-    const id = requireNonEmptyString(messageId, 'messageId');
-    const normalizedEventId = optionalString(eventId);
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
+    const normalizedEventId = rewriteFeishuTokens(optionalString(eventId));
     const recallSource = optionalString(source);
     return this.#transaction(() => {
       const now = this.now();
@@ -1751,9 +2103,9 @@ export class ColleagueStore {
 
   recordGateDecision(decision) {
     this.#assertOpen();
-    const chatId = requireNonEmptyString(decision?.chatId, 'gateDecision.chatId');
+    const chatId = canonicalChatId(requireNonEmptyString(decision?.chatId, 'gateDecision.chatId'));
     const messageIds = Array.isArray(decision?.messageIds)
-      ? decision.messageIds.filter((id) => typeof id === 'string' && id !== '')
+      ? decision.messageIds.filter((id) => typeof id === 'string' && id !== '').map((id) => canonicalMessageId(id))
       : [];
     const confidence = Number(decision?.confidence);
     this.db.prepare(`
@@ -1780,7 +2132,7 @@ export class ColleagueStore {
     const rows = chatId === null
       ? this.db.prepare('SELECT * FROM gate_decisions ORDER BY id DESC LIMIT ?').all(bounded)
       : this.db.prepare('SELECT * FROM gate_decisions WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
-        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+        .all(canonicalChatId(requireNonEmptyString(chatId, 'chatId')), bounded);
     return rows.map((row) => ({
       id: row.id,
       chatId: row.chat_id,
@@ -1796,7 +2148,7 @@ export class ColleagueStore {
   }
 
   markMessageDeleted(messageId) {
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     return this.#transaction(() => {
       const existing = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
       if (!existing) return false;
@@ -1828,12 +2180,13 @@ export class ColleagueStore {
 
   getMessage(messageId) {
     this.#assertOpen();
-    return mapMessage(this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId));
+    const id = canonicalMessageId(messageId);
+    return mapMessage(this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id));
   }
 
   updateMessageReplyState(messageId, { replyState = null, phase = null, runId = undefined, now = this.now() } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     const sets = [];
     const values = [];
     if (typeof replyState === 'string' && replyState !== '') {
@@ -1890,7 +2243,7 @@ export class ColleagueStore {
 
   listRecentChatMessages(chatId, limit = 20) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
     const rows = this.db.prepare(`
       SELECT * FROM messages
@@ -1928,7 +2281,7 @@ export class ColleagueStore {
 
   searchMessagesInChat(chatId, query, limit = 5) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     if (Array.isArray(query)) {
       const terms = normalizeSearchTerms(query);
       if (terms.length === 0) return [];
@@ -1996,9 +2349,11 @@ export class ColleagueStore {
 
   listThreadMessages(chatId, { threadId = null, rootId = null, limit = 10 } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 50);
-    const keys = [threadId, rootId].filter((value) => typeof value === 'string' && value !== '');
+    const keys = [threadId, rootId]
+      .filter((value) => typeof value === 'string' && value !== '')
+      .map((value) => canonicalMessageId(value));
     if (keys.length === 0) return [];
     const conditions = keys.map(() => '(thread_id = ? OR root_id = ?)').join(' OR ');
     const params = keys.flatMap((key) => [key, key]);
@@ -2013,17 +2368,17 @@ export class ColleagueStore {
 
   hasSimpleEvent(eventId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(eventId, 'eventId');
+    const id = rewriteFeishuTokens(requireNonEmptyString(eventId, 'eventId'));
     return Boolean(this.db.prepare('SELECT 1 AS hit FROM seen_events WHERE event_id = ?').get(id));
   }
 
   recordPendingGroup(chatId, { addedBy = null, memberVersion = null, eventId = null, now = this.now() } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const at = Math.trunc(Number(now));
     const version = memberVersion === null || memberVersion === undefined ? null : Math.trunc(Number(memberVersion));
     const added = optionalString(addedBy);
-    const event = optionalString(eventId);
+    const event = rewriteFeishuTokens(optionalString(eventId));
     const existing = this.db.prepare('SELECT * FROM pending_groups WHERE chat_id = ?').get(id);
     if (!existing) {
       this.db.prepare(`
@@ -2059,14 +2414,14 @@ export class ColleagueStore {
 
   getPendingGroup(chatId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const row = this.db.prepare('SELECT * FROM pending_groups WHERE chat_id = ?').get(id);
     return row ? mapPendingGroupRow(row) : null;
   }
 
   markPendingGroupConsumed(chatId, { memberVersion = null, intentId = null, now = this.now() } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const at = Math.trunc(Number(now));
     if (memberVersion !== null && memberVersion !== undefined) {
       return this.db.prepare(`
@@ -2082,7 +2437,7 @@ export class ColleagueStore {
 
   deletePendingGroup(chatId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     return this.db.prepare('DELETE FROM pending_groups WHERE chat_id = ?').run(id).changes > 0;
   }
 
@@ -2101,8 +2456,8 @@ export class ColleagueStore {
     dedupeKey, chatId, replyToMessageId = null, text,
     purpose = 'text', kind = 'text', orderIndex = 0, isFinal = false, expiresAt = null, payload = null,
   }) {
-    const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
-    const targetChatId = requireNonEmptyString(chatId, 'chatId');
+    const key = rewriteFeishuTokens(requireNonEmptyString(dedupeKey, 'dedupeKey'));
+    const targetChatId = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const body = requireNonEmptyString(text, 'text');
     return this.#transaction(() => {
       const existing = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(key);
@@ -2113,7 +2468,12 @@ export class ColleagueStore {
           purpose, kind, stage, order_index, expires_at, is_final, payload_json)
         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, 'intent', ?, ?, ?, ?)
       `).run(
-        key, targetChatId, optionalString(replyToMessageId), body, at, at,
+        key,
+        targetChatId,
+        optionalString(replyToMessageId) ? canonicalMessageId(replyToMessageId) : null,
+        body,
+        at,
+        at,
         typeof purpose === 'string' && purpose !== '' ? purpose : 'text',
         typeof kind === 'string' && kind !== '' ? kind : 'text',
         Math.max(0, Math.trunc(Number(orderIndex) || 0)),
@@ -2142,6 +2502,7 @@ export class ColleagueStore {
     if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
     const at = this.now();
     const attempt = status === 'sending' ? 1 : 0;
+    const provider = optionalString(providerMessageId) ? canonicalMessageId(providerMessageId) : null;
     return this.#transaction(() => {
       const before = this.db.prepare('SELECT * FROM outbox WHERE id = ?').get(id);
       if (!before) throw new Error(`找不到出站记录 ${id}`);
@@ -2153,7 +2514,7 @@ export class ColleagueStore {
             payload_json = COALESCE(?, payload_json), updated_at = ?
         WHERE id = ?
       `).run(
-        status, status, attempt, providerMessageId, text, error, bootId,
+        status, status, attempt, provider, text, error, bootId,
         nextAttemptAt === null || nextAttemptAt === undefined ? null : Math.trunc(Number(nextAttemptAt)),
         expiresAt === null || expiresAt === undefined ? null : Math.trunc(Number(expiresAt)),
         payload === null || payload === undefined ? null : JSON.stringify(payload),
@@ -2200,7 +2561,7 @@ export class ColleagueStore {
 
   listSentOutbox(chatId, limit = 50) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200);
     return this.db.prepare(`
       ${OUTBOX_CLASSIFIED_CTE}
@@ -2414,7 +2775,7 @@ export class ColleagueStore {
     if (carrierKind !== 'card' && carrierKind !== 'text') {
       throw new TypeError(`carrierKind 必须为 card 或 text：${carrierKind}`);
     }
-    const providerId = requireNonEmptyString(providerMessageId, 'providerMessageId');
+    const providerId = canonicalMessageId(requireNonEmptyString(providerMessageId, 'providerMessageId'));
     let normalizedCarrierKey = null;
     if (carrierKind === 'card') {
       normalizedCarrierKey = requireNonEmptyString(carrierKey, 'carrierKey');
@@ -2672,12 +3033,13 @@ export class ColleagueStore {
 
   closeCardInstance(cardKey, { outcome = 'cancelled', providerMessageId = null } = {}) {
     this.#assertOpen();
-    const parsed = parseCardKey(cardKey);
+    const canonicalCardKey = rewriteFeishuTokens(cardKey);
+    const parsed = parseCardKey(canonicalCardKey);
     if (!CARD_CLOSE_OUTCOMES.has(outcome)) {
       throw new TypeError(`未知的卡片关闭结局：${outcome}`);
     }
     const at = this.now();
-    const closedKey = `${cardKey}:closed`;
+    const closedKey = `${canonicalCardKey}:closed`;
     return this.#transaction(() => {
       const existingClosed = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(closedKey);
       if (existingClosed) {
@@ -2685,25 +3047,27 @@ export class ColleagueStore {
           closed: false,
           alreadyClosed: true,
           outcome,
-          cardKey,
+          cardKey: canonicalCardKey,
           entry: mapOutbox(existingClosed),
           instanceEntry: null,
         };
       }
-      const instance = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(cardKey);
+      const instance = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(canonicalCardKey);
       let instanceEntry = null;
       if (instance) {
         if (instance.status === 'pending' || instance.status === 'sending') {
           this.db.prepare(`
             UPDATE outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE dedupe_key = ?
-          `).run(`card-closed:${outcome}`, at, cardKey);
-          const updated = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(cardKey);
+          `).run(`card-closed:${outcome}`, at, canonicalCardKey);
+          const updated = this.db.prepare('SELECT * FROM outbox WHERE dedupe_key = ?').get(canonicalCardKey);
           instanceEntry = mapOutbox(updated);
         } else {
           instanceEntry = mapOutbox(instance);
         }
       }
-      const providerId = optionalString(providerMessageId) ?? instance?.provider_message_id ?? null;
+      const providerId = optionalString(providerMessageId)
+        ? canonicalMessageId(providerMessageId)
+        : (instance?.provider_message_id ?? null);
       this.db.prepare(`
         INSERT INTO outbox(
           dedupe_key, chat_id, reply_to_message_id, text, status, attempt,
@@ -2724,7 +3088,7 @@ export class ColleagueStore {
         closed: true,
         alreadyClosed: false,
         outcome,
-        cardKey,
+        cardKey: canonicalCardKey,
         entry: mapOutbox(entry),
         instanceEntry,
       };
@@ -2733,13 +3097,14 @@ export class ColleagueStore {
 
   isCardClosed(cardKey) {
     this.#assertOpen();
-    parseCardKey(cardKey);
-    return Boolean(this.db.prepare('SELECT 1 AS hit FROM outbox WHERE dedupe_key = ?').get(`${cardKey}:closed`));
+    const canonicalCardKey = rewriteFeishuTokens(cardKey);
+    parseCardKey(canonicalCardKey);
+    return Boolean(this.db.prepare('SELECT 1 AS hit FROM outbox WHERE dedupe_key = ?').get(`${canonicalCardKey}:closed`));
   }
 
   createAgentOutboxIntent({ dedupeKey, chatId, msgType, content, attribution = null, origin = null }) {
     const key = requireNonEmptyString(dedupeKey, 'dedupeKey');
-    const targetChatId = requireNonEmptyString(chatId, 'chatId');
+    const targetChatId = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const kind = requireNonEmptyString(msgType, 'msgType');
     const body = requireNonEmptyString(content, 'content');
     return this.#transaction(() => {
@@ -2780,12 +3145,13 @@ export class ColleagueStore {
     if (!OUTBOX_STATUSES.has(status)) throw new TypeError(`未知的出站状态：${status}`);
     const at = this.now();
     const attempt = status === 'sending' ? 1 : 0;
+    const provider = optionalString(providerMessageId) ? canonicalMessageId(providerMessageId) : null;
     const result = this.db.prepare(`
       UPDATE agent_outbox
       SET status = ?, attempt = attempt + ?, provider_message_id = COALESCE(?, provider_message_id),
           last_error = ?, updated_at = ?
       WHERE id = ?
-    `).run(status, attempt, providerMessageId, error, at, id);
+    `).run(status, attempt, provider, error, at, id);
     if (result.changes === 0) throw new Error(`找不到 Agent 代发记录 ${id}`);
     return this.getAgentOutbox(id);
   }
@@ -2798,14 +3164,14 @@ export class ColleagueStore {
 
   getAgentSession(sessionKey) {
     this.#assertOpen();
-    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(sessionKey, 'sessionKey'));
     const row = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
     return typeof row?.session_id === 'string' && row.session_id !== '' ? row.session_id : null;
   }
 
   setAgentSession(sessionKey, sessionId) {
     this.#assertOpen();
-    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(sessionKey, 'sessionKey'));
     const id = requireNonEmptyString(sessionId, 'sessionId');
     this.#transaction(() => {
       const existing = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
@@ -2824,7 +3190,7 @@ export class ColleagueStore {
 
   deleteAgentSession(sessionKey) {
     this.#assertOpen();
-    const key = requireNonEmptyString(sessionKey, 'sessionKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(sessionKey, 'sessionKey'));
     return this.#transaction(() => {
       const existing = this.db.prepare('SELECT session_id FROM agent_sessions WHERE session_key = ?').get(key);
       const deleted = this.db.prepare('DELETE FROM agent_sessions WHERE session_key = ?').run(key).changes > 0;
@@ -2838,7 +3204,7 @@ export class ColleagueStore {
   deleteAgentSessionsForChat(colleagueId, chatId) {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
-    const chat = requireNonEmptyString(chatId, 'chatId');
+    const chat = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const base = `${colleague}:${chat}`;
     return this.#transaction(() => {
       const pattern = `${escapeLike(base)}:%`;
@@ -2856,12 +3222,12 @@ export class ColleagueStore {
   hasAgentSessionForConversation(colleagueId, chatId, threadKey = '') {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
-    const chat = requireNonEmptyString(chatId, 'chatId');
+    const chat = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const base = `${colleague}:${chat}`;
     const rows = this.db.prepare(`
       SELECT session_key FROM agent_sessions WHERE session_key = ? OR session_key LIKE ? ESCAPE '\\'
     `).all(base, `${escapeLike(base)}:%`);
-    const thread = typeof threadKey === 'string' ? threadKey : '';
+    const thread = typeof threadKey === 'string' && threadKey !== '' ? canonicalThreadKey(threadKey) : '';
     if (thread !== '') {
       const suffix = `:thread:${thread}`;
       return rows.some((row) => row.session_key === `${base}${suffix}`
@@ -2931,7 +3297,7 @@ export class ColleagueStore {
 
   getChatWorkspace(chatKey) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const row = this.db.prepare('SELECT workspace_id, config_binding, updated_at FROM chat_workspaces WHERE chat_key = ?').get(key);
     if (!row) return null;
     return {
@@ -2943,7 +3309,7 @@ export class ColleagueStore {
 
   setChatWorkspace(chatKey, workspaceId, configBinding) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const workspace = requireNonEmptyString(workspaceId, 'workspaceId');
     const binding = requireNonEmptyString(configBinding, 'configBinding');
     this.db.prepare(`
@@ -2958,7 +3324,7 @@ export class ColleagueStore {
 
   deleteChatWorkspace(chatKey) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     return this.db.prepare('DELETE FROM chat_workspaces WHERE chat_key = ?').run(key).changes > 0;
   }
 
@@ -2970,7 +3336,7 @@ export class ColleagueStore {
 
   getChatModelState(chatKey, role) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const modelRole = requireModelRole(role);
     const row = this.db.prepare(`
       SELECT chat_key, role, following_default, provider, model, reasoning_effort, updated_at
@@ -2981,7 +3347,7 @@ export class ColleagueStore {
 
   listChatModelStates(chatKey) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     return this.db.prepare(`
       SELECT chat_key, role, following_default, provider, model, reasoning_effort, updated_at
       FROM chat_model_state WHERE chat_key = ? ORDER BY role ASC
@@ -2990,7 +3356,7 @@ export class ColleagueStore {
 
   setChatModelOverride(chatKey, role, selection) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const modelRole = requireModelRole(role);
     const provider = requireNonEmptyString(selection?.provider, 'selection.provider');
     const model = requireNonEmptyString(selection?.model, 'selection.model');
@@ -3011,7 +3377,7 @@ export class ColleagueStore {
 
   setChatModelFollowingDefault(chatKey, role) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const modelRole = requireModelRole(role);
     this.db.prepare(`
       INSERT INTO chat_model_state(chat_key, role, following_default, provider, model, reasoning_effort, updated_at)
@@ -3027,7 +3393,7 @@ export class ColleagueStore {
 
   deleteChatModelState(chatKey, role) {
     this.#assertOpen();
-    const key = requireNonEmptyString(chatKey, 'chatKey');
+    const key = rewriteFeishuTokens(requireNonEmptyString(chatKey, 'chatKey'));
     const modelRole = requireModelRole(role);
     return this.db.prepare('DELETE FROM chat_model_state WHERE chat_key = ? AND role = ?').run(key, modelRole).changes > 0;
   }
@@ -3035,7 +3401,7 @@ export class ColleagueStore {
   deleteChatModelStatesForChat(colleagueId, chatId) {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
-    const chat = requireNonEmptyString(chatId, 'chatId');
+    const chat = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const base = `${colleague}:${chat}`;
     const pattern = `${escapeLike(base)}:%`;
     return this.db.prepare(`
@@ -3053,7 +3419,7 @@ export class ColleagueStore {
   recordReplySent(colleagueId, chatId, sentAt = this.now()) {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
-    const chat = requireNonEmptyString(chatId, 'chatId');
+    const chat = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const at = Number(sentAt);
     if (!Number.isFinite(at) || at <= 0) throw new TypeError('sentAt 应为毫秒时间戳');
     const cutoff = at - 24 * 60 * 60 * 1000;
@@ -3069,7 +3435,7 @@ export class ColleagueStore {
   listReplySentTimes(colleagueId, chatId, since = 0) {
     this.#assertOpen();
     const colleague = requireNonEmptyString(colleagueId, 'colleagueId');
-    const chat = requireNonEmptyString(chatId, 'chatId');
+    const chat = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const from = Number(since);
     if (!Number.isFinite(from)) throw new TypeError('since 应为毫秒时间戳');
     return this.db.prepare(`
@@ -3082,11 +3448,11 @@ export class ColleagueStore {
   recordReplyGuardEvent(event) {
     this.#assertOpen();
     const colleagueId = requireNonEmptyString(event?.colleagueId, 'guardEvent.colleagueId');
-    const chatId = requireNonEmptyString(event?.chatId, 'guardEvent.chatId');
+    const chatId = canonicalChatId(requireNonEmptyString(event?.chatId, 'guardEvent.chatId'));
     const reason = requireNonEmptyString(event?.reason, 'guardEvent.reason');
     const action = requireNonEmptyString(event?.action, 'guardEvent.action');
     const messageIds = Array.isArray(event?.messageIds)
-      ? event.messageIds.filter((id) => typeof id === 'string' && id !== '')
+      ? event.messageIds.filter((id) => typeof id === 'string' && id !== '').map((id) => canonicalMessageId(id))
       : [];
     const rawRetryAt = event?.retryAt;
     const retryAt = typeof rawRetryAt === 'number' && Number.isFinite(rawRetryAt) ? Math.trunc(rawRetryAt) : null;
@@ -3104,7 +3470,7 @@ export class ColleagueStore {
     const rows = chatId === null
       ? this.db.prepare('SELECT * FROM reply_guard_events ORDER BY id DESC LIMIT ?').all(bounded)
       : this.db.prepare('SELECT * FROM reply_guard_events WHERE chat_id = ? ORDER BY id DESC LIMIT ?')
-        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+        .all(canonicalChatId(requireNonEmptyString(chatId, 'chatId')), bounded);
     return rows.map((row) => ({
       id: row.id,
       colleagueId: row.colleague_id,
@@ -3121,7 +3487,7 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(entry?.id, 'approval.id');
     const colleagueId = requireNonEmptyString(entry?.colleagueId, 'approval.colleagueId');
-    const chatId = requireNonEmptyString(entry?.chatId, 'approval.chatId');
+    const chatId = canonicalChatId(requireNonEmptyString(entry?.chatId, 'approval.chatId'));
     const createdAt = Number(entry?.createdAt);
     const expiresAt = Number(entry?.expiresAt);
     if (!Number.isFinite(createdAt) || !Number.isFinite(expiresAt)) throw new TypeError('审批时间应为毫秒时间戳');
@@ -3131,7 +3497,9 @@ export class ColleagueStore {
       colleagueId,
       colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
       chatId,
-      replyToMessageId: typeof entry.replyToMessageId === 'string' ? entry.replyToMessageId : '',
+      replyToMessageId: typeof entry.replyToMessageId === 'string' && entry.replyToMessageId !== ''
+        ? canonicalMessageId(entry.replyToMessageId)
+        : '',
       replyInThread: entry.replyInThread === true,
       requesterName: typeof entry.requesterName === 'string' ? entry.requesterName : '',
       toolName: typeof entry.toolName === 'string' ? entry.toolName : '',
@@ -3141,7 +3509,7 @@ export class ColleagueStore {
       authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
       createdAt: Math.trunc(createdAt),
       expiresAt: Math.trunc(expiresAt),
-      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? canonicalMessageId(entry.messageId) : null,
       status: typeof entry.status === 'string' ? entry.status : 'pending',
       decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
       locale: entry.locale === 'en-US' ? 'en-US' : 'zh-CN',
@@ -3189,7 +3557,7 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(entry?.id, 'question.id');
     const colleagueId = requireNonEmptyString(entry?.colleagueId, 'question.colleagueId');
-    const chatId = requireNonEmptyString(entry?.chatId, 'question.chatId');
+    const chatId = canonicalChatId(requireNonEmptyString(entry?.chatId, 'question.chatId'));
     const createdAt = Number(entry?.createdAt);
     if (!Number.isFinite(createdAt)) throw new TypeError('提问时间应为毫秒时间戳');
     const payload = {
@@ -3198,7 +3566,9 @@ export class ColleagueStore {
       colleagueId,
       colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
       chatId,
-      replyToMessageId: typeof entry.replyToMessageId === 'string' ? entry.replyToMessageId : '',
+      replyToMessageId: typeof entry.replyToMessageId === 'string' && entry.replyToMessageId !== ''
+        ? canonicalMessageId(entry.replyToMessageId)
+        : '',
       replyInThread: entry.replyInThread === true,
       requesterName: typeof entry.requesterName === 'string' ? entry.requesterName : '',
       requesterId: typeof entry.requesterId === 'string' ? entry.requesterId : '',
@@ -3207,7 +3577,7 @@ export class ColleagueStore {
       authorizedIds: entry.authorizedIds instanceof Set ? [...entry.authorizedIds] : (Array.isArray(entry.authorizedIds) ? entry.authorizedIds : []),
       authorizedPeople: Array.isArray(entry.authorizedPeople) ? entry.authorizedPeople : [],
       createdAt: Math.trunc(createdAt),
-      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? canonicalMessageId(entry.messageId) : null,
       status: typeof entry.status === 'string' ? entry.status : 'pending',
       decidedBy: typeof entry.decidedBy === 'string' && entry.decidedBy !== '' ? entry.decidedBy : null,
       locale: entry.locale === 'en-US' ? 'en-US' : 'zh-CN',
@@ -3254,14 +3624,14 @@ export class ColleagueStore {
     this.#assertOpen();
     const id = requireNonEmptyString(entry?.id, 'attachmentReview.id');
     const colleagueId = requireNonEmptyString(entry?.colleagueId, 'attachmentReview.colleagueId');
-    const chatId = requireNonEmptyString(entry?.chatId, 'attachmentReview.chatId');
+    const chatId = canonicalChatId(requireNonEmptyString(entry?.chatId, 'attachmentReview.chatId'));
     const createdAt = Number(entry?.createdAt);
     const payload = {
       id,
       colleagueId,
       colleagueLabel: typeof entry.colleagueLabel === 'string' ? entry.colleagueLabel : '',
       chatId,
-      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? entry.messageId : null,
+      messageId: typeof entry.messageId === 'string' && entry.messageId !== '' ? canonicalMessageId(entry.messageId) : null,
       fileName: typeof entry.fileName === 'string' ? entry.fileName : '',
       replyInThread: entry.replyInThread === true,
       authorizedIds: entry.authorizedIds instanceof Set ? [...entry.authorizedIds] : (Array.isArray(entry.authorizedIds) ? entry.authorizedIds : []),
@@ -3329,7 +3699,7 @@ export class ColleagueStore {
 
   listChatMessages(chatId, { before = null, after = null, limit = 20 } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 20), 1), 100);
     const conditions = ['chat_id = ?', 'deleted = 0'];
     const params = [id];
@@ -3354,7 +3724,9 @@ export class ColleagueStore {
     this.#assertOpen();
     const unique = [];
     for (const id of Array.isArray(ids) ? ids : []) {
-      if (typeof id === 'string' && id.trim() !== '' && !unique.includes(id.trim())) unique.push(id.trim());
+      if (typeof id !== 'string' || id.trim() === '') continue;
+      const canonical = canonicalMessageId(id.trim());
+      if (!unique.includes(canonical)) unique.push(canonical);
     }
     if (unique.length === 0) return [];
     const bounded = unique.slice(0, 100);
@@ -3363,7 +3735,7 @@ export class ColleagueStore {
     let chatFilter = '';
     if (typeof chatId === 'string' && chatId !== '') {
       chatFilter = ' AND chat_id = ?';
-      params.push(chatId);
+      params.push(canonicalChatId(chatId));
     }
     return this.db.prepare(`SELECT * FROM messages WHERE message_id IN (${placeholders})${chatFilter}`)
       .all(...params)
@@ -3372,14 +3744,14 @@ export class ColleagueStore {
 
   updateInboundMessage(messageId, patch = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     const input = patch !== null && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
     const outcome = resolveUpdateOutcome(input);
     if (!UPDATE_OUTCOMES.has(outcome)) throw new TypeError(`未知的回源结果分类：${outcome}`);
     const at = this.now();
     return this.#transaction(() => {
       if (outcome === 'deleted') {
-        const result = recallMessageDb(this.db, id, { eventId: optionalString(input.eventId), now: at });
+        const result = recallMessageDb(this.db, id, { eventId: rewriteFeishuTokens(optionalString(input.eventId)), now: at });
         const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(id);
         return {
           updated: result.messageUpdated,
@@ -3499,13 +3871,13 @@ export class ColleagueStore {
   // 网关回源 seq 状态回收后同步清空该消息的已应用序号，避免重新从 1 开始的合法回源被误判为旧响应。
   resetFetchSequence(messageId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     return this.#appliedFetchSeq.delete(id);
   }
 
   updateMessageContent(messageId, { contentText = null, rawContent = null, deleted = false, updateTime = null } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     const text = typeof contentText === 'string' && contentText !== '' ? contentText : null;
     const raw = typeof rawContent === 'string' && rawContent !== '' ? rawContent : null;
     const nextUpdateTime = Number.isFinite(Number(updateTime)) && Number(updateTime) > 0 ? Math.trunc(Number(updateTime)) : null;
@@ -3613,8 +3985,8 @@ export class ColleagueStore {
 
   getChatSummary(chatId, threadKey = '') {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
-    const key = typeof threadKey === 'string' ? threadKey : '';
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
+    const key = canonicalThreadKey(typeof threadKey === 'string' ? threadKey : '');
     const row = this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? AND thread_key = ?').get(id, key);
     if (!row || row.status !== 'active') return null;
     return mapChatSummary(row);
@@ -3622,8 +3994,8 @@ export class ColleagueStore {
 
   getChatSummaryState(chatId, threadKey = '') {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
-    const key = typeof threadKey === 'string' ? threadKey : '';
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
+    const key = canonicalThreadKey(typeof threadKey === 'string' ? threadKey : '');
     const at = this.now();
     return this.#transaction(() => {
       this.db.prepare(`
@@ -3710,7 +4082,7 @@ export class ColleagueStore {
 
   markChatSummaryStale(chatId, threadKey = null) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const at = this.now();
     return this.#transaction(() => {
       if (threadKey === null) {
@@ -3722,7 +4094,7 @@ export class ColleagueStore {
         for (const key of scopes) bumpSummaryScopeDb(this.db, id, key, at);
         return changes;
       }
-      const key = typeof threadKey === 'string' ? threadKey : '';
+      const key = canonicalThreadKey(typeof threadKey === 'string' ? threadKey : '');
       const changes = this.db.prepare(`
         UPDATE chat_summaries SET status = 'stale', updated_at = ?
         WHERE chat_id = ? AND thread_key = ? AND status IN ('active', 'pending_rebuild')
@@ -3734,8 +4106,8 @@ export class ColleagueStore {
 
   deleteChatSummary(chatId, threadKey = '') {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
-    const key = typeof threadKey === 'string' ? threadKey : '';
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
+    const key = canonicalThreadKey(typeof threadKey === 'string' ? threadKey : '');
     const at = this.now();
     return this.#transaction(() => {
       const hasGeneration = Boolean(this.db.prepare(`
@@ -3751,7 +4123,7 @@ export class ColleagueStore {
 
   deleteChatSummaries(chatId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const at = this.now();
     return this.#transaction(() => {
       const scopes = listRegisteredSummaryScopesDb(this.db, id);
@@ -3766,13 +4138,13 @@ export class ColleagueStore {
     const rows = chatId === null
       ? this.db.prepare('SELECT * FROM chat_summaries ORDER BY updated_at DESC LIMIT ?').all(bounded)
       : this.db.prepare('SELECT * FROM chat_summaries WHERE chat_id = ? ORDER BY updated_at DESC LIMIT ?')
-        .all(requireNonEmptyString(chatId, 'chatId'), bounded);
+        .all(canonicalChatId(requireNonEmptyString(chatId, 'chatId')), bounded);
     return rows.map(mapChatSummary);
   }
 
   listMessagesForSummary(chatId, { threadKey = '', afterCreatedAt = null, afterMessageId = null, latest = false, limit = 200 } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const bounded = Math.min(Math.max(Math.trunc(Number(limit) || 200), 1), 500);
     const conditions = [
       'm.chat_id = ?',
@@ -3782,14 +4154,15 @@ export class ColleagueStore {
     ];
     const params = [id];
     if (typeof threadKey === 'string' && threadKey !== '') {
+      const canonicalThread = canonicalThreadKey(threadKey);
       conditions.push('(m.message_id = ? OR m.root_id = ? OR m.thread_id = ?)');
-      params.push(threadKey, threadKey, threadKey);
+      params.push(canonicalThread, canonicalThread, canonicalThread);
     }
     const afterAt = Number.isFinite(Number(afterCreatedAt)) && afterCreatedAt !== null && afterCreatedAt !== undefined
       ? Math.trunc(Number(afterCreatedAt))
       : null;
     if (afterAt !== null) {
-      const afterId = optionalString(afterMessageId) ?? '';
+      const afterId = optionalString(afterMessageId) ? canonicalMessageId(afterMessageId) : '';
       conditions.push('(m.created_at > ? OR (m.created_at = ? AND m.message_id > ?))');
       params.push(afterAt, afterAt, afterId);
     }
@@ -3818,8 +4191,9 @@ export class ColleagueStore {
 
   createMemory(entry) {
     this.#assertOpen();
-    const chatId = requireNonEmptyString(entry?.chatId, 'memory.chatId');
-    const platform = optionalString(entry?.platform) ?? 'feishu';
+    const rawChatId = requireNonEmptyString(entry?.chatId, 'memory.chatId');
+    const platform = optionalString(entry?.platform) ?? platformOfId(rawChatId) ?? 'feishu';
+    const chatId = rawChatId === 'global' ? 'global' : canonicalChatId(rawChatId, platform);
     const content = normalizeMemoryContent(entry?.content);
     const kind = normalizeMemoryKind(entry?.kind);
     const status = normalizeMemoryStatus(entry?.status);
@@ -3833,7 +4207,8 @@ export class ColleagueStore {
       throw new TypeError('只有同事级记忆可以提名公开共享');
     }
     const createdBy = entry?.createdBy === 'admin' ? 'admin' : 'agent';
-    const sourceMessageIds = normalizeSourceMessageIds(entry?.sourceMessageIds);
+    const sourceMessageIds = normalizeSourceMessageIds(entry?.sourceMessageIds)
+      .map((messageId) => canonicalMessageId(messageId, platform));
     const rawId = optionalString(entry?.id);
     const id = rawId ?? `mem_${randomUUID()}`;
     const now = this.now();
@@ -3890,15 +4265,18 @@ export class ColleagueStore {
       throw new TypeError('只有同事级记忆可以提名公开共享');
     }
     const sourceMessageIds = 'sourceMessageIds' in input
-      ? normalizeSourceMessageIds(input.sourceMessageIds)
+      ? normalizeSourceMessageIds(input.sourceMessageIds).map((messageId) => canonicalMessageId(messageId, existing.platform))
       : parseJsonArray(existing.source_message_ids);
+    const nextChatId = typeof input.chatId === 'string' && input.chatId.trim() !== ''
+      ? (input.chatId.trim() === 'global' ? 'global' : canonicalChatId(input.chatId.trim(), existing.platform))
+      : existing.chat_id;
     this.db.prepare(`
       UPDATE memories
       SET chat_id = ?, scope = ?, share_status = ?, kind = ?, content = ?, source_message_ids = ?,
           status = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      typeof input.chatId === 'string' && input.chatId.trim() !== '' ? input.chatId.trim() : existing.chat_id,
+      nextChatId,
       scope,
       shareStatus,
       kind,
@@ -3924,7 +4302,8 @@ export class ColleagueStore {
     const params = [];
     if (chatId !== null) {
       conditions.push('chat_id = ?');
-      params.push(requireNonEmptyString(chatId, 'chatId'));
+      const rawChatId = requireNonEmptyString(chatId, 'chatId');
+      params.push(rawChatId === 'global' ? 'global' : canonicalChatId(rawChatId, platform ?? 'feishu'));
     }
     if (platform !== null) {
       conditions.push('platform = ?');
@@ -3955,7 +4334,7 @@ export class ColleagueStore {
 
   searchMemories({ chatId, platform = 'feishu', terms, limit = 10, includeCrossChat = true } = {}) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'), platform);
     const platformId = requireNonEmptyString(platform, 'platform');
     const normalized = [];
     for (const value of Array.isArray(terms) ? terms : []) {
@@ -3991,7 +4370,7 @@ export class ColleagueStore {
 
   markMemoriesStaleBySource(messageId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(messageId, 'messageId');
+    const id = canonicalMessageId(requireNonEmptyString(messageId, 'messageId'));
     return this.#transaction(() => {
       return markMemoriesStaleBySourceDb(this.db, id, this.now());
     });
@@ -4035,7 +4414,7 @@ export class ColleagueStore {
 
   clearChatMemory(chatId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     return this.#transaction(() => {
       const at = this.now();
       const scopes = listRegisteredSummaryScopesDb(this.db, id);
@@ -4048,7 +4427,7 @@ export class ColleagueStore {
 
   getChatType(chatId) {
     this.#assertOpen();
-    const id = requireNonEmptyString(chatId, 'chatId');
+    const id = canonicalChatId(requireNonEmptyString(chatId, 'chatId'));
     const row = this.db.prepare(`
       SELECT chat_type FROM messages WHERE chat_id = ?
       ORDER BY created_at DESC, received_at DESC LIMIT 1
@@ -4062,7 +4441,7 @@ export class ColleagueStore {
     const rows = chatId === null
       ? this.db.prepare("SELECT * FROM chat_summaries WHERE status = 'active' ORDER BY updated_at DESC LIMIT 300").all()
       : this.db.prepare("SELECT * FROM chat_summaries WHERE status = 'active' AND chat_id = ? ORDER BY updated_at DESC LIMIT 300")
-        .all(requireNonEmptyString(chatId, 'chatId'));
+        .all(canonicalChatId(requireNonEmptyString(chatId, 'chatId')));
     const normalized = [];
     for (const value of Array.isArray(terms) ? terms : []) {
       if (typeof value !== 'string') continue;

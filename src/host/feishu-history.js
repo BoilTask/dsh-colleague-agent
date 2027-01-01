@@ -1,5 +1,6 @@
 import { canonicalizeInboundMessage, normalizeMention } from './feishu-content.js';
 import { normalizeSenderType } from './event-normalizer.js';
+import { canonicalChatId, canonicalMessageId } from './channels/conversation.js';
 
 function timestampMs(value) {
   const number = Number(value);
@@ -22,7 +23,7 @@ function pickSenderId(sender) {
 
 export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId = null } = {}) {
   if (!item || typeof item !== 'object') return null;
-  const messageId = trimmedString(item.message_id);
+  const messageId = canonicalMessageId(trimmedString(item.message_id), 'feishu');
   if (!messageId) return null;
   const msgType = typeof item.msg_type === 'string' && item.msg_type !== '' ? item.msg_type : 'unknown';
   const rawContent = typeof item.body?.content === 'string'
@@ -44,11 +45,11 @@ export function normalizeHistoryMessage(item, chatId, { botOpenId = null, appId 
     eventType: 'history',
     appId: null,
     messageId,
-    chatId: trimmedString(item.chat_id) || chatId,
+    chatId: canonicalChatId(trimmedString(item.chat_id) || chatId, 'feishu'),
     chatType: 'group',
-    threadId: typeof item.thread_id === 'string' ? item.thread_id : null,
-    rootId: typeof item.root_id === 'string' ? item.root_id : null,
-    parentId: typeof item.parent_id === 'string' ? item.parent_id : null,
+    threadId: typeof item.thread_id === 'string' ? canonicalMessageId(item.thread_id, 'feishu') : null,
+    rootId: typeof item.root_id === 'string' ? canonicalMessageId(item.root_id, 'feishu') : null,
+    parentId: typeof item.parent_id === 'string' ? canonicalMessageId(item.parent_id, 'feishu') : null,
     senderId,
     senderType,
     senderName,

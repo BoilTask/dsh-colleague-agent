@@ -22,7 +22,7 @@ function colleagueFast() {
 
 function human(overrides = {}) {
   return message({
-    messageId: 'om_multi_question',
+    messageId: 'feishu:om_multi_question',
     contentText: '@_user_1 请完整说明方案',
     mentionedAccount: true,
     threadId: null,
@@ -45,13 +45,13 @@ test('main card, successful continuation card and rejected-continuation fallback
   gateway.replyCard = async (colleagueId, replyTo, card, options) => {
     gateway.cardCalls.push({ colleagueId, replyTo, card, options });
     replyCardCalls += 1;
-    if (replyCardCalls === 1) return { providerMessageId: 'om_main_card' };
-    if (replyCardCalls === 2) return { providerMessageId: 'om_cont_card2' };
+    if (replyCardCalls === 1) return { providerMessageId: 'feishu:om_main_card' };
+    if (replyCardCalls === 2) return { providerMessageId: 'feishu:om_cont_card2' };
     throw new FeishuGatewayError('第三张续卡明确拒绝', { outcome: 'failed' });
   };
   gateway.replyText = async (colleagueId, replyTo, text) => {
     gateway.calls.push({ colleagueId, replyTo, text, options: {} });
-    return { providerMessageId: `om_fallback_text_${gateway.calls.length}` };
+    return { providerMessageId: `feishu:om_fallback_text_${gateway.calls.length}` };
   };
   const llm = createLlm(JSON.stringify({ cards: [lineA, lineB, lineC] }));
   const gate = createGate({ reply: true, confidence: 0.9, reason: '回复', closeBotThread: false, waitForMore: false });
@@ -76,31 +76,31 @@ test('main card, successful continuation card and rejected-continuation fallback
   assert.equal(store.getAnswerState(base).finalCarrier.carrierKey, `${base}:card`);
 
   // 结构化可见性：主卡、成功续卡与续卡回退文本均进入上下文；控制行不进入。
-  const visible = store.listSentOutbox('oc_g1', 50);
+  const visible = store.listSentOutbox('feishu:oc_g1', 50);
   const visibleProviderIds = visible.map((entry) => entry.providerMessageId);
-  assert.equal(visibleProviderIds.includes('om_main_card'), true);
-  assert.equal(visibleProviderIds.includes('om_cont_card2'), true);
+  assert.equal(visibleProviderIds.includes('feishu:om_main_card'), true);
+  assert.equal(visibleProviderIds.includes('feishu:om_cont_card2'), true);
   assert.equal(gateway.calls.length, 2);
-  assert.equal(visibleProviderIds.includes('om_fallback_text_1'), true, '续卡回退文本应进入 self 上下文');
-  assert.equal(visibleProviderIds.includes('om_fallback_text_2'), true, '续卡回退文本应进入 self 上下文');
+  assert.equal(visibleProviderIds.includes('feishu:om_fallback_text_1'), true, '续卡回退文本应进入 self 上下文');
+  assert.equal(visibleProviderIds.includes('feishu:om_fallback_text_2'), true, '续卡回退文本应进入 self 上下文');
   assert.equal(visible.some((entry) => entry.dedupeKey.endsWith(':answered') || entry.dedupeKey.endsWith(':final-carrier') || entry.dedupeKey.endsWith(':closed')), false);
 
   // 下一轮 Gate 上下文应识别这些载体为同事的已回答内容。
-  const second = human({ messageId: 'om_multi_followup', contentText: '@_user_1 刚才第一段再概括一下', createdAt: 1_700_000_002_000, updateTime: 1_700_000_002_000 });
+  const second = human({ messageId: 'feishu:om_multi_followup', contentText: '@_user_1 刚才第一段再概括一下', createdAt: 1_700_000_002_000, updateTime: 1_700_000_002_000 });
   recordRows(store, [second]);
   ctx.state.now = 1_700_000_080_000;
   ctx.pipeline.accept(ctx.state.colleague, second, store);
   await ctx.scheduler.runPending();
   await waitFor(() => gate.calls.length >= 2);
   const secondContext = gate.calls[1].contextMessages;
-  const selfMain = secondContext.find((entry) => entry.messageId === 'om_main_card');
-  const selfCont = secondContext.find((entry) => entry.messageId === 'om_cont_card2');
+  const selfMain = secondContext.find((entry) => entry.messageId === 'feishu:om_main_card');
+  const selfCont = secondContext.find((entry) => entry.messageId === 'feishu:om_cont_card2');
   assert.ok(selfMain, '主卡应进入后续上下文');
   assert.ok(selfCont, '成功续卡应按回答组成部分进入后续上下文');
   assert.equal(selfMain.senderType, 'self');
   assert.equal(selfCont.senderType, 'self');
   assert.match(selfCont.contentText, /乙/);
-  const selfFallbackIds = ['om_fallback_text_1', 'om_fallback_text_2'];
+  const selfFallbackIds = ['feishu:om_fallback_text_1', 'feishu:om_fallback_text_2'];
   assert.equal(selfFallbackIds.every((id) => secondContext.some((entry) => entry.messageId === id && entry.senderType === 'self')), true);
   await settle();
 });

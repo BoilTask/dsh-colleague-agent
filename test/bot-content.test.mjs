@@ -38,8 +38,8 @@ function eventPayload(message, sender = {}) {
       ...sender,
     },
     message: {
-      message_id: 'om_card',
-      chat_id: 'oc_group1',
+      message_id: 'feishu:om_card',
+      chat_id: 'feishu:oc_group1',
       chat_type: 'group',
       message_type: 'interactive',
       content: '{}',
@@ -51,8 +51,8 @@ function eventPayload(message, sender = {}) {
 
 function historyItem(message, sender = {}) {
   return {
-    message_id: 'om_card',
-    chat_id: 'oc_group1',
+    message_id: 'feishu:om_card',
+    chat_id: 'feishu:oc_group1',
     msg_type: 'interactive',
     body: { content: '{}' },
     create_time: '1700000000000',
@@ -339,7 +339,7 @@ test('canonicalization and contentVersion agree across event, history and explic
   const history = normalizeHistoryMessage(historyItem({
     body: { content: rawContent },
     mentions: [{ key: '@_user_1', id: 'ou_bot', id_type: 'open_id', name: '小同' }],
-  }), 'oc_group1', { botOpenId: 'ou_bot', appId: 'cli_bot' });
+  }), 'feishu:oc_group1', { botOpenId: 'ou_bot', appId: 'cli_bot' });
   assert.equal(event.contentText, history.contentText);
   assert.deepEqual(event.mentions.map((item) => item.id), history.mentions.map((item) => item.id));
   assert.equal(event.mentionedAccount, true);
@@ -408,47 +408,47 @@ test('contentVersion ignores styling and raw structure but changes with mention 
 
 test('history normalization defaults missing sender_type to unknown and keeps explicit identities', () => {
   const missing = normalizeHistoryMessage({
-    message_id: 'om_missing',
-    chat_id: 'oc_group1',
+    message_id: 'feishu:om_missing',
+    chat_id: 'feishu:oc_group1',
     msg_type: 'text',
     body: { content: JSON.stringify({ text: '历史消息' }) },
     create_time: '1700000000000',
     sender: { id: { open_id: 'ou_old' } },
-  }, 'oc_group1');
+  }, 'feishu:oc_group1');
   assert.equal(missing.senderType, 'unknown');
   assert.equal(missing.senderId, 'ou_old');
   assert.equal(missing.contentText, '历史消息');
   assert.match(missing.contentVersion, /^[0-9a-f]{12}$/);
   const explicit = normalizeHistoryMessage({
-    message_id: 'om_app',
-    chat_id: 'oc_group1',
+    message_id: 'feishu:om_app',
+    chat_id: 'feishu:oc_group1',
     msg_type: 'text',
     body: { content: JSON.stringify({ text: '机器人消息' }) },
     create_time: '1700000000000',
     sender: { id: 'ou_bot', sender_type: ' APP ' },
-  }, 'oc_group1');
+  }, 'feishu:oc_group1');
   assert.equal(explicit.senderType, 'app');
   assert.equal(explicit.senderId, 'ou_bot');
   const conflict = normalizeHistoryMessage({
-    message_id: 'om_conflict',
-    chat_id: 'oc_group1',
+    message_id: 'feishu:om_conflict',
+    chat_id: 'feishu:oc_group1',
     msg_type: 'text',
     body: { content: JSON.stringify({ text: '冲突身份' }) },
     create_time: '1700000000000',
     sender: { id: 'ou_x', sender_type: 'conflict' },
-  }, 'oc_group1');
+  }, 'feishu:oc_group1');
   assert.equal(conflict.senderType, 'conflict');
   const post = normalizeHistoryMessage(historyItem({
-    message_id: 'om_post',
+    message_id: 'feishu:om_post',
     msg_type: 'post',
     body: { content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: '富文本历史' }]] } }) },
-  }), 'oc_group1');
+  }), 'feishu:oc_group1');
   assert.equal(post.contentText, '富文本历史');
   const image = normalizeHistoryMessage(historyItem({
-    message_id: 'om_image',
+    message_id: 'feishu:om_image',
     msg_type: 'image',
     body: { content: JSON.stringify({ image_key: 'img_1' }) },
-  }), 'oc_group1');
+  }), 'feishu:oc_group1');
   assert.equal(image.contentText, null);
   assert.equal(image.contentVersion, vEmpty);
 });

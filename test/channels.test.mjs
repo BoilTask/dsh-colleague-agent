@@ -53,8 +53,8 @@ test('FeishuChannelAdapter exposes Feishu capabilities and only delegates method
   assert.equal(typeof adapter.sendText, 'function');
   assert.equal(typeof adapter.replyCard, 'undefined');
   assert.deepEqual(adapter.getStatus('c1'), { appId: 'cli_abc123', connected: true });
-  assert.deepEqual(adapter.sendText('c1', 'chat-1', 'hello'), { messageId: 'om_1' });
-  assert.deepEqual(adapter.outbound.sendText('c1', 'chat-1', 'out'), { messageId: 'om_2' });
+  assert.deepEqual(adapter.sendText('c1', 'chat-1', 'hello'), { messageId: 'feishu:om_1' });
+  assert.deepEqual(adapter.outbound.sendText('c1', 'chat-1', 'out'), { messageId: 'feishu:om_2' });
   assert.deepEqual(gateway.calls, [
     ['getStatus', 'c1'],
     ['sendText', 'c1', 'chat-1', 'hello'],
@@ -121,15 +121,114 @@ test('colleague config records the channel platform with Feishu as the only supp
   assert.throws(() => normalizeColleague({ ...base, channel: 'qq' }), /channel/);
   const merged = mergeColleaguePatch(normalizeColleague(base), { persona: '新的人设' });
   assert.equal(normalizeColleague(merged).channel, 'feishu');
+  const withGroups = normalizeColleague({
+    ...base,
+    groups: { allow: ['oc_group1', 'feishu:oc_group2'] },
+  });
+  assert.deepEqual(withGroups.groups.allow, ['feishu:oc_group1', 'feishu:oc_group2']);
 });
 
 test('conversation keys keep Feishu compatibility while namespacing other platforms', () => {
-  assert.equal(platformChatId('feishu', 'oc_group1'), 'oc_group1');
+  assert.equal(platformChatId('feishu', 'oc_group1'), 'feishu:oc_group1');
   assert.equal(platformChatId('qq', 'oc_group1'), 'qq:oc_group1');
-  assert.equal(platformChatId('', 'chat-1'), 'chat-1');
-  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'feishu'), 'colleague-1:oc_group1:thread:topic-1');
-  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', '', 'feishu'), 'colleague-1:oc_group1');
-  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'qq'), 'colleague-1:qq:oc_group1:thread:topic-1');
-  assert.equal(platformMessageId('feishu', 'om_1'), 'om_1');
+  assert.equal(platformChatId('', 'chat-1'), 'feishu:chat-1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'feishu'), 'colleague-1:feishu:oc_group1:thread:feishu:topic-1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', '', 'feishu'), 'colleague-1:feishu:oc_group1');
+  assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'qq'), 'colleague-1:qq:oc_group1:thread:qq:topic-1');
+  assert.equal(platformMessageId('feishu', 'om_1'), 'feishu:om_1');
   assert.equal(platformMessageId('qq', 'om_1'), 'qq:om_1');
+});
+
+test('FeishuChannelAdapter converts canonical IDs to native at the gateway boundary and back', async () => {
+  const calls = [];
+  const nativeItem = {
+    message_id: 'om_n1',
+    chat_id: 'oc_n1',
+    thread_id: 'om_t1',
+    root_id: 'om_r1',
+    parent_id: 'om_p1',
+  };
+  const gateway = {
+    async replyText(colleagueId, replyTo) {
+      calls.push(['replyText', replyTo]);
+      return { providerMessageId: 'om_reply' };
+    },
+    async sendText(colleagueId, chatId) {
+      calls.push(['sendText', chatId]);
+      return { providerMessageId: 'om_sent' };
+    },
+    async getMessage(colleagueId, messageId) {
+      calls.push(['getMessage', messageId]);
+      return { status: 'found', messageId: 'om_n1', item: nativeItem };
+    },
+    async listChatMessages(colleagueId, chatId) {
+      calls.push(['listChatMessages', chatId]);
+      return [nativeItem];
+    },
+    async listChatMessagesWindow(colleagueId, chatId) {
+      calls.push(['listChatMessagesWindow', chatId]);
+      return { items: [nativeItem], hasMore: false, pageToken: '' };
+    },
+    getMessageSeq(colleagueId, messageId) {
+      calls.push(['getMessageSeq', messageId]);
+      return { seq: 3, appliedSeq: 1 };
+    },
+    async createCleanupClient() {
+      return {
+        async updateCard(messageId) {
+          calls.push(['cleanup.updateCard', messageId]);
+          return { messageId };
+        },
+        async removeReaction(messageId, reactionId) {
+          calls.push(['cleanup.removeReaction', messageId, reactionId]);
+          return { removed: true };
+        },
+        async closeStreaming(cardId, sequence) {
+          calls.push(['cleanup.closeStreaming', cardId, sequence]);
+          return { cardId };
+        },
+      };
+    },
+    outbound: {
+      async sendText(colleagueId, chatId) {
+        calls.push(['outbound.sendText', chatId]);
+        return { status: 'sent', value: { providerMessageId: 'om_outbound' } };
+      },
+    },
+  };
+  const adapter = new FeishuChannelAdapter({ gateway });
+  assert.deepEqual(await adapter.replyText('c1', 'feishu:om_trigger', 'hi'), { providerMessageId: 'feishu:om_reply' });
+  assert.deepEqual(await adapter.sendText('c1', 'feishu:oc_n1', 'hi'), { providerMessageId: 'feishu:om_sent' });
+  assert.deepEqual(await adapter.sendText('c1', 'oc_n1', 'hi'), { providerMessageId: 'feishu:om_sent' });
+  const fetched = await adapter.getMessage('c1', 'feishu:om_n1');
+  assert.equal(fetched.messageId, 'feishu:om_n1');
+  assert.deepEqual(fetched.item, {
+    message_id: 'feishu:om_n1',
+    chat_id: 'feishu:oc_n1',
+    thread_id: 'feishu:om_t1',
+    root_id: 'feishu:om_r1',
+    parent_id: 'feishu:om_p1',
+  });
+  assert.deepEqual((await adapter.listChatMessages('c1', 'feishu:oc_n1')).map((item) => item.message_id), ['feishu:om_n1']);
+  assert.deepEqual((await adapter.listChatMessagesWindow('c1', 'feishu:oc_n1')).items.map((item) => item.chat_id), ['feishu:oc_n1']);
+  assert.deepEqual(adapter.getMessageSeq('c1', 'feishu:om_n1'), { seq: 3, appliedSeq: 1 });
+  const cleanup = await adapter.createCleanupClient({ id: 'c1' }, 'secret');
+  assert.deepEqual(await cleanup.updateCard('feishu:om_n1', {}), { messageId: 'feishu:om_n1' });
+  await cleanup.removeReaction('feishu:om_n1', 'reaction_1');
+  await cleanup.closeStreaming('card_entity_1', 2);
+  const outbound = await adapter.outbound.sendText('c1', 'feishu:oc_n1', 'hi');
+  assert.deepEqual(outbound.value, { providerMessageId: 'feishu:om_outbound' });
+  assert.deepEqual(calls, [
+    ['replyText', 'om_trigger'],
+    ['sendText', 'oc_n1'],
+    ['sendText', 'oc_n1'],
+    ['getMessage', 'om_n1'],
+    ['listChatMessages', 'oc_n1'],
+    ['listChatMessagesWindow', 'oc_n1'],
+    ['getMessageSeq', 'om_n1'],
+    ['cleanup.updateCard', 'om_n1'],
+    ['cleanup.removeReaction', 'om_n1', 'reaction_1'],
+    ['cleanup.closeStreaming', 'card_entity_1', 2],
+    ['outbound.sendText', 'oc_n1'],
+  ]);
 });

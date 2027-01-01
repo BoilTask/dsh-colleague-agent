@@ -9,10 +9,10 @@ test('config change ledger keeps a single pending change and refuses overwrite',
   assert.equal(ledger.getPending(), null);
   const pending = ledger.begin({
     scope: 'group',
-    chatId: 'oc_g',
+    chatId: 'feishu:oc_g',
     oldFingerprint: 'old',
     newFingerprint: 'new',
-    operation: { chatId: 'oc_g', oldAllowed: false },
+    operation: { chatId: 'feishu:oc_g', oldAllowed: false },
     targetAuthEpoch: 3,
     eligibleFrom: 1000,
   });

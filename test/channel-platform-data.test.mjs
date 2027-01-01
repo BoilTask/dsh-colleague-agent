@@ -8,9 +8,9 @@ import { openColleagueStore } from '../src/host/sqlite.js';
 
 function message(overrides = {}) {
   return {
-    messageId: 'om_f1',
+    messageId: 'feishu:om_f1',
     platform: 'feishu',
-    chatId: 'chat-1',
+    chatId: 'feishu:chat-1',
     chatType: 'group',
     senderId: 'ou_user1',
     senderType: 'user',
@@ -31,24 +31,25 @@ test('messages and memories keep platform metadata and local memory is platform-
   });
 
   store.recordInboundMessage(message());
-  store.recordInboundMessage(message({ messageId: 'qq:om_1', platform: 'qq', contentText: 'qq hello' }));
-  assert.equal(store.getMessage('om_f1').platform, 'feishu');
+  store.recordInboundMessage(message({ messageId: 'qq:om_1', platform: 'qq', chatId: 'qq:chat-1', contentText: 'qq hello' }));
+  assert.equal(store.getMessage('feishu:om_f1').platform, 'feishu');
   assert.equal(store.getMessage('qq:om_1').platform, 'qq');
+  assert.equal(store.getMessage('qq:om_1').chatId, 'qq:chat-1');
 
   const feishuLocal = store.createMemory({
-    chatId: 'chat-1',
+    chatId: 'feishu:chat-1',
     platform: 'feishu',
     scope: 'local',
     content: 'alpha 偏好',
   });
   const qqLocal = store.createMemory({
-    chatId: 'chat-1',
+    chatId: 'qq:chat-1',
     platform: 'qq',
     scope: 'local',
     content: 'beta 偏好',
   });
   const qqColleague = store.createMemory({
-    chatId: 'chat-1',
+    chatId: 'qq:chat-1',
     platform: 'qq',
     scope: 'colleague',
     content: 'gamma 决定',
@@ -59,7 +60,7 @@ test('messages and memories keep platform metadata and local memory is platform-
 
   const terms = ['偏好', '决定'];
   const feishuIds = store.searchMemories({
-    chatId: 'chat-1',
+    chatId: 'feishu:chat-1',
     platform: 'feishu',
     terms,
     includeCrossChat: true,
@@ -69,7 +70,7 @@ test('messages and memories keep platform metadata and local memory is platform-
   assert.ok(feishuIds.includes(qqColleague.id));
 
   const qqIds = store.searchMemories({
-    chatId: 'chat-1',
+    chatId: 'qq:chat-1',
     platform: 'qq',
     terms,
     includeCrossChat: true,
@@ -79,15 +80,15 @@ test('messages and memories keep platform metadata and local memory is platform-
   assert.ok(qqIds.includes(qqColleague.id));
 });
 
-test('databases without platform columns migrate to schema 34 and default old rows to feishu', async (t) => {
+test('databases without platform columns migrate to schema 35 and default old rows to feishu', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'colleague-platform-migration-'));
   const dbPath = path.join(dir, 'state.sqlite');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   let store = openColleagueStore({ dbPath });
-  store.recordInboundMessage(message({ messageId: 'om_old', contentText: 'old message' }));
+  store.recordInboundMessage(message({ messageId: 'feishu:om_old', contentText: 'old message' }));
   const oldMemory = store.createMemory({
-    chatId: 'chat-old',
+    chatId: 'feishu:chat-old',
     scope: 'local',
     content: 'old memory',
   });
@@ -101,14 +102,17 @@ test('databases without platform columns migrate to schema 34 and default old ro
 
   store = openColleagueStore({ dbPath });
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 34);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 35);
     const messageColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((row) => row.name);
     const memoryColumns = store.db.prepare('PRAGMA table_info(memories)').all().map((row) => row.name);
     assert.ok(messageColumns.includes('platform'));
     assert.ok(memoryColumns.includes('platform'));
-    assert.equal(store.getMessage('om_old').platform, 'feishu');
+    assert.equal(store.getMessage('feishu:om_old').platform, 'feishu');
     assert.equal(store.getMemory(oldMemory.id).platform, 'feishu');
-    assert.deepEqual(store.searchMemories({ chatId: 'chat-old', terms: ['old'], includeCrossChat: false }).map((entry) => entry.id), [oldMemory.id]);
+    assert.deepEqual(
+      store.searchMemories({ chatId: 'feishu:chat-old', terms: ['old'], includeCrossChat: false }).map((entry) => entry.id),
+      [oldMemory.id],
+    );
   } finally {
     store.close();
   }

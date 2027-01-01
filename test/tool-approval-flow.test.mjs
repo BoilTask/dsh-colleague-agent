@@ -27,14 +27,14 @@ async function createFlow(t, approvalCommand) {
     cardReplies: [],
     cardUpdates: [],
     async replyCard(colleagueId, replyToMessageId, card, options) {
-      const messageId = `om_card_${gateway.cardReplies.length + 1}`;
+      const messageId = `feishu:om_card_${gateway.cardReplies.length + 1}`;
       gateway.cardReplies.push({ colleagueId, replyToMessageId, card, options, messageId });
       const code = extractApprovalCode(card);
       assert.ok(code, '审批卡片应包含审批码');
       setImmediate(() => {
         void broker.handleTextCommand(colleague, {
           contentText: `${approvalCommand} ${code}`,
-          chatId: 'oc_g1',
+          chatId: 'feishu:oc_g1',
           senderId: 'ou_approver',
         });
       });
@@ -165,14 +165,14 @@ async function createFlow(t, approvalCommand) {
   };
   const result = await runtime.runAction({
     colleague,
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     store,
     prompt: '运行命令 echo hi',
     approvalContext: {
       approvalBroker: broker,
       colleague,
-      chatId: 'oc_g1',
-      replyToMessageId: 'om_1',
+      chatId: 'feishu:oc_g1',
+      replyToMessageId: 'feishu:om_1',
       replyInThread: false,
       requesterName: 'Alice',
     },
@@ -187,7 +187,7 @@ test('a real approval card flows from tool policy through whitelist text approva
   assert.equal(records.executed, true);
   assert.deepEqual(result, { text: '已运行 echo hi', sessionId: 'session-1' });
   assert.equal(gateway.cardReplies.length, 1);
-  assert.equal(gateway.cardReplies[0].replyToMessageId, 'om_1');
+  assert.equal(gateway.cardReplies[0].replyToMessageId, 'feishu:om_1');
   const pendingText = gateway.cardReplies[0].card.body.elements.map((element) => element.content ?? '').join('\n');
   assert.match(pendingText, /命令：echo hi/);
   assert.match(pendingText, /批准一次/);

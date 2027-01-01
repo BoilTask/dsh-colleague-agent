@@ -43,7 +43,7 @@ function fetchedTextItem({ messageId, content, rawContent = null, updateTime, se
     colleagueId: 'colleague-1',
     item: {
       message_id: messageId,
-      chat_id: 'oc_g1',
+      chat_id: 'feishu:oc_g1',
       msg_type: 'text',
       body: { content: rawContent ?? JSON.stringify({ text: content }) },
       sender: { id: 'cli_other_bot', sender_type: 'app', sender_name: '小蓝' },
@@ -62,7 +62,7 @@ function deferred() {
 
 test('background recheck without effective change does not cancel an active reply or re-run Gate', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_recheck_same' });
+  const first = botMessage({ messageId: 'feishu:om_bot_recheck_same' });
   recordRows(store, [first]);
   let fetches = 0;
   const gateway = createCardGateway();
@@ -109,7 +109,7 @@ test('background recheck without effective change does not cancel an active repl
 
 test('style-only card recheck (rawContent changed, canonical version same) does not invalidate the active run', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_recheck_style' });
+  const first = botMessage({ messageId: 'feishu:om_bot_recheck_style' });
   recordRows(store, [first]);
   let fetches = 0;
   const gateway = createCardGateway();
@@ -147,7 +147,7 @@ test('style-only card recheck (rawContent changed, canonical version same) does 
   assert.equal(store.getAnswerState(base).status, 'sending', '样式变化不应失效在途 run');
   assert.equal(gate.calls.length, 1);
   // 原始内容确实已写回最新样式（updated=true 但未失效运行态）。
-  assert.equal(store.getMessage('om_bot_recheck_style').rawContent.includes('style'), true);
+  assert.equal(store.getMessage('feishu:om_bot_recheck_style').rawContent.includes('style'), true);
 
   finishAction.resolve();
   await waitFor(() => store.getAnswerState(base).status === 'sent');
@@ -157,7 +157,7 @@ test('style-only card recheck (rawContent changed, canonical version same) does 
 
 test('effective bot message edit during Action still invalidates and re-judges once (control)', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_recheck_edit' });
+  const first = botMessage({ messageId: 'feishu:om_bot_recheck_edit' });
   recordRows(store, [first]);
   let fetches = 0;
   let edited = false;
@@ -212,7 +212,7 @@ test('effective bot message edit during Action still invalidates and re-judges o
 
 test('external DB edit to v2 is delivered once even when the recheck write reports unchanged (submittedVersion compare)', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_external_v2', contentText: '旧内容' });
+  const first = botMessage({ messageId: 'feishu:om_bot_external_v2', contentText: '旧内容' });
   recordRows(store, [first]);
   let fetches = 0;
   const gateway = createCardGateway();
@@ -231,7 +231,7 @@ test('external DB edit to v2 is delivered once even when the recheck write repor
 
   // 外部工具直接把 DB 改为 v2，不通知管线；随后重查返回同一 v2，updateInboundMessage 返回 updated=false（unchanged）。
   const newer = '外部工具写入的新内容';
-  const written = store.updateInboundMessage('om_bot_external_v2', {
+  const written = store.updateInboundMessage('feishu:om_bot_external_v2', {
     outcome: 'readable',
     contentText: newer,
     updateTime: first.updateTime + 3000,
@@ -256,7 +256,7 @@ test('external DB edit to v2 is delivered once even when the recheck write repor
 
 test('external v2 judged after a failed refresh advances submittedVersion so the next same-version recheck does not cancel or re-gate', async (t) => {
   const store = await createRealStore(t);
-  const first = botMessage({ messageId: 'om_bot_v2_refresh_fail', contentText: '旧内容' });
+  const first = botMessage({ messageId: 'feishu:om_bot_v2_refresh_fail', contentText: '旧内容' });
   recordRows(store, [first]);
   let failFetches = 0;
   const gateway = createCardGateway();
@@ -273,7 +273,7 @@ test('external v2 judged after a failed refresh advances submittedVersion so the
   // 外部工具在 pending 期间把 DB 改为 v2（不通知管线）；随后前台刷新失败（unavailable/timeout），
   // processBatch 用 DB 最终记录 v2 调 Gate 并回复，此时 submittedVersion 必须前移到 v2。
   const newer = '外部新版本内容';
-  const written = store.updateInboundMessage('om_bot_v2_refresh_fail', {
+  const written = store.updateInboundMessage('feishu:om_bot_v2_refresh_fail', {
     outcome: 'readable',
     contentText: newer,
     updateTime: first.updateTime + 3000,

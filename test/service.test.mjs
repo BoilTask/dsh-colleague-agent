@@ -13,6 +13,7 @@ import { ConfigChangeLedger } from '../src/host/config-changes.js';
 import { EnableIntentLedger } from '../src/host/enable-intents.js';
 import { ReplyMapping } from '../src/host/reply-mapping.js';
 import { ReactionLedger } from '../src/host/reaction-ledger.js';
+import { canonicalChatId, canonicalMessageId } from '../src/host/channels/conversation.js';
 
 const silentLogger = { info() {}, warn() {}, error() {} };
 
@@ -31,10 +32,10 @@ test('service writes activity.json and exposes live pipeline activity in state',
       id: 'active-1',
       colleagueId: 'colleague-1',
       colleagueLabel: '小同',
-      chatId: 'oc_1',
+      chatId: 'feishu:oc_1',
       chatName: '研发群',
       chatType: 'group',
-      triggerMessageId: 'om_1',
+      triggerMessageId: 'feishu:om_1',
       startedAt: 1_000,
       elapsedMs: 2_000,
     }],
@@ -62,7 +63,7 @@ test('service writes activity.json and exposes live pipeline activity in state',
   assert.equal(state.activity.idle, false);
   assert.equal(state.activity.activeReplies.length, 1);
   assert.equal(state.activity.activeReplies[0].chatName, '研发群');
-  assert.equal(state.activity.activeReplies[0].triggerMessageId, 'om_1');
+  assert.equal(state.activity.activeReplies[0].triggerMessageId, 'feishu:om_1');
   assert.equal(state.activity.queuedBatches, 2);
   assert.equal(state.activity.pendingMessages, 1);
   assert.equal(typeof state.activity.updatedAt, 'number');
@@ -160,44 +161,54 @@ class FakeGateway {
     return { appId, name: '小同', openId: 'ou_bot', activated: 2 };
   }
   async replyText(colleagueId, replyTo, text) {
+    replyTo = canonicalMessageId(replyTo);
     this.replyCalls.push({ colleagueId, replyTo, text });
-    return { providerMessageId: 'om_reply_1' };
+    return { providerMessageId: 'feishu:om_reply_1' };
   }
   async sendText(colleagueId, chatId, text) {
+    chatId = canonicalChatId(chatId);
     this.sendCalls.push({ colleagueId, chatId, text });
-    return { providerMessageId: 'om_sent_1' };
+    return { providerMessageId: 'feishu:om_sent_1' };
   }
   async sendCard(colleagueId, chatId, card) {
+    chatId = canonicalChatId(chatId);
     this.cardSends.push({ colleagueId, chatId, card });
-    return { providerMessageId: 'om_card_sent_1' };
+    return { providerMessageId: 'feishu:om_card_sent_1' };
   }
   async replyCard(colleagueId, replyTo, card, options) {
+    replyTo = canonicalMessageId(replyTo);
     this.cardReplyCalls.push({ colleagueId, replyTo, card, options });
-    return { providerMessageId: 'om_card_1' };
+    return { providerMessageId: 'feishu:om_card_1' };
   }
   async updateCard(colleagueId, messageId, card) {
+    messageId = canonicalMessageId(messageId);
     this.cardUpdates.push({ colleagueId, messageId, card });
     return { messageId };
   }
   async addReaction(colleagueId, messageId, emojiType) {
+    messageId = canonicalMessageId(messageId);
     this.reactionsAdded.push({ colleagueId, messageId, emojiType });
     return { reactionId: 'reaction_1' };
   }
   async removeReaction(colleagueId, messageId, reactionId) {
+    messageId = canonicalMessageId(messageId);
     this.reactionsRemoved.push({ colleagueId, messageId, reactionId });
     return { removed: true };
   }
   async listChatMessages(colleagueId, chatId, options) {
+    chatId = canonicalChatId(chatId);
     this.listChatCalls.push({ colleagueId, chatId, options });
     if (typeof this.listChatHandler === 'function') return this.listChatHandler(colleagueId, chatId, options);
     return [];
   }
   async getChatInfo(colleagueId, chatId, options) {
+    chatId = canonicalChatId(chatId);
     this.chatInfoCalls.push({ colleagueId, chatId, options });
     if (typeof this.chatInfoHandler === 'function') return this.chatInfoHandler(colleagueId, chatId, options);
     return { name: '', chatMode: '', groupMessageType: '' };
   }
   async isInChat(colleagueId, chatId) {
+    chatId = canonicalChatId(chatId);
     this.membershipCalls.push({ colleagueId, chatId });
     if (typeof this.isInChatHandler === 'function') return await this.isInChatHandler(colleagueId, chatId);
     return true;
@@ -206,9 +217,17 @@ class FakeGateway {
     const calls = [];
     this.cleanupClients.push({ colleague, secret, calls });
     return {
-      updateCard: async (messageId) => { calls.push(['updateCard', messageId]); return { messageId }; },
+      updateCard: async (messageId) => {
+        messageId = canonicalMessageId(messageId);
+        calls.push(['updateCard', messageId]);
+        return { messageId };
+      },
       closeStreaming: async (cardId, sequence) => { calls.push(['closeStreaming', cardId, sequence]); return { cardId }; },
-      removeReaction: async (messageId, reactionId) => { calls.push(['removeReaction', messageId, reactionId]); return { removed: true }; },
+      removeReaction: async (messageId, reactionId) => {
+        messageId = canonicalMessageId(messageId);
+        calls.push(['removeReaction', messageId, reactionId]);
+        return { removed: true };
+      },
     };
   }
 }
@@ -225,7 +244,7 @@ async function waitFor(predicate, timeoutMs = 1500) {
 function messagePayload({
   eventId,
   messageId,
-  chatId = 'oc_group1',
+  chatId = 'feishu:oc_group1',
   text = '@_user_1 帮我看下部署',
   mentions = true,
   chatType = 'group',
@@ -278,7 +297,7 @@ test('service saves, connects, stores allowed messages, echoes mentions and remo
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
     diagnosticEcho: true,
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   assert.equal(state.colleagues.length, 1);
   const colleague = state.colleagues[0];
@@ -295,34 +314,34 @@ test('service saves, connects, stores allowed messages, echoes mentions and remo
   assert.equal(state.colleagues[0].status.state, 'connected');
   assert.equal(state.colleagues[0].status.botOpenId, 'ou_bot');
 
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'feishu:om_1' }));
   await waitFor(() => gateway.replyCalls.length === 1);
   assert.deepEqual(gateway.replyCalls[0], {
     colleagueId: id,
-    replyTo: 'om_1',
+    replyTo: 'feishu:om_1',
     text: '诊断回声：小同 已收到这条群消息，飞书收发链路正常。',
   });
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'feishu:om_1' }));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(gateway.replyCalls.length, 1);
 
   state = await service.getState();
   assert.equal(state.colleagues[0].recentMessages.length, 1);
-  assert.equal(state.colleagues[0].recentMessages[0].messageId, 'om_1');
+  assert.equal(state.colleagues[0].recentMessages[0].messageId, 'feishu:om_1');
   assert.match(state.colleagues[0].recentMessages[0].contentText, /帮我看下部署/);
 
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_other', messageId: 'om_other', chatId: 'oc_other', text: '未允许群里的消息',
+    eventId: 'evt_other', messageId: 'feishu:om_other', chatId: 'feishu:oc_other', text: '未允许群里的消息',
   }));
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_other']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_other']);
   assert.equal(state.colleagues[0].recentMessages.length, 1);
 
-  state = await service.setGroupAllowed({ id, chatId: 'oc_other', allowed: true });
+  state = await service.setGroupAllowed({ id, chatId: 'feishu:oc_other', allowed: true });
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1', 'oc_other']);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_group1', 'feishu:oc_other']);
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_other_2', messageId: 'om_other_2', chatId: 'oc_other', text: '普通消息，没有 @', mentions: false,
+    eventId: 'evt_other_2', messageId: 'feishu:om_other_2', chatId: 'feishu:oc_other', text: '普通消息，没有 @', mentions: false,
   }));
   state = await service.getState();
   assert.equal(state.colleagues[0].recentMessages.length, 2);
@@ -330,21 +349,21 @@ test('service saves, connects, stores allowed messages, echoes mentions and remo
 
   await service.handleRecallEvent(id, {
     event_id: 'evt_recall_1',
-    message_id: 'om_1',
-    chat_id: 'oc_group1',
+    message_id: 'feishu:om_1',
+    chat_id: 'feishu:oc_group1',
     operator_id: { open_id: 'ou_alice' },
   });
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].recentMessages.map((message) => message.messageId), ['om_other_2']);
+  assert.deepEqual(state.colleagues[0].recentMessages.map((message) => message.messageId), ['feishu:om_other_2']);
 
-  await service.handleBotAddedEvent(id, { event_id: 'evt_bot_added', chat_id: 'oc_new_group' });
+  await service.handleBotAddedEvent(id, { event_id: 'evt_bot_added', chat_id: 'feishu:oc_new_group' });
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_group']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_new_group']);
 
   state = await service.toggleColleague({ id, enabled: false });
   assert.equal(state.colleagues[0].enabled, false);
   assert.equal(state.colleagues[0].status.state, 'stopped');
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_disabled', messageId: 'om_disabled' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_disabled', messageId: 'feishu:om_disabled' }));
   await new Promise((resolve) => setImmediate(resolve));
   state = await service.getState();
   assert.equal(state.colleagues[0].recentMessages.length, 1);
@@ -501,7 +520,7 @@ test('QR registration refuses an app that is already a colleague and points to p
     feishu: { brand: 'feishu', appId: 'cli_existing123' },
     appSecret: 'secret-original',
     persona: '保持人设',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const colleague = initial.colleagues[0];
   await waitFor(() => gateway.getStatus(colleague.id).state === 'connected');
@@ -527,7 +546,7 @@ test('QR registration refuses an app that is already a colleague and points to p
   assert.equal(state.colleagues.length, 1);
   assert.equal(state.colleagues[0].id, colleague.id);
   assert.equal(state.colleagues[0].persona, '保持人设');
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1']);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_group1']);
   assert.equal(secrets.get(colleague.feishu.appSecretRef), 'secret-original');
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(gateway.calls.filter(([name]) => name === 'connect').length, connectsBefore);
@@ -581,27 +600,27 @@ test('service forwards allowed messages to the reply pipeline and releases it on
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'feishu:om_1' }));
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0].colleagueId, id);
-  assert.equal(accepted[0].message.messageId, 'om_1');
-  assert.equal(accepted[0].message.chatId, 'oc_group1');
+  assert.equal(accepted[0].message.messageId, 'feishu:om_1');
+  assert.equal(accepted[0].message.chatId, 'feishu:oc_group1');
   assert.equal(accepted[0].message.senderName, 'Alice');
   assert.equal(accepted[0].hasStore, true);
   assert.equal(gateway.replyCalls.length, 0);
 
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'om_1' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_1', messageId: 'feishu:om_1' }));
   assert.equal(accepted.length, 1);
 
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_2', messageId: 'om_2', chatId: 'oc_other' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_2', messageId: 'feishu:om_2', chatId: 'feishu:oc_other' }));
   assert.equal(accepted.length, 1);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_other']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_other']);
 
   await service.saveColleague({ id, persona: '新的说话方式' });
   assert.deepEqual(stopped, [id]);
@@ -614,17 +633,17 @@ test('service forwards allowed messages to the reply pipeline and releases it on
   await service.toggleColleague({ id, enabled: false });
   assert.deepEqual(stopped, [id, id, id]);
   assert.deepEqual(released, [id, id, id]);
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_3', messageId: 'om_3' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_3', messageId: 'feishu:om_3' }));
   assert.equal(accepted.length, 1);
 
   await service.toggleColleague({ id, enabled: true });
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   await service.saveColleague({ id, diagnosticEcho: true });
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_4', messageId: 'om_4', text: '普通消息，没有 @', mentions: false,
+    eventId: 'evt_4', messageId: 'feishu:om_4', text: '普通消息，没有 @', mentions: false,
   }));
   assert.equal(accepted.length, 1);
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_5', messageId: 'om_5' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_5', messageId: 'feishu:om_5' }));
   await waitFor(() => gateway.replyCalls.length === 1);
   assert.equal(accepted.length, 1);
 
@@ -691,14 +710,14 @@ test('service admits readable bot messages (including non-@), ignores placeholde
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_ctx',
-    messageId: 'om_bot_ctx',
+    messageId: 'feishu:om_bot_ctx',
     senderOpenId: 'cli_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -706,10 +725,10 @@ test('service admits readable bot messages (including non-@), ignores placeholde
     mentions: false,
   }));
   assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].messageId, 'om_bot_ctx');
+  assert.equal(accepted[0].messageId, 'feishu:om_bot_ctx');
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_empty',
-    messageId: 'om_bot_empty',
+    messageId: 'feishu:om_bot_empty',
     senderOpenId: 'cli_other_bot',
     senderType: 'bot',
     senderName: '小蓝',
@@ -719,7 +738,7 @@ test('service admits readable bot messages (including non-@), ignores placeholde
   assert.equal(accepted.length, 1);
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_at',
-    messageId: 'om_bot_at',
+    messageId: 'feishu:om_bot_at',
     senderOpenId: 'cli_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -727,14 +746,14 @@ test('service admits readable bot messages (including non-@), ignores placeholde
     mentions: true,
   }));
   assert.equal(accepted.length, 2);
-  assert.equal(accepted[1].messageId, 'om_bot_at');
+  assert.equal(accepted[1].messageId, 'feishu:om_bot_at');
   assert.equal(accepted[1].senderType, 'app');
   assert.equal(accepted[1].mentionedAccount, true);
   assert.equal(approvalCommands.length, 0);
 
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_self',
-    messageId: 'om_self',
+    messageId: 'feishu:om_self',
     senderOpenId: 'ou_bot',
     senderType: 'app',
     senderName: '小同',
@@ -743,7 +762,7 @@ test('service admits readable bot messages (including non-@), ignores placeholde
   }));
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_self_app',
-    messageId: 'om_self_app',
+    messageId: 'feishu:om_self_app',
     senderOpenId: 'cli_test123',
     senderType: 'app',
     senderName: '小同',
@@ -752,9 +771,9 @@ test('service admits readable bot messages (including non-@), ignores placeholde
   }));
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_p2p',
-    messageId: 'om_bot_p2p',
+    messageId: 'feishu:om_bot_p2p',
     chatType: 'p2p',
-    chatId: 'oc_dm_bot',
+    chatId: 'feishu:oc_dm_bot',
     senderOpenId: 'cli_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -763,8 +782,8 @@ test('service admits readable bot messages (including non-@), ignores placeholde
   }));
   await service.handleMessageEvent(id, messagePayload({
     eventId: 'evt_bot_other',
-    messageId: 'om_bot_other',
-    chatId: 'oc_other',
+    messageId: 'feishu:om_bot_other',
+    chatId: 'feishu:oc_other',
     senderOpenId: 'cli_other_bot',
     senderType: 'app',
     senderName: '小蓝',
@@ -776,12 +795,12 @@ test('service admits readable bot messages (including non-@), ignores placeholde
   const after = await service.getState();
   assert.deepEqual(after.colleagues[0].pendingGroups, []);
   const storedIds = after.colleagues[0].recentMessages.map((item) => item.messageId);
-  assert.equal(storedIds.includes('om_bot_ctx'), true);
-  assert.equal(storedIds.includes('om_bot_at'), true);
-  assert.equal(storedIds.includes('om_bot_other'), false);
-  assert.equal(storedIds.includes('om_bot_p2p'), false);
-  assert.equal(storedIds.includes('om_self'), false);
-  assert.equal(storedIds.includes('om_self_app'), false);
+  assert.equal(storedIds.includes('feishu:om_bot_ctx'), true);
+  assert.equal(storedIds.includes('feishu:om_bot_at'), true);
+  assert.equal(storedIds.includes('feishu:om_bot_other'), false);
+  assert.equal(storedIds.includes('feishu:om_bot_p2p'), false);
+  assert.equal(storedIds.includes('feishu:om_self'), false);
+  assert.equal(storedIds.includes('feishu:om_self_app'), false);
 });
 
 test('permission top-up keeps the colleague unchanged, saves rotated secrets and reconnects only when enabled', async (t) => {
@@ -819,7 +838,7 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
     feishu: { brand: 'feishu', appId: 'cli_manual123' },
     appSecret: 'secret-original',
     persona: '保持人设',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const colleague = state.colleagues[0];
   const id = colleague.id;
@@ -861,7 +880,7 @@ test('permission top-up keeps the colleague unchanged, saves rotated secrets and
   assert.equal(current.colleagues.length, 1);
   assert.equal(current.colleagues[0].id, id);
   assert.equal(current.colleagues[0].persona, '保持人设');
-  assert.deepEqual(current.colleagues[0].groups.allow, ['oc_group1']);
+  assert.deepEqual(current.colleagues[0].groups.allow, ['feishu:oc_group1']);
   assert.equal(current.colleagues[0].label, '小同');
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   assert.ok(connectCalls() > connectsBefore);
@@ -947,40 +966,40 @@ test('service stores and routes private messages without the group allowlist, ev
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
     diagnosticEcho: true,
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_dm1', messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
+    eventId: 'evt_dm1', messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
   }));
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0].colleagueId, id);
   assert.equal(accepted[0].message.chatType, 'p2p');
-  assert.equal(accepted[0].message.chatId, 'oc_dm_1');
+  assert.equal(accepted[0].message.chatId, 'feishu:oc_dm_1');
   assert.equal(accepted[0].message.contentText, '你好');
   assert.equal(accepted[0].hasStore, true);
   let current = await service.getState();
-  assert.deepEqual(current.colleagues[0].groups.allow, ['oc_group1']);
+  assert.deepEqual(current.colleagues[0].groups.allow, ['feishu:oc_group1']);
   assert.deepEqual(current.colleagues[0].pendingGroups, []);
   assert.equal(current.colleagues[0].recentMessages.length, 1);
-  assert.equal(current.colleagues[0].recentMessages[0].messageId, 'om_dm1');
+  assert.equal(current.colleagues[0].recentMessages[0].messageId, 'feishu:om_dm1');
   assert.equal(current.colleagues[0].recentMessages[0].chatType, 'p2p');
   assert.equal(gateway.replyCalls.length, 0);
 
   // 诊断回声仍只服务群聊：群消息不会进入正式回复管道。
-  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_g1', messageId: 'om_g1', chatId: 'oc_group1' }));
+  await service.handleMessageEvent(id, messagePayload({ eventId: 'evt_g1', messageId: 'feishu:om_g1', chatId: 'feishu:oc_group1' }));
   assert.equal(accepted.length, 1);
   await waitFor(() => gateway.replyCalls.length === 1);
   assert.match(gateway.replyCalls[0].text, /诊断回声/);
 
   // 重复私聊事件被去重；其他聊天类型（如话题群）被忽略。
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_dm1', messageId: 'om_dm1', chatId: 'oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
+    eventId: 'evt_dm1', messageId: 'feishu:om_dm1', chatId: 'feishu:oc_dm_1', chatType: 'p2p', text: '你好', mentions: false,
   }));
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_x', messageId: 'om_x', chatId: 'oc_x', chatType: 'topic', text: 'x', mentions: false,
+    eventId: 'evt_x', messageId: 'feishu:om_x', chatId: 'feishu:oc_x', chatType: 'topic', text: 'x', mentions: false,
   }));
   assert.equal(accepted.length, 1);
   current = await service.getState();
@@ -1034,17 +1053,17 @@ test('new groups get onboarding, and only the operator who added the bot can ena
   // 机器人被 ou_adder 拉进新群：登记待启用群并发送入群指引。
   await service.handleBotAddedEvent(id, {
     event_id: 'evt_added_1',
-    chat_id: 'oc_new_1',
+    chat_id: 'feishu:oc_new_1',
     operator_id: { open_id: 'ou_adder' },
     create_time: String(Math.floor(Date.now() / 1000)),
   });
   await waitFor(() => gateway.sendCalls.length === 1);
-  assert.equal(gateway.sendCalls[0].chatId, 'oc_new_1');
+  assert.equal(gateway.sendCalls[0].chatId, 'feishu:oc_new_1');
   assert.match(gateway.sendCalls[0].text, /小同/);
   assert.match(gateway.sendCalls[0].text, /启用本群/);
   assert.match(gateway.sendCalls[0].text, /直接 @我/);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_new_1']);
   assert.equal(state.colleagues[0].pendingGroups[0].addedBy, 'ou_adder');
   assert.equal(state.colleagues[0].pendingGroups[0].memberVersion, 2);
   assert.equal(state.colleagues[0].pendingGroups[0].addedByEventId, 'evt_added_1');
@@ -1052,64 +1071,64 @@ test('new groups get onboarding, and only the operator who added the bot can ena
 
   // 其他成员在待启用群发消息：不启用、不处理。
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_other_1', messageId: 'om_other_1', chatId: 'oc_new_1', senderOpenId: 'ou_other', text: '你好', mentions: false,
+    eventId: 'evt_other_1', messageId: 'feishu:om_other_1', chatId: 'feishu:oc_new_1', senderOpenId: 'ou_other', text: '你好', mentions: false,
   }));
   assert.equal(accepted.length, 0);
   assert.equal(gateway.replyCalls.length, 0);
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].groups.allow, []);
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_new_1']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_new_1']);
 
   // 添加人发送“启用本群”：自动允许该群、回复确认，命令本身不进入 AI 回复。
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_cmd', messageId: 'om_cmd', chatId: 'oc_new_1', senderOpenId: 'ou_adder', text: '启用本群', mentions: false,
+    eventId: 'evt_cmd', messageId: 'feishu:om_cmd', chatId: 'feishu:oc_new_1', senderOpenId: 'ou_adder', text: '启用本群', mentions: false,
   }));
   await waitFor(() => gateway.replyCalls.length === 1);
-  assert.equal(gateway.replyCalls[0].replyTo, 'om_cmd');
+  assert.equal(gateway.replyCalls[0].replyTo, 'feishu:om_cmd');
   assert.match(gateway.replyCalls[0].text, /本群已启用/);
   assert.equal(accepted.length, 0);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1']);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_new_1']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
   const store = service.getColleagueStore(id);
-  const selfIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('oc_new_1');
+  const selfIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('feishu:oc_new_1');
   assert.equal(selfIntent.status, 'completed');
   assert.equal(selfIntent.policy, 'self');
-  assert.equal(selfIntent.trigger_message_id, 'om_cmd');
+  assert.equal(selfIntent.trigger_message_id, 'feishu:om_cmd');
   assert.equal(selfIntent.added_by, 'ou_adder');
-  const selfChat = store.db.prepare('SELECT auth_epoch FROM chat_auth WHERE chat_id = ?').get('oc_new_1');
+  const selfChat = store.db.prepare('SELECT auth_epoch FROM chat_auth WHERE chat_id = ?').get('feishu:oc_new_1');
   assert.equal(selfIntent.bound_auth_epoch, selfChat.auth_epoch);
 
   // 启用后，其他成员的普通 @ 消息正常进入回复管道。
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_after', messageId: 'om_after', chatId: 'oc_new_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
+    eventId: 'evt_after', messageId: 'feishu:om_after', chatId: 'feishu:oc_new_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
   }));
   assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].message.messageId, 'om_after');
+  assert.equal(accepted[0].message.messageId, 'feishu:om_after');
 
   // 第二个群：添加人 @ 机器人发问题，自动启用并继续处理这条消息。
   await service.handleBotAddedEvent(id, {
     event_id: 'evt_added_2',
-    chat_id: 'oc_new_2',
+    chat_id: 'feishu:oc_new_2',
     operator_id: { open_id: 'ou_adder' },
     create_time: String(Math.floor(Date.now() / 1000)),
   });
   await waitFor(() => gateway.sendCalls.length === 2);
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_q', messageId: 'om_q', chatId: 'oc_new_2', senderOpenId: 'ou_adder', text: '@_user_1 帮我看下部署', mentions: true,
+    eventId: 'evt_q', messageId: 'feishu:om_q', chatId: 'feishu:oc_new_2', senderOpenId: 'ou_adder', text: '@_user_1 帮我看下部署', mentions: true,
   }));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(accepted.length, 2);
-  assert.equal(accepted[1].message.messageId, 'om_q');
-  assert.equal(accepted[1].allowed.includes('oc_new_2'), true);
+  assert.equal(accepted[1].message.messageId, 'feishu:om_q');
+  assert.equal(accepted[1].allowed.includes('feishu:oc_new_2'), true);
   assert.equal(gateway.replyCalls.length, 1);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_new_1', 'oc_new_2']);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_new_1', 'feishu:oc_new_2']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
-  const autoIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('oc_new_2');
+  const autoIntent = store.db.prepare('SELECT * FROM enable_intents WHERE chat_id = ?').get('feishu:oc_new_2');
   assert.equal(autoIntent.status, 'completed');
   assert.equal(autoIntent.policy, 'self');
-  assert.equal(autoIntent.trigger_message_id, 'om_q');
+  assert.equal(autoIntent.trigger_message_id, 'feishu:om_q');
 });
 
 test('disabling requireAddedByToEnable auto-enables new and pending groups', async (t) => {
@@ -1159,37 +1178,37 @@ test('disabling requireAddedByToEnable auto-enables new and pending groups', asy
 
   await service.handleBotAddedEvent(id, {
     event_id: 'evt_auto_added',
-    chat_id: 'oc_auto_1',
+    chat_id: 'feishu:oc_auto_1',
     operator_id: { open_id: 'ou_adder' },
   });
   await waitFor(() => gateway.sendCalls.length === 1);
-  assert.equal(gateway.sendCalls[0].chatId, 'oc_auto_1');
+  assert.equal(gateway.sendCalls[0].chatId, 'feishu:oc_auto_1');
   assert.match(gateway.sendCalls[0].text, /本群已自动启用/);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_auto_1']);
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_auto_1']);
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
 
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_auto_msg', messageId: 'om_auto_msg', chatId: 'oc_auto_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
+    eventId: 'evt_auto_msg', messageId: 'feishu:om_auto_msg', chatId: 'feishu:oc_auto_1', senderOpenId: 'ou_other', text: '@_user_1 帮我看下部署', mentions: true,
   }));
   assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].allowed.includes('oc_auto_1'), true);
+  assert.equal(accepted[0].allowed.includes('feishu:oc_auto_1'), true);
 
   await service.saveColleague({ id, groups: { requireAddedByToEnable: true } });
   await service.handleBotAddedEvent(id, {
     event_id: 'evt_pending_added',
-    chat_id: 'oc_pending_1',
+    chat_id: 'feishu:oc_pending_1',
     operator_id: { open_id: 'ou_adder' },
   });
   await waitFor(() => gateway.sendCalls.length === 2);
   state = await service.getState();
-  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['oc_pending_1']);
+  assert.deepEqual(state.colleagues[0].pendingGroups.map((group) => group.chatId), ['feishu:oc_pending_1']);
 
   await service.saveColleague({ id, groups: { requireAddedByToEnable: false } });
   await waitFor(() => gateway.sendCalls.length === 3);
-  assert.equal(gateway.sendCalls[2].chatId, 'oc_pending_1');
+  assert.equal(gateway.sendCalls[2].chatId, 'feishu:oc_pending_1');
   assert.match(gateway.sendCalls[2].text, /本群已启用/);
-  await waitFor(() => service.configStore.findColleague(id).groups.allow.includes('oc_pending_1'));
+  await waitFor(() => service.configStore.findColleague(id).groups.allow.includes('feishu:oc_pending_1'));
   state = await service.getState();
   assert.deepEqual(state.colleagues[0].pendingGroups, []);
 });
@@ -1205,8 +1224,8 @@ test('chat names are cached, injected into messages and refreshed by update even
   };
   const gateway = new FakeGateway();
   gateway.chatInfoHandler = (colleagueId, chatId) => {
-    if (chatId === 'oc_group1') return { name: '研发群', chatMode: 'group', groupMessageType: 'chat' };
-    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
+    if (chatId === 'feishu:oc_group1') return { name: '研发群', chatMode: 'group', groupMessageType: 'chat' };
+    if (chatId === 'feishu:oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
     return { name: '', chatMode: '', groupMessageType: '' };
   };
   const accepted = [];
@@ -1234,16 +1253,16 @@ test('chat names are cached, injected into messages and refreshed by update even
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
 
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1', { chatType: 'group' }), {
+  assert.deepEqual(await service.resolveChatInfo(id, 'feishu:oc_group1', { chatType: 'group' }), {
     name: '研发群', chatMode: 'group', groupMessageType: 'chat',
   });
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_name_1', messageId: 'om_name_1', chatId: 'oc_group1',
+    eventId: 'evt_name_1', messageId: 'feishu:om_name_1', chatId: 'feishu:oc_group1',
   }));
   assert.equal(accepted.length, 1);
   assert.equal(accepted[0].message.chatName, '研发群');
@@ -1253,35 +1272,35 @@ test('chat names are cached, injected into messages and refreshed by update even
 
   await service.handleChatUpdatedEvent(id, {
     event_id: 'evt_chat_updated',
-    chat_id: 'oc_group1',
+    chat_id: 'feishu:oc_group1',
     after_change: { name: '新研发群' },
   });
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_name_2', messageId: 'om_name_2', chatId: 'oc_group1',
+    eventId: 'evt_name_2', messageId: 'feishu:om_name_2', chatId: 'feishu:oc_group1',
   }));
   assert.equal(accepted[1].message.chatName, '新研发群');
   assert.equal(gateway.chatInfoCalls.length, 1);
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), {
+  assert.deepEqual(await service.resolveChatInfo(id, 'feishu:oc_group1'), {
     name: '新研发群', chatMode: 'group', groupMessageType: 'chat',
   });
 
   gateway.chatInfoHandler = (colleagueId, chatId) => {
-    if (chatId === 'oc_group1') return { name: '再改一次', chatMode: 'group', groupMessageType: 'thread' };
-    if (chatId === 'oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
+    if (chatId === 'feishu:oc_group1') return { name: '再改一次', chatMode: 'group', groupMessageType: 'thread' };
+    if (chatId === 'feishu:oc_dm1') return { name: '', chatMode: 'p2p', groupMessageType: '' };
     return { name: '', chatMode: '', groupMessageType: '' };
   };
   await service.handleChatUpdatedEvent(id, {
     event_id: 'evt_chat_updated_2',
-    chat_id: 'oc_group1',
+    chat_id: 'feishu:oc_group1',
     after_change: { description: '只改了描述' },
   });
-  assert.deepEqual(await service.resolveChatInfo(id, 'oc_group1'), {
+  assert.deepEqual(await service.resolveChatInfo(id, 'feishu:oc_group1'), {
     name: '再改一次', chatMode: 'group', groupMessageType: 'thread',
   });
   assert.equal(gateway.chatInfoCalls.length, 2);
 
   assert.deepEqual(
-    await service.resolveChatInfo(id, 'oc_dm1', { chatType: 'p2p', peerOpenId: 'ou_alice' }),
+    await service.resolveChatInfo(id, 'feishu:oc_dm1', { chatType: 'p2p', peerOpenId: 'ou_alice' }),
     { name: '', chatMode: 'p2p', groupMessageType: '' },
   );
   assert.equal(gateway.chatInfoCalls.at(-1).options.peerOpenId, 'ou_alice');
@@ -1298,10 +1317,10 @@ test('enabled groups backfill visible history once and handle invisible history'
   };
   const gateway = new FakeGateway();
   gateway.listChatHandler = (colleagueId, chatId) => {
-    if (chatId === 'oc_visible') {
+    if (chatId === 'feishu:oc_visible') {
       return [
         {
-          message_id: 'om_h1',
+          message_id: 'feishu:om_h1',
           chat_id: chatId,
           msg_type: 'text',
           body: { content: JSON.stringify({ text: '历史消息：部署窗口定在周四' }) },
@@ -1309,7 +1328,7 @@ test('enabled groups backfill visible history once and handle invisible history'
           sender: { id: { open_id: 'ou_old' }, sender_type: 'user' },
         },
         {
-          message_id: 'om_h2',
+          message_id: 'feishu:om_h2',
           chat_id: chatId,
           msg_type: 'text',
           body: { content: JSON.stringify({ text: '已撤回的历史消息' }) },
@@ -1318,7 +1337,7 @@ test('enabled groups backfill visible history once and handle invisible history'
           deleted: true,
         },
         {
-          message_id: 'om_h3',
+          message_id: 'feishu:om_h3',
           chat_id: chatId,
           msg_type: 'image',
           body: { content: '{"image_key":"img_x"}' },
@@ -1327,7 +1346,7 @@ test('enabled groups backfill visible history once and handle invisible history'
         },
       ];
     }
-    if (chatId === 'oc_hidden') {
+    if (chatId === 'feishu:oc_hidden') {
       throw new FeishuGatewayError('读取群历史消息失败（code 230050）：history invisible', { outcome: 'failed', code: 230050 });
     }
     return [];
@@ -1348,22 +1367,22 @@ test('enabled groups backfill visible history once and handle invisible history'
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_visible', 'oc_hidden'] },
+    groups: { allow: ['feishu:oc_visible', 'feishu:oc_hidden'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   await waitFor(() => gateway.listChatCalls.length === 2);
-  await waitFor(() => service.getColleagueStore(id).getMessage('om_h1') !== null);
+  await waitFor(() => service.getColleagueStore(id).getMessage('feishu:om_h1') !== null);
   const store = service.getColleagueStore(id);
-  assert.equal(store.getMessage('om_h1').source, 'history');
-  assert.equal(store.getMessage('om_h1').contentText, '历史消息：部署窗口定在周四');
-  assert.equal(store.getMessage('om_h1').chatId, 'oc_visible');
-  assert.equal(store.getMessage('om_h3').contentText, null);
-  assert.equal(store.getMessage('om_h2'), null);
+  assert.equal(store.getMessage('feishu:om_h1').source, 'history');
+  assert.equal(store.getMessage('feishu:om_h1').contentText, '历史消息：部署窗口定在周四');
+  assert.equal(store.getMessage('feishu:om_h1').chatId, 'feishu:oc_visible');
+  assert.equal(store.getMessage('feishu:om_h3').contentText, null);
+  assert.equal(store.getMessage('feishu:om_h2'), null);
   const current = await service.getState();
-  assert.deepEqual(current.colleagues[0].recentMessages.map((entry) => entry.messageId).sort(), ['om_h1', 'om_h3']);
-  assert.equal(store.hasSimpleEvent('history-backfill:oc_visible'), true);
-  assert.equal(store.hasSimpleEvent('history-backfill:oc_hidden'), true);
+  assert.deepEqual(current.colleagues[0].recentMessages.map((entry) => entry.messageId).sort(), ['feishu:om_h1', 'feishu:om_h3']);
+  assert.equal(store.hasSimpleEvent('history-backfill:feishu:oc_visible'), true);
+  assert.equal(store.hasSimpleEvent('history-backfill:feishu:oc_hidden'), true);
 
   // 重连后不重复补读。
   await service.toggleColleague({ id, enabled: false });
@@ -1421,20 +1440,20 @@ test('service consumes approval text commands, forwards card actions and cancels
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
     approvals: { whitelist: ['ou_approver'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_cmd', messageId: 'om_cmd', chatId: 'oc_group1', text: '批准 ABCDEF', mentions: false,
+    eventId: 'evt_cmd', messageId: 'feishu:om_cmd', chatId: 'feishu:oc_group1', text: '批准 ABCDEF', mentions: false,
   }));
-  assert.deepEqual(commands.map((entry) => entry.messageId), ['om_cmd']);
+  assert.deepEqual(commands.map((entry) => entry.messageId), ['feishu:om_cmd']);
   assert.deepEqual(accepted, []);
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_normal', messageId: 'om_normal', chatId: 'oc_group1', text: '@_user_1 你好',
+    eventId: 'evt_normal', messageId: 'feishu:om_normal', chatId: 'feishu:oc_group1', text: '@_user_1 你好',
   }));
-  assert.deepEqual(accepted, ['om_normal']);
+  assert.deepEqual(accepted, ['feishu:om_normal']);
   assert.deepEqual(await service.handleCardAction(id, { event: { action: { value: {} } } }), {
     toast: { type: 'success', content: `ok:${id}` },
   });
@@ -1505,20 +1524,20 @@ test('service routes question commands and card actions to the question broker a
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
     approvals: { whitelist: ['ou_approver'] },
   });
   const id = state.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_answer', messageId: 'om_answer', chatId: 'oc_group1', text: '回答 ABCDEF 继续', mentions: false,
+    eventId: 'evt_answer', messageId: 'feishu:om_answer', chatId: 'feishu:oc_group1', text: '回答 ABCDEF 继续', mentions: false,
   }));
-  assert.deepEqual(questionCommands, ['om_answer']);
+  assert.deepEqual(questionCommands, ['feishu:om_answer']);
   assert.deepEqual(accepted, []);
   await service.handleMessageEvent(id, messagePayload({
-    eventId: 'evt_normal_q', messageId: 'om_normal_q', chatId: 'oc_group1', text: '@_user_1 你好',
+    eventId: 'evt_normal_q', messageId: 'feishu:om_normal_q', chatId: 'feishu:oc_group1', text: '@_user_1 你好',
   }));
-  assert.deepEqual(accepted, ['om_normal_q']);
+  assert.deepEqual(accepted, ['feishu:om_normal_q']);
   const questionPayload = { event: { action: { value: { action: 'answer_question', questionId: 'q1' } } } };
   assert.deepEqual(await service.handleCardAction(id, questionPayload), {
     toast: { type: 'success', content: 'answered' },
@@ -1594,7 +1613,7 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
     appSecret: 'secret-value',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: ['ws-other'],
-    groups: { allow: ['oc_group1'], workspaceOverrides: { oc_group1: 'ws-other' } },
+    groups: { allow: ['feishu:oc_group1'], workspaceOverrides: { 'feishu:oc_group1': 'ws-other' } },
   });
   assert.deepEqual(state.dshWorkspaces.map((item) => item.id), ['ws-ss', 'ws-other', 'ws-missing']);
   assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
@@ -1608,20 +1627,20 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-missing',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   }), /主目录不可用/);
   await assert.rejects(() => service.saveColleague({
     id,
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-nope',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   }), /工作区不存在/);
   state = await service.getState();
   assert.equal(state.colleagues[0].workspaceId, 'ws-ss');
 
-  state = await service.setGroupAllowed({ id, chatId: 'oc_group2', allowed: true });
-  assert.deepEqual(state.colleagues[0].groups.allow, ['oc_group1', 'oc_group2']);
+  state = await service.setGroupAllowed({ id, chatId: 'feishu:oc_group2', allowed: true });
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_group1', 'feishu:oc_group2']);
 
   state = await service.saveColleague({
     id,
@@ -1629,7 +1648,7 @@ test('service exposes DSH workspaces, validates bindings and releases agents whe
     feishu: { brand: 'feishu', appId: 'cli_test123' },
     workspaceId: 'ws-other',
     switchableWorkspaceIds: [],
-    groups: { allow: ['oc_group1', 'oc_group2'] },
+    groups: { allow: ['feishu:oc_group1', 'feishu:oc_group2'] },
   });
   assert.equal(state.colleagues[0].workspaceId, 'ws-other');
   assert.equal(released.includes(id), true);
@@ -1679,15 +1698,15 @@ test('service purges expired original messages per colleague retention and sched
   const id = (await service.getState()).colleagues[0].id;
   const store = service.getColleagueStore(id);
   const base = {
-    chatId: 'oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user', senderName: 'A',
+    chatId: 'feishu:oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user', senderName: 'A',
     msgType: 'text', rawContent: '{}', mentions: [],
   };
-  store.recordInboundMessage({ ...base, eventId: 'e_old', messageId: 'om_old', contentText: '很久以前的正文', createdAt: fixedNow - 8 * 24 * 60 * 60 * 1000 });
-  store.recordInboundMessage({ ...base, eventId: 'e_new', messageId: 'om_new', contentText: '较新的正文', createdAt: fixedNow - 6 * 24 * 60 * 60 * 1000 });
+  store.recordInboundMessage({ ...base, eventId: 'e_old', messageId: 'feishu:om_old', contentText: '很久以前的正文', createdAt: fixedNow - 8 * 24 * 60 * 60 * 1000 });
+  store.recordInboundMessage({ ...base, eventId: 'e_new', messageId: 'feishu:om_new', contentText: '较新的正文', createdAt: fixedNow - 6 * 24 * 60 * 60 * 1000 });
   assert.equal(service.purgeExpiredOriginals({ colleagueId: id }).purged, 1);
-  assert.equal(store.getMessage('om_old').contentText, null);
-  assert.equal(store.getMessage('om_old').purgedAt !== null, true);
-  assert.equal(store.getMessage('om_new').contentText, '较新的正文');
+  assert.equal(store.getMessage('feishu:om_old').contentText, null);
+  assert.equal(store.getMessage('feishu:om_old').purgedAt !== null, true);
+  assert.equal(store.getMessage('feishu:om_new').contentText, '较新的正文');
   intervals[0].fn();
   assert.equal(service.purgeExpiredOriginals({ colleagueId: id }).purged, 0);
   await service.dispose();
@@ -1732,25 +1751,25 @@ test('recall clears the body, invalidates memories and summaries and resets the 
   const id = (await service.getState()).colleagues[0].id;
   const store = service.getColleagueStore(id);
   store.recordInboundMessage({
-    eventId: 'e1', messageId: 'om_1', chatId: 'oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user',
+    eventId: 'e1', messageId: 'feishu:om_1', chatId: 'feishu:oc_g1', chatType: 'group', senderId: 'ou_a', senderType: 'user',
     senderName: 'A', msgType: 'text', contentText: '会被撤回的内容', rawContent: '{}', mentions: [], createdAt: 1_700_000_000_000,
   });
-  const memory = store.createMemory({ chatId: 'oc_g1', content: '基于撤回内容的记忆', sourceMessageIds: ['om_1'] });
-  store.saveChatSummary({ chatId: 'oc_g1', summary: '包含撤回内容的摘要' });
+  const memory = store.createMemory({ chatId: 'feishu:oc_g1', content: '基于撤回内容的记忆', sourceMessageIds: ['feishu:om_1'] });
+  store.saveChatSummary({ chatId: 'feishu:oc_g1', summary: '包含撤回内容的摘要' });
   await service.handleRecallEvent(id, {
     event_id: 'evt_recall_x',
-    message_id: 'om_1',
-    chat_id: 'oc_g1',
+    message_id: 'feishu:om_1',
+    chat_id: 'feishu:oc_g1',
     operator_id: { open_id: 'ou_alice' },
   });
-  assert.equal(store.getMessage('om_1').deleted, true);
-  assert.equal(store.getMessage('om_1').contentText, null);
+  assert.equal(store.getMessage('feishu:om_1').deleted, true);
+  assert.equal(store.getMessage('feishu:om_1').contentText, null);
   assert.equal(store.getMemory(memory.id).status, 'stale');
-  assert.equal(store.getChatSummary('oc_g1'), null);
-  assert.equal(store.listChatSummaries('oc_g1')[0].status, 'stale');
+  assert.equal(store.getChatSummary('feishu:oc_g1'), null);
+  assert.equal(store.listChatSummaries('feishu:oc_g1')[0].status, 'stale');
   assert.equal(agentRuntime.resets.length, 1);
   assert.equal(agentRuntime.resets[0].colleagueId, id);
-  assert.equal(agentRuntime.resets[0].chatId, 'oc_g1');
+  assert.equal(agentRuntime.resets[0].chatId, 'feishu:oc_g1');
   assert.equal(agentRuntime.resets[0].store, store);
 });
 
@@ -1791,7 +1810,7 @@ test('admin memory management confirms candidates, promotes and clears chat memo
   });
   const id = (await service.getState()).colleagues[0].id;
   const store = service.getColleagueStore(id);
-  const createdResult = await service.saveMemory({ id, chatId: 'oc_g1', content: '管理员记录的本群记忆', kind: 'decision' });
+  const createdResult = await service.saveMemory({ id, chatId: 'feishu:oc_g1', content: '管理员记录的本群记忆', kind: 'decision' });
   const adminMemory = createdResult.memory;
   assert.equal(adminMemory.scope, 'colleague');
   assert.equal(adminMemory.createdBy, 'admin');
@@ -1803,31 +1822,31 @@ test('admin memory management confirms candidates, promotes and clears chat memo
   await service.saveMemory({ id, memoryId: adminMemory.id, content: '管理员更新后的内容', kind: 'fact', scope: 'colleague' });
   assert.equal(store.getMemory(adminMemory.id).scope, 'colleague');
 
-  const candidate = store.createMemory({ id: 'mem_candidate', chatId: 'oc_g1', content: 'Agent 提名的共享候选', shareStatus: 'candidate' });
+  const candidate = store.createMemory({ id: 'mem_candidate', chatId: 'feishu:oc_g1', content: 'Agent 提名的共享候选', shareStatus: 'candidate' });
   assert.equal((await service.promoteMemory({ id, memoryId: candidate.id })).memory.scope, 'shared');
-  assert.equal(store.searchMemories({ chatId: 'oc_g2', terms: ['共享候选'] }).some((entry) => entry.id === candidate.id), true);
+  assert.equal(store.searchMemories({ chatId: 'feishu:oc_g2', terms: ['共享候选'] }).some((entry) => entry.id === candidate.id), true);
   assert.equal((await service.demoteMemory({ id, memoryId: candidate.id })).memory.scope, 'colleague');
-  const candidate2 = store.createMemory({ id: 'mem_candidate_2', chatId: 'oc_g1', content: '将被驳回的候选', shareStatus: 'candidate' });
+  const candidate2 = store.createMemory({ id: 'mem_candidate_2', chatId: 'feishu:oc_g1', content: '将被驳回的候选', shareStatus: 'candidate' });
   assert.equal((await service.rejectMemoryCandidate({ id, memoryId: candidate2.id })).memory.shareStatus, 'none');
   assert.equal((await service.promoteMemory({ id, memoryId: candidate2.id })).memory.scope, 'shared');
 
-  store.saveChatSummary({ chatId: 'oc_g1', summary: '本群摘要', coveredUntilMessageId: 'om_1', coveredUntilCreatedAt: 1_000, coveredCount: 1 });
-  store.createMemory({ id: 'mem_keep_global', chatId: 'oc_g1', content: '保持在公开共享的记忆', scope: 'shared' });
+  store.saveChatSummary({ chatId: 'feishu:oc_g1', summary: '本群摘要', coveredUntilMessageId: 'feishu:om_1', coveredUntilCreatedAt: 1_000, coveredCount: 1 });
+  store.createMemory({ id: 'mem_keep_global', chatId: 'feishu:oc_g1', content: '保持在公开共享的记忆', scope: 'shared' });
   const overview = await service.getMemoryOverview();
   const mine = overview.colleagues.find((entry) => entry.id === id);
-  assert.ok(mine.summaries.some((entry) => entry.chatId === 'oc_g1'));
+  assert.ok(mine.summaries.some((entry) => entry.chatId === 'feishu:oc_g1'));
   assert.ok(mine.memories.some((entry) => entry.id === 'mem_candidate_2'));
-  const cleared = await service.clearChatMemory({ id, chatId: 'oc_g1' });
+  const cleared = await service.clearChatMemory({ id, chatId: 'feishu:oc_g1' });
   assert.equal(cleared.memories, 2);
   assert.equal(cleared.summaries, 1);
   assert.ok(store.getMemory('mem_candidate_2'));
   assert.ok(store.getMemory('mem_keep_global'));
-  assert.equal(store.getChatSummary('oc_g1'), null);
-  assert.equal(agentRuntime.resets.at(-1).chatId, 'oc_g1');
+  assert.equal(store.getChatSummary('feishu:oc_g1'), null);
+  assert.equal(agentRuntime.resets.at(-1).chatId, 'feishu:oc_g1');
 
-  store.saveChatSummary({ chatId: 'oc_g1', summary: '稍后删除的摘要' });
-  assert.equal((await service.removeSummary({ id, chatId: 'oc_g1' })).removed, true);
-  await assert.rejects(() => service.removeSummary({ id, chatId: 'oc_g1' }), /找不到对应的摘要/);
+  store.saveChatSummary({ chatId: 'feishu:oc_g1', summary: '稍后删除的摘要' });
+  assert.equal((await service.removeSummary({ id, chatId: 'feishu:oc_g1' })).removed, true);
+  await assert.rejects(() => service.removeSummary({ id, chatId: 'feishu:oc_g1' }), /找不到对应的摘要/);
   assert.equal((await service.removeMemory({ id, memoryId: 'mem_keep_global' })).removed, true);
 
   const payload = { id: 'kb_flow', title: '发布流程', content: '发布前完成回归测试并通知测试群。' };
@@ -2036,7 +2055,7 @@ test('deleting a colleague records cleanup intent, commit marker and lifecycle m
   const store = service.getColleagueStore(id);
   store.setMeta('identity_epoch', '3');
   store.recordInboundMessage({
-    eventId: 'evt_del_1', messageId: 'om_del_1', chatId: 'oc_g1', chatType: 'group',
+    eventId: 'evt_del_1', messageId: 'feishu:om_del_1', chatId: 'feishu:oc_g1', chatType: 'group',
     senderId: 'ou_a', senderType: 'user', senderName: 'A', msgType: 'text',
     contentText: '删除前正文', rawContent: '{"text":"删除前正文"}', mentions: [],
     mentionedAccount: false, createdAt: NOW,
@@ -2066,7 +2085,7 @@ test('deleting a colleague records cleanup intent, commit marker and lifecycle m
   assert.equal(store.getMeta('lifecycle_epoch'), '1');
   assert.equal(store.getMeta('deleting_change_id'), entry.changeId);
   assert.equal(store.getMeta('deleted_at'), String(NOW));
-  const purgedMessage = store.db.prepare('SELECT content_text, raw_content FROM messages WHERE message_id = ?').get('om_del_1');
+  const purgedMessage = store.db.prepare('SELECT content_text, raw_content FROM messages WHERE message_id = ?').get('feishu:om_del_1');
   assert.equal(purgedMessage.content_text, null);
   assert.equal(purgedMessage.raw_content, null);
   assert.equal(secrets.has(ref), false);
@@ -2217,46 +2236,46 @@ test('membership events update chat authorization versions and eligibility windo
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_auth1' },
     appSecret: 'secret-auth',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  let row = chatAuth.getChat('oc_group1');
+  let row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.allowedConfig, true);
   assert.equal(row.authorized, true);
   assert.equal(row.authEpoch, 1);
   assert.equal(row.memberVersion, 1);
 
-  await service.handleBotRemovedEvent(id, { event_id: 'evt_rm1', chat_id: 'oc_group1', create_time: '1800000000' });
-  row = chatAuth.getChat('oc_group1');
+  await service.handleBotRemovedEvent(id, { event_id: 'evt_rm1', chat_id: 'feishu:oc_group1', create_time: '1800000000' });
+  row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.inGroup, false);
   assert.equal(row.authorized, false);
   assert.equal(row.authEpoch, 2);
   assert.equal(row.memberVersion, 2);
   assert.equal(row.eligibleFrom, 0);
-  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
+  assert.equal(chatAuth.checkEligibility({ chatId: 'feishu:oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
 
   clock = 1_800_000_002_000;
-  await service.handleBotAddedEvent(id, { event_id: 'evt_add1', chat_id: 'oc_group1', create_time: '1800000002' });
-  row = chatAuth.getChat('oc_group1');
+  await service.handleBotAddedEvent(id, { event_id: 'evt_add1', chat_id: 'feishu:oc_group1', create_time: '1800000002' });
+  row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.inGroup, true);
   assert.equal(row.authorized, true);
   assert.equal(row.authEpoch, 3);
   assert.equal(row.memberVersion, 3);
   assert.equal(row.eligibleFrom, clock);
-  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock - 1 }).reason, 'before_eligible');
-  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock }).allowed, true);
+  assert.equal(chatAuth.checkEligibility({ chatId: 'feishu:oc_group1', createdAt: clock - 1 }).reason, 'before_eligible');
+  assert.equal(chatAuth.checkEligibility({ chatId: 'feishu:oc_group1', createdAt: clock }).allowed, true);
 
   clock = 1_800_000_010_000;
-  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false });
-  row = chatAuth.getChat('oc_group1');
+  await service.setGroupAllowed({ id, chatId: 'feishu:oc_group1', allowed: false });
+  row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.allowedConfig, false);
   assert.equal(row.authorized, false);
   assert.equal(row.authEpoch, 4);
   clock = 1_800_000_020_000;
-  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: true });
-  row = chatAuth.getChat('oc_group1');
+  await service.setGroupAllowed({ id, chatId: 'feishu:oc_group1', allowed: true });
+  row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.allowedConfig, true);
   assert.equal(row.authorized, true);
   assert.equal(row.authEpoch, 5);
@@ -2287,7 +2306,7 @@ test('service reconciles in-flight outbox rows to unknown on first store open', 
   });
   const id = created.colleagues[0].id;
   const store = first.getColleagueStore(id);
-  const intent = store.createOutboxIntent({ dedupeKey: 'svc:k1', chatId: 'oc_g1', text: 'x' });
+  const intent = store.createOutboxIntent({ dedupeKey: 'svc:k1', chatId: 'feishu:oc_g1', text: 'x' });
   store.updateOutboxStatus(intent.entry.id, 'sending');
   await first.dispose();
   const second = makeService();
@@ -2384,27 +2403,27 @@ test('startup membership audit corrects missing bot membership and re-add restor
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_audit1' },
     appSecret: 'secret-audit',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
-  await waitFor(() => gateway.membershipCalls.some((call) => call.chatId === 'oc_group1'));
+  await waitFor(() => gateway.membershipCalls.some((call) => call.chatId === 'feishu:oc_group1'));
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  await waitFor(() => chatAuth.getChat('oc_group1')?.membershipLastAuditedAt != null);
-  let row = chatAuth.getChat('oc_group1');
+  await waitFor(() => chatAuth.getChat('feishu:oc_group1')?.membershipLastAuditedAt != null);
+  let row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.inGroup, false);
   assert.equal(row.authorized, false);
   assert.equal(row.membershipVerificationPending, false);
   assert.equal(row.memberVersion, 2);
   assert.equal(row.authEpoch, 2);
-  assert.equal(chatAuth.checkEligibility({ chatId: 'oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
+  assert.equal(chatAuth.checkEligibility({ chatId: 'feishu:oc_group1', createdAt: clock + 1 }).reason, 'unauthorized');
 
   clock += 1000;
   await service.handleBotAddedEvent(id, {
-    event_id: 'evt_add_audit', chat_id: 'oc_group1', create_time: String(Math.floor(clock / 1000)),
+    event_id: 'evt_add_audit', chat_id: 'feishu:oc_group1', create_time: String(Math.floor(clock / 1000)),
   });
-  row = chatAuth.getChat('oc_group1');
+  row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.inGroup, true);
   assert.equal(row.authorized, true);
   assert.equal(row.eligibleFrom, clock);
@@ -2439,7 +2458,7 @@ test('failed group config write keeps pending change frozen and reconcile rolls 
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_cfg1' },
     appSecret: 'secret-cfg',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
@@ -2448,16 +2467,16 @@ test('failed group config write keeps pending change frozen and reconcile rolls 
   const pendingRows = () => store.db.prepare('SELECT * FROM pending_config_change WHERE colleague_id = ?').all(id);
   const original = service.configStore.compareAndWriteColleague.bind(service.configStore);
   service.configStore.compareAndWriteColleague = async () => { throw new Error('disk full'); };
-  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false }), /disk full/);
+  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'feishu:oc_group1', allowed: false }), /disk full/);
   service.configStore.compareAndWriteColleague = original;
   assert.equal(pendingRows().length, 1);
-  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, false, '预应用的授权变更保留到恢复');
-  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'oc_group2', allowed: true }), /冻结/);
+  assert.equal(chatAuth.getChat('feishu:oc_group1').allowedConfig, false, '预应用的授权变更保留到恢复');
+  await assert.rejects(() => service.setGroupAllowed({ id, chatId: 'feishu:oc_group2', allowed: true }), /冻结/);
   await assert.rejects(() => service.saveColleague({ id, persona: '新人设' }), /冻结/);
   const result = await service.reconcileConfigChanges();
   assert.equal(result.recovered, 1);
   assert.equal(pendingRows().length, 0);
-  const row = chatAuth.getChat('oc_group1');
+  const row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.allowedConfig, true);
   assert.equal(row.authorized, true);
 });
@@ -2490,28 +2509,28 @@ test('reconcile confirms a pending change when config already matches the target
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_cfg2' },
     appSecret: 'secret-cfg2',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  await service.setGroupAllowed({ id, chatId: 'oc_group1', allowed: false });
+  await service.setGroupAllowed({ id, chatId: 'feishu:oc_group1', allowed: false });
   const current = service.configStore.findColleague(id);
   const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: id, now: () => clock });
   ledger.begin({
     scope: 'group',
-    chatId: 'oc_group1',
+    chatId: 'feishu:oc_group1',
     oldFingerprint: 'old-fp',
     newFingerprint: configFingerprint(current),
-    operation: { chatId: 'oc_group1', oldAllowed: true },
+    operation: { chatId: 'feishu:oc_group1', oldAllowed: true },
     now: clock,
   });
   const result = await service.reconcileConfigChanges();
   assert.equal(result.recovered, 1);
   assert.equal(ledger.getPending(), null);
-  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, false);
-  assert.equal(chatAuth.getChat('oc_group1').authorized, false);
+  assert.equal(chatAuth.getChat('feishu:oc_group1').allowedConfig, false);
+  assert.equal(chatAuth.getChat('feishu:oc_group1').authorized, false);
 });
 
 test('startup reconciliation completes active enable intents for authorized chats and cancels expired ones', async (t) => {
@@ -2538,17 +2557,17 @@ test('startup reconciliation completes active enable intents for authorized chat
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_int1' },
     appSecret: 'secret-int1',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   const store = first.getColleagueStore(id);
   const intents = new EnableIntentLedger({ db: store.db, colleagueId: id, now: () => clock });
   const active = intents.begin({
-    chatId: 'oc_group1', policy: 'self', appId: 'cli_int1', triggerMessageId: 'om_1', verifyDeadline: clock + 60_000, now: clock,
+    chatId: 'feishu:oc_group1', policy: 'self', appId: 'cli_int1', triggerMessageId: 'feishu:om_1', verifyDeadline: clock + 60_000, now: clock,
   });
   assert.equal(active.created, true);
   const expired = intents.begin({
-    chatId: 'oc_other', policy: 'auto', appId: 'cli_int1', verifyDeadline: clock - 1, now: clock - 120_000,
+    chatId: 'feishu:oc_other', policy: 'auto', appId: 'cli_int1', verifyDeadline: clock - 1, now: clock - 120_000,
   });
   assert.equal(expired.created, true);
   await first.dispose();
@@ -2562,10 +2581,10 @@ test('startup reconciliation completes active enable intents for authorized chat
   const reopened = second.getColleagueStore(id);
   const ledger = new EnableIntentLedger({ db: reopened.db, colleagueId: id, now: () => clock });
   const rows = ledger.listRecent(10);
-  const allowedIntent = rows.find((row) => row.chatId === 'oc_group1');
+  const allowedIntent = rows.find((row) => row.chatId === 'feishu:oc_group1');
   assert.equal(allowedIntent.status, 'completed');
   assert.ok(allowedIntent.boundAuthEpoch >= 1);
-  const expiredIntent = rows.find((row) => row.chatId === 'oc_other');
+  const expiredIntent = rows.find((row) => row.chatId === 'feishu:oc_other');
   assert.equal(expiredIntent.status, 'cancelled');
   assert.equal(expiredIntent.reason, 'expired');
 });
@@ -2598,7 +2617,7 @@ test('startup recovery re-feeds accepted messages without a reply run and skips 
   await first.start();
   const created = await first.saveColleague({
     label: '小同', feishu: { brand: 'feishu', appId: 'cli_recmsg' }, appSecret: 'secret-msg',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   const store = first.getColleagueStore(id);
@@ -2606,15 +2625,15 @@ test('startup recovery re-feeds accepted messages without a reply run and skips 
     chatType: 'group', senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
     rawContent: '{"text":"hi"}', mentions: [], mentionedAccount: true, createdAt: clock,
   };
-  store.recordInboundMessage({ ...base, eventId: 'evt_rec1', messageId: 'om_rec1', chatId: 'oc_group1', contentText: '请回答' });
-  store.updateMessageReplyState('om_rec1', { replyState: 'accepted', phase: 'accepted' });
-  store.recordInboundMessage({ ...base, eventId: 'evt_rec2', messageId: 'om_rec2', chatId: 'oc_other', contentText: '不在允许群', mentionedAccount: false });
-  store.updateMessageReplyState('om_rec2', { replyState: 'accepted', phase: 'accepted' });
-  store.recordInboundMessage({ ...base, eventId: 'evt_rec3', messageId: 'om_rec3', chatId: 'oc_group1', contentText: '已有任务' });
-  store.updateMessageReplyState('om_rec3', { replyState: 'accepted', phase: 'accepted' });
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec1', messageId: 'feishu:om_rec1', chatId: 'feishu:oc_group1', contentText: '请回答' });
+  store.updateMessageReplyState('feishu:om_rec1', { replyState: 'accepted', phase: 'accepted' });
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec2', messageId: 'feishu:om_rec2', chatId: 'feishu:oc_other', contentText: '不在允许群', mentionedAccount: false });
+  store.updateMessageReplyState('feishu:om_rec2', { replyState: 'accepted', phase: 'accepted' });
+  store.recordInboundMessage({ ...base, eventId: 'evt_rec3', messageId: 'feishu:om_rec3', chatId: 'feishu:oc_group1', contentText: '已有任务' });
+  store.updateMessageReplyState('feishu:om_rec3', { replyState: 'accepted', phase: 'accepted' });
   const mapping = new ReplyMapping({ db: store.db, now: () => clock });
   const recRun = mapping.startRun({
-    colleagueId: id, chatId: 'oc_group1', chatType: 'group', triggerMessageId: 'om_rec3', requestExcerpt: '已有任务', now: clock,
+    colleagueId: id, chatId: 'feishu:oc_group1', chatType: 'group', triggerMessageId: 'feishu:om_rec3', requestExcerpt: '已有任务', now: clock,
   });
   await first.dispose();
 
@@ -2630,14 +2649,14 @@ test('startup recovery re-feeds accepted messages without a reply run and skips 
   });
   await second.start();
   await waitFor(() => accepted.length >= 1);
-  assert.deepEqual(accepted, ['om_rec1']);
+  assert.deepEqual(accepted, ['feishu:om_rec1']);
   const reopened = second.getColleagueStore(id);
-  assert.equal(reopened.getMessage('om_rec1').replyState, 'recovered');
-  assert.equal(reopened.getMessage('om_rec1').inboundPhase, 'recovered');
-  assert.equal(reopened.getMessage('om_rec2').replyState, 'skipped');
-  assert.equal(reopened.getMessage('om_rec2').inboundPhase, 'recovered_unauthorized');
-  assert.equal(reopened.getMessage('om_rec3').replyState, 'planning');
-  assert.equal(reopened.getMessage('om_rec3').replyRunId, recRun.run.id);
+  assert.equal(reopened.getMessage('feishu:om_rec1').replyState, 'recovered');
+  assert.equal(reopened.getMessage('feishu:om_rec1').inboundPhase, 'recovered');
+  assert.equal(reopened.getMessage('feishu:om_rec2').replyState, 'skipped');
+  assert.equal(reopened.getMessage('feishu:om_rec2').inboundPhase, 'recovered_unauthorized');
+  assert.equal(reopened.getMessage('feishu:om_rec3').replyState, 'planning');
+  assert.equal(reopened.getMessage('feishu:om_rec3').replyRunId, recRun.run.id);
 });
 
 test('deleting a colleague closes leftover CardKit streams and removes reactions with a cleanup client before purging', async (t) => {
@@ -2671,17 +2690,17 @@ test('deleting a colleague closes leftover CardKit streams and removes reactions
   const store = service.getColleagueStore(id);
   const mapping = new ReplyMapping({ db: store.db, now: () => clock });
   const run = mapping.startRun({
-    colleagueId: id, chatId: 'oc_g1', chatType: 'group', triggerMessageId: 'om_1', requestExcerpt: '任务', now: clock,
+    colleagueId: id, chatId: 'feishu:oc_g1', chatType: 'group', triggerMessageId: 'feishu:om_1', requestExcerpt: '任务', now: clock,
   });
   const card = mapping.createCard({
-    dedupeKey: 'outbound:cleanup:1', runId: run.run.id, colleagueId: id, chatId: 'oc_g1', chatType: 'group',
-    triggerMessageId: 'om_1', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_del',
+    dedupeKey: 'outbound:cleanup:1', runId: run.run.id, colleagueId: id, chatId: 'feishu:oc_g1', chatType: 'group',
+    triggerMessageId: 'feishu:om_1', mode: 'cardkit', kind: 'progress', cardkitCardId: 'cardkit_del',
     messageState: 'sending', state: 'active', now: clock,
   }).card;
-  mapping.markCardSent(card.id, { messageId: 'om_card_del', now: clock });
+  mapping.markCardSent(card.id, { messageId: 'feishu:om_card_del', now: clock });
   mapping.updateCard(card.id, { cardkitSequence: 4 }, clock);
   const reactions = new ReactionLedger({ db: store.db, now: () => clock, logger: silentLogger });
-  const begin = reactions.beginAdd({ colleagueId: id, messageId: 'om_1', emojiType: 'OnIt', now: clock });
+  const begin = reactions.beginAdd({ colleagueId: id, messageId: 'feishu:om_1', emojiType: 'OnIt', now: clock });
   reactions.markAddSuccess(begin.row.id, { reactionId: 'reaction_del', now: clock });
   await service.removeColleague({ id });
   assert.equal(gateway.cleanupClients.length, 1);
@@ -2689,7 +2708,7 @@ test('deleting a colleague closes leftover CardKit streams and removes reactions
   assert.equal(gateway.cleanupClients[0].secret, 'secret-clean');
   const calls = gateway.cleanupClients[0].calls;
   assert.ok(calls.some((call) => call[0] === 'closeStreaming' && call[1] === 'cardkit_del' && call[2] === 5));
-  assert.ok(calls.some((call) => call[0] === 'removeReaction' && call[1] === 'om_1' && call[2] === 'reaction_del'));
+  assert.ok(calls.some((call) => call[0] === 'removeReaction' && call[1] === 'feishu:om_1' && call[2] === 'reaction_del'));
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM reply_cards').get().n, 0);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM message_reactions').get().n, 0);
 });
@@ -2720,27 +2739,27 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
   await service.start();
   const created = await service.saveColleague({
     label: '小同', feishu: { brand: 'feishu', appId: 'cli_audit_pending' }, appSecret: 'secret-audit-pending',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  await waitFor(() => chatAuth.getChat('oc_group1')?.membershipLastAuditedAt != null);
-  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: false, now: clock });
-  chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_removed', eventTime: clock + 100, now: clock });
-  const pendingEvent = chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_added', eventTime: clock + 50, now: clock });
+  await waitFor(() => chatAuth.getChat('feishu:oc_group1')?.membershipLastAuditedAt != null);
+  chatAuth.setAllowedConfig({ chatId: 'feishu:oc_group1', allowed: false, now: clock });
+  chatAuth.applyMemberEvent({ chatId: 'feishu:oc_group1', kind: 'bot_removed', eventTime: clock + 100, now: clock });
+  const pendingEvent = chatAuth.applyMemberEvent({ chatId: 'feishu:oc_group1', kind: 'bot_added', eventTime: clock + 50, now: clock });
   assert.equal(pendingEvent.chat.membershipVerificationPending, true);
   assert.equal(pendingEvent.chat.membershipRequiresNewCycle, true);
-  store.recordPendingGroup('oc_group1', { addedBy: 'ou_old', memberVersion: 1, eventId: 'evt_old', now: clock });
+  store.recordPendingGroup('feishu:oc_group1', { addedBy: 'ou_old', memberVersion: 1, eventId: 'evt_old', now: clock });
   gateway.isInChatHandler = async () => true;
   await service.toggleColleague({ id, enabled: false });
   await service.toggleColleague({ id, enabled: true });
-  await waitFor(() => store.getPendingGroup('oc_group1')?.addedBy === null);
-  const row = chatAuth.getChat('oc_group1');
+  await waitFor(() => store.getPendingGroup('feishu:oc_group1')?.addedBy === null);
+  const row = chatAuth.getChat('feishu:oc_group1');
   assert.equal(row.inGroup, true);
   assert.equal(row.authorized, false);
-  const pending = store.getPendingGroup('oc_group1');
+  const pending = store.getPendingGroup('feishu:oc_group1');
   assert.ok(pending);
   assert.equal(pending.addedBy, null, '不继承旧添加人');
   assert.equal(pending.addedByEventId, null);
@@ -2748,12 +2767,12 @@ test('membership audit rebuilds the current-cycle pending group without inheriti
   assert.equal(pending.autoEnableConsumed, false);
 
   clock += 5 * 60 * 1000 + 1000;
-  chatAuth.setAllowedConfig({ chatId: 'oc_group1', allowed: true, now: clock });
+  chatAuth.setAllowedConfig({ chatId: 'feishu:oc_group1', allowed: true, now: clock });
   gateway.isInChatHandler = async () => false;
   await service.toggleColleague({ id, enabled: false });
   await service.toggleColleague({ id, enabled: true });
-  await waitFor(() => chatAuth.getChat('oc_group1')?.inGroup === false && chatAuth.getChat('oc_group1')?.membershipVerificationPending === false);
-  assert.equal(store.getPendingGroup('oc_group1'), null);
+  await waitFor(() => chatAuth.getChat('feishu:oc_group1')?.inGroup === false && chatAuth.getChat('feishu:oc_group1')?.membershipVerificationPending === false);
+  assert.equal(store.getPendingGroup('feishu:oc_group1'), null);
 });
 
 test('saving a colleague with group allow changes uses pending CAS and reconcile applies the target', async (t) => {
@@ -2782,33 +2801,33 @@ test('saving a colleague with group allow changes uses pending CAS and reconcile
   await service.start();
   const created = await service.saveColleague({
     label: '小同', feishu: { brand: 'feishu', appId: 'cli_save_cas' }, appSecret: 'secret-save-cas',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  const saved = await service.saveColleague({ id, groups: { allow: ['oc_group1', 'oc_group2'] } });
-  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['oc_group1', 'oc_group2']);
+  const saved = await service.saveColleague({ id, groups: { allow: ['feishu:oc_group1', 'feishu:oc_group2'] } });
+  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['feishu:oc_group1', 'feishu:oc_group2']);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
-  assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
-  assert.equal(chatAuth.getChat('oc_group2').authorized, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group2').allowedConfig, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group2').authorized, true);
 
-  chatAuth.setAllowedConfig({ chatId: 'oc_group2', allowed: false, now: clock });
+  chatAuth.setAllowedConfig({ chatId: 'feishu:oc_group2', allowed: false, now: clock });
   const current = service.configStore.findColleague(id);
   const ledger = new ConfigChangeLedger({ db: store.db, colleagueId: id, now: () => clock });
   ledger.begin({
     scope: 'colleague',
     oldFingerprint: 'old-fp',
     newFingerprint: configFingerprint(current),
-    operation: { type: 'save_colleague', allowChanges: [{ chatId: 'oc_group2', oldAllowed: false, newAllowed: true }] },
+    operation: { type: 'save_colleague', allowChanges: [{ chatId: 'feishu:oc_group2', oldAllowed: false, newAllowed: true }] },
     now: clock,
   });
   const result = await service.reconcileConfigChanges();
   assert.equal(result.recovered, 1);
   assert.equal(ledger.getPending(), null);
-  assert.equal(chatAuth.getChat('oc_group2').allowedConfig, true);
-  assert.equal(chatAuth.getChat('oc_group2').authorized, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group2').allowedConfig, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group2').authorized, true);
 
   const epochBefore = Number(store.getMeta('identity_epoch', '0')) || 0;
   const currentAfter = service.configStore.findColleague(id);
@@ -2851,31 +2870,31 @@ test('saving a colleague with both secret rotation and group allow changes uses 
   await service.start();
   const created = await service.saveColleague({
     label: '小同', feishu: { brand: 'feishu', appId: 'cli_save_cas_cred' }, appSecret: 'secret-1',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   const baseRef = created.colleagues[0].feishu.appSecretRef;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  const saved = await service.saveColleague({ id, appSecret: 'secret-2', groups: { allow: ['oc_group1', 'oc_group3'] } });
+  const saved = await service.saveColleague({ id, appSecret: 'secret-2', groups: { allow: ['feishu:oc_group1', 'feishu:oc_group3'] } });
   assert.equal(saved.colleagues[0].feishu.appSecretRef, `${baseRef}:v2`);
-  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['oc_group1', 'oc_group3']);
+  assert.deepEqual([...saved.colleagues[0].groups.allow].sort(), ['feishu:oc_group1', 'feishu:oc_group3']);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
-  assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
-  assert.equal(chatAuth.getChat('oc_group3').authorized, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group3').allowedConfig, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group3').authorized, true);
 
   const original = service.configStore.compareAndWriteColleague.bind(service.configStore);
   service.configStore.compareAndWriteColleague = async () => { throw new Error('disk full'); };
-  await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-3', groups: { allow: ['oc_group3'] } }), /disk full/);
+  await assert.rejects(() => service.saveColleague({ id, appSecret: 'secret-3', groups: { allow: ['feishu:oc_group3'] } }), /disk full/);
   service.configStore.compareAndWriteColleague = original;
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 1);
   assert.equal(secrets.has(`${baseRef}:v3`), false, '配置写入失败时回滚未激活的新凭据引用');
   const result = await service.reconcileConfigChanges();
   assert.equal(result.recovered, 1);
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM pending_config_change').get().n, 0);
-  assert.equal(chatAuth.getChat('oc_group1').allowedConfig, true);
-  assert.equal(chatAuth.getChat('oc_group3').allowedConfig, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group1').allowedConfig, true);
+  assert.equal(chatAuth.getChat('feishu:oc_group3').allowedConfig, true);
 });
 
 test('deferred messages are replayed once after membership audit clears the freeze', async (t) => {
@@ -2910,27 +2929,27 @@ test('deferred messages are replayed once after membership audit clears the free
   await service.start();
   const created = await service.saveColleague({
     label: '小同', feishu: { brand: 'feishu', appId: 'cli_deferred' }, appSecret: 'secret-deferred',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
-  chatAuth.applyMemberEvent({ chatId: 'oc_group1', kind: 'bot_added', eventTime: null, now: clock });
+  chatAuth.applyMemberEvent({ chatId: 'feishu:oc_group1', kind: 'bot_added', eventTime: null, now: clock });
   store.recordInboundMessage({
-    eventId: 'evt_def1', messageId: 'om_def1', chatId: 'oc_group1', chatType: 'group',
+    eventId: 'evt_def1', messageId: 'feishu:om_def1', chatId: 'feishu:oc_group1', chatType: 'group',
     senderId: 'ou_alice', senderType: 'user', senderName: 'Alice', msgType: 'text',
     contentText: '@_user_1 请回答', rawContent: '{}', mentions: [], mentionedAccount: true, createdAt: clock,
   });
   // 模拟冻结期间到达的消息：观测器会把它记为 received + frozen_membership。
-  store.updateMessageReplyState('om_def1', { replyState: 'received', phase: 'frozen_membership' });
+  store.updateMessageReplyState('feishu:om_def1', { replyState: 'received', phase: 'frozen_membership' });
   gateway.isInChatHandler = async () => true;
   await service.toggleColleague({ id, enabled: false });
   await service.toggleColleague({ id, enabled: true });
-  await waitFor(() => accepted.includes('om_def1'));
-  assert.equal(store.getMessage('om_def1').replyState, 'accepted', '解冻重放后按正常准入落 accepted，崩溃恢复仍可扫到');
-  assert.equal(store.getMessage('om_def1').inboundPhase, 'accepted');
-  assert.equal(accepted.filter((item) => item === 'om_def1').length, 1, '只重放一次');
+  await waitFor(() => accepted.includes('feishu:om_def1'));
+  assert.equal(store.getMessage('feishu:om_def1').replyState, 'accepted', '解冻重放后按正常准入落 accepted，崩溃恢复仍可扫到');
+  assert.equal(store.getMessage('feishu:om_def1').inboundPhase, 'accepted');
+  assert.equal(accepted.filter((item) => item === 'feishu:om_def1').length, 1, '只重放一次');
 });
 
 test('cleanup entry stays pending when credential removal fails and reconcile retries after fix', async (t) => {
@@ -3064,14 +3083,14 @@ test('permission notices report scope additions, runtime permission errors and a
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_notice1' },
     appSecret: 'secret-notice',
-    groups: { allow: ['oc_group1'] },
+    groups: { allow: ['feishu:oc_group1'] },
   });
   const id = created.colleagues[0].id;
   await waitFor(() => gateway.getStatus(id).state === 'connected');
   const store = service.getColleagueStore(id);
   const chatAuth = new ChatAuthStore({ db: store.db, colleagueId: id, now: () => clock });
   await waitFor(() => store.getMeta('permissions.audit_issue', null) != null);
-  assert.equal(chatAuth.getChat('oc_group1').authorized, true, '核验失败保留授权');
+  assert.equal(chatAuth.getChat('feishu:oc_group1').authorized, true, '核验失败保留授权');
   let state = await service.getState();
   let notice = state.colleagues.find((colleague) => colleague.id === id).permissionNotice;
   assert.equal(notice.kind, 'audit-error');
@@ -3318,19 +3337,76 @@ test('saveColleague clears chat model state and workspace when a group is remove
     label: '小同',
     feishu: { brand: 'feishu', appId: 'cli_group1' },
     appSecret: 'secret-value',
-    groups: { allow: ['oc_g1', 'oc_g2'] },
+    groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
   });
   const id = created.colleagues.find((entry) => entry.label === '小同').id;
   const store = service.getColleagueStore(id);
-  store.setChatModelOverride(`${id}:oc_g1`, 'primary', { provider: 'p1', model: 'm1' });
-  store.setChatModelOverride(`${id}:oc_g1:thread:thread-1`, 'auxiliary', { provider: 'p2', model: 'm2' });
-  store.setChatModelOverride(`${id}:oc_g2`, 'primary', { provider: 'p3', model: 'm3' });
-  store.setChatWorkspace(`${id}:oc_g1`, 'ws-1', 'chat');
+  store.setChatModelOverride(`${id}:feishu:oc_g1`, 'primary', { provider: 'p1', model: 'm1' });
+  store.setChatModelOverride(`${id}:feishu:oc_g1:thread:thread-1`, 'auxiliary', { provider: 'p2', model: 'm2' });
+  store.setChatModelOverride(`${id}:feishu:oc_g2`, 'primary', { provider: 'p3', model: 'm3' });
+  store.setChatWorkspace(`${id}:feishu:oc_g1`, 'ws-1', 'chat');
 
-  const saved = await service.saveColleague({ id, groups: { allow: ['oc_g2'] } });
-  assert.deepEqual(saved.colleagues.find((entry) => entry.id === id).groups.allow, ['oc_g2']);
-  assert.equal(store.getChatModelState(`${id}:oc_g1`, 'primary'), null);
-  assert.equal(store.getChatModelState(`${id}:oc_g1:thread:thread-1`, 'auxiliary'), null);
-  assert.ok(store.getChatModelState(`${id}:oc_g2`, 'primary'));
-  assert.equal(store.getChatWorkspace(`${id}:oc_g1`), null);
+  const saved = await service.saveColleague({ id, groups: { allow: ['feishu:oc_g2'] } });
+  assert.deepEqual(saved.colleagues.find((entry) => entry.id === id).groups.allow, ['feishu:oc_g2']);
+  assert.equal(store.getChatModelState(`${id}:feishu:oc_g1`, 'primary'), null);
+  assert.equal(store.getChatModelState(`${id}:feishu:oc_g1:thread:thread-1`, 'auxiliary'), null);
+  assert.ok(store.getChatModelState(`${id}:feishu:oc_g2`, 'primary'));
+  assert.equal(store.getChatWorkspace(`${id}:feishu:oc_g1`), null);
+});
+
+test('service accepts legacy bare Feishu IDs and stores them in canonical form', async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'feishu-service-legacy-id-'));
+  const secrets = new Map();
+  const credentials = {
+    async resolve(ref) { return secrets.has(ref) ? { value: secrets.get(ref), source: 'stored' } : undefined; },
+    async describe(ref) { return secrets.has(ref) ? { configured: true, source: 'stored', writable: true } : { configured: false, writable: true }; },
+    async set(ref, value) { secrets.set(ref, value); },
+    async unset(ref) { secrets.delete(ref); },
+  };
+  const gateway = new FakeGateway();
+  const service = new FeishuColleagueService({
+    dataDir,
+    credentials,
+    logger: silentLogger,
+    defaultWorkspace: (id) => `C:/colleagues/${id}`,
+    gateway,
+  });
+  t.after(async () => {
+    await service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await service.start();
+  let state = await service.saveColleague({
+    label: '小同',
+    feishu: { brand: 'feishu', appId: 'cli_test123' },
+    appSecret: 'secret-value',
+    diagnosticEcho: true,
+    allowAgentSend: true,
+    groups: { allow: ['oc_group1'] },
+  });
+  const colleague = state.colleagues[0];
+  assert.deepEqual(colleague.groups.allow, ['feishu:oc_group1']);
+  await waitFor(() => gateway.getStatus(colleague.id).state === 'connected');
+
+  await service.handleMessageEvent(colleague.id, messagePayload({
+    eventId: 'evt_legacy_1',
+    messageId: 'om_legacy_1',
+    chatId: 'oc_group1',
+  }));
+  await waitFor(() => gateway.replyCalls.length === 1);
+  assert.equal(gateway.replyCalls[0].replyTo, 'feishu:om_legacy_1');
+  state = await service.getState();
+  assert.equal(state.colleagues[0].recentMessages[0].messageId, 'feishu:om_legacy_1');
+  assert.equal(state.colleagues[0].recentMessages[0].chatId, 'feishu:oc_group1');
+
+  state = await service.setGroupAllowed({ id: colleague.id, chatId: 'oc_group2', allowed: true });
+  assert.deepEqual(state.colleagues[0].groups.allow, ['feishu:oc_group1', 'feishu:oc_group2']);
+  const sent = await service.sendAsColleague({
+    colleague: colleague.id,
+    chatId: 'oc_group2',
+    kind: 'text',
+    text: '代发测试',
+  });
+  assert.equal(sent.chatId, 'feishu:oc_group2');
+  assert.equal(gateway.sendCalls[0].chatId, 'feishu:oc_group2');
 });

@@ -78,52 +78,52 @@ test('resolves configured workspace, sticky active workspace and config reset', 
     workspace: 'C:/legacy',
     workspaceId: 'ws-ss',
     switchableWorkspaceIds: ['ws-other'],
-    groups: { allow: ['oc_g1', 'oc_g2'] },
+    groups: { allow: ['feishu:oc_g1', 'feishu:oc_g2'] },
   };
-  const groupDefault = resolver.resolveChat(colleague, 'oc_g2');
+  const groupDefault = resolver.resolveChat(colleague, 'feishu:oc_g2');
   assert.equal(groupDefault.mode, 'dsh');
   assert.equal(groupDefault.workspaceId, 'ws-ss');
   assert.equal(groupDefault.configuredWorkspaceId, 'ws-ss');
   assert.equal(groupDefault.configBinding, 'ws-ss');
   assert.equal(groupDefault.mainDirectory, ss);
   assert.deepEqual(groupDefault.allowedIds, ['ws-ss', 'ws-other', 'ws-only-other']);
-  const sticky = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
+  const sticky = resolver.resolveChat(colleague, 'feishu:oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(sticky.workspaceId, 'ws-other');
-  const stale = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-other' });
+  const stale = resolver.resolveChat(colleague, 'feishu:oc_g2', { workspaceId: 'ws-other', configBinding: 'ws-other' });
   assert.equal(stale.workspaceId, 'ws-ss');
-  const disallowed = resolver.resolveChat(colleague, 'oc_g2', { workspaceId: 'ws-missing', configBinding: 'ws-ss' });
+  const disallowed = resolver.resolveChat(colleague, 'feishu:oc_g2', { workspaceId: 'ws-missing', configBinding: 'ws-ss' });
   assert.equal(disallowed.workspaceId, 'ws-ss');
   const otherColleague = { id: 'colleague-2', workspaceId: 'ws-only-other', groups: { allow: [] } };
-  const scoped = resolver.resolveChat(colleague, 'oc_g2', null, [colleague, otherColleague]);
+  const scoped = resolver.resolveChat(colleague, 'feishu:oc_g2', null, [colleague, otherColleague]);
   assert.equal(scoped.allowedIds.includes('ws-only-other'), false);
-  const shared = resolver.resolveChat({ ...colleague, switchableWorkspaceIds: ['ws-other', 'ws-only-other'] }, 'oc_g2', null, [colleague, otherColleague]);
+  const shared = resolver.resolveChat({ ...colleague, switchableWorkspaceIds: ['ws-other', 'ws-only-other'] }, 'feishu:oc_g2', null, [colleague, otherColleague]);
   assert.equal(shared.allowedIds.includes('ws-only-other'), true);
-  assert.throws(() => resolver.resolveChat({ ...colleague, workspaceId: 'ws-missing' }, 'oc_g2'), /不可用/);
-  assert.throws(() => resolver.resolveChat({ ...colleague, workspaceId: 'ws-nope' }, 'oc_g2'), /不存在/);
+  assert.throws(() => resolver.resolveChat({ ...colleague, workspaceId: 'ws-missing' }, 'feishu:oc_g2'), /不可用/);
+  assert.throws(() => resolver.resolveChat({ ...colleague, workspaceId: 'ws-nope' }, 'feishu:oc_g2'), /不存在/);
 });
 
 test('legacy path mode and unavailable registry fail safely', async (t) => {
   const { resolver } = await setup(t);
   const legacyColleague = { id: 'colleague-1', workspace: 'C:/legacy' };
-  const legacy = resolver.resolveChat(legacyColleague, 'oc_g1');
+  const legacy = resolver.resolveChat(legacyColleague, 'feishu:oc_g1');
   assert.equal(legacy.mode, 'legacy');
   assert.equal(legacy.workspaceId, '');
   assert.equal(legacy.mainDirectory, 'C:/legacy');
   assert.deepEqual(legacy.directories, ['C:/legacy']);
   assert.equal(legacy.configBinding, 'legacy');
   assert.deepEqual(legacy.allowedIds, ['', 'ws-ss', 'ws-other', 'ws-only-other']);
-  const switched = resolver.resolveChat(legacyColleague, 'oc_g1', { workspaceId: 'ws-other', configBinding: 'legacy' });
+  const switched = resolver.resolveChat(legacyColleague, 'feishu:oc_g1', { workspaceId: 'ws-other', configBinding: 'legacy' });
   assert.equal(switched.mode, 'dsh');
   assert.equal(switched.workspaceId, 'ws-other');
   assert.equal(switched.configBinding, 'legacy');
-  const stale = resolver.resolveChat(legacyColleague, 'oc_g1', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
+  const stale = resolver.resolveChat(legacyColleague, 'feishu:oc_g1', { workspaceId: 'ws-other', configBinding: 'ws-ss' });
   assert.equal(stale.mode, 'legacy');
   assert.equal(stale.workspaceId, '');
   const unavailable = new WorkspaceResolver({ registry: null });
   assert.equal(unavailable.available, false);
   assert.deepEqual(unavailable.listWorkspaces(), []);
-  assert.equal(unavailable.resolveChat({ id: 'c', workspace: 'C:/legacy' }, 'oc_g1').mode, 'legacy');
-  assert.throws(() => unavailable.resolveChat({ id: 'c', workspaceId: 'ws-ss' }, 'oc_g1'), /服务不可用/);
+  assert.equal(unavailable.resolveChat({ id: 'c', workspace: 'C:/legacy' }, 'feishu:oc_g1').mode, 'legacy');
+  assert.throws(() => unavailable.resolveChat({ id: 'c', workspaceId: 'ws-ss' }, 'feishu:oc_g1'), /服务不可用/);
 });
 
 test('resolves subdirectories inside workspace environments and rejects escapes or missing paths', async (t) => {

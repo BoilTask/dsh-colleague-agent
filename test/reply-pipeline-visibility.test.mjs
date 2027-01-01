@@ -19,7 +19,7 @@ function colleagueFast() {
 
 function humanQuestion(overrides = {}) {
   return message({
-    messageId: 'om_mem_question',
+    messageId: 'feishu:om_mem_question',
     contentText: '季度复盘会议安排在什么时候？',
     mentionedAccount: true,
     threadId: null,
@@ -42,40 +42,40 @@ test('auto-injected memories referencing revoked sources or hidden outbox carrie
   const first = humanQuestion();
   recordRows(store, [first]);
   // 隐藏出站载体：结构化的非最终展示卡（无 answered/final-carrier 归属）。
-  const hiddenKey = 'reply:colleague-1:oc_g1:om_hidden_origin:v3f9a1c2b4d5e:card';
-  const hiddenIntent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'oc_g1', text: '思考中卡片正文' });
+  const hiddenKey = 'reply:colleague-1:feishu:oc_g1:feishu:om_hidden_origin:v3f9a1c2b4d5e:card';
+  const hiddenIntent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'feishu:oc_g1', text: '思考中卡片正文' });
   assert.equal(hiddenIntent.created, true);
   store.updateOutboxStatus(hiddenIntent.entry.id, 'sending');
-  store.updateOutboxStatus(hiddenIntent.entry.id, 'sent', { providerMessageId: 'om_hidden_card_provider' });
+  store.updateOutboxStatus(hiddenIntent.entry.id, 'sent', { providerMessageId: 'feishu:om_hidden_card_provider' });
   // 被撤回的来源消息 ID。
-  store.recordRecallTombstone('om_recalled_source');
+  store.recordRecallTombstone('feishu:om_recalled_source');
   // 6 条隐藏来源记忆 + 1 条合法来源记忆；若先截断 8 再过滤，合法记忆会被挤掉。
   for (let index = 0; index < 3; index += 1) {
     store.createMemory({
-      chatId: 'oc_g1',
+      chatId: 'feishu:oc_g1',
       scope: 'colleague',
       kind: 'fact',
       content: `季度复盘会议安排：已撤回方案 ${index}`,
-      sourceMessageIds: ['om_recalled_source'],
+      sourceMessageIds: ['feishu:om_recalled_source'],
       createdBy: 'agent',
     });
   }
   for (let index = 0; index < 3; index += 1) {
     store.createMemory({
-      chatId: 'oc_g1',
+      chatId: 'feishu:oc_g1',
       scope: 'colleague',
       kind: 'fact',
       content: `季度复盘会议安排：隐藏卡片方案 ${index}`,
-      sourceMessageIds: ['om_hidden_card_provider'],
+      sourceMessageIds: ['feishu:om_hidden_card_provider'],
       createdBy: 'agent',
     });
   }
   const visible = store.createMemory({
-    chatId: 'oc_g1',
+    chatId: 'feishu:oc_g1',
     scope: 'colleague',
     kind: 'fact',
     content: '季度复盘会议安排：周四上午十点，合法有效来源',
-    sourceMessageIds: ['om_live_source'],
+    sourceMessageIds: ['feishu:om_live_source'],
     createdBy: 'agent',
   });
   assert.ok(visible?.id);
@@ -96,13 +96,13 @@ test('auto-injected memories referencing revoked sources or hidden outbox carrie
 
 test('hidden outbox card rows do not enter Gate recent context while a normal history message stays', async (t) => {
   const store = await createRealStore(t);
-  const hiddenId = 'om_hidden_context_card';
-  const hiddenKey = 'reply:colleague-1:oc_g1:om_context_origin:v7c1d2e3f4a5b:card';
-  const intent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'oc_g1', text: '隐藏进度卡正文' });
+  const hiddenId = 'feishu:om_hidden_context_card';
+  const hiddenKey = 'reply:colleague-1:feishu:oc_g1:feishu:om_context_origin:v7c1d2e3f4a5b:card';
+  const intent = store.createOutboxIntent({ dedupeKey: hiddenKey, chatId: 'feishu:oc_g1', text: '隐藏进度卡正文' });
   store.updateOutboxStatus(intent.entry.id, 'sending');
   store.updateOutboxStatus(intent.entry.id, 'sent', { providerMessageId: hiddenId });
   const history = message({
-    messageId: 'om_visible_history',
+    messageId: 'feishu:om_visible_history',
     contentText: '之前的普通讨论内容',
     mentionedAccount: false,
     threadId: null,
@@ -121,7 +121,7 @@ test('hidden outbox card rows do not enter Gate recent context while a normal hi
       updateTime: 1_700_000_001_000,
     }),
   ]);
-  const first = humanQuestion({ messageId: 'om_context_question', createdAt: 1_700_000_002_000, updateTime: 1_700_000_002_000 });
+  const first = humanQuestion({ messageId: 'feishu:om_context_question', createdAt: 1_700_000_002_000, updateTime: 1_700_000_002_000 });
   recordRows(store, [first]);
   const actions = createActions({ text: '好的。' });
   const gate = createGate({ reply: true, confidence: 0.9, reason: '明确提问', closeBotThread: false, waitForMore: false });
@@ -131,7 +131,7 @@ test('hidden outbox card rows do not enter Gate recent context while a normal hi
   await waitFor(() => gate.calls.length >= 1);
   await waitFor(() => actions.calls.length === 1);
   const gateContextIds = gate.calls[0].contextMessages.map((item) => item.messageId);
-  assert.equal(gateContextIds.includes('om_visible_history'), true);
+  assert.equal(gateContextIds.includes('feishu:om_visible_history'), true);
   assert.equal(gateContextIds.includes(hiddenId), false);
   const text = actionText(actions.calls[0]);
   assert.equal(text.includes('隐藏进度卡正文'), false);

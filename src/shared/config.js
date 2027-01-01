@@ -1,4 +1,5 @@
 import { LANGUAGE_MODES, normalizeLanguageMode } from './language.js';
+import { canonicalChatId } from './platform-ids.js';
 
 export { LANGUAGE_MODES };
 
@@ -12,7 +13,7 @@ const MAX_METHODOLOGY_LENGTH = 12000;
 
 export const COLLEAGUE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const APP_ID_PATTERN = /^cli_[A-Za-z0-9_-]{1,124}$/;
-export const GROUP_ID_PATTERN = /^oc_[A-Za-z0-9_-]{1,124}$/;
+export const GROUP_ID_PATTERN = /^(?:feishu:)?oc_[A-Za-z0-9_-]{1,124}$/;
 export const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,124}$/;
 export const WORKSPACE_PATTERN = /^(?:[A-Za-z]:[\\/]|\/|\\\\)/;
 export const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -261,7 +262,7 @@ export function normalizeColleague(raw, { defaultWorkspace = '' } = {}) {
     maxItems: MAX_GROUPS_PER_COLLEAGUE,
     pattern: GROUP_ID_PATTERN,
     label: '群 ID ',
-  });
+  }).map((entry) => canonicalChatId(entry, channel));
   const workspaceId = optionalString(input.workspaceId, 'workspaceId', { max: 128, pattern: WORKSPACE_ID_PATTERN });
   const switchableWorkspaceIds = normalizedIdList(input.switchableWorkspaceIds, 'switchableWorkspaceIds', {
     maxItems: MAX_SWITCHABLE_WORKSPACES,

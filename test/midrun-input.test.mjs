@@ -11,8 +11,8 @@ import { formatModelTime } from '../src/host/time-format.js';
 
 function message(overrides = {}) {
   return {
-    messageId: 'om_mid_1',
-    chatId: 'oc_g1',
+    messageId: 'feishu:om_mid_1',
+    chatId: 'feishu:oc_g1',
     senderId: 'ou_alice',
     senderType: 'user',
     senderName: 'Alice',
@@ -26,7 +26,7 @@ function message(overrides = {}) {
 test('short mid-run messages are injected in full with id, sender, time and routing instructions', () => {
   const text = buildMidRunNoticeText({ message: message() });
   assert.match(text, /【回复进行中新收到的消息/);
-  assert.match(text, /om_mid_1/);
+  assert.match(text, /feishu:om_mid_1/);
   assert.match(text, /Alice/);
   assert.equal(text.includes(formatModelTime(1_700_000_000_000)), true);
   assert.match(text, /UTC[+-]\d{2}:\d{2}/);
@@ -47,7 +47,7 @@ test('long mid-run messages are truncated with an on-demand full-text pointer', 
   assert.equal(line.line.includes('结尾'), false);
   assert.match(line.line, new RegExp(`正文共 \\d+ 字，已截断，完整原文请按消息 ID 读取`));
   assert.ok(line.chars <= MIDRUN_EXCERPT_CHARS + 40, `摘录长度应受控：${line.chars}`);
-  assert.match(line.line, /om_mid_1/);
+  assert.match(line.line, /feishu:om_mid_1/);
 });
 
 test('compact index mode shortens excerpts for later messages in the same run', () => {
@@ -66,7 +66,7 @@ test('attachment lists are kept as placeholders for on-demand reading', () => {
     msgType: 'image',
     rawContent: JSON.stringify({ image_key: 'img_1' }),
   }));
-  assert.match(line.line, /om_mid_1/);
+  assert.match(line.line, /feishu:om_mid_1/);
   assert.match(line.line, /附件|按需读取/);
   assert.equal(line.line.includes('img_1'), false);
 });

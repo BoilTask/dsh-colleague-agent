@@ -30,6 +30,12 @@ import { FeishuGateway } from './feishu-gateway.js';
 import { ChannelError } from './channels/contract.js';
 import { FeishuChannelAdapter } from './channels/feishu-adapter.js';
 import { ChannelRegistry } from './channels/registry.js';
+import {
+  canonicalChatId,
+  canonicalMessageId,
+  canonicalizeFeishuMessage,
+  rewriteFeishuTokens,
+} from './channels/conversation.js';
 import { normalizeHistoryMessage } from './feishu-history.js';
 import { ApprovalBroker } from './approval-broker.js';
 import { QuestionBroker } from './question-broker.js';
@@ -68,6 +74,22 @@ import {
   resolveColleagueLocale,
   withLocale,
 } from './i18n.js';
+
+function canonicalizeCardActionPayload(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const canonicalizeEvent = (event) => {
+    if (!event || typeof event !== 'object') return event;
+    const next = { ...event };
+    if (typeof next.open_chat_id === 'string') next.open_chat_id = canonicalChatId(next.open_chat_id);
+    if (next.context && typeof next.context === 'object' && typeof next.context.open_chat_id === 'string') {
+      next.context = { ...next.context, open_chat_id: canonicalChatId(next.context.open_chat_id) };
+    }
+    return next;
+  };
+  const next = canonicalizeEvent(payload);
+  if (payload.event && typeof payload.event === 'object') next.event = canonicalizeEvent(payload.event);
+  return next;
+}
 
 const ts = createTranslator('service');
 registerTranslations('service', {
@@ -1437,6 +1459,11 @@ export class FeishuColleagueService {
       }
       throw error;
     }
+    update = {
+      ...update,
+      chatId: canonicalChatId(update.chatId, 'feishu'),
+      eventId: rewriteFeishuTokens(update.eventId),
+    };
     const key = `${colleagueId}:${update.chatId}`;
     const existing = this.#chatInfoCache.get(key);
     if (update.name === '') {
@@ -2314,7 +2341,7 @@ export class FeishuColleagueService {
     if (colleague.allowAgentSend !== true) {
       throw new ConfigValidationError('colleague', `同事「${colleague.label}」未开启 Agent 代发（allowAgentSend）`);
     }
-    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', colleague.channel ?? 'feishu');
     if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
     if (!colleague.groups.allow.includes(chatId)) {
       throw new ConfigValidationError('chatId', `群 ${chatId} 不在同事「${colleague.label}」的允许列表中`);
@@ -2439,7 +2466,7 @@ export class FeishuColleagueService {
   async setGroupAllowed(input) {
     if (!isRecord(input)) throw new ConfigValidationError('group', '应为对象');
     const existing = this.#requireColleague(input.id);
-    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', existing.channel ?? 'feishu');
     if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
     const allowed = input.allowed === undefined ? true : input.allowed;
     if (typeof allowed !== 'boolean') throw new ConfigValidationError('allowed', '应为布尔值');
@@ -2675,6 +2702,7 @@ export class FeishuColleagueService {
       }
       throw error;
     }
+    message = canonicalizeFeishuMessage(message, 'feishu');
     const isBot = isBotSenderType(message.senderType);
     if (!isBot && message.senderType !== 'user') return;
     const isDirect = message.chatType === 'p2p';
@@ -2915,6 +2943,12 @@ export class FeishuColleagueService {
       }
       throw error;
     }
+    recall = {
+      ...recall,
+      messageId: canonicalMessageId(recall.messageId, 'feishu'),
+      chatId: recall.chatId ? canonicalChatId(recall.chatId, 'feishu') : recall.chatId,
+      eventId: rewriteFeishuTokens(recall.eventId),
+    };
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     const existing = store.getMessage(recall.messageId);
@@ -2957,6 +2991,11 @@ export class FeishuColleagueService {
       }
       throw error;
     }
+    membership = {
+      ...membership,
+      chatId: canonicalChatId(membership.chatId, 'feishu'),
+      eventId: rewriteFeishuTokens(membership.eventId),
+    };
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_added' })) return;
@@ -3012,6 +3051,11 @@ export class FeishuColleagueService {
       }
       throw error;
     }
+    membership = {
+      ...membership,
+      chatId: canonicalChatId(membership.chatId, 'feishu'),
+      eventId: rewriteFeishuTokens(membership.eventId),
+    };
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!store.recordSimpleEvent({ eventId: membership.eventId, kind: 'bot_removed' })) return;
@@ -3038,6 +3082,7 @@ export class FeishuColleagueService {
     return withLocale(locale, async () => {
       try {
         if (!colleague) return { toast: { type: 'error', content: ts('configMissing', {}, locale) } };
+        payload = canonicalizeCardActionPayload(payload);
         const value = payload?.event?.action?.value ?? payload?.action?.value;
         // 纯展示的圆角胶囊和指标块用不带 value 的 callback，客户端不会把它当可点击目标；若仍回调则静默忽略。
         if (value === undefined || value === null) return undefined;

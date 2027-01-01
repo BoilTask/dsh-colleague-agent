@@ -2,6 +2,7 @@ import { describeFeishuMessage, describeMessageAttachments } from './feishu-cont
 import { isBotSenderType } from './event-normalizer.js';
 import { buildMemoryTerms } from './memory.js';
 import { formatModelTime, parseTimeBoundaryMs } from './time-format.js';
+import { canonicalMessageId } from './channels/conversation.js';
 
 export const MEMORY_TOOL_NAMES = Object.freeze([
   'colleague_memory_search',
@@ -456,8 +457,11 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const chatId = context.chatId;
       const limit = Math.min(Math.max(Math.trunc(Number(input.limit) || 10), 1), 30);
       const full = input.full === true;
+      const platform = context.platform ?? 'feishu';
       const ids = Array.isArray(input.message_ids)
-        ? input.message_ids.filter((id) => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
+        ? input.message_ids
+          .filter((id) => typeof id === 'string' && id.trim() !== '')
+          .map((id) => canonicalMessageId(id.trim(), platform))
         : [];
       let messages;
       let note = '';
@@ -595,7 +599,10 @@ export function registerMemoryTools(agent, { getContext, getSharedKnowledge = ()
       const requestedSources = Array.isArray(input.source_message_ids)
         ? input.source_message_ids
         : (Array.isArray(context.sourceMessageIds) ? context.sourceMessageIds : []);
-      const { ids } = membershipMessage(store, chatId, requestedSources);
+      const canonicalSources = requestedSources.map((id) => (
+        typeof id === 'string' && id.trim() !== '' ? canonicalMessageId(id.trim(), platform) : id
+      ));
+      const { ids } = membershipMessage(store, chatId, canonicalSources);
       const existingId = typeof input.id === 'string' ? input.id.trim() : '';
       const visibilityArg = input.visibility === 'local' ? 'local' : (input.visibility === 'colleague' ? 'colleague' : null);
       if (existingId !== '') {
