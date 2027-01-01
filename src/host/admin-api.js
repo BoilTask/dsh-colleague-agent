@@ -85,6 +85,9 @@ export function buildAdminRoutes(service, log = console, {
     ['/registration/start', 'POST', (body) => service.startRegistration(body)],
     ['/registration/status', 'GET', () => service.getRegistration()],
     ['/registration/cancel', 'POST', () => service.cancelRegistration()],
+    ['/qq-registration/start', 'POST', (body) => service.startQqRegistration(body ?? {})],
+    ['/qq-registration/status', 'GET', () => service.getQqRegistration()],
+    ['/qq-registration/cancel', 'POST', () => service.cancelQqRegistration()],
     ['/client-revision', 'GET', () => ({
       rev: getClientRevision() ?? null,
       sessionRev: getSessionRevision() ?? null,

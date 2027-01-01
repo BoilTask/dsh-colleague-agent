@@ -67,6 +67,7 @@ import {
 } from './model-selection.js';
 import { MemoryService } from './memory.js';
 import { RegistrationManager } from './registration.js';
+import { QqRegistrationManager } from './qq-registration.js';
 import { ReplyPipeline } from './reply-pipeline.js';
 import { extractPermissionScopes, PERMISSION_DENIED_CODE, REGISTRATION_SCOPES } from './permissions.js';
 import { openColleagueStore, pruneExpiredBackups } from './sqlite.js';
@@ -246,6 +247,8 @@ export class FeishuColleagueService {
     gateway = null,
     qqGateway = null,
     registrationManager = null,
+    qqRegistrationManager = null,
+    qqQrConnect = null,
     pipeline = null,
     agentRuntime = null,
     approvalBroker = null,
@@ -306,6 +309,14 @@ export class FeishuColleagueService {
     if (setTimeoutFn !== undefined) registrationOptions.setTimeoutFn = setTimeoutFn;
     if (clearTimeoutFn !== undefined) registrationOptions.clearTimeoutFn = clearTimeoutFn;
     this.registrationManager = registrationManager ?? new RegistrationManager(registrationOptions);
+    const qqRegistrationOptions = {
+      logger,
+      onCompleted: (result) => this.#handleQqRegistrationCompleted(result),
+    };
+    if (typeof qqQrConnect === 'function') qqRegistrationOptions.startConnect = qqQrConnect;
+    if (renderQr !== undefined) qqRegistrationOptions.renderQr = renderQr;
+    if (now !== undefined) qqRegistrationOptions.now = now;
+    this.qqRegistrationManager = qqRegistrationManager ?? new QqRegistrationManager(qqRegistrationOptions);
     this.pipeline = pipeline;
     this.agentRuntime = agentRuntime;
     this.approvalBroker = approvalBroker;
@@ -448,6 +459,7 @@ export class FeishuColleagueService {
       this.logger.warn?.(`[colleague-agent] 停止卡片映射与会话续跑监听时出错：${safeLogMessage(error)}`);
     }
     this.registrationManager.dispose();
+    this.qqRegistrationManager.dispose();
     await this.agentRuntime?.dispose().catch((error) => {
       this.logger.warn?.(`[colleague-agent] 释放群会话时出错：${safeLogMessage(error)}`);
     });
@@ -2642,6 +2654,7 @@ export class FeishuColleagueService {
 
   startRegistration(input = {}) {
     if (!isRecord(input)) throw new ConfigValidationError('registration', '应为对象');
+    this.qqRegistrationManager.cancel();
     if (input.colleagueId !== undefined && input.colleagueId !== null) {
       if (typeof input.colleagueId !== 'string' || input.colleagueId.trim() === '') {
         throw new ConfigValidationError('colleagueId', '格式不正确');
@@ -2675,6 +2688,147 @@ export class FeishuColleagueService {
 
   cancelRegistration() {
     return this.registrationManager.cancel();
+  }
+
+  startQqRegistration(input = {}) {
+    if (!isRecord(input)) throw new ConfigValidationError('registration', '应为对象');
+    this.registrationManager.cancel();
+    let target = null;
+    if (input.colleagueId !== undefined && input.colleagueId !== null) {
+      if (typeof input.colleagueId !== 'string' || input.colleagueId.trim() === '') {
+        throw new ConfigValidationError('colleagueId', '格式不正确');
+      }
+      const colleagueId = input.colleagueId.trim();
+      const colleague = this.configStore.findColleague(colleagueId);
+      if (!colleague) throw new ApiError(404, `找不到同事：${colleagueId}`);
+      if ((colleague.channel ?? 'feishu') !== 'qq') {
+        throw new ApiError(400, '只有 QQ 同事支持 QQ 扫码绑定；添加 QQ 机器人请从“添加同事”选择 QQ 渠道');
+      }
+      target = {
+        colleagueId: colleague.id,
+        appId: colleague.qq?.appId ?? '',
+        label: colleague.label,
+      };
+    }
+    return this.qqRegistrationManager.start({ target });
+  }
+
+  getQqRegistration() {
+    return this.qqRegistrationManager.status();
+  }
+
+  cancelQqRegistration() {
+    return this.qqRegistrationManager.cancel();
+  }
+
+  async #handleQqRegistrationCompleted({ mode = 'create', colleagueId: targetColleagueId = null, appId, appSecret }) {
+    const normalizedAppId = typeof appId === 'string' ? appId.trim() : '';
+    const normalizedSecret = typeof appSecret === 'string' ? appSecret.trim() : '';
+    if (normalizedAppId === '' || normalizedSecret === '') throw new Error('QQ 扫码返回的 AppID 或 AppSecret 为空');
+    const colleagues = this.configStore.snapshot().colleagues ?? [];
+    if (mode === 'update') {
+      const colleague = this.configStore.findColleague(targetColleagueId);
+      if (!colleague) throw new Error('目标同事不存在或已被移除');
+      if ((colleague.channel ?? 'feishu') !== 'qq') throw new Error('目标同事不是 QQ 渠道');
+      const duplicate = colleagues.find((entry) => entry.id !== colleague.id
+        && (entry.channel ?? 'feishu') === 'qq'
+        && entry.qq?.appId === normalizedAppId);
+      if (duplicate) {
+        throw Object.assign(new Error(`QQ 机器人 ${normalizedAppId} 已绑定到同事（${duplicate.label}）`), { code: 'app_exists' });
+      }
+      const ref = colleague.qq.appSecretRef;
+      let currentSecret = null;
+      try {
+        currentSecret = await this.credentials.resolve(ref);
+      } catch (error) {
+        this.logger.warn?.(`[colleague-agent] 读取 QQ 当前凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
+      }
+      let updatedColleague = colleague;
+      let secretUpdated = false;
+      if (currentSecret !== normalizedSecret || colleague.qq.appId !== normalizedAppId) {
+        const nextRef = nextQqAppSecretRef(colleague.id, ref);
+        try {
+          await this.credentials.save(nextRef, normalizedSecret);
+        } catch (error) {
+          throw new Error(`保存 QQ 机器人凭据失败：${safeLogMessage(error)}`);
+        }
+        const normalized = normalizeColleague({
+          ...colleague,
+          qq: { ...colleague.qq, appId: normalizedAppId, appSecretRef: nextRef },
+        }, { defaultWorkspace: this.defaultWorkspace });
+        try {
+          await this.configStore.upsertColleague(normalized);
+        } catch (error) {
+          try {
+            await this.credentials.remove(nextRef);
+          } catch (removeError) {
+            try {
+              this.#credentialLedger(colleague.id)?.record({
+                colleagueId: colleague.id, ref: nextRef, reason: 'unactivated_new',
+                retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS, now: this.now(),
+              });
+            } catch { /* ignore */ }
+            this.logger.warn?.(`[colleague-agent] 清理未激活的 QQ 新凭据失败（${colleague.id}）：${safeLogMessage(removeError)}`);
+          }
+          throw error;
+        }
+        try {
+          this.#credentialLedger(colleague.id)?.record({
+            colleagueId: colleague.id,
+            ref,
+            reason: 'old',
+            retireAfter: this.now() + CREDENTIAL_RETIRE_DELAY_MS,
+            now: this.now(),
+          });
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 登记旧 QQ 凭据退役义务失败（${colleague.id}）：${safeLogMessage(error)}`);
+        }
+        updatedColleague = normalized;
+        this.#bumpIdentityEpoch(colleague.id, { reason: 'credential' });
+        secretUpdated = true;
+      }
+      if (updatedColleague.enabled) {
+        await this.gateway.disconnect(colleague.id).catch((error) => {
+          this.logger.warn?.(`[colleague-agent] QQ 重新绑定后断开旧连接失败（${colleague.id}）：${safeLogMessage(error)}`);
+        });
+        this.#scheduleConnection(updatedColleague);
+      }
+      this.logger.info?.(`[colleague-agent] QQ 扫码重新绑定完成：${colleague.id} / ${normalizedAppId}${secretUpdated ? '（凭据已更新）' : ''}`);
+      return {
+        colleagueId: colleague.id,
+        label: colleague.label,
+        appId: normalizedAppId,
+        channel: 'qq',
+        mode: 'update',
+        updated: true,
+        secretUpdated,
+      };
+    }
+    const existingColleague = colleagues.find((entry) => (entry.channel ?? 'feishu') === 'qq'
+      && entry.qq?.appId === normalizedAppId);
+    if (existingColleague) {
+      this.logger.info?.(`[colleague-agent] 拒绝重复扫码绑定 QQ 机器人：${normalizedAppId} 已是同事 ${existingColleague.id} / ${existingColleague.label}`);
+      throw Object.assign(new Error(`QQ 机器人 ${normalizedAppId} 已在同事列表中（${existingColleague.label}）`), { code: 'app_exists' });
+    }
+    const state = await this.saveColleague({
+      label: 'QQ 机器人',
+      channel: 'qq',
+      qq: { appId: normalizedAppId },
+      appSecret: normalizedSecret,
+      enabled: true,
+      persona: '',
+    });
+    const created = state.colleagues.find((entry) => (entry.channel ?? 'feishu') === 'qq'
+      && entry.qq?.appId === normalizedAppId);
+    if (!created) throw new Error('保存后未找到新建的 QQ 同事');
+    this.logger.info?.(`[colleague-agent] QQ 扫码创建机器人完成：${created.id} / ${normalizedAppId}`);
+    return {
+      colleagueId: created.id,
+      label: created.label,
+      appId: normalizedAppId,
+      channel: 'qq',
+      mode: 'create',
+    };
   }
 
   async #handleRegistrationCompleted({ mode = 'create', colleagueId: targetColleagueId = null, appId, appSecret, brand }) {

@@ -137,7 +137,20 @@ async function waitFor(predicate, timeoutMs = 2000) {
   }
 }
 
-async function createService(t, { fetchImpl } = {}) {
+function fakeQqConnector() {
+  const state = { calls: [], stops: 0 };
+  const startConnect = (callbacks, options) => {
+    state.calls.push({ callbacks, options });
+    return () => { state.stops += 1; };
+  };
+  return {
+    state,
+    startConnect,
+    latest() { return state.calls.at(-1); },
+  };
+}
+
+async function createService(t, { fetchImpl, qqQrConnect, renderQr } = {}) {
   FakeQqBot.instances = [];
   FakeQqBot.startError = null;
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'qq-service-'));
@@ -169,6 +182,8 @@ async function createService(t, { fetchImpl } = {}) {
     gateway: feishuGateway,
     qqGateway,
     pipeline,
+    ...(qqQrConnect ? { qqQrConnect } : {}),
+    ...(renderQr ? { renderQr } : {}),
   });
   t.after(async () => {
     await service.dispose();
@@ -404,4 +419,155 @@ test('QQ approval requests degrade to a text message and can be resolved by a QQ
   assert.equal(bot.sent[1].target.msgId, undefined, '审批结果以主动文本补发，不占用被动回复额度');
   assert.equal(accepted.length, 1, '审批文本命令不应进入回复管线');
   await broker.dispose();
+});
+
+test('service creates a QQ colleague through QR binding and rejects duplicate bots', async (t) => {
+  const connector = fakeQqConnector();
+  const { service, credentials } = await createService(t, {
+    qqQrConnect: connector.startConnect,
+    renderQr: async (url) => `<svg data-url="${url}"></svg>`,
+  });
+  const initial = service.startQqRegistration({});
+  assert.equal(initial.state, 'starting');
+  assert.equal(initial.channel, 'qq');
+  assert.equal(initial.mode, 'create');
+  const first = connector.latest();
+  assert.equal(first.options.displayQrCodeToConsole, false);
+  first.callbacks.onQrDisplayed('https://example.invalid/qq-bind');
+  const ready = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'qr_ready' ? snapshot : null;
+  });
+  assert.match(ready.qrSvg, /qq-bind/);
+  assert.equal(JSON.stringify(ready).includes(SECRET), false);
+
+  first.callbacks.onSuccess([{ appId: '190000002', appSecret: 'qq-qr-secret' }]);
+  const succeeded = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'succeeded' ? snapshot : null;
+  });
+  assert.equal(succeeded.appId, '190000002');
+  assert.equal(succeeded.mode, 'create');
+  const state = await service.getState();
+  const created = state.colleagues.find((entry) => entry.id === succeeded.colleagueId);
+  assert.ok(created);
+  assert.equal(created.channel, 'qq');
+  assert.equal(created.qq.appId, '190000002');
+  assert.equal(created.label, 'QQ 机器人');
+  assert.equal(created.secretConfigured, true);
+  assert.equal(credentials.secrets.get(created.qq.appSecretRef), 'qq-qr-secret');
+  assert.equal(JSON.stringify(succeeded).includes('qq-qr-secret'), false);
+  await waitFor(async () => {
+    const current = (await service.getState()).colleagues.find((entry) => entry.id === succeeded.colleagueId);
+    return current?.status.state === 'connected'
+      && FakeQqBot.instances.at(-1).options.appId === '190000002'
+      && FakeQqBot.instances.at(-1).options.appSecret === 'qq-qr-secret';
+  });
+
+  // 同一个 QQ 机器人重复扫码添加必须被拒绝，不产生第二个同事。
+  service.startQqRegistration({});
+  const second = connector.latest();
+  second.callbacks.onQrDisplayed('https://example.invalid/qq-bind-2');
+  await waitFor(() => service.getQqRegistration().state === 'qr_ready');
+  second.callbacks.onSuccess([{ appId: '190000002', appSecret: 'another-secret' }]);
+  const failed = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'error' ? snapshot : null;
+  });
+  assert.equal(failed.error.code, 'app_exists');
+  assert.equal((await service.getState()).colleagues.length, 1);
+  assert.equal(credentials.secrets.get(created.qq.appSecretRef), 'qq-qr-secret');
+});
+
+test('service rebinds an existing QQ colleague through QR, rotating credentials and reconnecting', async (t) => {
+  const connector = fakeQqConnector();
+  const { service, credentials } = await createService(t, {
+    qqQrConnect: connector.startConnect,
+    renderQr: async (url) => `<svg data-url="${url}"></svg>`,
+  });
+  await service.saveColleague({
+    id: 'qq-colleague',
+    label: 'QQ 小同',
+    channel: 'qq',
+    qq: { appId: APP_ID },
+    appSecret: SECRET,
+    workspace: WORKSPACE,
+  });
+  await waitFor(async () => (await service.getState()).colleagues[0]?.status.state === 'connected');
+  await service.saveColleague({
+    id: 'feishu-colleague',
+    label: '飞书小同',
+    channel: 'feishu',
+    feishu: { brand: 'feishu', appId: 'cli_abc123' },
+    appSecret: 'feishu-secret',
+    workspace: 'C:/dsh-colleagues/feishu-colleague',
+  });
+  await assert.rejects(async () => service.startQqRegistration({ colleagueId: 'feishu-colleague' }), /只有 QQ 同事支持 QQ 扫码绑定/);
+  await assert.rejects(async () => service.startQqRegistration({ colleagueId: 'missing' }), /找不到同事/);
+  assert.equal(connector.state.calls.length, 0);
+
+  const initial = service.startQqRegistration({ colleagueId: 'qq-colleague' });
+  assert.equal(initial.mode, 'update');
+  assert.equal(initial.colleagueId, 'qq-colleague');
+  assert.equal(initial.appId, APP_ID);
+  const callbacks = connector.latest().callbacks;
+  callbacks.onQrDisplayed('https://example.invalid/qq-rebind');
+  await waitFor(() => service.getQqRegistration().state === 'qr_ready');
+  callbacks.onSuccess([{ appId: '190000003', appSecret: 'qq-rebound-secret' }]);
+  const succeeded = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'succeeded' ? snapshot : null;
+  });
+  assert.equal(succeeded.mode, 'update');
+  assert.equal(succeeded.appId, '190000003');
+  assert.equal(succeeded.colleagueId, 'qq-colleague');
+  assert.equal(succeeded.label, 'QQ 小同');
+  const current = (await service.getState()).colleagues.find((entry) => entry.id === 'qq-colleague');
+  assert.equal(current.qq.appId, '190000003');
+  assert.equal(current.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET:v2');
+  assert.equal(credentials.secrets.get(current.qq.appSecretRef), 'qq-rebound-secret');
+  await waitFor(async () => {
+    const latest = FakeQqBot.instances.at(-1);
+    const state = await service.getState();
+    return latest.options.appId === '190000003'
+      && latest.options.appSecret === 'qq-rebound-secret'
+      && state.colleagues.find((entry) => entry.id === 'qq-colleague')?.status.state === 'connected';
+  });
+
+  // 用相同凭据再次扫码：不轮换引用，只返回成功。
+  service.startQqRegistration({ colleagueId: 'qq-colleague' });
+  const same = connector.latest().callbacks;
+  same.onQrDisplayed('https://example.invalid/qq-rebind-same');
+  await waitFor(() => service.getQqRegistration().state === 'qr_ready');
+  same.onSuccess([{ appId: '190000003', appSecret: 'qq-rebound-secret' }]);
+  const sameSucceeded = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'succeeded' ? snapshot : null;
+  });
+  assert.equal(sameSucceeded.appId, '190000003');
+  const unchanged = (await service.getState()).colleagues.find((entry) => entry.id === 'qq-colleague');
+  assert.equal(unchanged.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET:v2');
+
+  // 目标机器人已绑定到其他同事时拒绝重新绑定，原同事配置不变。
+  await service.saveColleague({
+    id: 'qq-other',
+    label: 'QQ 其他同事',
+    channel: 'qq',
+    qq: { appId: '190000004' },
+    appSecret: 'other-secret',
+    workspace: 'C:/dsh-colleagues/qq-other',
+  });
+  service.startQqRegistration({ colleagueId: 'qq-colleague' });
+  const conflict = connector.latest().callbacks;
+  conflict.onQrDisplayed('https://example.invalid/qq-rebind-conflict');
+  await waitFor(() => service.getQqRegistration().state === 'qr_ready');
+  conflict.onSuccess([{ appId: '190000004', appSecret: 'other-secret' }]);
+  const failed = await waitFor(() => {
+    const snapshot = service.getQqRegistration();
+    return snapshot.state === 'error' ? snapshot : null;
+  });
+  assert.equal(failed.error.code, 'app_exists');
+  const stillSame = (await service.getState()).colleagues.find((entry) => entry.id === 'qq-colleague');
+  assert.equal(stillSame.qq.appId, '190000003');
+  assert.equal(stillSame.qq.appSecretRef, 'DSH_COLLEAGUE_QQ_COLLEAGUE_QQ_APP_SECRET:v2');
 });

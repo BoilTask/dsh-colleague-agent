@@ -71,6 +71,18 @@ function createService() {
       calls.push(['cancelRegistration']);
       return { attemptId: 'qr-1', state: 'cancelled', brand: 'feishu', qrSvg: null };
     },
+    async startQqRegistration(body) {
+      calls.push(['startQqRegistration', body]);
+      return { attemptId: 'qq-qr-1', state: 'starting', channel: 'qq', qrSvg: null };
+    },
+    async getQqRegistration() {
+      calls.push(['getQqRegistration']);
+      return { attemptId: 'qq-qr-1', state: 'qr_ready', channel: 'qq', qrSvg: '<svg></svg>' };
+    },
+    async cancelQqRegistration() {
+      calls.push(['cancelQqRegistration']);
+      return { attemptId: 'qq-qr-1', state: 'cancelled', channel: 'qq', qrSvg: null };
+    },
   };
 }
 
@@ -110,9 +122,41 @@ test('admin routes expose the expected paths and methods', () => {
       [`${ADMIN_API_PREFIX}/registration/start`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/status`, 'GET', 'buffered'],
       [`${ADMIN_API_PREFIX}/registration/cancel`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/qq-registration/start`, 'POST', 'buffered'],
+      [`${ADMIN_API_PREFIX}/qq-registration/status`, 'GET', 'buffered'],
+      [`${ADMIN_API_PREFIX}/qq-registration/cancel`, 'POST', 'buffered'],
       [`${ADMIN_API_PREFIX}/client-revision`, 'GET', 'buffered'],
     ],
   );
+});
+
+test('QQ registration routes forward start, status and cancel to the service', async () => {
+  const service = createService();
+  const routes = buildAdminRoutes(service);
+  const start = await findRoute(routes, `${ADMIN_API_PREFIX}/qq-registration/start`).fetch(
+    new Request('http://local/api/colleague-agent/qq-registration/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ colleagueId: 'qq-colleague' }),
+    }),
+  );
+  assert.equal(start.status, 200);
+  assert.deepEqual(await start.json(), { attemptId: 'qq-qr-1', state: 'starting', channel: 'qq', qrSvg: null });
+  const status = await findRoute(routes, `${ADMIN_API_PREFIX}/qq-registration/status`).fetch(
+    new Request('http://local/api/colleague-agent/qq-registration/status'),
+  );
+  assert.equal(status.status, 200);
+  assert.equal((await status.json()).state, 'qr_ready');
+  const cancel = await findRoute(routes, `${ADMIN_API_PREFIX}/qq-registration/cancel`).fetch(
+    new Request('http://local/api/colleague-agent/qq-registration/cancel', { method: 'POST', body: '{}' }),
+  );
+  assert.equal(cancel.status, 200);
+  assert.equal((await cancel.json()).state, 'cancelled');
+  assert.deepEqual(service.calls, [
+    ['startQqRegistration', { colleagueId: 'qq-colleague' }],
+    ['getQqRegistration'],
+    ['cancelQqRegistration'],
+  ]);
 });
 
 test('POST access-mode/save forwards the unrestricted access flag to the service', async () => {
