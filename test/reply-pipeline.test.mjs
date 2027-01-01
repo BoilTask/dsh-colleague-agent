@@ -2258,6 +2258,51 @@ test('reply card title follows DSH session title updates during generation', asy
   assert.equal(lastMarkdownContent(final.card), '结论');
 });
 
+test('group sender names are resolved for prompts and card titles never show open ids or mention markup', async (t) => {
+  const gateway = createCardGateway();
+  gateway.getUserDisplayName = async (colleagueId, openId) => (openId === 'ou_alice' ? 'Alice' : '');
+  const actions = createActions(({ onProgress }) => {
+    onProgress({ type: 'session-title', title: 'ou_demo_unknown：@' });
+    onProgress({ type: 'assistant-message', text: '结论', hasToolCalls: false });
+    onProgress({ type: 'turn-end', reason: 'completed' });
+    return { text: '结论', sessionId: 'session-1' };
+  });
+  actions.watchSessionTitle = () => ({
+    title: 'ou_alice：@小蓝 在讨论',
+    dispose() {},
+  });
+  const { pipeline, scheduler, gate, state } = setup(t, { gateway, actions });
+  pipeline.accept(
+    state.colleague,
+    message({
+      messageId: 'om_1',
+      senderId: 'ou_alice',
+      senderName: null,
+      contentText: '@_user_1 你好',
+      mentions: [{ id: 'ou_bot', key: '@_user_1', name: '小蓝' }],
+      mentionedAccount: true,
+    }),
+    null,
+  );
+  await scheduler.runPending();
+  await waitFor(() => gateway.updates.some((update) => lastMarkdownContent(update.card) === '结论'));
+  assert.equal(gate.calls[0].batch[0].senderName, 'Alice');
+  assert.equal(actions.calls[0].prompt, 'Alice：@小蓝 你好');
+  assert.match(actions.calls[0].runtimeContext.mentions, /- Alice: ou_alice/);
+  assert.match(actions.calls[0].runtimeContext.mentions, /- 小蓝: ou_bot/);
+  const headers = [
+    ...gateway.cardCalls.map((call) => call.card.header),
+    ...gateway.updates.map((update) => update.card.header),
+  ];
+  for (const header of headers) {
+    const serialized = JSON.stringify(header);
+    assert.ok(!serialized.includes('ou_'), `卡片标题不应出现 open_id：${serialized}`);
+    assert.ok(!serialized.includes('<at'), `卡片标题不应出现 at 标记：${serialized}`);
+    assert.ok(!serialized.includes('@'), `卡片标题不应出现 @：${serialized}`);
+  }
+  assert.equal(gateway.updates.at(-1).card.header.title.content, 'Alice：小蓝 在讨论');
+});
+
 test('a finished reply card keeps following DSH session title changes until the next card', async (t) => {
   const gateway = createCardGateway();
   const titleCallbacks = [];

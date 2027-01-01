@@ -593,6 +593,32 @@ test('getChatInfo reads group names and falls back to the peer user name for pri
   await assert.rejects(() => gateway.getChatInfo('xiaotong', ''), /chat_id 为空/);
 });
 
+test('getUserDisplayName resolves and caches display names, falling back to empty on failure', async (t) => {
+  const { sdk, state } = createFakeSdk();
+  const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });
+  t.after(() => gateway.stopAll());
+  await gateway.ensureConnected(testColleague(), 'secret-value');
+  const client = state.clients[0];
+
+  state.userResponder = () => ({ code: 0, data: { user: { name: '欧阳天' } } });
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'ou_alice'), '欧阳天');
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'ou_alice'), '欧阳天');
+  assert.equal(client.calls.filter((call) => call[0] === 'userGet').length, 1);
+
+  state.userResponder = () => ({ code: 0, data: { user: { nickname: '小李' } } });
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'ou_bob'), '小李');
+  assert.deepEqual(client.calls.at(-1), ['userGet', { path: { user_id: 'ou_bob' }, params: { user_id_type: 'open_id' } }]);
+
+  state.userResponder = () => ({ code: 41050, msg: 'no permission' });
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'ou_carol'), '');
+  state.userResponder = async () => { throw new Error('network down'); };
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'ou_dave'), '');
+  state.userResponder = () => ({ code: 0, data: { user: { name: '不应查询' } } });
+  const callsBefore = client.calls.length;
+  assert.equal(await gateway.getUserDisplayName('xiaotong', 'cli_not-a-user'), '');
+  assert.equal(client.calls.length, callsBefore);
+});
+
 test('isInChat reports bot membership and classifies malformed or failed responses', async (t) => {
   const { sdk, state } = createFakeSdk();
   const gateway = new FeishuGateway({ sdk, logger: silentLogger, connectTimeoutMs: 1000 });

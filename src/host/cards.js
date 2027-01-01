@@ -452,10 +452,48 @@ function preserveValidatedMentions(text) {
     .replace(/\u0000MENTION(\d+)\u0000/g, (_, index) => placeholders[Number(index)] ?? '');
 }
 
+const CARD_TITLE_OPEN_ID = /(^|[^A-Za-z0-9_])(@?)(ou_[A-Za-z0-9_-]+)/g;
+
+function titleMentionName(attrs, inner, mentionNames) {
+  const idMatch = /\b(?:user_id|id|open_id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))/i.exec(attrs);
+  const id = (idMatch?.[1] ?? idMatch?.[2] ?? idMatch?.[3] ?? '').trim();
+  const mapped = id !== '' && mentionNames.has(id)
+    ? normalizeText(mentionNames.get(id)).replace(/^\[机器人\]\s*/, '')
+    : '';
+  if (mapped !== '') return mapped;
+  return normalizeText(String(inner ?? '').replace(/<[^>]*>/g, '')).replace(/^@+/, '');
+}
+
+// 飞书卡片标题与副标题是 plain_text，不解析 <at>；提及标记、@ 和裸 open_id 都还原成直接用户名。
+export function sanitizeCardTitle(value, mentionNames = null) {
+  const names = mentionNames instanceof Map ? mentionNames : new Map();
+  let text = typeof value === 'string' ? value : '';
+  if (text === '') return '';
+  text = text
+    .replace(/<at\b([^>]*?)>([\s\S]*?)<\/at>/gi, (_, attrs, inner) => titleMentionName(attrs, inner, names))
+    .replace(/<at\b([^>]*?)\/?>/gi, (_, attrs) => titleMentionName(attrs, '', names))
+    .replace(/@_user_\d+/g, '')
+    .replace(CARD_TITLE_OPEN_ID, (_, prefix, _at, id) => {
+      const mapped = names.has(id) ? normalizeText(names.get(id)).replace(/^\[机器人\]\s*/, '') : '';
+      return `${prefix}${mapped}`;
+    });
+  for (const label of names.values()) {
+    const name = normalizeText(String(label ?? '')).replace(/^\[机器人\]\s*/, '');
+    if (name !== '') text = text.split(`@${name}`).join(name);
+  }
+  return text
+    .replace(/(^|[\s:：,，。;；、!！?？(（\[【])@(?=\S)/g, '$1')
+    .replace(/@(?=[\s:：,，。;；、]|$)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\s:：,，、]+$/, '')
+    .trim();
+}
+
 function buildCardWithElements({ label, elements, template = 'blue', subtitle = '' }) {
-  const normalized = normalizeText(label);
+  const normalized = sanitizeCardTitle(label);
   const title = normalized !== '' ? [...normalized].slice(0, 60).join('') : t('aiColleague');
-  const subtitleText = normalizeText(subtitle);
+  const subtitleText = sanitizeCardTitle(subtitle);
   const header = {
     title: { tag: 'plain_text', content: title },
     template,
@@ -904,9 +942,10 @@ function buildPerformancePanel(state, { final = false } = {}) {
 }
 
 export class ProgressState {
-  constructor({ label, now = Date.now }) {
+  constructor({ label, now = Date.now, mentionNames = null }) {
     this.label = label;
     this.sessionTitle = '';
+    this.titleMentions = mentionNames instanceof Map ? new Map(mentionNames) : null;
     this.status = 'thinking';
     this.steps = [];
     this.notes = [];
@@ -1131,7 +1170,7 @@ export class ProgressState {
         else this.status = 'waiting-approval';
         break;
       case 'session-title':
-        this.sessionTitle = typeof event.title === 'string' ? event.title.replace(/\s+/g, ' ').trim() : '';
+        this.sessionTitle = sanitizeCardTitle(event.title, this.titleMentions);
         break;
       case 'workspace-switch': {
         this.sessionTitle = '';

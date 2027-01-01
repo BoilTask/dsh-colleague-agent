@@ -68,6 +68,7 @@ import {
   buildAgentInterruptedCard,
   buildInterruptedByUserCard,
   buildAttachmentReviewCard,
+  sanitizeCardTitle,
 } from './cards.js';
 import { resolveColleagueLocale, withLocale } from './i18n.js';
 
@@ -4585,9 +4586,9 @@ export class ReplyPipeline {
     }
   }
 
-  #createProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
-    if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress, answer, run, store });
-    const state = new ProgressState({ label: colleague.label, now: this.now });
+  #createProgressStream({ colleague, progress, answer = null, run = null, store = null, mentionNames = null }) {
+    if (progress.cardkit) return this.#createCardKitProgressStream({ colleague, progress, answer, run, store, mentionNames });
+    const state = new ProgressState({ label: colleague.label, now: this.now, mentionNames });
     let closed = false;
     let failed = false;
     let dirty = false;
@@ -4664,8 +4665,8 @@ export class ReplyPipeline {
     };
   }
 
-  #createCardKitProgressStream({ colleague, progress, answer = null, run = null, store = null }) {
-    const state = new ProgressState({ label: colleague.label, now: this.now });
+  #createCardKitProgressStream({ colleague, progress, answer = null, run = null, store = null, mentionNames = null }) {
+    const state = new ProgressState({ label: colleague.label, now: this.now, mentionNames });
     const cardkit = progress.cardkit;
     let streamingStartedAt = Number.isFinite(cardkit.createdAt) ? cardkit.createdAt : this.now();
     let closed = false;
@@ -5002,11 +5003,11 @@ export class ReplyPipeline {
     return cancelled ? this.#abortOutcome(run) : { kind: 'failure', text: localizedCardText('outcome.failure') };
   }
 
-  #watchCardTitle({ key, colleague, initialTitle = '', sessionId = '', titleState = null, targets = [] }) {
+  #watchCardTitle({ key, colleague, initialTitle = '', sessionId = '', titleState = null, targets = [], mentionNames = null }) {
     this.#stopTitleWatcher(key);
     if (!sessionId || typeof this.actions.watchSessionTitle !== 'function') return;
     let active = true;
-    let lastTitle = typeof initialTitle === 'string' ? initialTitle.trim() : '';
+    let lastTitle = sanitizeCardTitle(initialTitle, mentionNames);
     let subscription = null;
     let chain = Promise.resolve();
     const entry = {};
@@ -5023,7 +5024,7 @@ export class ReplyPipeline {
     entry.stop = stop;
     const applyTitle = (value) => {
       if (!active) return;
-      const title = typeof value === 'string' ? value.trim() : '';
+      const title = sanitizeCardTitle(value, mentionNames);
       if (title === lastTitle) return;
       lastTitle = title;
       if (titleState) titleState.current = title;
@@ -6198,6 +6199,7 @@ export class ReplyPipeline {
         sessionId,
         titleState,
         targets: titleTargets,
+        mentionNames,
       });
       if (legacyChunks !== null) {
         if (legacyChunks.length > 1) {
@@ -6759,6 +6761,37 @@ export class ReplyPipeline {
     return withLocale(locale, () => this.#processBatchInLocale(item));
   }
 
+  async #withSenderNames(colleagueId, messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    const missing = new Set();
+    for (const message of messages) {
+      if (!message || typeof message !== 'object' || message.senderType !== 'user') continue;
+      if (typeof message.senderName === 'string' && message.senderName.trim() !== '') continue;
+      const id = typeof message.senderId === 'string' ? message.senderId.trim() : '';
+      if (/^ou_[A-Za-z0-9_-]+$/.test(id)) missing.add(id);
+    }
+    if (missing.size === 0) return messages;
+    const names = new Map();
+    for (const id of missing) {
+      try {
+        const name = typeof this.gateway?.getUserDisplayName === 'function'
+          ? await this.gateway.getUserDisplayName(colleagueId, id)
+          : '';
+        if (typeof name === 'string' && name.trim() !== '') names.set(id, name.trim());
+      } catch (error) {
+        this.logger.info?.(`[colleague-agent] 解析发送者显示名失败（已忽略）：${colleagueId} / ${id} / ${safeMessage(error)}`);
+      }
+    }
+    if (names.size === 0) return messages;
+    return messages.map((message) => {
+      if (!message || typeof message !== 'object') return message;
+      if (typeof message.senderName === 'string' && message.senderName.trim() !== '') return message;
+      const id = typeof message.senderId === 'string' ? message.senderId.trim() : '';
+      const name = names.get(id);
+      return name ? { ...message, senderName: name } : message;
+    });
+  }
+
   async #processBatchInLocale(item) {
     const { key, colleagueId, chatId, chatType = 'group', threadKey = '', early = null, progressTask = null } = item;
     let messages = Array.isArray(item.messages) ? [...item.messages] : [];
@@ -6861,6 +6894,8 @@ export class ReplyPipeline {
       }
       return;
     }
+    messages = await this.#withSenderNames(colleagueId, messages);
+    if (controller.signal.aborted) throw abortError();
     const last = messages[messages.length - 1];
     for (const message of messages) {
       const stateKey = this.#messageStateKey(colleagueId, message.messageId);
@@ -7399,7 +7434,7 @@ export class ReplyPipeline {
       progress.targetMessageId = replyTarget.messageId;
       progress.replyInThread = replyInThread;
       if (progress.mode === 'card') {
-        stream = this.#createProgressStream({ colleague, progress, answer, run, store });
+        stream = this.#createProgressStream({ colleague, progress, answer, run, store, mentionNames });
       }
       noticeCtx = this.#createNoticeController({ answer, run, store, colleague, replyTarget, replyInThread });
       leaseTimer = setInterval(() => {

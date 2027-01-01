@@ -343,7 +343,9 @@ export function installSessionContinuationObserver({
       }
       const { oldRun, newRun } = claim;
       state = new ProgressState({ label: colleague.label, now });
-      if (typeof session.title === 'string' && session.title.trim() !== '') state.sessionTitle = session.title.trim();
+      if (typeof session.title === 'string' && session.title.trim() !== '') {
+        state.apply({ type: 'session-title', title: session.title });
+      }
       const replyToMessageId = oldRun.replyToMessageId || oldRun.triggerMessageId;
       const replyInThread = Boolean(oldCard?.threadKey || oldRun.threadKey);
       const created = mapping.createCard({

@@ -8,6 +8,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const MAX_TEXT_LENGTH = 4000;
 const DEFAULT_GET_MESSAGE_TIMEOUT_MS = 3000;
 const DEFAULT_GET_MESSAGE_MAX_INFLIGHT = 3;
+const USER_NAME_CACHE_TTL_MS = 10 * 60 * 1000;
+const USER_NAME_FAILURE_TTL_MS = 60 * 1000;
 
 const DELETED_MESSAGE_CODES = new Set([230011, 230110]);
 const FORBIDDEN_MESSAGE_CODES = new Set([99991672, 230002, 230006, 230013, 230027, 230050, 230073, 10050]);
@@ -329,6 +331,7 @@ export class FeishuGateway {
   #getMessageQueue = [];
   #getMessageActive = 0;
   #messageStates = new Map();
+  #userNames = new Map();
 
   constructor({
     sdk = defaultSdk,
@@ -656,6 +659,7 @@ export class FeishuGateway {
     const stateColleagues = [...this.#messageStates.values()].map((state) => state.colleagueId);
     const ids = [...new Set([...this.#entries.keys(), ...this.#statuses.keys(), ...stateColleagues])];
     await Promise.allSettled(ids.map((id) => this.disconnect(id)));
+    this.#userNames.clear();
   }
 
   #requireEntry(colleagueId) {
@@ -1909,22 +1913,46 @@ export class FeishuGateway {
     const groupMessageType = typeof data.group_message_type === 'string' ? data.group_message_type : '';
     let name = typeof data.name === 'string' ? data.name.trim() : '';
     if (name === '' && chatMode === 'p2p' && typeof peerOpenId === 'string' && peerOpenId.trim() !== '') {
-      try {
-        const userResponse = await entry.client.contact.v3.user.get({
-          path: { user_id: peerOpenId.trim() },
-          params: { user_id_type: 'open_id' },
-        });
-        if (userResponse && (userResponse.code === undefined || userResponse.code === 0)) {
-          const user = userResponse.data?.user ?? {};
-          const displayName = typeof user.name === 'string' && user.name.trim() !== ''
-            ? user.name.trim()
-            : (typeof user.nickname === 'string' ? user.nickname.trim() : '');
-          if (displayName !== '') name = displayName;
-        }
-      } catch (error) {
-        this.logger.info?.(`[colleague-agent] 读取私聊对象名称失败（已忽略）：${sanitizeText(error, entry.appSecret)}`);
-      }
+      name = await this.getUserDisplayName(colleagueId, peerOpenId.trim());
     }
     return { name, chatMode, groupMessageType };
+  }
+
+  async getUserDisplayName(colleagueId, openId) {
+    const id = typeof openId === 'string' ? openId.trim() : '';
+    if (!/^ou_[A-Za-z0-9_-]+$/.test(id)) return '';
+    let entry;
+    try {
+      entry = this.#requireEntry(colleagueId);
+    } catch {
+      return '';
+    }
+    const cacheKey = `${colleagueId}:${id}`;
+    const cached = this.#userNames.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.name;
+    const getUser = entry.client?.contact?.v3?.user?.get;
+    if (typeof getUser !== 'function') return '';
+    let name = '';
+    try {
+      const response = await getUser({
+        path: { user_id: id },
+        params: { user_id_type: 'open_id' },
+      });
+      if (!response || (response.code !== undefined && response.code !== 0)) {
+        this.logger.info?.(`[colleague-agent] 读取用户显示名失败（已忽略）：${colleagueId} / ${id} / code ${response?.code ?? 'unknown'}`);
+      } else {
+        const user = response.data?.user ?? {};
+        name = typeof user.name === 'string' && user.name.trim() !== ''
+          ? user.name.trim()
+          : (typeof user.nickname === 'string' ? user.nickname.trim() : '');
+      }
+    } catch (error) {
+      this.logger.info?.(`[colleague-agent] 读取用户显示名失败（已忽略）：${colleagueId} / ${sanitizeText(error, entry.appSecret)}`);
+    }
+    this.#userNames.set(cacheKey, {
+      name,
+      expiresAt: Date.now() + (name === '' ? USER_NAME_FAILURE_TTL_MS : USER_NAME_CACHE_TTL_MS),
+    });
+    return name;
   }
 }

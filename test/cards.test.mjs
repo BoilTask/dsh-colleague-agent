@@ -30,6 +30,7 @@ import {
   buildAttachmentReviewCard,
   CARD_NOOP_ACTION,
   ProgressState,
+  sanitizeCardTitle,
 } from '../src/host/cards.js';
 
 function cardText(card) {
@@ -1779,4 +1780,48 @@ test('final card stays within element and byte budgets with max steps, subtasks,
   assert.match(panelById(card, 'process_panel').header.title.content, /24 步已完成 · 1 步未成功/);
   assert.ok(countCardElements(card) <= 200, '飞书单卡最多 200 个元素');
   assert.ok(Buffer.byteLength(JSON.stringify(card), 'utf8') <= 29000, '卡片 JSON 应留在 29KB 预算内');
+});
+
+test('card titles and subtitles are plain text with mentions rendered as usernames', () => {
+  const names = new Map([
+    ['ou_demo_sender', 'Alice'],
+    ['ou_demo_bot', '[机器人] 小蓝'],
+  ]);
+  assert.equal(
+    sanitizeCardTitle('ou_demo_sender：@', names),
+    'Alice',
+  );
+  assert.equal(
+    sanitizeCardTitle('Alice：@小蓝 你好', names),
+    'Alice：小蓝 你好',
+  );
+  assert.equal(
+    sanitizeCardTitle('<at id=ou_demo_sender></at> 请看一下', names),
+    'Alice 请看一下',
+  );
+  assert.equal(
+    sanitizeCardTitle('<at id="ou_demo_unknown">小王</at> 请看一下', names),
+    '小王 请看一下',
+  );
+  assert.equal(sanitizeCardTitle('联系 @ou_demo_unknown 处理', names), '联系 处理');
+  assert.equal(sanitizeCardTitle('邮件发到 alice@example.com 即可'), '邮件发到 alice@example.com 即可');
+
+  const state = new ProgressState({ label: '小同', mentionNames: names });
+  state.apply({ type: 'session-title', title: '<at id=ou_demo_sender></at> 排查\n部署' });
+  assert.equal(state.sessionTitle, 'Alice 排查 部署');
+  const card = buildProgressCard({ label: state.sessionTitle, state, colleagueLabel: '小同' });
+  assert.deepEqual(card.header.title, { tag: 'plain_text', content: 'Alice 排查 部署' });
+  assert.deepEqual(card.header.subtitle, { tag: 'plain_text', content: '小同' });
+
+  const final = buildFinalCard({
+    label: 'ou_demo_sender：@',
+    state: null,
+    text: '结论',
+    colleagueLabel: '小同',
+    completedAt: Date.now(),
+  });
+  assert.deepEqual(final.header.title, { tag: 'plain_text', content: 'AI 同事' });
+  assert.deepEqual(final.header.subtitle, { tag: 'plain_text', content: '小同' });
+  assert.ok(!JSON.stringify(final.header).includes('ou_'));
+  assert.ok(!JSON.stringify(final.header).includes('@'));
 });

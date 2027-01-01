@@ -109,3 +109,11 @@
 - 修复：`ReplyMapping.allocateCardkitSequence` 用单条 `UPDATE ... RETURNING` 原子自增并返回序号。观测层（`src/host/card-mapping-observer.js`）的 `updateCardEntity`、`updateCardElementContent`、`updateCardSettings` 在 gateway 与 outbound 两条路径统一从数据库取号，不再依赖调用方内存计数；启动恢复 `recoverAll` 与删除同事清理也使用同一分配器。失败的尝试同样消耗序号，避免复用到飞书可能已接受的序号。
 - 终态重试：最终答案卡或中断/取消/失败提示卡遇到 300317 时最多尝试 3 次，每次重新分配更大序号；被更新序号取代的普通进度失败视为过期，不覆盖卡片的 `last_error`。
 - 自动化测试：`reply-mapping` 覆盖跨实例原子自增与旧序号不回退；`card-mapping-observer` 覆盖恢复与迟到的中断收尾取得不同序号、300317 后换号重试成功；全量 `npm test` 通过。
+
+### 飞书卡片标题提及与发送者显示名修复说明（2027-01-01）
+
+- 问题：飞书卡片标题与副标题是 `plain_text`，不解析 `<at>`；群聊事件不带 `sender_name`，拼给 DSH 的首条用户消息以 open_id 作发言人，DSH 在 LLM 生成标题前先用它做回退会话标题（实测为 `ou_…：@`），卡片标题同步后出现原始 open_id 与 `@`。
+- 网关（`src/host/feishu-gateway.js`）：新增 `getUserDisplayName(colleagueId, openId)`，复用 `contact.v3.user.get`（`contact:user.base:readonly` 已在注册权限清单内），成功缓存 10 分钟、失败缓存 60 秒；`getChatInfo` 的私聊对象名称回退复用同一方法。
+- 回复管道（`src/host/reply-pipeline.js`）：判断/动作前用 `#withSenderNames` 为群聊真人发送者补全显示名（仅 `senderType === 'user'` 且缺少 `senderName`），发送者随之进入 @ 映射与提示词；`#createProgressStream` 把 @ 映射交给 `ProgressState`，`#watchCardTitle` 的初始与后续标题均先净化。
+- 标题净化（`src/host/cards.js`）：新增 `sanitizeCardTitle`，把 `<at>` 标记、`@名字`、`@ou_…`/裸 `ou_…`、`@_user_N` 还原为直接用户名（不带 `@`），解析不到的 ID 移除而不显示，保留邮箱等非提及文本；`buildCardWithElements` 对标题与副标题兜底净化；`ProgressState` 的 `session-title` 事件与 `session-continuation` 的恢复标题走同一净化。卡片正文 markdown 的 `<at>` 提及逻辑不变。
+- 自动化测试：`test/cards.test.mjs` 覆盖标题净化与兜底、`ProgressState` 标题；`test/feishu-gateway.test.mjs` 覆盖显示名查询、缓存、昵称与失败回退；`test/reply-pipeline.test.mjs` 覆盖发送者名进入提示词与 @ 映射、卡片标题不出现 open_id/`<at>`/`@`。全量 `npm test` 通过。
