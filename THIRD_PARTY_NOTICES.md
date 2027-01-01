@@ -36,3 +36,8 @@ Original artwork created for this project; distributed under the MIT License.
 
 Runtime dependencies are declared in `package.json` and resolved through
 `package-lock.json`. Their own licenses remain with their respective authors.
+
+`@tencent-connect/qqbot-connector` is published on npm by Tencent with an
+`UNLICENSED` license field. This project installs it from npm as a runtime
+dependency for mobile-QQ QR bot binding and does not modify or bundle its
+source; its use remains subject to the publisher's terms.

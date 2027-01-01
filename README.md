@@ -32,7 +32,7 @@
 | 接入方式 | 状态 |
 | --- | --- |
 | 飞书 / Lark 自建机器人（长连接） | **已适配** |
-| QQ 官方机器人（WebSocket 长连接） | **已适配**（手动填写 AppID / AppSecret；纯文本回复，审批 / 提问用文本命令） |
+| QQ 官方机器人（WebSocket 长连接） | **已适配**（手机 QQ 扫码绑定或手动填写 AppID / AppSecret；纯文本回复，审批 / 提问用文本命令） |
 | 其他消息平台 | 规划中，暂无时间表 |
 
 ## 安装
@@ -64,7 +64,7 @@
 
 也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-colleague-agent`；开发者可以在 Add plugin 里直接填本地仓库目录。
 
-插件声明了依赖 `@larksuiteoapi/node-sdk`、`@tencent-connect/qqbot-nodejs` 与 `qrcode`，由插件管理器安装。npm 12 默认会拦截第三方依赖的安装脚本（如 `protobufjs` 的 postinstall），属于正常提示；如安装界面询问是否允许脚本，可按提示确认后重试。
+插件声明了依赖 `@larksuiteoapi/node-sdk`、`@tencent-connect/qqbot-nodejs`、`@tencent-connect/qqbot-connector` 与 `qrcode`，由插件管理器安装。npm 12 默认会拦截第三方依赖的安装脚本（如 `protobufjs` 的 postinstall），属于正常提示；如安装界面询问是否允许脚本，可按提示确认后重试。
 
 ## 首次配置
 
@@ -77,8 +77,8 @@
 
 ### QQ 机器人
 
-1. 在 QQ 开放平台创建机器人并获取 AppID 与 AppSecret（联调可使用沙箱环境）。
-2. 在 DSH 设置 → AI 同事 → 添加同事，渠道平台选择 **QQ**，填写 QQ AppID 与 AppSecret，选择默认工作区并保存。保存后插件会通过腾讯官方 WebSocket 长连接接收消息，同事卡片应显示“已连接”；凭据只保存到 DSH 凭据库。
+1. 在 DSH 设置 → AI 同事点击“扫码添加应用”，平台选择 **QQ**，用手机 QQ 扫码并在手机上选择或创建机器人确认绑定；插件会自动保存凭据、创建 QQ 同事并连接。已有 QQ 同事可在卡片上点击“扫码重新绑定”更新机器人凭据。
+2. 也可以手动配置：在 QQ 开放平台创建机器人并获取 AppID 与 AppSecret（联调可使用沙箱环境），在“添加同事”选择渠道 **QQ** 填写并保存。凭据只保存到 DSH 凭据库；保存后插件通过腾讯官方 WebSocket 长连接接收消息，同事卡片应显示“已连接”。
 3. 私聊可直接给机器人发消息。群聊中 @机器人 发消息即可；未允许的群需要可信成员发送“启用本群”（或管理员在配置里预先写入 `groups.allow` 的 QQ 群 openid）。
 4. 管理员 / 审批人白名单填写 QQ 用户 openid（可在“最近入站消息”中复制）。需要审批或提问时，机器人发送带审批码 / 问题码的纯文本通知，回复 `批准 AB12CD`、`拒绝 AB12CD` 或 `回答 AB12CD …` 完成操作。
 5. QQ 渠道目前不支持附件、历史消息拉取、表情、话题串与卡片按钮；飞书扫码添加 / 补齐权限仅适用于飞书同事。

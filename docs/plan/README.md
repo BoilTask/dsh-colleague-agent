@@ -24,5 +24,5 @@
 | [multi-channel/design/multi-channel-接入第一阶段.md](multi-channel/design/multi-channel-接入第一阶段.md) | 飞书第一适配器基础层与全局 ID 迁移已实现（schema 35） | 继续把飞书能力迁入适配器或准备接第二个平台前读 |
 | [multi-channel/design/飞书ID统一迁移.md](multi-channel/design/飞书ID统一迁移.md) | 已实现（schema 35，自动化测试通过） | 接第二个平台、修改 ID/键格式或新增带 chat/message ID 的表前读 |
 | [multi-channel/design/QQ与微信接入调研.md](multi-channel/design/QQ与微信接入调研.md) | 调研完成（基于公开包 `@xmanrui/dsh-im` v5.16.3） | 决定接 QQ 还是微信、设计对应适配器前读 |
-| [multi-channel/design/QQ渠道接入.md](multi-channel/design/QQ渠道接入.md) | 已实现核心链路（官方 QQ 机器人 WebSocket；纯文本降级） | 配置 / 调试 QQ 同事、修改 QQ 群启用规则或扩展 QQ 能力前读 |
+| [multi-channel/design/QQ渠道接入.md](multi-channel/design/QQ渠道接入.md) | 已实现核心链路与手机 QQ 扫码绑定（官方 QQ 机器人 WebSocket；纯文本降级） | 配置 / 调试 QQ 同事、修改 QQ 群启用规则或扩展 QQ 能力前读 |
 | [feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md](feishu-ai-colleague/design/feishu-ai-colleague-编码专家委派规划.md) | 阶段 1-3 已实现（逐条审批、超时与完整恢复待后续） | 准备让同事调用 Codex / Claude Code、调整权限、隔离工作区或进度展示前读 |

@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
     const ZH = {
       nav: 'AI 同事',
       title: 'AI 同事',
-      subtitle: '每位飞书应用对应一位独立同事。已接入群聊与私聊回复、工具权限与飞书内审批/提问；群聊需先在下方允许该群，私聊可直接发消息给机器人。',
+      subtitle: '每位飞书应用或 QQ 机器人对应一位独立同事。已接入群聊与私聊回复、工具权限与审批/提问（飞书使用卡片按钮，QQ 使用文本命令）；群聊需先允许该群，私聊可直接发消息给机器人。',
       loading: '正在读取配置…',
       refresh: '刷新',
       add: '添加同事',
@@ -304,13 +304,41 @@ window.__ModuleLoader__.load({
         updateErrorSave: '扫码已确认，但保存本地配置失败；请稍后在飞书开放平台核对应用并重试。',
         updateErrorGeneric: '补齐权限失败，请稍后重试或在飞书开放平台手动调整。',
         updateCloseHint: '关闭会取消进行中的补齐权限。',
+        qqTitle: '扫码绑定 QQ 机器人',
+        qqIntro: '用手机 QQ 扫描二维码，在手机上选择或创建 QQ 机器人并确认绑定。插件会自动保存 AppID 与 AppSecret 并尝试连接。',
+        qqNote: '首次扫码会新建一位 QQ 同事；编辑已有 QQ 同事时则更新该同事的机器人绑定。AppSecret 只保存在 DSH 凭据库；一个 QQ 机器人只能绑定一位同事。也可在同事表单中手动填写 QQ AppID 与 AppSecret。',
+        qqStart: '获取 QQ 绑定二维码',
+        qqStarting: '正在向 QQ 申请绑定二维码…',
+        qqScan: '请用手机 QQ 扫描二维码，在手机上选择或创建机器人并确认绑定。',
+        qqExpired: '二维码已过期，正在自动刷新…',
+        qqSaving: '已确认绑定，正在保存凭据并连接…',
+        qqSucceededTitle: 'QQ 机器人已绑定',
+        qqSucceeded: '已保存 QQ 凭据并尝试连接；请在手机 QQ 中给机器人发消息测试。',
+        qqNotice: 'QQ 机器人已绑定并开始连接。',
+        qqUpdateOpen: '扫码重新绑定',
+        qqUpdateTitle: '重新绑定「{label}」的 QQ 机器人',
+        qqUpdateIntro: '用手机 QQ 扫码并确认要绑定的机器人。确认后会更新这位同事的 QQ AppID 与 AppSecret 并重新连接；人设、群名单与工作区保持不变。',
+        qqUpdateNote: '重新绑定会替换当前同事的 QQ AppID 与 AppSecret，旧 AppSecret 会进入延迟清理。一个 QQ 机器人只能绑定一位同事。',
+        qqUpdateStart: '获取 QQ 重新绑定二维码',
+        qqUpdateStarting: '正在向 QQ 申请重新绑定二维码…',
+        qqUpdateScan: '请用手机 QQ 扫描二维码并在手机上确认机器人绑定。',
+        qqUpdateSaving: '已确认绑定，正在保存配置并刷新连接…',
+        qqUpdateSucceededTitle: 'QQ 机器人绑定已更新',
+        qqUpdateSucceeded: 'QQ 机器人绑定已更新并重新连接；人设、群名单与工作区保持不变。',
+        qqUpdateNotice: 'QQ 机器人绑定已更新并开始重连。',
+        qqUpdateCancelled: '已取消重新绑定。',
+        qqErrorFailed: '获取 QQ 绑定二维码失败，请检查网络后重试，或在同事表单中手动填写 AppID 与 AppSecret。',
+        qqUpdateErrorFailed: 'QQ 重新绑定失败，请检查网络后重试。',
+        qqErrorSave: '扫码已确认，但保存本地配置失败；请稍后重试或在同事表单中手动填写凭据。',
+        qqUpdateErrorSave: '扫码已确认，但保存本地配置失败；请稍后重试。',
+        qqErrorExists: '该 QQ 机器人已绑定到同事列表中，请在对应同事卡片上点击「扫码重新绑定」。',
       },
     };
 
     const EN = {
       nav: 'AI colleagues',
       title: 'AI colleagues',
-      subtitle: 'Each Feishu app maps to one independent colleague. Group and private-chat replies, tool approvals, and in-Feishu question answering are connected; allow a group below first, while private messages work directly.',
+      subtitle: 'Each Feishu app or QQ bot maps to one independent colleague. Group and private-chat replies, tool approvals, and questions are connected (cards and buttons on Feishu, text commands on QQ); allow a group below first, while private messages work directly.',
       loading: 'Loading configuration…',
       refresh: 'Refresh',
       add: 'Add colleague',
@@ -603,6 +631,34 @@ window.__ModuleLoader__.load({
         updateErrorSave: 'The scan was confirmed, but saving local configuration failed. Check the app in the Feishu developer console and try again.',
         updateErrorGeneric: 'Could not update permissions. Try again later or adjust them manually in the Feishu developer console.',
         updateCloseHint: 'Closing cancels an in-progress permission update.',
+        qqTitle: 'Bind a QQ bot by scanning',
+        qqIntro: 'Scan the QR code with mobile QQ, then choose or create a bot on your phone and confirm the binding. The plugin saves the AppID and AppSecret and tries to connect.',
+        qqNote: 'The first scan creates a new QQ colleague; scanning from an existing QQ colleague updates that colleague’s bot binding. The AppSecret is stored only in the DSH credential store, and each QQ bot can bind to only one colleague. You can also enter the QQ AppID and AppSecret manually in the colleague form.',
+        qqStart: 'Show QQ binding QR code',
+        qqStarting: 'Requesting a binding QR code from QQ…',
+        qqScan: 'Scan the QR code with mobile QQ, then choose or create the bot on your phone and confirm the binding.',
+        qqExpired: 'The QR code expired and is refreshing automatically…',
+        qqSaving: 'Binding confirmed; saving credentials and connecting…',
+        qqSucceededTitle: 'QQ bot bound',
+        qqSucceeded: 'QQ credentials saved and the connection was started. Send the bot a message from mobile QQ to test it.',
+        qqNotice: 'The QQ bot was bound and is connecting.',
+        qqUpdateOpen: 'Rebind by QR code',
+        qqUpdateTitle: 'Rebind the QQ bot for “{label}”',
+        qqUpdateIntro: 'Scan the QR code with mobile QQ and confirm the bot to bind. This updates the colleague’s QQ AppID and AppSecret and reconnects; persona, groups, and workspace stay unchanged.',
+        qqUpdateNote: 'Rebinding replaces the current colleague’s QQ AppID and AppSecret; the old AppSecret is retired after a delay. Each QQ bot can bind to only one colleague.',
+        qqUpdateStart: 'Show QQ rebind QR code',
+        qqUpdateStarting: 'Requesting a rebind QR code from QQ…',
+        qqUpdateScan: 'Scan the QR code with mobile QQ and confirm the bot binding on your phone.',
+        qqUpdateSaving: 'Binding confirmed; saving and refreshing the connection…',
+        qqUpdateSucceededTitle: 'QQ bot binding updated',
+        qqUpdateSucceeded: 'The QQ bot binding was updated and the connection restarted; persona, groups, and workspace stay unchanged.',
+        qqUpdateNotice: 'QQ bot binding updated and reconnecting.',
+        qqUpdateCancelled: 'Rebind cancelled.',
+        qqErrorFailed: 'Could not get a QQ binding QR code. Check your network and try again, or enter the AppID and AppSecret manually in the colleague form.',
+        qqUpdateErrorFailed: 'Could not rebind the QQ bot. Check your network and try again.',
+        qqErrorSave: 'The scan was confirmed, but saving local configuration failed. Try again later or enter the credentials manually in the colleague form.',
+        qqUpdateErrorSave: 'The scan was confirmed, but saving local configuration failed. Try again later.',
+        qqErrorExists: 'This QQ bot is already bound to a colleague. Click “Rebind by QR code” on that colleague’s card.',
       },
     };
 
@@ -1705,6 +1761,7 @@ window.__ModuleLoader__.load({
       const [removeArmed, setRemoveArmed] = useState('');
       const [reloadKey, setReloadKey] = useState(0);
       const [qrOpen, setQrOpen] = useState(false);
+      const [qrChannel, setQrChannel] = useState('feishu');
       const [qrBrand, setQrBrand] = useState('feishu');
       const [qrTarget, setQrTarget] = useState(null);
       const [registration, setRegistration] = useState(null);
@@ -1750,12 +1807,17 @@ window.__ModuleLoader__.load({
         let timer = null;
         const poll = async () => {
           try {
-            const next = await apiRequest('/registration/status');
+            const qqFlow = registration?.channel === 'qq';
+            const next = await apiRequest(qqFlow ? '/qq-registration/status' : '/registration/status');
             if (cancelled) return;
             setQrError('');
             setRegistration(next);
             if (next?.state === 'succeeded') {
-              setNotice(tRef.current(next.mode === 'update' ? 'qr.updateNotice' : 'qr.notice'));
+              const qqSucceeded = next.channel === 'qq' || qqFlow;
+              const noticeKey = qqSucceeded
+                ? (next.mode === 'update' ? 'qr.qqUpdateNotice' : 'qr.qqNotice')
+                : (next.mode === 'update' ? 'qr.updateNotice' : 'qr.notice');
+              setNotice(tRef.current(noticeKey));
               reload();
               return;
             }
@@ -1848,8 +1910,10 @@ window.__ModuleLoader__.load({
       };
 
       const openQrPanel = (colleague = null) => {
+        const channel = colleague?.channel === 'qq' ? 'qq' : 'feishu';
         setQrOpen(true);
-        setQrTarget(colleague ? { id: colleague.id, label: colleague.label, appId: colleague?.qq?.appId ?? colleague?.feishu?.appId ?? '' } : null);
+        setQrChannel(channel);
+        setQrTarget(colleague ? { id: colleague.id, label: colleague.label, appId: channel === 'qq' ? (colleague.qq?.appId ?? '') : (colleague.feishu?.appId ?? ''), channel } : null);
         setQrBrand(colleague?.feishu?.brand ?? 'feishu');
         setRegistration(null);
         setQrError('');
@@ -1861,7 +1925,8 @@ window.__ModuleLoader__.load({
 
       const closeQrPanel = () => {
         if (registration && REGISTRATION_ACTIVE.includes(registration.state)) {
-          void apiRequest('/registration/cancel', { method: 'POST', body: {} }).catch(() => {});
+          const cancelPath = registration.channel === 'qq' ? '/qq-registration/cancel' : '/registration/cancel';
+          void apiRequest(cancelPath, { method: 'POST', body: {} }).catch(() => {});
         }
         setQrOpen(false);
         setQrTarget(null);
@@ -1874,8 +1939,11 @@ window.__ModuleLoader__.load({
         setQrBusy(true);
         setQrError('');
         try {
-          const payload = qrTarget ? { colleagueId: qrTarget.id } : { brand: qrBrand };
-          const next = await apiRequest('/registration/start', { method: 'POST', body: payload });
+          const qqFlow = qrTarget ? qrTarget.channel === 'qq' : qrChannel === 'qq';
+          const payload = qqFlow
+            ? (qrTarget ? { colleagueId: qrTarget.id } : {})
+            : (qrTarget ? { colleagueId: qrTarget.id } : { brand: qrBrand });
+          const next = await apiRequest(qqFlow ? '/qq-registration/start' : '/registration/start', { method: 'POST', body: payload });
           setRegistration(next);
         } catch (error) {
           setQrError(error instanceof Error ? error.message : t('qr.error'));
@@ -1888,7 +1956,8 @@ window.__ModuleLoader__.load({
         setQrBusy(true);
         setQrError('');
         try {
-          const next = await apiRequest('/registration/cancel', { method: 'POST', body: {} });
+          const cancelPath = registration?.channel === 'qq' ? '/qq-registration/cancel' : '/registration/cancel';
+          const next = await apiRequest(cancelPath, { method: 'POST', body: {} });
           setRegistration(next);
         } catch (error) {
           setQrError(error instanceof Error ? error.message : t('qr.error'));
@@ -1899,6 +1968,13 @@ window.__ModuleLoader__.load({
 
       const registrationStatusText = (reg, isUpdate) => {
         if (!reg || reg.state === 'idle') return '';
+        if (reg.channel === 'qq') {
+          if (reg.state === 'starting') return t(isUpdate ? 'qr.qqUpdateStarting' : 'qr.qqStarting');
+          if (reg.state === 'qr_ready') return reg.expired ? t('qr.qqExpired') : t(isUpdate ? 'qr.qqUpdateScan' : 'qr.qqScan');
+          if (reg.state === 'saving') return t(isUpdate ? 'qr.qqUpdateSaving' : 'qr.qqSaving');
+          if (reg.state === 'cancelled') return t(isUpdate ? 'qr.qqUpdateCancelled' : 'qr.cancelled');
+          return '';
+        }
         if (reg.state === 'starting') return t(isUpdate ? 'qr.updateStarting' : 'qr.starting');
         if (reg.state === 'qr_ready') return t(isUpdate ? 'qr.updateScan' : 'qr.scan');
         if (reg.state === 'polling') return t(isUpdate ? 'qr.updatePolling' : 'qr.polling');
@@ -1911,6 +1987,13 @@ window.__ModuleLoader__.load({
 
       const registrationErrorText = (reg, isUpdate) => {
         const code = reg?.error?.code;
+        if (reg?.channel === 'qq') {
+          if (code === 'qr_render_failed') return t('qr.errorRender');
+          if (code === 'save_failed') return t(isUpdate ? 'qr.qqUpdateErrorSave' : 'qr.qqErrorSave');
+          if (code === 'app_exists') return t('qr.qqErrorExists');
+          if (code) return t(isUpdate ? 'qr.qqUpdateErrorFailed' : 'qr.qqErrorFailed');
+          return '';
+        }
         if (code === 'expired') return t('qr.expired');
         if (code === 'access_denied') return t(isUpdate ? 'qr.updateErrorDenied' : 'qr.errorDenied');
         if (code === 'qr_render_failed') return t('qr.errorRender');
@@ -1924,6 +2007,7 @@ window.__ModuleLoader__.load({
       const renderQrPanel = () => {
         const reg = registration;
         const isUpdate = Boolean(qrTarget) || reg?.mode === 'update';
+        const isQq = reg?.channel === 'qq' || (qrTarget ? qrTarget.channel === 'qq' : qrChannel === 'qq');
         const active = Boolean(reg && REGISTRATION_ACTIVE.includes(reg.state));
         const showBrandChooser = !isUpdate && !active && (!reg || reg.state !== 'succeeded');
         const showUpdateControls = isUpdate && !active && (!reg || reg.state !== 'succeeded');
@@ -1934,14 +2018,14 @@ window.__ModuleLoader__.load({
         const children = [
           h('div', { className: 'fcol-card-head', key: 'head' },
             h('h3', { className: 'fcol-card-title' }, isUpdate
-              ? interpolate(t('qr.updateTitle'), { label: targetLabel })
-              : t('qr.title')),
+              ? interpolate(t(isQq ? 'qr.qqUpdateTitle' : 'qr.updateTitle'), { label: targetLabel })
+              : t(isQq ? 'qr.qqTitle' : 'qr.title')),
             h('div', { className: 'fcol-actions' },
               active ? h('button', {
                 type: 'button', className: 'fcol-btn', disabled: qrBusy, onClick: () => void cancelRegistration(),
               }, t('qr.cancel')) : null,
               h('button', { type: 'button', className: 'fcol-btn', onClick: closeQrPanel }, t('qr.close')))),
-          h('p', { className: 'fcol-subtitle', key: 'intro' }, t(isUpdate ? 'qr.updateIntro' : 'qr.intro')),
+          h('p', { className: 'fcol-subtitle', key: 'intro' }, t(isUpdate ? (isQq ? 'qr.qqUpdateIntro' : 'qr.updateIntro') : (isQq ? 'qr.qqIntro' : 'qr.intro'))),
         ];
         if (isUpdate) {
           children.push(h('div', { className: 'fcol-hint', key: 'target' }, interpolate(t('qr.updateTarget'), {
@@ -1955,18 +2039,28 @@ window.__ModuleLoader__.load({
               h('select', {
                 id: 'fcol-qr-brand',
                 className: 'fcol-input',
-                value: qrBrand,
+                value: qrChannel === 'qq' ? 'qq' : qrBrand,
                 disabled: qrBusy,
-                onChange: (event) => setQrBrand(event.target.value),
+                onChange: (event) => {
+                  const value = event.target.value;
+                  if (value === 'qq') {
+                    setQrChannel('qq');
+                    setQrBrand('feishu');
+                  } else {
+                    setQrChannel('feishu');
+                    setQrBrand(value);
+                  }
+                },
               },
               h('option', { value: 'feishu' }, t('brand.feishu')),
-              h('option', { value: 'lark' }, t('brand.lark')))),
+              h('option', { value: 'lark' }, t('brand.lark')),
+              h('option', { value: 'qq' }, t('channel.qq')))),
             h('button', {
               type: 'button',
               className: 'fcol-btn fcol-btn-primary',
               disabled: qrBusy,
               onClick: () => void startRegistration(),
-            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : 'qr.start'))));
+            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : (isQq ? 'qr.qqStart' : 'qr.start')))));
         }
         if (showUpdateControls) {
           children.push(h('div', { className: 'fcol-qr-controls', key: 'controls' },
@@ -1975,14 +2069,14 @@ window.__ModuleLoader__.load({
               className: 'fcol-btn fcol-btn-primary',
               disabled: qrBusy,
               onClick: () => void startRegistration(),
-            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : 'qr.updateStart'))));
+            }, t(reg && reg.state !== 'succeeded' ? 'qr.retry' : (isQq ? 'qr.qqUpdateStart' : 'qr.updateStart')))));
         }
         if (reg && reg.qrSvg) {
           children.push(h('div', { className: 'fcol-qr-stage', key: 'qr' },
             h('div', {
               className: 'fcol-qr-frame',
               role: 'img',
-              'aria-label': t('qr.scan'),
+              'aria-label': t(isQq ? 'qr.qqScan' : 'qr.scan'),
               dangerouslySetInnerHTML: { __html: reg.qrSvg },
             }),
             reg.remainingSeconds !== null && reg.remainingSeconds !== undefined
@@ -1994,8 +2088,8 @@ window.__ModuleLoader__.load({
         }
         if (reg && reg.state === 'succeeded') {
           children.push(h('div', { className: 'fcol-banner fcol-banner-success', role: 'status', key: 'success' },
-            h('strong', null, t(isUpdate ? 'qr.updateSucceededTitle' : 'qr.succeededTitle')),
-            h('div', null, t(isUpdate ? 'qr.updateSucceeded' : 'qr.succeeded')),
+            h('strong', null, t(isUpdate ? (isQq ? 'qr.qqUpdateSucceededTitle' : 'qr.updateSucceededTitle') : (isQq ? 'qr.qqSucceededTitle' : 'qr.succeededTitle'))),
+            h('div', null, t(isUpdate ? (isQq ? 'qr.qqUpdateSucceeded' : 'qr.updateSucceeded') : (isQq ? 'qr.qqSucceeded' : 'qr.succeeded'))),
             h('div', { className: 'fcol-mono fcol-break' }, interpolate(t('qr.createdAs'), {
               label: reg.label ?? '',
               appId: reg.appId ?? '',
@@ -2007,7 +2101,7 @@ window.__ModuleLoader__.load({
             children.push(h('div', { className: 'fcol-mono fcol-break', key: 'appid' }, `App ID: ${reg.appId}`));
           }
         }
-        children.push(h('div', { className: 'fcol-hint', key: 'note' }, t(isUpdate ? 'qr.updateNote' : 'qr.note')));
+        children.push(h('div', { className: 'fcol-hint', key: 'note' }, t(isUpdate ? (isQq ? 'qr.qqUpdateNote' : 'qr.updateNote') : (isQq ? 'qr.qqNote' : 'qr.note'))));
         if (active) {
           children.push(h('div', { className: 'fcol-hint', key: 'close-hint' }, t(isUpdate ? 'qr.updateCloseHint' : 'qr.closeHint')));
         }
@@ -2139,7 +2233,9 @@ window.__ModuleLoader__.load({
                 colleague.groups?.requireAddedByToEnable === false ? h('span', { className: 'fcol-badge fcol-tone-success' }, t('autoEnableBadge')) : null,
                 !colleague.secretConfigured ? h('span', { className: 'fcol-badge fcol-tone-error' }, t('secretMissing')) : null),
               h('div', { className: 'fcol-actions' },
-                colleague.channel === 'qq' ? null : h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
+                colleague.channel === 'qq'
+                  ? h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.qqUpdateOpen'))
+                  : h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void toggleColleague(colleague) }, t(colleague.enabled ? 'btn.disable' : 'btn.enable')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void testColleague(colleague) }, t(busyKey === `test:${colleague.id}` ? 'btn.testing' : 'btn.test')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => setMemoryOpenId((current) => (current === colleague.id ? '' : colleague.id)) }, t('memory.open')),

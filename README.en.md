@@ -32,7 +32,7 @@ A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark and Q
 | Integration | Status |
 | --- | --- |
 | Feishu / Lark custom bot (long connection) | **Supported** |
-| QQ official bot (WebSocket long connection) | **Supported** (AppID / AppSecret entered manually; plain-text replies, approvals and questions use text commands) |
+| QQ official bot (WebSocket long connection) | **Supported** (bind by scanning with mobile QQ or enter AppID / AppSecret manually; plain-text replies, approvals and questions use text commands) |
 | Other messaging platforms | Planned, no timeline yet |
 
 ## Installation
@@ -64,7 +64,7 @@ Please install and enable the dsh-colleague-agent plugin in this DSH instance:
 
 You can also call `plugin_manager` with `install_bundle` and `target` set to `dsh-colleague-agent`; developers can enter the local repository directory in Add plugin instead.
 
-The plugin depends on `@larksuiteoapi/node-sdk`, `@tencent-connect/qqbot-nodejs`, and `qrcode`, which the plugin manager installs. npm 12 blocks third-party install scripts by default (for example the `protobufjs` postinstall), which is expected; approve the scripts and retry if the installer asks.
+The plugin depends on `@larksuiteoapi/node-sdk`, `@tencent-connect/qqbot-nodejs`, `@tencent-connect/qqbot-connector`, and `qrcode`, which the plugin manager installs. npm 12 blocks third-party install scripts by default (for example the `protobufjs` postinstall), which is expected; approve the scripts and retry if the installer asks.
 
 ## First-time setup
 
@@ -77,8 +77,8 @@ The plugin depends on `@larksuiteoapi/node-sdk`, `@tencent-connect/qqbot-nodejs`
 
 ### QQ bot
 
-1. Create a bot on the QQ Open Platform and obtain its AppID and AppSecret (the sandbox environment is available for testing).
-2. In DSH Settings → AI colleagues → Add colleague, choose **QQ** as the channel, enter the QQ AppID and AppSecret, choose a default workspace, and save. The plugin then receives messages over Tencent’s official WebSocket long connection; the colleague card should show “Connected”. Credentials are stored only in the DSH credential store.
+1. In DSH Settings → AI colleagues, click “Add app with QR code”, choose **QQ** as the platform, then scan with mobile QQ and choose or create a bot to confirm the binding. The plugin saves the credentials, creates a QQ colleague, and connects. For an existing QQ colleague, click “Rebind by QR code” on its card to update the bot credentials.
+2. Alternatively, create a bot on the QQ Open Platform, obtain its AppID and AppSecret (the sandbox environment is available for testing), and add a colleague with the **QQ** channel manually. Credentials are stored only in the DSH credential store; the plugin then receives messages over Tencent’s official WebSocket long connection, and the colleague card should show “Connected”.
 3. You can message the bot directly in a private chat. In a group, @-mention the bot. Unlisted groups must be enabled by a trusted member sending “启用本群” (enable), or by an administrator writing the QQ group openid into `groups.allow`.
 4. The administrator / approver whitelist takes QQ user openids (copy them from “Recent inbound messages”). When approval or a question is required, the bot sends a plain-text notice containing a code; reply with `批准 AB12CD` / `拒绝 AB12CD` or `回答 AB12CD …`.
 5. The QQ channel currently does not support attachments, history fetching, reactions, threads, or card buttons. Feishu QR setup and permission top-up apply only to Feishu colleagues.

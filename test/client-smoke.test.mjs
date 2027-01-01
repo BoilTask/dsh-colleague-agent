@@ -133,7 +133,14 @@ test('colleague form exposes Feishu and QQ channel platforms with channel-specif
   assert.match(source, /errors\.qqApprovers/);
   assert.match(source, /channel === 'qq' \? \[\] : \[/);
   assert.match(source, /colleague\.channel === 'qq' \? \(colleague\.qq\?\.appId \?\? ''\) : \(colleague\.feishu\?\.appId \?\? ''\)/);
-  assert.match(source, /colleague\.channel === 'qq' \? null : h\('button'[^\n]*openQrPanel\(colleague\)/);
+  assert.match(source, /colleague\.channel === 'qq'\s*\n\s*\? h\('button'[^\n]*openQrPanel\(colleague\)[^\n]*qr\.qqUpdateOpen/);
+  assert.match(source, /\/qq-registration\/start/);
+  assert.match(source, /\/qq-registration\/status/);
+  assert.match(source, /\/qq-registration\/cancel/);
+  assert.match(source, /const \[qrChannel, setQrChannel\] = useState\('feishu'\)/);
+  assert.match(source, /h\('option', \{ value: 'qq' \}, t\('channel\.qq'\)\)\)/);
+  assert.match(source, /qr\.qqTitle/);
+  assert.match(source, /qr\.qqErrorExists/);
 });
 
 test('client polls the host revision and reloads its own module without a page refresh', async () => {
