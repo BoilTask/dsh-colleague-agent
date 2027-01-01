@@ -6,7 +6,7 @@ import test from 'node:test';
 import { FeishuColleagueService } from '../src/host/index.js';
 import { FeishuChannelAdapter, FEISHU_CAPABILITIES } from '../src/host/channels/feishu-adapter.js';
 import { ChannelRegistry } from '../src/host/channels/registry.js';
-import { platformChatId } from '../src/host/channels/conversation.js';
+import { platformChatId, platformMessageId } from '../src/host/channels/conversation.js';
 import { workspaceChatKey } from '../src/host/workspace-resolver.js';
 import { normalizeColleague, mergeColleaguePatch } from '../src/shared/config.js';
 
@@ -130,4 +130,6 @@ test('conversation keys keep Feishu compatibility while namespacing other platfo
   assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'feishu'), 'colleague-1:oc_group1:thread:topic-1');
   assert.equal(workspaceChatKey('colleague-1', 'oc_group1', '', 'feishu'), 'colleague-1:oc_group1');
   assert.equal(workspaceChatKey('colleague-1', 'oc_group1', 'topic-1', 'qq'), 'colleague-1:qq:oc_group1:thread:topic-1');
+  assert.equal(platformMessageId('feishu', 'om_1'), 'om_1');
+  assert.equal(platformMessageId('qq', 'om_1'), 'qq:om_1');
 });
