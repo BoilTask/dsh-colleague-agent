@@ -7,9 +7,13 @@ import {
   COLLEAGUE_ID_PATTERN,
   ConfigValidationError,
   GROUP_ID_PATTERN,
+  QQ_GROUP_ID_PATTERN,
+  channelCredentials,
   generateColleagueId,
+  makeQqAppSecretRef,
   mergeColleaguePatch,
   nextAppSecretRef,
+  nextQqAppSecretRef,
   normalizeColleague,
 } from '../shared/config.js';
 import { ApiError, installAdminApi } from './admin-api.js';
@@ -27,8 +31,10 @@ import {
 } from './event-normalizer.js';
 import { isTrustedHumanSender } from './interaction-auth.js';
 import { FeishuGateway } from './feishu-gateway.js';
+import { QqGateway } from './qq-gateway.js';
 import { ChannelError } from './channels/contract.js';
 import { FeishuChannelAdapter } from './channels/feishu-adapter.js';
+import { QqChannelAdapter } from './channels/qq-adapter.js';
 import { ChannelRegistry } from './channels/registry.js';
 import {
   canonicalChatId,
@@ -150,6 +156,20 @@ function safeLogMessage(error) {
   return message.length > 300 ? `${message.slice(0, 300)}…` : message;
 }
 
+function channelLabel(channel) {
+  return channel === 'qq' ? 'QQ' : '飞书';
+}
+
+function groupIdPatternFor(channel) {
+  return channel === 'qq' ? QQ_GROUP_ID_PATTERN : GROUP_ID_PATTERN;
+}
+
+function nextSecretRefFor(channel, colleagueId, currentRef, fallbackRef) {
+  return channel === 'qq'
+    ? nextQqAppSecretRef(colleagueId, currentRef ?? fallbackRef)
+    : nextAppSecretRef(colleagueId, currentRef ?? fallbackRef);
+}
+
 function resolveDataDir() {
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
   return path.join(dshHome, 'integrations', 'colleague-agent');
@@ -224,6 +244,7 @@ export class FeishuColleagueService {
     logger = console,
     defaultWorkspace = defaultValueWorkspace,
     gateway = null,
+    qqGateway = null,
     registrationManager = null,
     pipeline = null,
     agentRuntime = null,
@@ -262,8 +283,16 @@ export class FeishuColleagueService {
       onChatUpdated: (colleagueId, payload) => this.handleChatUpdatedEvent(colleagueId, payload),
       onCardAction: (colleagueId, payload) => this.handleCardAction(colleagueId, payload),
     });
+    const rawQqGateway = gateway === null
+      ? new QqGateway({
+        logger,
+        onMessage: (colleagueId, message) => this.handleQqMessageEvent(colleagueId, message),
+      })
+      : qqGateway;
+    const adapters = { feishu: new FeishuChannelAdapter({ gateway: rawGateway }) };
+    if (rawQqGateway) adapters.qq = new QqChannelAdapter({ gateway: rawQqGateway });
     this.gateway = rawGateway instanceof ChannelRegistry ? rawGateway : new ChannelRegistry({
-      adapters: { feishu: new FeishuChannelAdapter({ gateway: rawGateway }) },
+      adapters,
       resolvePlatform: (colleagueId) => this.configStore.findColleague(colleagueId)?.channel ?? 'feishu',
       logger,
     });
@@ -603,8 +632,11 @@ export class FeishuColleagueService {
     if (!secret) return;
     let cleanup;
     try {
+      const cleanupColleague = entry.brand === 'qq'
+        ? { id: entry.colleagueId, label: '', channel: 'qq', qq: { appId: entry.appId } }
+        : { id: entry.colleagueId, label: '', feishu: { appId: entry.appId, brand: entry.brand || 'feishu' } };
       cleanup = await this.gateway.createCleanupClient(
-        { id: entry.colleagueId, label: '', feishu: { appId: entry.appId, brand: entry.brand || 'feishu' } },
+        cleanupColleague,
         secret,
       );
     } catch (error) {
@@ -909,7 +941,7 @@ export class FeishuColleagueService {
     for (const colleague of targets) {
       const ledger = this.#credentialLedger(colleague.id);
       if (!ledger) continue;
-      const currentRef = this.configStore.findColleague(colleague.id)?.feishu?.appSecretRef ?? null;
+      const currentRef = channelCredentials(this.configStore.findColleague(colleague.id)).appSecretRef || null;
       let due = [];
       try { due = ledger.listDue({ colleagueId: colleague.id, now: this.now() }); } catch (error) {
         this.logger.warn?.(`[colleague-agent] 读取凭据退役义务失败（${colleague.id}）：${safeLogMessage(error)}`);
@@ -1257,6 +1289,7 @@ export class FeishuColleagueService {
   }
 
   #permissionNotice(colleague, store) {
+    if ((colleague.channel ?? 'feishu') !== 'feishu') return null;
     if (!store?.db) return null;
     try {
       let baselineRaw = store.getMeta('permissions.scopes', null);
@@ -1318,9 +1351,11 @@ export class FeishuColleagueService {
 
   async #connectColleague(colleague) {
     if (this.disposed) return;
+    const creds = channelCredentials(colleague);
+    const label = channelLabel(creds.channel);
     let secret;
     try {
-      secret = await this.credentials.resolve(colleague.feishu.appSecretRef);
+      secret = await this.credentials.resolve(creds.appSecretRef);
       if (this.disposed) return;
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 读取凭据失败（${colleague.id}）：${safeLogMessage(error)}`);
@@ -1334,7 +1369,7 @@ export class FeishuColleagueService {
         return;
       }
     } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 连接飞书失败（${colleague.id}）：${safeLogMessage(error)}`);
+      this.logger.warn?.(`[colleague-agent] 连接${label}失败（${colleague.id}）：${safeLogMessage(error)}`);
       return;
     }
     // 启动恢复（中断 run/卡片/审批提问/已接收消息）只在每个同事本次进程首次连接时执行一次；
@@ -1372,11 +1407,13 @@ export class FeishuColleagueService {
         }
       }
     }
-    try {
-      await this.#runMembershipAudits(colleague.id);
-    } catch (error) {
-      this.logger.warn?.(`[colleague-agent] 启动成员核验失败（${colleague.id}）：${safeLogMessage(error)}`);
-    }
+      if (creds.channel === 'feishu') {
+        try {
+          await this.#runMembershipAudits(colleague.id);
+        } catch (error) {
+          this.logger.warn?.(`[colleague-agent] 启动成员核验失败（${colleague.id}）：${safeLogMessage(error)}`);
+        }
+      }
     if (firstRecovery) {
       try {
         await this.#recoverAcceptedMessages(colleague.id);
@@ -1389,11 +1426,15 @@ export class FeishuColleagueService {
     } catch (error) {
       this.logger.warn?.(`[colleague-agent] 重放冻结期间消息失败（${colleague.id}）：${safeLogMessage(error)}`);
     }
-    this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
+    if (creds.channel === 'feishu') {
+      this.#track(this.#runCatchupFor(colleague), `catchup:${colleague.id}`);
+    }
     await this.#autoEnablePendingGroups(colleague.id);
     const latest = this.configStore.findColleague(colleague.id) ?? colleague;
-    for (const chatId of latest.groups?.allow ?? []) {
-      this.#track(this.#backfillGroupHistory(latest.id, chatId), `backfill:${latest.id}:${chatId}`);
+    if (creds.channel === 'feishu') {
+      for (const chatId of latest.groups?.allow ?? []) {
+        this.#track(this.#backfillGroupHistory(latest.id, chatId), `backfill:${latest.id}:${chatId}`);
+      }
     }
   }
 
@@ -1524,7 +1565,7 @@ export class FeishuColleagueService {
       const begun = intents?.begin({
         chatId: group.chatId,
         policy: 'auto',
-        appId: latest.feishu.appId,
+        appId: channelCredentials(latest).appId,
         verifyDeadline: this.now() + ENABLE_INTENT_TTL_MS,
       });
       if (begun && !begun.created) continue;
@@ -1570,6 +1611,7 @@ export class FeishuColleagueService {
 
   async #runCatchupFor(colleague) {
     if (this.disposed || !colleague || !colleague.enabled) return;
+    if ((colleague.channel ?? 'feishu') !== 'feishu') return;
     let status = null;
     try { status = this.gateway.getStatus?.(colleague.id) ?? null; } catch { status = null; }
     if (!status || status.state !== 'connected') return;
@@ -1701,6 +1743,7 @@ export class FeishuColleagueService {
 
   async #runMembershipAudits(colleagueId) {
     if (this.disposed) return { audited: 0, failed: 0 };
+    if ((this.configStore.findColleague(colleagueId)?.channel ?? 'feishu') !== 'feishu') return { audited: 0, failed: 0 };
     if (typeof this.gateway.isInChat !== 'function') return { audited: 0, failed: 0 };
     const store = this.#tryStore(colleagueId);
     if (!store?.db) return { audited: 0, failed: 0 };
@@ -1818,6 +1861,7 @@ export class FeishuColleagueService {
     if (this.#backfilling.has(key)) return;
     const colleague = this.configStore.findColleague(colleagueId);
     if (!colleague || !colleague.groups?.allow?.includes(chatId)) return;
+    if ((colleague.channel ?? 'feishu') !== 'feishu') return;
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     const marker = `history-backfill:${chatId}`;
@@ -1864,7 +1908,7 @@ export class FeishuColleagueService {
         }
         const message = normalizeHistoryMessage(item, chatId, {
           botOpenId: status.botOpenId ?? null,
-          appId: status.appId ?? colleague.feishu?.appId ?? null,
+          appId: status.appId ?? channelCredentials(colleague).appId ?? null,
         });
         if (!message) continue;
         try {
@@ -1890,10 +1934,11 @@ export class FeishuColleagueService {
     const config = this.configStore.snapshot();
     const colleagues = [];
     for (const colleague of config.colleagues) {
+      const creds = channelCredentials(colleague);
       let secretConfigured = false;
       let secretSource = null;
       try {
-        const info = await this.credentials.describe(colleague.feishu.appSecretRef);
+        const info = await this.credentials.describe(creds.appSecretRef);
         secretConfigured = info.configured;
         secretSource = info.source;
       } catch (error) {
@@ -2010,14 +2055,22 @@ export class FeishuColleagueService {
     if (!existing && secretInput === '') {
       throw new ApiError(400, '首次保存需要填写 App Secret');
     }
+    const normalizedChannel = normalized.channel ?? 'feishu';
+    const channelField = normalizedChannel === 'qq' ? 'qq' : 'feishu';
+    if (existing && (existing.channel ?? 'feishu') !== normalizedChannel && secretInput === '') {
+      throw new ApiError(400, '切换渠道需要重新填写 App Secret');
+    }
+    const existingCreds = existing ? channelCredentials(existing) : null;
+    const normalizedCreds = channelCredentials(normalized);
 
-    const oldRef = existing?.feishu?.appSecretRef ?? null;
+    const oldRef = existingCreds?.appSecretRef || null;
     let newSecretRef = null;
     if (secretInput !== '') {
+      const normalizedRef = normalized[channelField].appSecretRef;
       newSecretRef = existing
-        ? nextAppSecretRef(id, oldRef ?? normalized.feishu.appSecretRef)
-        : normalized.feishu.appSecretRef;
-      normalized.feishu.appSecretRef = newSecretRef;
+        ? nextSecretRefFor(normalizedChannel, id, oldRef, normalizedRef)
+        : normalizedRef;
+      normalized[channelField].appSecretRef = newSecretRef;
       try {
         await this.credentials.save(newSecretRef, secretInput);
       } catch (error) {
@@ -2055,8 +2108,9 @@ export class FeishuColleagueService {
               type: 'save_colleague',
               allowChanges,
               identityChanged: existing.enabled !== normalized.enabled
-                || existing.feishu?.appId !== normalized.feishu?.appId
-                || existing.feishu?.brand !== normalized.feishu?.brand
+                || existingCreds.channel !== normalizedCreds.channel
+                || existingCreds.appId !== normalizedCreds.appId
+                || existingCreds.brand !== normalizedCreds.brand
                 || newSecretRef !== null,
             },
           });
@@ -2166,8 +2220,9 @@ export class FeishuColleagueService {
     }
     const identityEpochChanged = !existing
       || existing.enabled !== normalized.enabled
-      || existing.feishu?.appId !== normalized.feishu?.appId
-      || existing.feishu?.brand !== normalized.feishu?.brand
+      || existingCreds.channel !== normalizedCreds.channel
+      || existingCreds.appId !== normalizedCreds.appId
+      || existingCreds.brand !== normalizedCreds.brand
       || secretInput !== '';
     if (identityEpochChanged) {
       this.#bumpIdentityEpoch(normalized.id, {
@@ -2233,6 +2288,7 @@ export class FeishuColleagueService {
   async removeColleague(input) {
     if (!isRecord(input)) throw new ConfigValidationError('remove', '应为对象');
     const existing = this.#requireColleague(input.id);
+    const existingCreds = channelCredentials(existing);
     await this.approvalBroker?.cancelColleague?.(existing.id);
     await this.questionBroker?.cancelColleague?.(existing.id);
     await this.pipeline?.stopColleague?.(existing.id);
@@ -2259,9 +2315,9 @@ export class FeishuColleagueService {
       const retentionDays = Math.min(Math.max(Math.trunc(Number(existing.context?.originalRetentionDays) || 30), 1), 365);
       entry = await registry.beginDelete({
         colleagueId: existing.id,
-        appId: existing.feishu.appId,
-        brand: existing.feishu.brand,
-        credentialRef: existing.feishu.appSecretRef,
+        appId: existingCreds.appId,
+        brand: existingCreds.brand,
+        credentialRef: existingCreds.appSecretRef,
         identityEpoch,
         configFingerprintBefore: fingerprintBefore,
         dbInstanceId,
@@ -2322,19 +2378,21 @@ export class FeishuColleagueService {
   async testColleague(input) {
     if (!isRecord(input)) throw new ConfigValidationError('test', '应为对象');
     const existing = this.#requireColleague(input.id);
+    const creds = channelCredentials(existing);
     let secret;
     try {
-      secret = await this.credentials.resolve(existing.feishu.appSecretRef);
+      secret = await this.credentials.resolve(creds.appSecretRef);
     } catch (error) {
       throw new ApiError(500, `读取 App Secret 失败：${safeLogMessage(error)}`);
     }
     if (!secret) throw new ApiError(400, '尚未保存这个应用的 App Secret');
     try {
       if (!existing.enabled) {
-        await this.gateway.verifyCredentials({
-          appId: existing.feishu.appId,
+        const adapter = this.gateway.adapterFor(existing.id);
+        await adapter.verifyCredentials({
+          appId: creds.appId,
           appSecret: secret,
-          brand: existing.feishu.brand,
+          brand: creds.brand,
         });
       } else {
         await this.gateway.connect(existing, secret);
@@ -2362,8 +2420,9 @@ export class FeishuColleagueService {
     if (colleague.allowAgentSend !== true) {
       throw new ConfigValidationError('colleague', `同事「${colleague.label}」未开启 Agent 代发（allowAgentSend）`);
     }
-    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', colleague.channel ?? 'feishu');
-    if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
+    const channel = colleague.channel ?? 'feishu';
+    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', channel);
+    if (!groupIdPatternFor(channel).test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
     if (!colleague.groups.allow.includes(chatId)) {
       throw new ConfigValidationError('chatId', `群 ${chatId} 不在同事「${colleague.label}」的允许列表中`);
     }
@@ -2487,8 +2546,9 @@ export class FeishuColleagueService {
   async setGroupAllowed(input) {
     if (!isRecord(input)) throw new ConfigValidationError('group', '应为对象');
     const existing = this.#requireColleague(input.id);
-    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', existing.channel ?? 'feishu');
-    if (!GROUP_ID_PATTERN.test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
+    const channel = existing.channel ?? 'feishu';
+    const chatId = canonicalChatId(typeof input.chatId === 'string' ? input.chatId.trim() : '', channel);
+    if (!groupIdPatternFor(channel).test(chatId)) throw new ConfigValidationError('chatId', '格式不正确');
     const allowed = input.allowed === undefined ? true : input.allowed;
     if (typeof allowed !== 'boolean') throw new ConfigValidationError('allowed', '应为布尔值');
     const allow = new Set(existing.groups.allow);
@@ -2589,6 +2649,9 @@ export class FeishuColleagueService {
       const colleagueId = input.colleagueId.trim();
       const colleague = this.configStore.findColleague(colleagueId);
       if (!colleague) throw new ApiError(404, `找不到同事：${colleagueId}`);
+      if ((colleague.channel ?? 'feishu') !== 'feishu') {
+        throw new ApiError(400, 'QQ 同事不支持飞书扫码注册，请在同事表单中填写 QQ AppID 与 AppSecret');
+      }
       return this.registrationManager.start({
         brand: colleague.feishu.brand,
         target: {
@@ -2709,7 +2772,7 @@ export class FeishuColleagueService {
 
   async handleMessageEvent(colleagueId, payload) {
     if (this.disposed) return;
-    let colleague = this.configStore.findColleague(colleagueId);
+    const colleague = this.configStore.findColleague(colleagueId);
     if (!colleague || !colleague.enabled) return;
     const status = this.gateway.getStatus(colleagueId);
     const botOpenId = status.botOpenId;
@@ -2733,17 +2796,48 @@ export class FeishuColleagueService {
       const ownIds = new Set([botOpenId, status.appId].filter((value) => typeof value === 'string' && value !== ''));
       if (ownIds.has(message.senderId)) return;
     }
+    await this.#handleInboundMessage(colleagueId, colleague, message, { isDirect, isBot });
+  }
+
+  async handleQqMessageEvent(colleagueId, message) {
+    if (this.disposed) return;
+    const colleague = this.configStore.findColleague(colleagueId);
+    if (!colleague || !colleague.enabled) return;
+    if ((colleague.channel ?? 'feishu') !== 'qq') return;
+    if (!message || typeof message !== 'object') return;
+    const isBot = isBotSenderType(message.senderType);
+    if (!isBot && message.senderType !== 'user') return;
+    const isDirect = message.chatType === 'p2p';
+    if (!isDirect && message.chatType !== 'group') return;
+    if (isBot) {
+      if (isDirect) return;
+      const status = this.gateway.getStatus(colleagueId);
+      const ownIds = new Set([status.botOpenId, status.appId].filter((value) => typeof value === 'string' && value !== ''));
+      if (ownIds.has(message.senderId)) return;
+    }
+    await this.#handleInboundMessage(colleagueId, colleague, message, { isDirect, isBot });
+  }
+
+  async #handleInboundMessage(colleagueId, initialColleague, message, { isDirect, isBot }) {
+    let colleague = initialColleague;
+    const creds = channelCredentials(colleague);
     const store = this.#tryStore(colleagueId);
     if (!store) return;
     if (!isDirect && !colleague.groups.allow.includes(message.chatId)) {
       if (isBot) return;
       const pending = store.getPendingGroup?.(message.chatId) ?? null;
-      const addedBy = pending?.addedBy ?? null;
       const requireAddedBy = colleague.groups?.requireAddedByToEnable !== false;
       // 消息驱动启用必须来自可信真人（非机器人/unknown/conflict）；受保护身份查询在副作用前完成。
       const recorded = store.getMessage?.(message.messageId) ?? null;
       const conflict = recorded?.senderType === 'conflict' || recorded?.identityConflict === true;
       const trustedHuman = isTrustedHumanSender(message) && !conflict;
+      const command = (message.contentText ?? '').replace(/@_user_\d+/g, '').trim();
+      const enableCommand = message.msgType === 'text' && /^(?:启用(本群)?|enable(\s+this\s+group)?)$/i.test(command);
+      let addedBy = pending?.addedBy ?? null;
+      if (creds.channel === 'qq' && addedBy === null && trustedHuman && enableCommand) {
+        // QQ 没有机器人入群事件：首个可信真人发送启用指令者成为本群添加人，普通消息不会启用未允许的群。
+        addedBy = message.senderId;
+      }
       const canEnable = trustedHuman && (requireAddedBy ? Boolean(addedBy && message.senderId === addedBy) : true);
       const pendingMemberVersion = this.#chatAuth(colleagueId, store)?.getChat(message.chatId)?.memberVersion ?? null;
       if (canEnable) {
@@ -2752,7 +2846,7 @@ export class FeishuColleagueService {
           chatId: message.chatId,
           policy: requireAddedBy ? 'self' : 'auto',
           addedBy,
-          appId: colleague.feishu.appId,
+          appId: creds.appId,
           triggerMessageId: message.messageId,
           verifyDeadline: this.now() + ENABLE_INTENT_TTL_MS,
         });
@@ -2790,8 +2884,7 @@ export class FeishuColleagueService {
           store.recordPendingGroup(message.chatId, { addedBy, memberVersion: pendingMemberVersion });
           return;
         }
-        const command = (message.contentText ?? '').replace(/@_user_\d+/g, '').trim();
-        if (message.msgType === 'text' && /^(?:启用(本群)?|enable(\s+this\s+group)?)$/i.test(command)) {
+        if (enableCommand) {
           this.#enqueueEnableConfirm(colleague, message, store);
           return;
         }

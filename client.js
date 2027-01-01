@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       pausedBadge: '已暂停',
       btn: { enable: '启用', disable: '暂停', test: '测试连接', testing: '测试中…', edit: '编辑', remove: '移除', confirm: '确认移除', cancel: '取消', allow: '允许此群', allowed: '已允许', save: '保存', saving: '保存中…' },
       meta: { appId: 'App ID', brand: '平台', workspace: '工作区', groups: '允许的群', noGroups: '尚未允许任何群', approvers: '管理员 / 审批人', approversCount: '{count} 人', noApprovers: '未配置（需要审批的操作将被拒绝）', switchable: '可切换工作区', switchableCount: '{count} 个', defaultWorkspace: '默认工作区', primaryModel: '默认主模型', auxiliaryModel: '默认辅助模型', followGlobalDefault: '跟随 DSH 全局默认', followSharedAuxiliary: '跟随 DSH 共享辅助模型', name: '机器人' },
-      channel: { label: '渠道平台', hint: '当前只支持飞书；QQ、微信等平台会在后续版本加入。', feishu: '飞书' },
+      channel: { label: '渠道平台', hint: '选择同事接入的聊天平台。飞书使用飞书开放平台应用，可扫码或手动填写；QQ 使用腾讯官方 QQ 机器人 AppID 与 AppSecret（在 QQ 开放平台机器人管理端获取）。', feishu: '飞书', qq: 'QQ' },
       language: { label: '飞书消息语言', hint: '自动模式优先识别当前消息语言，无法识别时跟随 DSH 界面语言；也可以固定为中文或 English。', auto: '自动（识别消息 / 跟随 DSH）', zh: '简体中文', en: 'English' },
       brand: { feishu: '飞书', lark: 'Lark' },
       pending: { title: '待启用群', hint: '这些群还没有启用。开启“新群需由拉入者发消息启用”时，需要拉入者发消息才会自动启用；关闭后会自动启用。也可以在这里手动允许。' },
@@ -173,6 +173,8 @@ window.__ModuleLoader__.load({
         brand: '平台',
         appId: 'App ID',
         appIdPlaceholder: 'cli_...',
+        appIdPlaceholderQq: '例如：190000001',
+        appIdHintQq: 'QQ 开放平台机器人的 AppID；由数字、字母、下划线或连字符组成。QQ 机器人通过官方 WebSocket 长连接收发消息。',
         secret: 'App Secret',
         secretNew: '必填，只保存到 DSH 凭据库，不会回显或写入配置文件。',
         secretEdit: '留空则保持现有 App Secret 不变。',
@@ -225,15 +227,23 @@ window.__ModuleLoader__.load({
       approvers: '管理员 / 审批人 open_id（可选）',
       approversHint: '每行或逗号分隔一个 ou_ 开头的 open_id；仅白名单管理员可以批准或拒绝需要审批的操作；管理员触发且本批全部为已验证真人时免审批。提问可由管理员或本批触发者回答。白名单留空时需要审批的操作一律拒绝。可从“最近入站消息”里复制发送者的 open_id。',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
+        approversQq: '管理员 / 审批人 QQ openid（可选）',
+        approversHintQq: '每行或逗号分隔一个 QQ 用户 openid（字母、数字、下划线或连字符，可带 qq: 前缀）；仅白名单管理员可以批准或拒绝需要审批的操作；提问可由管理员或本批触发者回答。白名单留空时需要审批的操作一律拒绝。审批与提问在 QQ 中用文本命令完成，例如「批准 AB12CD」「回答 AB12CD …」。',
+        approversPlaceholderQq: '填写 QQ 用户 openid',
+        requireAddedByToEnableQq: '新群需发送「启用本群」才能启用',
+        requireAddedByToEnableHintQq: '开启时，未允许的 QQ 群里首个发送「启用本群」的可信成员会被视为添加人并启用该群，普通消息不会启用；关闭后，未允许群收到任意可信成员消息即自动启用并开始处理。',
       },
       errors: {
         label: '请填写显示名。',
         appId: 'App ID 应以 cli_ 开头。',
+        qqAppId: 'QQ AppID 应为字母、数字、下划线或连字符组成的非空字符串。',
         secret: '首次保存需要填写 App Secret。',
+        secretRequired: '保存或切换渠道时需要填写 App Secret。',
         debounce: '合并窗口应为 0 到 60000 的整数毫秒。',
         minInterval: '最小间隔应为 0 到 3600000 的整数毫秒。',
         retentionDays: '原文保留天数应为 1 到 365 的整数。',
         approvers: '审批人 open_id 应以 ou_ 开头，多个用换行或逗号分隔。',
+        qqApprovers: '审批人 QQ openid 应为字母、数字、下划线或连字符组成的非空字符串，可带 qq: 前缀，多个用换行或逗号分隔。',
         workspaces: '工作区绑定无效：请选择可用的 DSH 工作区。',
         unknown: '操作失败，请重试。',
       },
@@ -321,7 +331,7 @@ window.__ModuleLoader__.load({
       pausedBadge: 'Paused',
       btn: { enable: 'Enable', disable: 'Pause', test: 'Test connection', testing: 'Testing…', edit: 'Edit', remove: 'Remove', confirm: 'Confirm removal', cancel: 'Cancel', allow: 'Allow this group', allowed: 'Allowed', save: 'Save', saving: 'Saving…' },
       meta: { appId: 'App ID', brand: 'Platform', workspace: 'Workspace', groups: 'Allowed groups', noGroups: 'No groups allowed yet', approvers: 'Administrators / approvers', approversCount: '{count} approvers', noApprovers: 'Not configured (operations requiring approval will be rejected)', switchable: 'Switchable workspaces', switchableCount: '{count}', defaultWorkspace: 'Default workspace', primaryModel: 'Default primary model', auxiliaryModel: 'Default auxiliary model', followGlobalDefault: 'Follow the DSH global default', followSharedAuxiliary: 'Follow the DSH shared auxiliary model', name: 'Bot' },
-      channel: { label: 'Channel platform', hint: 'Only Feishu is supported for now; QQ, WeChat and other platforms will be added in later versions.', feishu: 'Feishu' },
+      channel: { label: 'Channel platform', hint: 'Choose the chat platform for this colleague. Feishu uses a Feishu Open Platform app (QR scan or manual credentials); QQ uses the official Tencent QQ Bot AppID and AppSecret from the QQ Open Platform bot console.', feishu: 'Feishu', qq: 'QQ' },
       language: { label: 'Feishu message language', hint: 'Auto detects the current chat message and otherwise follows the DSH interface language. Chinese and English force a fixed language.', auto: 'Auto (detect message / DSH)', zh: '简体中文', en: 'English' },
       brand: { feishu: 'Feishu', lark: 'Lark' },
       pending: { title: 'Groups awaiting approval', hint: 'These groups are not enabled yet. With “Require the person who added the bot to send a message” on, the bot waits for that person; turn it off to enable new groups automatically. You can also allow them here.' },
@@ -462,6 +472,8 @@ window.__ModuleLoader__.load({
         brand: 'Platform',
         appId: 'App ID',
         appIdPlaceholder: 'cli_...',
+        appIdPlaceholderQq: 'e.g. 190000001',
+        appIdHintQq: 'The QQ Open Platform bot AppID, made of digits, letters, underscores, or hyphens. QQ bots receive messages over the official WebSocket gateway.',
         secret: 'App Secret',
         secretNew: 'Required. Stored only in the DSH credential store; never shown again or written to the config file.',
         secretEdit: 'Leave blank to keep the current App Secret.',
@@ -514,15 +526,23 @@ window.__ModuleLoader__.load({
       approvers: 'Administrator / approver open_ids (optional)',
       approversHint: 'One open_id starting with ou_ per line or comma-separated. Only whitelist administrators can approve or reject operations that require approval; administrators bypass approval when every triggerer in the batch is a verified human. Questions can be answered by administrators or the batch triggerers. An empty whitelist rejects every approval request. Copy sender open_ids from “Recent inbound messages”.',
         approversPlaceholder: 'ou_xxxxxxxxxxxxxxxxxxxxxxxx',
+        approversQq: 'Administrator / approver QQ openids (optional)',
+        approversHintQq: 'One QQ user openid per line or comma-separated (letters, digits, underscores, or hyphens, optionally prefixed with qq:). Only whitelist administrators can approve or reject operations that require approval; questions can be answered by administrators or the batch triggerers. An empty whitelist rejects every approval request. On QQ, approvals and answers use text commands such as “approve AB12CD” or “answer AB12CD …”.',
+        approversPlaceholderQq: 'Enter a QQ user openid',
+        requireAddedByToEnableQq: 'Require “enable” in new QQ groups',
+        requireAddedByToEnableHintQq: 'When on, the first trusted member who sends “enable” (启用本群) in an unlisted QQ group becomes its adder and enables it; ordinary messages do not enable a group. When off, any trusted member message in an unlisted group enables it and starts processing.',
       },
       errors: {
         label: 'Enter a display name.',
         appId: 'App ID must start with cli_.',
+        qqAppId: 'QQ AppID must be a non-empty string of letters, digits, underscores, or hyphens.',
         secret: 'Enter an App Secret for the first save.',
+        secretRequired: 'Enter an App Secret when switching channels.',
         debounce: 'Merge window must be an integer between 0 and 60000 ms.',
         minInterval: 'Minimum interval must be an integer between 0 and 3600000 ms.',
         retentionDays: 'Original message retention must be an integer between 1 and 365 days.',
         approvers: 'Approver open_ids must start with ou_; separate multiple ids with new lines or commas.',
+        qqApprovers: 'Approver QQ openids must be non-empty strings of letters, digits, underscores, or hyphens, optionally prefixed with qq:; separate multiple ids with new lines or commas.',
         workspaces: 'Invalid workspace binding: choose an available DSH workspace.',
         unknown: 'Operation failed. Try again.',
       },
@@ -792,7 +812,9 @@ window.__ModuleLoader__.load({
       const [label, setLabel] = useState(editing?.label ?? '');
       const [channel, setChannel] = useState(editing?.channel ?? 'feishu');
       const [brand, setBrand] = useState(editing?.feishu?.brand ?? 'feishu');
-      const [appId, setAppId] = useState(editing?.feishu?.appId ?? '');
+      const [appId, setAppId] = useState(editing?.channel === 'qq'
+        ? (editing?.qq?.appId ?? '')
+        : (editing?.feishu?.appId ?? ''));
       const [appSecret, setAppSecret] = useState('');
       const [persona, setPersona] = useState(editing?.persona ?? '');
       const [methodology, setMethodology] = useState(editing?.methodology ?? '');
@@ -827,9 +849,16 @@ window.__ModuleLoader__.load({
         setFormError('');
         const cleanLabel = label.trim();
         const cleanAppId = appId.trim();
+        const isQq = channel === 'qq';
+        const originalChannel = editing?.channel ?? 'feishu';
         if (!cleanLabel) { setFormError(t('errors.label')); return; }
-        if (!/^cli_[A-Za-z0-9_-]+$/.test(cleanAppId)) { setFormError(t('errors.appId')); return; }
-        if (!editing && appSecret.trim() === '') { setFormError(t('errors.secret')); return; }
+        if (isQq) {
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(cleanAppId)) { setFormError(t('errors.qqAppId')); return; }
+        } else if (!/^cli_[A-Za-z0-9_-]+$/.test(cleanAppId)) { setFormError(t('errors.appId')); return; }
+        if (appSecret.trim() === '') {
+          if (!editing) { setFormError(t('errors.secret')); return; }
+          if (channel !== originalChannel) { setFormError(t('errors.secretRequired')); return; }
+        }
         const parseNumber = (value) => (String(value).trim() === '' ? NaN : Number(value));
         const replyGuard = {
           debounceMs: parseNumber(debounceMs),
@@ -840,7 +869,9 @@ window.__ModuleLoader__.load({
         const originalRetentionDays = parseNumber(retentionDays);
         if (!Number.isInteger(originalRetentionDays) || originalRetentionDays < 1 || originalRetentionDays > 365) { setFormError(t('errors.retentionDays')); return; }
         const whitelist = [...new Set(approvers.split(/[\s,，]+/).map((value) => value.trim()).filter((value) => value !== ''))];
-        if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
+        if (isQq) {
+          if (whitelist.some((value) => !/^(?:qq:)?(?!ou_|oc_|om_)[A-Za-z0-9_-]{1,128}$/.test(value))) { setFormError(t('errors.qqApprovers')); return; }
+        } else if (whitelist.some((value) => !/^ou_[A-Za-z0-9_-]{1,124}$/.test(value))) { setFormError(t('errors.approvers')); return; }
         const workspaceList = Array.isArray(workspaces) ? workspaces : [];
         const availableWorkspaceIds = new Set(workspaceList.filter((item) => item && item.available).map((item) => item.id));
         const cleanWorkspaceId = workspaceId && availableWorkspaceIds.has(workspaceId) ? workspaceId : '';
@@ -851,7 +882,7 @@ window.__ModuleLoader__.load({
           ...(editing ? { id: editing.id } : {}),
           label: cleanLabel,
           channel,
-          feishu: { brand, appId: cleanAppId },
+          ...(isQq ? { qq: { appId: cleanAppId } } : { feishu: { brand, appId: cleanAppId } }),
           persona: persona.trim(),
           methodology: methodology.trim(),
           workspace: workspace.trim(),
@@ -889,16 +920,33 @@ window.__ModuleLoader__.load({
           h(Field, { id: 'fcol-label', label: t('form.label') },
             h('input', { id: 'fcol-label', className: 'fcol-input', value: label, onChange: (e) => setLabel(e.target.value), placeholder: t('form.labelPlaceholder'), maxLength: 40, autoComplete: 'off' })),
           h(Field, { id: 'fcol-channel', label: t('channel.label'), hint: t('channel.hint') },
-            h('select', { id: 'fcol-channel', className: 'fcol-input', value: channel, onChange: (e) => setChannel(e.target.value) },
-              h('option', { value: 'feishu' }, t('channel.feishu')))),
-          h(Field, { id: 'fcol-brand', label: t('form.brand') },
-            h('select', { id: 'fcol-brand', className: 'fcol-input', value: brand, onChange: (e) => setBrand(e.target.value) },
-              h('option', { value: 'feishu' }, t('brand.feishu')),
-              h('option', { value: 'lark' }, t('brand.lark')))),
-          h(Field, { id: 'fcol-appid', label: t('form.appId') },
-            h('input', { id: 'fcol-appid', className: 'fcol-input fcol-mono', value: appId, onChange: (e) => setAppId(e.target.value), placeholder: t('form.appIdPlaceholder'), autoComplete: 'off', spellCheck: false })),
-          h(Field, { id: 'fcol-secret', label: t('form.secret'), hint: t(editing ? 'form.secretEdit' : 'form.secretNew') },
-            h('input', { id: 'fcol-secret', className: 'fcol-input', type: 'password', value: appSecret, onChange: (e) => setAppSecret(e.target.value), placeholder: t(editing ? 'form.secretPlaceholderEdit' : 'form.secretPlaceholderNew'), autoComplete: 'new-password' })),
+            h('select', {
+              id: 'fcol-channel',
+              className: 'fcol-input',
+              value: channel,
+              onChange: (e) => {
+                const next = e.target.value;
+                if (next === channel) return;
+                setChannel(next);
+                setAppId(next === 'qq' ? (editing?.qq?.appId ?? '') : (editing?.feishu?.appId ?? ''));
+              },
+            },
+              h('option', { value: 'feishu' }, t('channel.feishu')),
+              h('option', { value: 'qq' }, t('channel.qq')))),
+          ...(channel === 'qq' ? [] : [
+            h(Field, { key: 'fcol-brand', id: 'fcol-brand', label: t('form.brand') },
+              h('select', { id: 'fcol-brand', className: 'fcol-input', value: brand, onChange: (e) => setBrand(e.target.value) },
+                h('option', { value: 'feishu' }, t('brand.feishu')),
+                h('option', { value: 'lark' }, t('brand.lark')))),
+          ]),
+          h(Field, { id: 'fcol-appid', label: t('form.appId'), ...(channel === 'qq' ? { hint: t('form.appIdHintQq') } : {}) },
+            h('input', { id: 'fcol-appid', className: 'fcol-input fcol-mono', value: appId, onChange: (e) => setAppId(e.target.value), placeholder: t(channel === 'qq' ? 'form.appIdPlaceholderQq' : 'form.appIdPlaceholder'), autoComplete: 'off', spellCheck: false })),
+          h(Field, {
+            id: 'fcol-secret',
+            label: t('form.secret'),
+            hint: t(!editing || channel !== (editing?.channel ?? 'feishu') ? 'form.secretNew' : 'form.secretEdit'),
+          },
+            h('input', { id: 'fcol-secret', className: 'fcol-input', type: 'password', value: appSecret, onChange: (e) => setAppSecret(e.target.value), placeholder: t(!editing || channel !== (editing?.channel ?? 'feishu') ? 'form.secretPlaceholderNew' : 'form.secretPlaceholderEdit'), autoComplete: 'new-password' })),
           h(Field, { id: 'fcol-persona', label: t('form.persona') },
             h('textarea', { id: 'fcol-persona', className: 'fcol-input fcol-textarea', value: persona, onChange: (e) => setPersona(e.target.value), placeholder: t('form.personaPlaceholder'), rows: 3, maxLength: 6000 })),
           h(Field, { id: 'fcol-methodology', label: t('form.methodology'), hint: t('form.methodologyHint') },
@@ -948,8 +996,8 @@ window.__ModuleLoader__.load({
               h('option', { value: 'auto' }, t('language.auto')),
               h('option', { value: 'zh-CN' }, t('language.zh')),
               h('option', { value: 'en-US' }, t('language.en')))),
-          h(Field, { id: 'fcol-approvers', label: t('form.approvers'), hint: t('form.approversHint') },
-            h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t('form.approversPlaceholder'), rows: 3, spellCheck: false })),
+          h(Field, { id: 'fcol-approvers', label: t(channel === 'qq' ? 'form.approversQq' : 'form.approvers'), hint: t(channel === 'qq' ? 'form.approversHintQq' : 'form.approversHint') },
+            h('textarea', { id: 'fcol-approvers', className: 'fcol-input fcol-textarea fcol-mono', value: approvers, onChange: (e) => setApprovers(e.target.value), placeholder: t(channel === 'qq' ? 'form.approversPlaceholderQq' : 'form.approversPlaceholder'), rows: 3, spellCheck: false })),
           h(ModelSelectionField, {
             id: 'fcol-model-primary',
             t,
@@ -991,8 +1039,8 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('label', { className: 'fcol-check' },
               h('input', { type: 'checkbox', checked: requireAddedByToEnable, onChange: (e) => setRequireAddedByToEnable(e.target.checked) }),
-              h('span', null, t('form.requireAddedByToEnable'))),
-            h('div', { className: 'fcol-hint' }, t('form.requireAddedByToEnableHint')))),
+              h('span', null, t(channel === 'qq' ? 'form.requireAddedByToEnableQq' : 'form.requireAddedByToEnable'))),
+            h('div', { className: 'fcol-hint' }, t(channel === 'qq' ? 'form.requireAddedByToEnableHintQq' : 'form.requireAddedByToEnableHint')))),
         formError ? h('div', { className: 'fcol-banner fcol-banner-error', role: 'alert' }, formError) : null,
         h('div', { className: 'fcol-actions fcol-actions-end' },
           h('button', { type: 'button', className: 'fcol-btn', onClick: onCancel, disabled: busy }, t('btn.cancel')),
@@ -1801,8 +1849,8 @@ window.__ModuleLoader__.load({
 
       const openQrPanel = (colleague = null) => {
         setQrOpen(true);
-        setQrTarget(colleague ? { id: colleague.id, label: colleague.label, appId: colleague.feishu.appId } : null);
-        setQrBrand(colleague?.feishu.brand ?? 'feishu');
+        setQrTarget(colleague ? { id: colleague.id, label: colleague.label, appId: colleague?.qq?.appId ?? colleague?.feishu?.appId ?? '' } : null);
+        setQrBrand(colleague?.feishu?.brand ?? 'feishu');
         setRegistration(null);
         setQrError('');
         setActionError('');
@@ -2091,16 +2139,16 @@ window.__ModuleLoader__.load({
                 colleague.groups?.requireAddedByToEnable === false ? h('span', { className: 'fcol-badge fcol-tone-success' }, t('autoEnableBadge')) : null,
                 !colleague.secretConfigured ? h('span', { className: 'fcol-badge fcol-tone-error' }, t('secretMissing')) : null),
               h('div', { className: 'fcol-actions' },
-                h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
+                colleague.channel === 'qq' ? null : h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openQrPanel(colleague) }, t('qr.updateOpen')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void toggleColleague(colleague) }, t(colleague.enabled ? 'btn.disable' : 'btn.enable')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => void testColleague(colleague) }, t(busyKey === `test:${colleague.id}` ? 'btn.testing' : 'btn.test')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => setMemoryOpenId((current) => (current === colleague.id ? '' : colleague.id)) }, t('memory.open')),
                 h('button', { type: 'button', className: 'fcol-btn', disabled: working, onClick: () => openEditForm(colleague) }, t('btn.edit')),
                 h('button', { type: 'button', className: `fcol-btn ${removeArmed === colleague.id ? 'fcol-btn-danger' : ''}`, disabled: working, onClick: () => removeColleague(colleague) }, t(removeArmed === colleague.id ? 'btn.confirm' : 'btn.remove')))),
             h('div', { className: 'fcol-meta' },
-      h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.feishu.appId)),
+      h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.appId')), h('span', { className: 'fcol-mono' }, colleague.channel === 'qq' ? (colleague.qq?.appId ?? '') : (colleague.feishu?.appId ?? ''))),
       h('div', null, h('span', { className: 'fcol-meta-key' }, t('channel.label')), h('span', null, t(`channel.${colleague.channel ?? 'feishu'}`))),
-              h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu.brand}`))),
+              colleague.channel === 'qq' ? null : h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.brand')), h('span', null, t(`brand.${colleague.feishu?.brand ?? 'feishu'}`))),
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.workspace')), h('span', { className: 'fcol-mono fcol-break' }, boundWorkspace ? `${boundWorkspace.title}（${boundWorkspace.mainDirectory}）` : colleague.workspace)),
               boundWorkspace ? h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.switchable')), h('span', null, interpolate(t('meta.switchableCount'), { count: colleague.switchableWorkspaceIds?.length ?? 0 }))) : null,
               h('div', null, h('span', { className: 'fcol-meta-key' }, t('meta.primaryModel')), h('span', { className: 'fcol-mono fcol-break' }, formatModelSelection(colleague.models?.primary, t('meta.followGlobalDefault')))),

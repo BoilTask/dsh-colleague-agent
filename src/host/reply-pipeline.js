@@ -37,6 +37,7 @@ import { resolveExplicitInterrupt } from './interrupt-intent.js';
 import { MIDRUN_INJECTION_CHAR_BUDGET, MIDRUN_NOTICE_SUMMARY, buildMidRunNoticeText } from './midrun-input.js';
 import { formatCurrentTimeForModel } from './time-format.js';
 import { messageThreadKey } from './topic.js';
+import { channelCredentials } from '../shared/config.js';
 import { buildMemoryTerms } from './memory.js';
 import {
   isMessageVisibleForModel,
@@ -1502,7 +1503,7 @@ export class ReplyPipeline {
     } catch {
       // 读取连接状态失败时仍按配置里的 appId 判断。
     }
-    for (const value of [status?.botOpenId, status?.appId, colleague?.feishu?.appId]) {
+    for (const value of [status?.botOpenId, status?.appId, channelCredentials(colleague).appId]) {
       const id = typeof value === 'string' ? value.trim() : '';
       if (id !== '') ids.add(id);
     }
@@ -4023,7 +4024,7 @@ export class ReplyPipeline {
     const colleagueId = typeof colleague?.id === 'string' ? colleague.id : '';
     if (colleagueId === '') return '';
     this.#loadSpinnerCache();
-    const appId = typeof colleague?.feishu?.appId === 'string' ? colleague.feishu.appId : '';
+    const appId = channelCredentials(colleague).appId;
     const cached = this.#spinnerImages.get(colleagueId);
     if (cached && cached.appId === appId) return cached.imageKey;
     if (cached) this.#spinnerImages.delete(colleagueId);

@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { REGISTRATION_QR_PATH } from './admin-api.js';
+import { channelCredentials } from '../shared/config.js';
 
 const CONFIG_TOOL_NAME = 'colleague_config';
 const REGISTER_TOOL_NAME = 'colleague_register_app';
@@ -28,14 +29,14 @@ const CONFIG_PARAMETERS = {
     action: {
       type: 'string',
       enum: CONFIG_ACTIONS,
-      description: 'state：读取当前配置；update：更新已有同事的配置；set_group_allowed：允许或取消允许一个群；test：测试同事的飞书连接。',
+description: 'state：读取当前配置；update：更新已有同事的配置；set_group_allowed：允许或取消允许一个群；test：测试同事连接（飞书或 QQ）。',
     },
     id: {
       type: 'string',
       description: '同事 id（update、set_group_allowed、test 必填）。可从 state 返回的 colleagues[].id 获取。',
     },
     label: { type: 'string', description: 'update 可选：同事显示名，1–40 字。' },
-    persona: { type: 'string', description: 'update 可选：飞书人设，最多 6000 字；传空字符串清空。' },
+    persona: { type: 'string', description: 'update 可选：同事人设，最多 6000 字；传空字符串清空。' },
     methodology: { type: 'string', description: 'update 可选：工作方法，最多 12000 字；传空字符串清空。' },
     workspaceId: {
       type: 'string',
@@ -104,7 +105,7 @@ const CONFIG_PARAMETERS = {
       additionalProperties: false,
     },
     enabled: { type: 'boolean', description: 'update 可选：启用或暂停同事连接。' },
-    language: { type: 'string', enum: ['auto', 'zh-CN', 'en-US'], description: 'update 可选：飞书卡片与提示语言。auto 优先识别当前消息语言，无法判断时跟随 DSH 界面语言；默认 auto。' },
+    language: { type: 'string', enum: ['auto', 'zh-CN', 'en-US'], description: 'update 可选：卡片与提示语言（QQ 文本提示同样遵循）。auto 优先识别当前消息语言，无法判断时跟随 DSH 界面语言；默认 auto。' },
     diagnosticEcho: { type: 'boolean', description: 'update 可选：是否开启诊断回声。' },
     allowAgentSend: { type: 'boolean', description: 'update 可选：是否允许其他 DSH Agent 通过 colleague_send_message 以该同事机器人身份代发消息（默认关闭）。' },
     models: {
@@ -151,7 +152,7 @@ const CONFIG_PARAMETERS = {
     },
     chatId: {
       type: 'string',
-      description: 'set_group_allowed 必填：群 chatId（oc_ 开头），可来自 state 返回的 pendingGroups[].chatId 或用户提供。',
+description: 'set_group_allowed 必填：群 chatId（飞书 oc_ 开头，或 QQ 群 openid，可带平台前缀），可来自 state 返回的 pendingGroups[].chatId 或用户提供。',
     },
     allowed: {
       type: 'boolean',
@@ -308,12 +309,14 @@ function sanitizeColleague(colleague) {
   const context = isRecord(colleague?.context) ? colleague.context : {};
   const pendingGroups = Array.isArray(colleague?.pendingGroups) ? colleague.pendingGroups : [];
   const notice = isRecord(colleague?.permissionNotice) ? colleague.permissionNotice : null;
+  const creds = channelCredentials(colleague);
   const sanitized = {
     id: colleague.id,
     label: colleague.label,
     enabled: colleague.enabled === true,
-    brand: colleague.feishu?.brand ?? 'feishu',
-    appId: colleague.feishu?.appId ?? '',
+    channel: creds.channel,
+    brand: creds.brand,
+    appId: creds.appId,
     secretConfigured: colleague.secretConfigured === true,
     connection: colleague.status?.state ?? 'stopped',
     permissionNotice: notice ? {
@@ -400,7 +403,7 @@ function buildUpdatePayload(args, state) {
   const id = requireColleagueId(args, 'update');
   const existing = (Array.isArray(state?.colleagues) ? state.colleagues : []).find((colleague) => colleague.id === id);
   if (!existing) {
-    throw new Error(`找不到同事 ${id}；新接入飞书应用请先用 ${REGISTER_TOOL_NAME} 扫码，不能通过 update 新建`);
+    throw new Error(`找不到同事 ${id}；新接入飞书应用请先用 ${REGISTER_TOOL_NAME} 扫码，QQ 机器人请在设置页手动添加，不能通过 update 新建`);
   }
   const payload = { id };
   let changed = false;
@@ -722,7 +725,7 @@ export function createConfigToolDefinitions({
     },
     {
       name: AGENT_SEND_TOOL_NAME,
-      description: '以指定 AI 同事（飞书机器人）身份，向该同事已允许的群代发一条文本或互动卡片。只需提供调用方已经写好的内容：同事 AI 不参与生成，代发内容不进入同事的对话上下文，也不会触发它的 Gate/回复流程。代发前该同事必须已开启 allowAgentSend（可用 colleague_config 的 state/update 查询和开启）；目标群必须在 groups.allow 中。发送成功返回 message_id；这是外部副作用，重试时请复用同一个 idempotencyKey。',
+    description: '以指定 AI 同事（飞书或 QQ 机器人）身份，向该同事已允许的群代发一条文本或卡片（QQ 渠道的卡片会降级为纯文本）。只需提供调用方已经写好的内容：同事 AI 不参与生成，代发内容不进入同事的对话上下文，也不会触发它的 Gate/回复流程。代发前该同事必须已开启 allowAgentSend（可用 colleague_config 的 state/update 查询和开启）；目标群必须在 groups.allow 中。发送成功返回 message_id；这是外部副作用，重试时请复用同一个 idempotencyKey。',
       parameters: SEND_MESSAGE_PARAMETERS,
       output: textOutput('已处理 AI 同事代发请求。'),
       execute: async (args, exec) => handleSendMessage(isRecord(args) ? args : {}, exec),

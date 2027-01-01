@@ -7,11 +7,11 @@
 [![License: MIT](https://img.shields.io/github/license/BoilTask/dsh-colleague-agent.svg)](https://github.com/BoilTask/dsh-colleague-agent/blob/main/LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.19-brightgreen)](https://nodejs.org/)
 [![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--rc.2-blue)](https://github.com/deepseek-ai/deepseek-harness)
-[![Platform](https://img.shields.io/badge/platform-Feishu%20%7C%20Lark-00A3FF)](#platform-support)
+[![Platform](https://img.shields.io/badge/platform-Feishu%20%7C%20Lark%20%7C%20QQ-00A3FF)](#platform-support)
 
-A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark group and private chats as bots. Each Feishu custom app maps to one independent colleague, and multiple colleagues can be configured. The plugin receives and sends messages, decides whether a colleague should reply, routes requests to a DSH Agent, and posts progress and results back to Feishu as cards or text.
+A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark and QQ group and private chats as bots. Each Feishu custom app or QQ bot maps to one independent colleague, and multiple colleagues can be configured. The plugin receives and sends messages, decides whether a colleague should reply, routes requests to a DSH Agent, and posts progress and results back to the matching chat platform.
 
-> **Platform support**: this release supports **Feishu / Lark only**. Other messaging platforms are not supported yet; more integrations are planned.
+> **Platform support**: this release supports **Feishu / Lark** and **official QQ bots**. QQ replies are plain text (approval and question cards fall back to text commands) and currently have no attachments, history, or card interactions. Other platforms, including personal WeChat, are not supported yet.
 
 ---
 
@@ -31,7 +31,8 @@ A DeepSeek Harness (DSH) plugin that lets AI colleagues join Feishu / Lark group
 
 | Integration | Status |
 | --- | --- |
-| Feishu / Lark custom bot (long connection) | **Supported** (the only supported integration) |
+| Feishu / Lark custom bot (long connection) | **Supported** |
+| QQ official bot (WebSocket long connection) | **Supported** (AppID / AppSecret entered manually; plain-text replies, approvals and questions use text commands) |
 | Other messaging platforms | Planned, no timeline yet |
 
 ## Installation
@@ -63,16 +64,24 @@ Please install and enable the dsh-colleague-agent plugin in this DSH instance:
 
 You can also call `plugin_manager` with `install_bundle` and `target` set to `dsh-colleague-agent`; developers can enter the local repository directory in Add plugin instead.
 
-The plugin depends on `@larksuiteoapi/node-sdk` and `qrcode`, which the plugin manager installs. npm 12 blocks third-party install scripts by default (for example the `protobufjs` postinstall), which is expected; approve the scripts and retry if the installer asks.
+The plugin depends on `@larksuiteoapi/node-sdk`, `@tencent-connect/qqbot-nodejs`, and `qrcode`, which the plugin manager installs. npm 12 blocks third-party install scripts by default (for example the `protobufjs` postinstall), which is expected; approve the scripts and retry if the installer asks.
 
 ## First-time setup
 
 1. Open **DSH Settings → AI colleagues**.
-2. Click “Add app with QR code”, scan with Feishu, then choose an existing or new app and confirm. The plugin pre-fills required permissions, event subscriptions, and card callbacks. You can also create a dedicated custom app manually and enter its App ID and App Secret under “Add colleague”.
+2. Click “Add app with QR code”, scan with Feishu, then choose an existing or new app and confirm. The plugin pre-fills required permissions, event subscriptions, and card callbacks. You can also create a dedicated custom app manually: choose the “Feishu” channel under “Add colleague” and enter its App ID and App Secret.
 3. Publish the bot or complete administrator approval in the Feishu Open Platform, then click “Test connection” to verify credentials and the long connection. Long-connection mode, callback URL, encrypt key, and similar sensitive settings remain in the Feishu console.
 4. Add the bot to a group: by default the person who added the bot must send a message in the group to enable it; you can also allow pending groups manually in Settings. Private chats do not need group allowlisting, but the app needs the private-message receive permission (use “Add permissions” to add it by QR code).
 5. Fill in the “Administrator / approver open_id” whitelist in the colleague form. You can copy sender open_ids from “Recent inbound messages”; an empty whitelist rejects every operation that requires approval.
 6. Optionally choose “Feishu message language” (`Auto`, `简体中文`, or `English`) in the colleague form; the default is Auto.
+
+### QQ bot
+
+1. Create a bot on the QQ Open Platform and obtain its AppID and AppSecret (the sandbox environment is available for testing).
+2. In DSH Settings → AI colleagues → Add colleague, choose **QQ** as the channel, enter the QQ AppID and AppSecret, choose a default workspace, and save. The plugin then receives messages over Tencent’s official WebSocket long connection; the colleague card should show “Connected”. Credentials are stored only in the DSH credential store.
+3. You can message the bot directly in a private chat. In a group, @-mention the bot. Unlisted groups must be enabled by a trusted member sending “启用本群” (enable), or by an administrator writing the QQ group openid into `groups.allow`.
+4. The administrator / approver whitelist takes QQ user openids (copy them from “Recent inbound messages”). When approval or a question is required, the bot sends a plain-text notice containing a code; reply with `批准 AB12CD` / `拒绝 AB12CD` or `回答 AB12CD …`.
+5. The QQ channel currently does not support attachments, history fetching, reactions, threads, or card buttons. Feishu QR setup and permission top-up apply only to Feishu colleagues.
 
 ### Feishu permissions
 

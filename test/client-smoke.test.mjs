@@ -123,11 +123,17 @@ test('client exposes the coding expert delegation panel and save endpoint', asyn
   assert.match(source, /fcol-coding-timeout/);
 });
 
-test('colleague form exposes a channel platform selector limited to Feishu for now', async () => {
+test('colleague form exposes Feishu and QQ channel platforms with channel-specific credentials', async () => {
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
   assert.match(source, /fcol-channel/);
   assert.match(source, /h\('option', \{ value: 'feishu' \}, t\('channel\.feishu'\)\)/);
-  assert.match(source, /channel,\s*\n\s*feishu: \{ brand, appId: cleanAppId \}/);
+  assert.match(source, /h\('option', \{ value: 'qq' \}, t\('channel\.qq'\)\)/);
+  assert.match(source, /isQq \? \{ qq: \{ appId: cleanAppId \} \} : \{ feishu: \{ brand, appId: cleanAppId \} \}/);
+  assert.match(source, /errors\.qqAppId/);
+  assert.match(source, /errors\.qqApprovers/);
+  assert.match(source, /channel === 'qq' \? \[\] : \[/);
+  assert.match(source, /colleague\.channel === 'qq' \? \(colleague\.qq\?\.appId \?\? ''\) : \(colleague\.feishu\?\.appId \?\? ''\)/);
+  assert.match(source, /colleague\.channel === 'qq' \? null : h\('button'[^\n]*openQrPanel\(colleague\)/);
 });
 
 test('client polls the host revision and reloads its own module without a page refresh', async () => {
