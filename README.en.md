@@ -150,11 +150,14 @@ npm ci
 npm test
 npm run check:privacy
 npm pack --dry-run
+npm run check:ci
 ```
 
 Current verified environment: DSH Desktop `0.4.0-rc.2`, Node.js `v26.14.0`. `engines` require Node.js `>=22.19` and DSH `^0.4.0-rc.2`.
 
 The test script uses `test/test-env.mjs` to disable synchronous SQLite flushing for speed; production uses the default synchronous mode. Before releasing, run `npm ci`, `npm test`, `npm run check:privacy`, and `npm pack --dry-run` in a clean environment, then install the published package in a real DSH profile for a smoke test.
+
+After pushing, run `npm run check:ci`: it uses an authenticated GitHub CLI to check CI for the current commit and waits for completion; on failure it prints failed logs and exits non-zero. It only checks and reports; it does not modify code or push.
 
 See [CONTRIBUTING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md) and [RELEASING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/RELEASING.md) for contribution and release workflows; report security issues privately as described in [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md).
 

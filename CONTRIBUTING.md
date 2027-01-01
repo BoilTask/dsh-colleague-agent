@@ -14,6 +14,9 @@ npm run check:privacy
 Run `npm pack --dry-run` before proposing a release-related change and check
 that the package contains the expected files.
 
+After pushing, run `npm run check:ci` with an authenticated GitHub CLI and fix
+any reported CI failure before continuing.
+
 ## Commit style
 
 - Keep each commit focused on one independently revertable change.

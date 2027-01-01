@@ -67,6 +67,7 @@
   "scripts": {
     "test": "node --import ./test/test-env.mjs --test \"test/*.test.mjs\"",
     "check:privacy": "node scripts/check-privacy.mjs",
+    "check:ci": "node scripts/check-ci.mjs",
     "prepublishOnly": "npm run check:privacy && npm test"
   },
   "dependencies": {

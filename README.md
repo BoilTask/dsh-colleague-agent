@@ -150,11 +150,14 @@ npm ci
 npm test
 npm run check:privacy
 npm pack --dry-run
+npm run check:ci
 ```
 
 当前验证环境：DSH Desktop `0.4.0-rc.2`、Node.js `v26.14.0`；`engines` 要求 Node.js `>=22.19`、DSH `^0.4.0-rc.2`。
 
 测试脚本通过 `test/test-env.mjs` 关闭 SQLite 同步落盘以加快测试；生产环境使用默认同步策略。发布前请在干净环境执行 `npm ci`、`npm test`、`npm run check:privacy` 与 `npm pack --dry-run`，并在实际 DSH profile 中安装发布包做冒烟验证。
+
+推送后运行 `npm run check:ci`：它使用已登录的 GitHub CLI 检查当前提交的 CI，等待运行完成；失败时打印失败日志并以非零状态退出。该命令只检查和报告，不会自动修改代码或推送。
 
 贡献与发布流程见 [CONTRIBUTING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/CONTRIBUTING.md) 与 [RELEASING.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/RELEASING.md)；安全漏洞请通过 [SECURITY.md](https://github.com/BoilTask/dsh-colleague-agent/blob/main/SECURITY.md) 中的私下渠道报告。
 
